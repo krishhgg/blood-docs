@@ -1,0 +1,22 @@
+namespace bdocs.cli
+
+test "dispatch version flag" {
+    let args: Vec<str> = ["--version"]
+    let (code, out) = dispatch(args.view_of())
+    assert code == 0u8
+    assert out == "blood-docs 0.1.0\n"
+}
+
+test "dispatch help flag" {
+    let args: Vec<str> = ["--help"]
+    let (code, out) = dispatch(args.view_of())
+    assert code == 0u8
+    assert out.contains("Usage: blood-docs")
+}
+
+test "dispatch unknown command returns exit 2" {
+    let args: Vec<str> = ["nonexistent"]
+    let (code, out) = dispatch(args.view_of())
+    assert code == 2u8
+    assert out.contains("unknown command 'nonexistent'")
+}

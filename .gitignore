@@ -1,0 +1,43 @@
+# Blood toolchain and local build outputs
+.blood/
+blood-docs
+*.exe
+*.dll
+*.dylib
+*.so
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.profraw
+*.profdata
+
+# Site builds, caches, and JS tooling
+dist/
+build/
+.blood-docs/
+node_modules/
+.cache/
+.turbo/
+.next/
+.astro/
+.docusaurus/
+.vitepress/cache/
+.vitepress/dist/
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

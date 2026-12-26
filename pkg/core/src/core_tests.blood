@@ -1,0 +1,5 @@
+namespace bdocs.core
+
+test "version banner formats name and version" {
+    assert version_banner() == "blood-docs 0.1.0"
+}

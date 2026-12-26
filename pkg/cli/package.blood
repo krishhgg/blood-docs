@@ -1,0 +1,9 @@
+Package {
+    name: "bdocs.cli"
+    version: "0.1.0"
+    src: "src"
+    entry: "bdocs.cli.main"
+    deps: [
+        Dep { name: "bdocs.core", source: .Path { path: "../core" }, caps: [] }
+    ]
+}

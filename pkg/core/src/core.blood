@@ -1,0 +1,8 @@
+namespace bdocs.core
+
+pub const VERSION: str = "0.1.0"
+pub const TOOL_NAME: str = "blood-docs"
+
+pub fn version_banner() -> str {
+    "$TOOL_NAME $VERSION"
+}
