@@ -1400,3 +1400,65 @@ test "validate_config catches invalid config invariants" {
     let bad_port = SiteConfig { mcp: McpConfig { enabled: true, transport: "http", port: 70000u64 } }
     assert has_diag_code(validate_config(bad_port), "BD_CFG_MCP_PORT")
 }
+
+test "validate_config compares src_dir, out_dir, and cache_dir with lexical filesystem paths" {
+    // Leading `..` and absolute vs relative paths are distinct filesystem directories
+    assert validate_config(SiteConfig { src_dir: "../docs", out_dir: "docs" }).is_empty()
+    assert validate_config(SiteConfig { src_dir: "/docs", out_dir: "docs" }).is_empty()
+    assert validate_config(SiteConfig { src_dir: "../../docs", out_dir: "../docs" }).is_empty()
+    assert validate_config(SiteConfig {
+        src_dir: "../.blood-docs/cache",
+        cache_dir: ".blood-docs/cache",
+    }).is_empty()
+
+    // Equivalent normalized filesystem paths still emit collision diagnostics
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "./docs/", out_dir: "docs" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "a/../docs", out_dir: "docs" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "docs\\sub/", out_dir: "./docs/sub" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "../docs", out_dir: "./../docs/" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "./docs/", cache_dir: "docs" }),
+        "BD_CFG_SAME_SRC_CACHE",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { out_dir: "./dist/", cache_dir: "dist" }),
+        "BD_CFG_SAME_OUT_CACHE",
+    )
+}
+
+test "parse_toml_config and parse_json_config deduplicate openapi.specs identically" {
+    let toml_obj = r##"
+[openapi]
+specs = ["a.yaml", "b.yaml", "a.yaml"]
+"##
+    let json_obj = r##"{
+        "openapi": { "specs": ["a.yaml", "b.yaml", "a.yaml"] }
+    }"##
+    let to = parse_toml_config(toml_obj)?
+    let jo = parse_json_config(json_obj)?
+    assert to == jo
+    assert to.openapi.specs == ["a.yaml", "b.yaml"]
+
+    let toml_top = r##"
+openapi = ["a.yaml", "b.yaml", "a.yaml"]
+"##
+    let json_top = r##"{
+        "openapi": ["a.yaml", "b.yaml", "a.yaml"]
+    }"##
+    let tt = parse_toml_config(toml_top)?
+    let jt = parse_json_config(json_top)?
+    assert tt == jt
+    assert tt.openapi.specs == ["a.yaml", "b.yaml"]
+}

@@ -223,6 +223,7 @@ priv fn is_index_stem(stem: str) -> bool {
 priv fn format_route_with_options(
     page_segments: Vec<str>,
     is_index: bool,
+    had_doc_ext: bool,
     options: RouteOptions,
 ) -> RoutePath {
     let all: Vec<str> = []
@@ -265,7 +266,7 @@ priv fn format_route_with_options(
     }
 
     let lower = std.text.ascii_lower_str(base_route)
-    if lower.ends_with(".html") {
+    if !had_doc_ext && lower.ends_with(".html") {
         return RoutePath { path: base_route }
     }
     let out = std.text.Builder.from_str(base_route)
@@ -279,9 +280,11 @@ priv fn format_route_with_options(
 pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePath {
     let segments = split_normalized_segments(source_path)
     let is_index = false
+    let had_doc_ext = false
     if !segments.is_empty() {
         let last_idx = segments.len() - 1u64
         let (stem, had_ext) = strip_doc_extension(segments[last_idx])
+        had_doc_ext = had_ext
         if is_index_stem(stem) && (had_ext || segments[last_idx] == stem) {
             segments.truncate(last_idx)
             is_index = true
@@ -296,23 +299,33 @@ pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePat
             }
         }
     }
-    format_route_with_options(segments, is_index, options)
+    format_route_with_options(segments, is_index, had_doc_ext, options)
 }
 
 /// Resolves an explicit frontmatter `slug` override using the same prefix and URL rules.
 pub fn slug_to_route(slug: str, options: RouteOptions) -> RoutePath {
     let segments = split_normalized_segments(slug)
     let is_index = segments.is_empty()
-    format_route_with_options(segments, is_index, options)
+    format_route_with_options(segments, is_index, false, options)
 }
 
 /// Converts a normalized route into a relative HTML file path under the output directory.
+///
+/// Trailing-slash routes (such as `"/guide.html/"`) always map to directory index files
+/// (`"guide.html/index.html"`), whereas non-trailing `.html` routes map directly to the file.
 pub fn RoutePath.to_output_rel_path(route: RoutePath, clean_urls: bool) -> str {
     let norm = normalize_route_path(route.path)
     if norm == "/" {
         return "index.html"
     }
     let trimmed = norm[1u64..norm.len()].clone()
+    let pre = preprocess_route_bytes(route.path)
+    let pre_bytes = pre.view_of()
+    let (_, pre_end) = trim_ascii_range(pre_bytes, 0u64, pre_bytes.len())
+    let has_trailing_slash = pre_end > 1u64 && pre_bytes[pre_end - 1u64] == '/'
+    if has_trailing_slash {
+        return "$trimmed/index.html"
+    }
     let lower = std.text.ascii_lower_str(trimmed)
     if lower.ends_with(".html") {
         return trimmed

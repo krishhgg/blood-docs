@@ -129,6 +129,46 @@ test "slug_to_route and output relative paths" {
     assert RoutePath { path: "/guides/index.html" }.to_output_rel_path(false) == "guides/index.html"
 }
 
+test "source_path_to_route and to_output_rel_path handle .html-suffixed routes consistently" {
+    // Trailing slash routes ALWAYS map to `<dir>/index.html`, even when the stem ends in `.html`
+    let html_trailing = source_path_to_route("guide.html.md", trailing_slash: true)
+    assert html_trailing.path == "/guide.html/"
+    assert html_trailing.to_output_rel_path(true) == "guide.html/index.html"
+    assert html_trailing.to_output_rel_path(false) == "guide.html/index.html"
+
+    // Non-clean URLs append `.html` after doc extension removal so `guide.html.md` stays distinct
+    // from `guide.md` (`/guide.html`)
+    let html_non_clean = source_path_to_route("guide.html.md", clean_urls: false)
+    assert html_non_clean.path == "/guide.html.html"
+    assert html_non_clean.to_output_rel_path(false) == "guide.html.html"
+    assert source_path_to_route("guide.md", clean_urls: false).path == "/guide.html"
+
+    // Clean URLs without trailing slash map `/guide.html` directly to `guide.html`
+    let html_clean = source_path_to_route("guide.html.md", clean_urls: true, trailing_slash: false)
+    assert html_clean.path == "/guide.html"
+    assert html_clean.to_output_rel_path(true) == "guide.html"
+
+    // `index.html.md` follows the same rules without colliding with `index.md`
+    let idx_html_trailing = source_path_to_route("index.html.md", trailing_slash: true)
+    assert idx_html_trailing.path == "/index.html/"
+    assert idx_html_trailing.to_output_rel_path(true) == "index.html/index.html"
+
+    let idx_html_non_clean = source_path_to_route("index.html.md", clean_urls: false)
+    assert idx_html_non_clean.path == "/index.html.html"
+    assert idx_html_non_clean.to_output_rel_path(false) == "index.html.html"
+
+    // Raw `.html` inputs without a doc extension do not double-append `.html`
+    assert source_path_to_route("guide.html", clean_urls: false).path == "/guide.html"
+    assert slug_to_route("/guide.html", clean_urls: false).path == "/guide.html"
+    assert slug_to_route("/guide.html", trailing_slash: true).path == "/guide.html/"
+    assert slug_to_route("/guide.html", trailing_slash: true).to_output_rel_path(true)
+        == "guide.html/index.html"
+
+    // Trailing slash detection ignores query/fragment suffixes
+    assert RoutePath { path: "/guide.html?next=/" }.to_output_rel_path(true) == "guide.html"
+    assert RoutePath { path: "/guide.html/?tab=1" }.to_output_rel_path(true) == "guide.html/index.html"
+}
+
 test "format_diagnostic renders severity, code, location, message, and hint" {
     let full = Diagnostic.error("BD001", "invalid base_path")
         .with_location("blood-docs.toml", 4u64, 13u64)
@@ -223,7 +263,7 @@ test "property: normalize_route_path invariants hold on arbitrary UTF-8 strings"
 test "property: normalize_route_path and source_path_to_route are idempotent with control bytes and percent sequences" {
     let frags: Vec<str> = [
         "/", "\\", ".", "..", "%", "2", "5", "e", "E", "f", "F", "c", "C",
-        "a", "b", " ", "?", "#", ".md", ".mdx", ".markdown",
+        "a", "b", " ", "?", "#", ".html", ".md", ".mdx", ".markdown",
         "\x00", "\x01", "\x07", "\x09", "\x0a", "\x0d", "\x1f", "\x7f",
     ]
     verify.property(seed: 606u64, trials: 500u64, name: "route_control_percent_idempotence") { mut t =>
@@ -254,6 +294,8 @@ test "property: normalize_route_path and source_path_to_route are idempotent wit
             out_rel == route.path[1u64..route.path.len()]
         } else if rn == "/" {
             out_rel == "index.html"
+        } else if trailing {
+            out_rel == "${rn[1u64..rn.len()]}/index.html"
         } else if std.text.ascii_lower_str(rn).ends_with(".html") {
             out_rel == rn[1u64..rn.len()]
         } else {
@@ -295,6 +337,8 @@ test "property: source_path_to_route always produces normalized root-anchored UR
         "%2e%2e",
         "index.md",
         "index.mdx",
+        "index.html.md",
+        "guide.html.md",
         "README.md",
         "setup.md",
         "my page.mdx",
@@ -334,6 +378,8 @@ test "property: source_path_to_route always produces normalized root-anchored UR
             out_rel == route.path[1u64..route.path.len()]
         } else if norm == "/" {
             out_rel == "index.html"
+        } else if trailing {
+            out_rel == "${norm[1u64..norm.len()]}/index.html"
         } else if std.text.ascii_lower_str(norm).ends_with(".html") {
             out_rel == norm[1u64..norm.len()]
         } else {

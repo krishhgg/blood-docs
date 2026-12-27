@@ -1957,6 +1957,9 @@ priv fn finalize_config_navigation(
     if !has_explicit_auto && !config.nav.sidebar.is_empty() {
         config.nav.auto_sidebar = false
     }
+    let deduped_specs: Vec<str> = []
+    append_unique_specs(mut deduped_specs, config.openapi.specs)
+    config.openapi.specs = move deduped_specs
 }
 
 priv fn find_version_sidebar(versions: Vec<VersionEntry>, default_version: str) -> Vec<NavGroup> {
@@ -3263,6 +3266,10 @@ priv fn has_traversal_segment(path: str) -> bool {
     false
 }
 
+priv fn normalize_fs_dir(path: str) -> str {
+    std.path.normalize(path.replace("\\", "/"))
+}
+
 /// Validates semantic invariants across a parsed [[SiteConfig]] and returns all diagnostics.
 pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
     let diags: Vec<Diagnostic> = []
@@ -3284,11 +3291,26 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
             .with_hint("set cache_dir to a cache directory, e.g. \".blood-docs/cache\""))
     }
     if !src_trimmed.is_empty() && !out_trimmed.is_empty() {
-        if normalize_route_path(src_trimmed) == normalize_route_path(out_trimmed) {
+        if normalize_fs_dir(src_trimmed) == normalize_fs_dir(out_trimmed) {
             diags.push(Diagnostic.error(
                 "BD_CFG_SAME_SRC_OUT",
                 "src_dir and out_dir resolve to the same path ('${config.src_dir}')",
             ).with_hint("use distinct directories so builds do not overwrite source files"))
+        }
+    }
+    if !cache_trimmed.is_empty() {
+        let cache_norm = normalize_fs_dir(cache_trimmed)
+        if !src_trimmed.is_empty() && cache_norm == normalize_fs_dir(src_trimmed) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_SAME_SRC_CACHE",
+                "src_dir and cache_dir resolve to the same path ('${config.cache_dir}')",
+            ).with_hint("keep cache_dir separate from src_dir, e.g. \".blood-docs/cache\""))
+        }
+        if !out_trimmed.is_empty() && cache_norm == normalize_fs_dir(out_trimmed) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_SAME_OUT_CACHE",
+                "out_dir and cache_dir resolve to the same path ('${config.cache_dir}')",
+            ).with_hint("keep cache_dir separate from out_dir, e.g. \".blood-docs/cache\""))
         }
     }
 

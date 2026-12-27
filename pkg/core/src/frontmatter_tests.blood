@@ -439,6 +439,66 @@ test "YAML frontmatter with >64 lines and >4096 fields delegates past fast-path 
     }
 }
 
+test "TOML frontmatter diagnostics report exact line for table headers and dotted keys" {
+    let table_src = "+++\ntitle = \"Hello\"\n[draft]\nflag = true\n+++\nBody"
+    let r1 = try split_and_parse_frontmatter(table_src)
+    assert r1.is_err()
+    if r1 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let array_table_src = "+++\ntitle = \"Hello\"\n[[draft]]\nflag = true\n+++\nBody"
+    let r2 = try split_and_parse_frontmatter(array_table_src)
+    assert r2.is_err()
+    if r2 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let subtable_src = "+++\ntitle = \"Hello\"\n[draft.sub]\nflag = true\n+++\nBody"
+    let r3 = try split_and_parse_frontmatter(subtable_src)
+    assert r3.is_err()
+    if r3 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let quoted_table_src = "+++\ntitle = \"Hello\"\n[ \"draft\" ]\nflag = true\n+++\nBody"
+    let r4 = try split_and_parse_frontmatter(quoted_table_src)
+    assert r4.is_err()
+    if r4 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let dotted_src = "+++\ntitle = \"Hello\"\ndraft.flag = true\n+++\nBody"
+    let r5 = try split_and_parse_frontmatter(dotted_src)
+    assert r5.is_err()
+    if r5 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    // Nested `draft = ...` inside an earlier unrelated table must not shadow root `[draft]`
+    let shadowed_src = "+++\n[other]\ndraft = \"nested\"\n[draft]\nflag = true\n+++\nBody"
+    let r6 = try split_and_parse_frontmatter(shadowed_src)
+    assert r6.is_err()
+    if r6 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 4u64
+    }
+
+    // Nested `[...]` inside a multiline array must not be mistaken for a table header
+    let multiline_arr_src = "+++\nmatrix = [\n  [1, 2],\n]\ndraft = \"bad\"\n+++\nBody"
+    let r7 = try split_and_parse_frontmatter(multiline_arr_src)
+    assert r7.is_err()
+    if r7 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 5u64
+    }
+}
+
 test "YAML fast-path agrees with full pkg/yaml parser on indicators, escapes, comments, and long keys" {
     // Cases that MUST reject identically (fast-path delegates to pkg/yaml and full parser rejects)
     let invalid_cases: Vec<str> = [
