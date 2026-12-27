@@ -510,10 +510,59 @@ priv fn annotation_xml_has_html_encoding(raw: [u8], attr_from: u64, attr_to: u64
     false
 }
 
-/// Conservatively tracks balanced raw HTML elements across emitted raw HTML snippets with HTML5
-/// namespace awareness (HTML, SVG, MathML, and WHATWG integration points) and cross-snippet
-/// raw-text/RCDATA tracking so `clean_block_mark` advances past demonstrably balanced raw-HTML
-/// blocks while staying frozen across unclosed, non-void HTML `<tag/>`, or ambiguous raw HTML.
+priv fn tag_has_font_breakout_attr(raw: [u8], attr_from: u64, attr_to: u64) -> bool {
+    let p = attr_from
+    while p < attr_to {
+        while p < attr_to && (is_html_space(raw[p]) || raw[p] == '/') {
+            p += 1u64
+        }
+        if p >= attr_to || raw[p] == '>' {
+            break
+        }
+        let a_start = p
+        while p < attr_to && !is_attr_name_delim(raw[p]) {
+            p += 1u64
+        }
+        let a_end = p
+        if a_end == a_start {
+            p += 1u64
+            continue
+        }
+        if is_font_breakout_attr_bytes(raw, a_start, a_end) {
+            return true
+        }
+        while p < attr_to && is_html_space(raw[p]) {
+            p += 1u64
+        }
+        if p < attr_to && raw[p] == '=' {
+            p += 1u64
+            while p < attr_to && is_html_space(raw[p]) {
+                p += 1u64
+            }
+            if p < attr_to && (raw[p] == '"' || raw[p] == '\'') {
+                let close = std.bytes.find_byte(raw, p + 1u64, attr_to, raw[p])
+                p = if close < attr_to { close + 1u64 } else { attr_to }
+            } else {
+                while p < attr_to && !is_html_space(raw[p]) && raw[p] != '>' {
+                    p += 1u64
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn pop_raw_foreign_frames(mut raw_open_tags: Vec<RawTagFrame>) {
+    while !raw_open_tags.is_empty() && is_foreign_ns(raw_open_tags[raw_open_tags.len() - 1u64].child_ns) {
+        raw_open_tags.truncate(raw_open_tags.len() - 1u64)
+    }
+}
+
+/// Conservatively tracks balanced raw HTML elements across emitted raw HTML snippets with WHATWG
+/// HTML5 namespace awareness (HTML, SVG, MathML, foreign breakout tags, HTML/MathML text
+/// integration points, and `mglyph`/`malignmark` exceptions) plus cross-snippet raw-text/RCDATA
+/// tracking so `clean_block_mark` advances past demonstrably balanced raw-HTML blocks while
+/// staying frozen across unclosed, non-void HTML `<tag/>`, breakout, or ambiguous raw HTML.
 priv fn update_raw_html_balance(
     raw: [u8],
     mut raw_open_tags: Vec<RawTagFrame>,
@@ -583,6 +632,24 @@ priv fn update_raw_html_balance(
                     ambiguous = true
                     return
                 }
+                let cur_ns = current_raw_ns(raw_open_tags.view_of())
+                if is_foreign_ns(cur_ns)
+                    && is_foreign_breakout_end_tag_bytes(raw, name_start, name_end)
+                {
+                    pop_raw_foreign_frames(mut raw_open_tags)
+                    let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
+                    if tag_name == "p" {
+                        let n = raw_open_tags.len()
+                        if n > 0u64 && raw_open_tags[n - 1u64].tag == "p" {
+                            raw_open_tags.truncate(n - 1u64)
+                        } else {
+                            ambiguous = true
+                            return
+                        }
+                    }
+                    pos = after_gt
+                    continue
+                }
                 let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
                 let n = raw_open_tags.len()
                 if n > 0u64 && raw_open_tags[n - 1u64].tag == tag_name {
@@ -612,18 +679,39 @@ priv fn update_raw_html_balance(
                 ambiguous = true
                 return
             }
-            let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
             let cur_ns = current_raw_ns(raw_open_tags.view_of())
+            if is_foreign_ns(cur_ns) {
+                let is_font = std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "font")
+                let font_break = is_font && tag_has_font_breakout_attr(raw, name_end, after_gt)
+                if is_foreign_breakout_tag_bytes(raw, name_start, name_end, font_break) {
+                    pop_raw_foreign_frames(mut raw_open_tags)
+                    cur_ns = current_raw_ns(raw_open_tags.view_of())
+                }
+            }
+            let is_math_ann_xml_top = !raw_open_tags.is_empty()
+                && raw_open_tags[raw_open_tags.len() - 1u64].child_ns == .Math
+                && raw_open_tags[raw_open_tags.len() - 1u64].tag == "annotation-xml"
+            let effective_ns: NsKind = if cur_ns == .MathTextIntegration {
+                if is_math_text_exception_bytes(raw, name_start, name_end) { .Math } else { .Html }
+            } else if is_math_ann_xml_top
+                && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "svg")
+            {
+                .Html
+            } else {
+                cur_ns
+            }
+            let in_foreign = is_foreign_ns(effective_ns)
+            let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
 
-            if cur_ns == .Html && is_raw_void_tag(tag_name) {
+            if !in_foreign && is_raw_void_tag(tag_name) {
                 pos = after_gt
                 continue
             }
-            if self_closing && (cur_ns != .Html || tag_name == "svg" || tag_name == "math") {
+            if self_closing && (in_foreign || tag_name == "svg" || tag_name == "math") {
                 pos = after_gt
                 continue
             }
-            if cur_ns == .Html {
+            if !in_foreign {
                 if tag_name == "plaintext" {
                     ambiguous = true
                     return
@@ -641,29 +729,29 @@ priv fn update_raw_html_balance(
                 ambiguous = true
                 return
             }
-            let next_ns: NsKind = if tag_name == "svg" {
+            let next_ns: NsKind = if !in_foreign && tag_name == "svg" {
                 .Svg
-            } else if tag_name == "math" {
+            } else if !in_foreign && tag_name == "math" {
                 .Math
-            } else if cur_ns == .Svg
+            } else if effective_ns == .Svg
                 && (tag_name == "foreignobject" || tag_name == "desc" || tag_name == "title")
             {
                 .Html
-            } else if cur_ns == .Math
+            } else if effective_ns == .Math
                 && (tag_name == "mi"
                     || tag_name == "mo"
                     || tag_name == "mn"
                     || tag_name == "ms"
                     || tag_name == "mtext")
             {
-                .Html
-            } else if cur_ns == .Math
+                .MathTextIntegration
+            } else if effective_ns == .Math
                 && tag_name == "annotation-xml"
                 && annotation_xml_has_html_encoding(raw, name_end, after_gt, mut dec)
             {
                 .Html
             } else {
-                cur_ns
+                effective_ns
             }
             raw_open_tags.push(RawTagFrame { tag: move tag_name, child_ns: next_ns })
             pos = after_gt

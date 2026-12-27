@@ -526,6 +526,97 @@ priv enum NsKind {
     Html,
     Svg,
     Math,
+    MathTextIntegration,
+}
+
+priv fn is_foreign_ns(ns: NsKind) -> bool {
+    ns == .Svg || ns == .Math
+}
+
+/// Complete WHATWG HTML §13.2.6.5 foreign-content breakout start-tag check (44 unconditional HTML
+/// elements plus `<font>` when carrying a `color`, `face`, or `size` attribute).
+priv fn is_foreign_breakout_tag_bytes(
+    bytes: [u8],
+    from: u64,
+    to: u64,
+    has_font_breakout_attr: bool,
+) -> bool {
+    match to - from {
+        1u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "b")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "i")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "p")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "s")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "u")
+        },
+        2u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "br")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "dd")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "dl")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "dt")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "em")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h1")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h2")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h3")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h4")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h5")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h6")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "hr")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "li")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ol")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "tt")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ul")
+        },
+        3u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "big")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "div")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "img")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "pre")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "sub")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "sup")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "var")
+        },
+        4u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "body")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "code")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "head")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "menu")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "meta")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "nobr")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ruby")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "span")
+                || (has_font_breakout_attr && std.bytes.eq_ignore_ascii_case(bytes, from, to, "font"))
+        },
+        5u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "embed")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "small")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "table")
+        },
+        6u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "center")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "strike")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "strong")
+        },
+        7u64 => std.bytes.eq_ignore_ascii_case(bytes, from, to, "listing"),
+        10u64 => std.bytes.eq_ignore_ascii_case(bytes, from, to, "blockquote"),
+        _ => false,
+    }
+}
+
+priv fn is_foreign_breakout_end_tag_bytes(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, from, to, "br")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "p")
+}
+
+priv fn is_font_breakout_attr_bytes(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, from, to, "color")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "face")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "size")
+}
+
+priv fn is_math_text_exception_bytes(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, from, to, "mglyph")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "malignmark")
 }
 
 @derive(Copy, Eq)
@@ -541,6 +632,8 @@ priv enum NsTag {
     Ms,
     Mtext,
     AnnotationXml,
+    Mglyph,
+    Malignmark,
 }
 
 @derive(Copy, Eq)
@@ -574,6 +667,8 @@ priv fn classify_ns_tag(bytes: [u8], from: u64, to: u64) -> Option<NsTag> {
             else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mtext") { .Some(.Mtext) }
             else { .None }
         },
+        6u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mglyph") { .Some(.Mglyph) } else { .None },
+        10u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "malignmark") { .Some(.Malignmark) } else { .None },
         13u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "foreignobject") { .Some(.ForeignObject) } else { .None },
         14u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "annotation-xml") { .Some(.AnnotationXml) } else { .None },
         _ => .None,
@@ -584,6 +679,12 @@ priv fn is_html_annotation_encoding(decoded: [u8]) -> bool {
     let (st, en) = trim_ascii_ws_bounds(decoded, 0u64, decoded.len())
     std.bytes.eq_ignore_ascii_case(decoded, st, en, "text/html")
         || std.bytes.eq_ignore_ascii_case(decoded, st, en, "application/xhtml+xml")
+}
+
+priv fn pop_foreign_frames(mut stack: Vec<NsFrame>) {
+    while !stack.is_empty() && is_foreign_ns(stack[stack.len() - 1u64].ns) {
+        stack.truncate(stack.len() - 1u64)
+    }
 }
 
 priv fn pop_ns_on_end_tag(mut stack: Vec<NsFrame>, end_tag: NsTag) {
@@ -604,7 +705,13 @@ priv fn pop_ns_on_end_tag(mut stack: Vec<NsFrame>, end_tag: NsTag) {
         },
         .ForeignObject | .Desc | .Title | .Mi | .Mo | .Mn | .Ms | .Mtext | .AnnotationXml => {
             let top = stack[n - 1u64]
-            if top.ns == .Html && top.tag == end_tag {
+            if !is_foreign_ns(top.ns) && top.tag == end_tag {
+                stack.truncate(n - 1u64)
+            }
+        },
+        .Mglyph | .Malignmark => {
+            let top = stack[n - 1u64]
+            if top.ns == .Math && top.tag == end_tag {
                 stack.truncate(n - 1u64)
             }
         },
@@ -734,7 +841,11 @@ pub fn verify_html_script_policy_bounded(
                 while end_name_end < len && !is_tag_name_delim(bytes[end_name_end]) {
                     end_name_end += 1u64
                 }
-                if classify_ns_tag(bytes, end_name_start, end_name_end) is .Some(end_tag) {
+                if is_foreign_ns(current_ns(ns_stack.view_of()))
+                    && is_foreign_breakout_end_tag_bytes(bytes, end_name_start, end_name_end)
+                {
+                    pop_foreign_frames(mut ns_stack)
+                } else if classify_ns_tag(bytes, end_name_start, end_name_end) is .Some(end_tag) {
                     pop_ns_on_end_tag(mut ns_stack, end_tag)
                 }
                 pos = skip_tag_attrs_to_gt(bytes, end_name_end)
@@ -767,6 +878,11 @@ pub fn verify_html_script_policy_bounded(
             && !is_style_tag
             && !is_textarea_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "link")
+        let is_font_tag = !is_script_tag
+            && !is_style_tag
+            && !is_textarea_tag
+            && !is_link_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "font")
         let ns_tag = classify_ns_tag(bytes, name_start, name_end)
         let is_annotation_xml = ns_tag == .Some(.AnnotationXml)
 
@@ -782,6 +898,7 @@ pub fn verify_html_script_policy_bounded(
         let link_is_js_resource = false
         let annotation_encoding_seen = false
         let annotation_is_html = false
+        let font_has_breakout_attr = false
         let tag_closed = false
         let self_closing = false
 
@@ -922,11 +1039,27 @@ pub fn verify_html_script_policy_bounded(
                     decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
                     annotation_is_html = is_html_annotation_encoding(dec_buf.view_of())
                 }
+            } else if is_font_tag
+                && !font_has_breakout_attr
+                && is_font_breakout_attr_bytes(bytes, attr_start, attr_end)
+            {
+                font_has_breakout_attr = true
             }
         }
 
         let cur_ns = current_ns(ns_stack.view_of())
-        let in_foreign = cur_ns != .Html
+        if is_foreign_ns(cur_ns)
+            && is_foreign_breakout_tag_bytes(bytes, name_start, name_end, font_has_breakout_attr)
+        {
+            pop_foreign_frames(mut ns_stack)
+            cur_ns = current_ns(ns_stack.view_of())
+        }
+        let effective_ns: NsKind = if cur_ns == .MathTextIntegration {
+            if is_math_text_exception_bytes(bytes, name_start, name_end) { .Math } else { .Html }
+        } else {
+            cur_ns
+        }
+        let in_foreign = is_foreign_ns(effective_ns)
 
         if is_script_tag {
             match policy {
@@ -956,7 +1089,7 @@ pub fn verify_html_script_policy_bounded(
             }
             pos = if !tag_closed {
                 len
-            } else if self_closing || in_foreign {
+            } else if in_foreign {
                 p
             } else {
                 skip_raw_text_element(bytes, p, "script")
@@ -964,7 +1097,7 @@ pub fn verify_html_script_policy_bounded(
         } else if is_style_tag {
             pos = if !tag_closed {
                 len
-            } else if self_closing || in_foreign {
+            } else if in_foreign {
                 p
             } else {
                 skip_raw_text_element(bytes, p, "style")
@@ -972,7 +1105,7 @@ pub fn verify_html_script_policy_bounded(
         } else if is_textarea_tag {
             pos = if !tag_closed {
                 len
-            } else if self_closing || in_foreign {
+            } else if in_foreign {
                 p
             } else {
                 skip_raw_text_element(bytes, p, "textarea")
@@ -980,48 +1113,52 @@ pub fn verify_html_script_policy_bounded(
         } else if ns_tag is .Some(nt) {
             match nt {
                 .Svg => {
-                    if tag_closed && !self_closing {
+                    if (!in_foreign || effective_ns == .Svg) && tag_closed && !self_closing {
                         ns_stack.push(NsFrame { ns: .Svg, tag: .Svg })
                     }
                     pos = p
                 },
                 .Math => {
-                    if tag_closed && !self_closing {
+                    if (!in_foreign || effective_ns == .Math) && tag_closed && !self_closing {
                         ns_stack.push(NsFrame { ns: .Math, tag: .Math })
                     }
                     pos = p
                 },
                 .Title => {
-                    if cur_ns == .Html {
+                    if !in_foreign {
                         pos = if !tag_closed {
                             len
-                        } else if self_closing {
-                            p
                         } else {
                             skip_raw_text_element(bytes, p, "title")
                         }
                     } else {
-                        if cur_ns == .Svg && tag_closed && !self_closing {
+                        if effective_ns == .Svg && tag_closed && !self_closing {
                             ns_stack.push(NsFrame { ns: .Html, tag: .Title })
                         }
                         pos = p
                     }
                 },
                 .ForeignObject | .Desc => {
-                    if cur_ns == .Svg && tag_closed && !self_closing {
+                    if effective_ns == .Svg && tag_closed && !self_closing {
                         ns_stack.push(NsFrame { ns: .Html, tag: nt })
                     }
                     pos = p
                 },
                 .Mi | .Mo | .Mn | .Ms | .Mtext => {
-                    if cur_ns == .Math && tag_closed && !self_closing {
-                        ns_stack.push(NsFrame { ns: .Html, tag: nt })
+                    if effective_ns == .Math && tag_closed && !self_closing {
+                        ns_stack.push(NsFrame { ns: .MathTextIntegration, tag: nt })
                     }
                     pos = p
                 },
                 .AnnotationXml => {
-                    if cur_ns == .Math && annotation_is_html && tag_closed && !self_closing {
+                    if effective_ns == .Math && annotation_is_html && tag_closed && !self_closing {
                         ns_stack.push(NsFrame { ns: .Html, tag: .AnnotationXml })
+                    }
+                    pos = p
+                },
+                .Mglyph | .Malignmark => {
+                    if effective_ns == .Math && tag_closed && !self_closing {
+                        ns_stack.push(NsFrame { ns: .Math, tag: nt })
                     }
                     pos = p
                 },

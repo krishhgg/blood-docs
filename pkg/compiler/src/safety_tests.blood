@@ -295,6 +295,50 @@ test "verify_html_script_policy tracks WHATWG HTML integration points inside svg
         ).view_of(),
         "BD_SAFE_EVENT_HANDLER",
     )
+
+    // WHATWG foreign-content breakout tags (<div/>, <font color=...>, </br>) exit foreign content
+    assert is_strict_zero_js_html("<svg><div/><textarea>Using <script></textarea></svg>")
+    assert is_strict_zero_js_html("<svg><font color=\"red\"><textarea>Using <script></textarea></font></svg>")
+    assert is_strict_zero_js_html("<svg></br><textarea>Using <script></textarea></svg>")
+
+    // <font> without color/face/size and <mglyph> inside <svg> stay in SVG namespace
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><font><style><img src=x onerror=alert(1)></style></font></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><mglyph><style><img src=x onerror=alert(1)></style></mglyph></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    // <mglyph> inside MathML text integration point stays MathML foreign content
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><mi><mglyph><style><img src=x onerror=alert(1)></style></mglyph></mi></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    // <math> directly inside <svg> stays SVG (not MathML); <svg> directly inside <math> stays MathML
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><math><mi><textarea><img src=x onerror=alert(1)></textarea></mi></math></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><svg><foreignObject><textarea><img src=x onerror=alert(1)></textarea></foreignObject></svg></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
 }
 
 test "verify_html_script_policy_bounded reports exact incremental UTF-8/CRLF line-col and caps output" {

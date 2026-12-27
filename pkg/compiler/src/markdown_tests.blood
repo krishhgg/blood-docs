@@ -665,6 +665,99 @@ test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_
     assert count_diag_code(ta_unclosed.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
     assert ta_unclosed.html == "<p>Intro</p>\n"
     assert ta_unclosed.headings.is_empty()
+
+    // WHATWG foreign-content breakout: <div/> inside <svg>/<math> breaks out into HTML and opens <div>
+    let svg_break_out = compile_markdown(
+        "svg-break.md",
+        "Intro\n\n<svg>\n<div/>\n</svg>\n\n# A\n\n</div>\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 51u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert svg_break_out.html.len() <= 51u64
+    assert count_diag_code(svg_break_out.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_break_out.html == "<p>Intro</p>\n"
+    assert svg_break_out.headings.is_empty()
+
+    let math_break_out = compile_markdown(
+        "math-break.md",
+        "Intro\n\n<math>\n<div/>\n</math>\n\n# A\n\n</div>\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 53u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert math_break_out.html.len() <= 53u64
+    assert count_diag_code(math_break_out.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert math_break_out.html == "<p>Intro</p>\n"
+    assert math_break_out.headings.is_empty()
+
+    let svg_break_def_buf = std.text.Builder.new()
+    svg_break_def_buf.push_str("Intro\n\n<svg>\n<div/>\n</svg>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        svg_break_def_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    svg_break_def_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let svg_break_def = compile_markdown("svg-break-def.md", svg_break_def_buf.finish(), def_raw_limited)
+    assert count_diag_code(svg_break_def.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert svg_break_def.html == "<p>Intro</p>\n"
+    assert svg_break_def.headings.is_empty()
+
+    let math_break_def_buf = std.text.Builder.new()
+    math_break_def_buf.push_str("Intro\n\n<math>\n<div/>\n</math>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        math_break_def_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    math_break_def_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let math_break_def = compile_markdown("math-break-def.md", math_break_def_buf.finish(), def_raw_limited)
+    assert count_diag_code(math_break_def.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert math_break_def.html == "<p>Intro</p>\n"
+    assert math_break_def.headings.is_empty()
+
+    // <font color="red"> breaks out of <svg> and opens HTML <font>
+    let svg_font_break = compile_markdown(
+        "svg-font.md",
+        "Intro\n\n<svg>\n<font color=\"red\"/>\n</svg>\n\n# A\n\n</font>\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 64u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert svg_font_break.html.len() <= 64u64
+    assert count_diag_code(svg_font_break.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_font_break.html == "<p>Intro</p>\n"
+    assert svg_font_break.headings.is_empty()
+
+    // WHATWG MathML text integration point exceptions (<mglyph/>, <malignmark/>) stay foreign self-closing
+    let math_mglyph = compile_markdown(
+        "math-mglyph.md",
+        "A <math><mi><mglyph src=\"x\" alt=\"x\"/></mi></math>\n\nSecond <i>truncated paragraph</i>.\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 64u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert math_mglyph.html.len() <= 64u64
+    assert count_diag_code(math_mglyph.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert math_mglyph.html == "<p>A <math><mi><mglyph src=\"x\" alt=\"x\"/></mi></math></p>\n"
+
+    let math_malignmark = compile_markdown(
+        "math-malignmark.md",
+        "A <math><mtext><malignmark/></mtext></math>\n\nSecond <i>truncated paragraph</i>.\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 58u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert math_malignmark.html.len() <= 58u64
+    assert count_diag_code(math_malignmark.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert math_malignmark.html == "<p>A <math><mtext><malignmark/></mtext></math></p>\n"
 }
 
 test "compile_markdown reports honest generated-HTML coordinates on post-render ScriptPolicy diagnostics" {
