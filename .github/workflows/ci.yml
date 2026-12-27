@@ -139,18 +139,18 @@ jobs:
             exit 1
           fi
 
-      - name: Cache Blood build cache
+      - name: Cache Blood packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/blood
-          key: blood-cache-${{ runner.os }}-v${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', '**/package.blood', 'package.lock') }}
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-v2-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', '**/package.blood', 'package.lock') }}
           restore-keys: |
-            blood-cache-${{ runner.os }}-v${{ env.BLOOD_VERSION }}-
+            blood-pkgs-v2-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}-
 
       - name: Fetch Blood packages
         run: |
           set -euo pipefail
-          mkdir -p "${HOME}/.cache/blood"
+          mkdir -p "${HOME}/.cache/blood/v1/pkgs"
           chmod 700 "${HOME}/.cache/blood"
           if [ -f package.lock ]; then
             blood pkg fetch
@@ -189,4 +189,16 @@ jobs:
           if [ "${status}" -ne 2 ]; then
             echo "Expected unknown command to exit with status 2, got ${status}" >&2
             exit 1
+          fi
+
+      - name: Verify cached package directory contains no private keys
+        run: |
+          set -euo pipefail
+          if [ -d "${HOME}/.cache/blood/v1/pkgs" ]; then
+            key_files="$(find "${HOME}/.cache/blood/v1/pkgs" -name '*.key' -print)"
+            if [ -n "${key_files}" ]; then
+              echo "Unexpected private key inside cached package directory:" >&2
+              printf '%s\n' "${key_files}" >&2
+              exit 1
+            fi
           fi

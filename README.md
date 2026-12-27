@@ -13,7 +13,7 @@ A native documentation framework written in Blood (`0.0.23`). Keep your Markdown
 Install Blood `0.0.23` (requires Clang 16+ on Linux or Xcode Command Line Tools on macOS):
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh && sh install.sh --version 0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
@@ -21,6 +21,7 @@ blood --version
 ## Build and test
 
 ```sh
+blood pkg fetch
 blood check
 blood lint
 blood test
