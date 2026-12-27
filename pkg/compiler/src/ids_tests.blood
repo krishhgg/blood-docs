@@ -1,0 +1,160 @@
+namespace bdocs.compiler
+
+priv fn is_valid_html_id(id: str) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    let bytes: [u8] = id
+    let len = bytes.len()
+    if bytes[0u64] == '-' || bytes[len - 1u64] == '-' {
+        return false
+    }
+    let prev_dash = false
+    for i in 0u64..len {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok {
+                return false
+            }
+            if b == '-' && prev_dash {
+                return false
+            }
+            prev_dash = b == '-'
+        } else {
+            prev_dash = false
+        }
+    }
+    true
+}
+
+test "slugify_heading handles ASCII, punctuation, fallback, unsafe HTML chars, and Unicode" {
+    assert slugify_heading("Hello World") == "hello-world"
+    assert slugify_heading("  Multiple   Spaces & Symbols!!  ") == "multiple-spaces-symbols"
+    assert slugify_heading("Foo 1") == "foo-1"
+    assert slugify_heading("foo---bar") == "foo-bar"
+    assert slugify_heading("") == "section"
+    assert slugify_heading("---") == "section"
+    assert slugify_heading("   !@#$%^&*()   ") == "section"
+    assert slugify_heading("<h1>Unsafe & \"quoted\" 'single' #hash</h1>")
+        == "h1-unsafe-quoted-single-hash-h1"
+    assert slugify_heading("null\x00byte\tline\nbreak\x7fend") == "null-byte-line-break-end"
+
+    // Non-ASCII UTF-8 letters and digits are preserved rather than stripped to empty
+    assert slugify_heading("Café & Résumé") == "café-résumé"
+    assert slugify_heading("ÜBER") == "über"
+    assert slugify_heading("日本語 ガイド!") == "日本語-ガイド"
+    assert slugify_heading("中文标题 2026") == "中文标题-2026"
+    assert slugify_heading("🚀 Launch v2.0") == "launch-v2-0"
+}
+
+test "IdRegistry prevents collisions across adversarial headings and scoped reservations" {
+    let reg = IdRegistry.new()
+    assert reg.count() == 0u64
+    assert !reg.contains("foo")
+
+    // Critical adversarial sequence: ["Foo", "Foo 1", "Foo"] -> ["foo", "foo-1", "foo-2"]
+    assert reg.register_heading("Foo") == "foo"
+    assert reg.register_heading("Foo 1") == "foo-1"
+    assert reg.register_heading("Foo") == "foo-2"
+    assert reg.register_heading("Foo") == "foo-3"
+
+    // Empty and punctuation-only headings share fallback "section" without colliding
+    assert reg.register_heading("") == "section"
+    assert reg.register_heading("---") == "section-1"
+    assert reg.register_heading("Section 2") == "section-2"
+    assert reg.register_heading("   ") == "section-3"
+
+    // Unicode headings deduplicate cleanly
+    assert reg.register_heading("日本語") == "日本語"
+    assert reg.register_heading("日本語") == "日本語-1"
+    assert reg.register_heading("Café") == "café"
+    assert reg.register_heading("CAFÉ") == "café-1"
+
+    // Mixed heading and reserve_scoped share the exact same used set in both directions
+    assert reg.register_heading("BDocs Tab 1") == "bdocs-tab-1"
+    assert reg.reserve_scoped("bdocs-tab") == "bdocs-tab-2"
+    assert reg.reserve_scoped("bdocs-mermaid") == "bdocs-mermaid-1"
+    assert reg.register_heading("bdocs-mermaid-1") == "bdocs-mermaid-1-1"
+    assert reg.reserve_scoped("bdocs-island", .Some("Chart Widget!")) == "bdocs-island-chart-widget-1"
+    assert reg.reserve_scoped("bdocs-island", .Some("Chart Widget!")) == "bdocs-island-chart-widget-2"
+    assert reg.reserve_scoped("!!!", .Some("???")) == "bdocs-1"
+
+    assert reg.contains("foo-2")
+    assert reg.contains("bdocs-tab-2")
+    assert reg.contains("bdocs-island-chart-widget-2")
+    assert reg.count() == 19u64
+}
+
+test "property: slugify_heading emits valid idempotent HTML IDs on arbitrary UTF-8" {
+    verify.property(seed: 1201u64, trials: 120u64, name: "slugify_utf8_idempotent") { mut t =>
+        let input = t.utf8(24u64)
+        let slug = slugify_heading(input)
+        let twice = slugify_heading(slug)
+        t.show("input", input)
+        t.show("slug", slug)
+        is_valid_html_id(slug) && twice == slug
+    }
+}
+
+test "property: IdRegistry never emits duplicate or invalid HTML IDs" {
+    let tokens: Vec<str> = [
+        "Foo",
+        "Foo 1",
+        "Foo 2",
+        "foo-1",
+        "",
+        "---",
+        "Section",
+        "Section 1",
+        "BDocs Tab 1",
+        "bdocs-tab",
+        "bdocs-mermaid",
+        "日本語",
+        "Café",
+        "<h1>\"&'#</h1>",
+        "a\x00b\tc\nd\x7fe",
+    ]
+
+    verify.property(seed: 1202u64, trials: 120u64, name: "id_registry_uniqueness") { mut t =>
+        let reg = IdRegistry.new()
+        let seen = Set.new<str>()
+        let ops = t.uint_span(1u64, 16u64)
+        let ok = true
+
+        for _ in 0u64..ops {
+            let mode = t.pick(3u64)
+            let id = if mode == 0u64 {
+                let text = if t.pick(4u64) != 0u64 {
+                    tokens[t.pick(tokens.len())].clone()
+                } else {
+                    t.utf8(8u64)
+                }
+                reg.register_heading(text)
+            } else if mode == 1u64 {
+                let prefix = if t.pick(4u64) != 0u64 {
+                    tokens[t.pick(tokens.len())].clone()
+                } else {
+                    t.utf8(8u64)
+                }
+                reg.reserve_scoped(prefix)
+            } else {
+                let prefix = tokens[t.pick(tokens.len())]
+                let hint: Option<str> = if t.pick(4u64) != 0u64 {
+                    .Some(tokens[t.pick(tokens.len())].clone())
+                } else {
+                    .Some(t.utf8(8u64))
+                }
+                reg.reserve_scoped(prefix, hint)
+            }
+
+            if !is_valid_html_id(id) || !reg.contains(id) || !seen.insert(id.clone()) {
+                t.show("bad_id", id)
+                ok = false
+                break
+            }
+        }
+
+        ok && reg.count() == seen.len() && (!ok || reg.count() == ops)
+    }
+}

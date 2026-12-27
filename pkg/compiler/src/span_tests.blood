@@ -1,0 +1,162 @@
+namespace bdocs.compiler
+
+test "SourceSpan constructors, length, shift, and merge uphold start <= end" {
+    let normal = SourceSpan.new(4u64, 12u64)
+    assert normal.start == 4u64
+    assert normal.end == 12u64
+    assert normal.len() == 8u64
+    assert !normal.is_empty()
+
+    // Inverted bounds normalize to empty span at start
+    let inverted = SourceSpan.new(10u64, 3u64)
+    assert inverted == SourceSpan.empty(10u64)
+    assert inverted.len() == 0u64
+    assert inverted.is_empty()
+
+    // Defensive behavior on manually constructed inverted struct literal
+    let raw_inv = SourceSpan { start: 9u64, end: 2u64 }
+    assert raw_inv.len() == 0u64
+    assert raw_inv.is_empty()
+    assert raw_inv.shift(5u64) == SourceSpan.empty(14u64)
+
+    // Shift and saturating addition
+    assert normal.shift(10u64) == SourceSpan.new(14u64, 22u64)
+    assert SourceSpan.new(std.u64.MAX - 2u64, std.u64.MAX).shift(10u64)
+        == SourceSpan.new(std.u64.MAX, std.u64.MAX)
+
+    // Merge is commutative and returns minimal covering span
+    let a = SourceSpan.new(2u64, 6u64)
+    let b = SourceSpan.new(10u64, 15u64)
+    assert a.merge(b) == SourceSpan.new(2u64, 15u64)
+    assert b.merge(a) == SourceSpan.new(2u64, 15u64)
+    assert SourceSpan.empty(7u64).merge(SourceSpan.empty(7u64)) == SourceSpan.empty(7u64)
+}
+
+test "SourceSpan.slice_of enforces bounds and UTF-8 scalar boundaries without panicking" {
+    // Bytes: "\u{FEFF}" (0..3), "café " (3..9: 'c'3,'a'4,'f'5,'é'6..8,' '8), "日" (9..12), "🚀" (12..16)
+    let src = "\u{FEFF}café 日🚀"
+    assert src.len() == 16u64
+
+    assert SourceSpan.new(0u64, 3u64).slice_of(src) == .Some("\u{FEFF}")
+    assert SourceSpan.new(3u64, 8u64).slice_of(src) == .Some("café")
+    assert SourceSpan.new(9u64, 12u64).slice_of(src) == .Some("日")
+    assert SourceSpan.new(12u64, 16u64).slice_of(src) == .Some("🚀")
+    assert SourceSpan.empty(0u64).slice_of(src) == .Some("")
+    assert SourceSpan.empty(16u64).slice_of(src) == .Some("")
+
+    // Mid-UTF-8 scalar endpoints return None instead of panicking
+    assert SourceSpan.new(1u64, 3u64).slice_of(src) == .None
+    assert SourceSpan.new(3u64, 7u64).slice_of(src) == .None
+    assert SourceSpan.new(7u64, 8u64).slice_of(src) == .None
+    assert SourceSpan.new(10u64, 12u64).slice_of(src) == .None
+    assert SourceSpan.new(12u64, 15u64).slice_of(src) == .None
+
+    // Out-of-bounds and inverted spans return None
+    assert SourceSpan.new(0u64, 17u64).slice_of(src) == .None
+    assert SourceSpan.new(20u64, 25u64).slice_of(src) == .None
+    assert (SourceSpan { start: 8u64, end: 3u64 }).slice_of(src) == .None
+}
+
+test "line_col_at handles LF, CRLF, lone CR, leading BOM, UTF-8 columns, and clamping" {
+    // Empty input
+    assert line_col_at("", 0u64) == LineCol { line: 1u64, column: 1u64 }
+    assert line_col_at("", 99u64) == LineCol { line: 1u64, column: 1u64 }
+
+    // LF with multi-byte UTF-8 scalars: "a"(0) "é"(1..3) "日"(3..6) "\n"(6) "🚀"(7..11) "z"(11)
+    let lf = "aé日\n🚀z"
+    assert line_col_at(lf, 0u64) == LineCol { line: 1u64, column: 1u64 }
+    assert line_col_at(lf, 1u64) == LineCol { line: 1u64, column: 2u64 }
+    assert line_col_at(lf, 2u64) == LineCol { line: 1u64, column: 2u64 }
+    assert line_col_at(lf, 3u64) == LineCol { line: 1u64, column: 3u64 }
+    assert line_col_at(lf, 5u64) == LineCol { line: 1u64, column: 3u64 }
+    assert line_col_at(lf, 6u64) == LineCol { line: 1u64, column: 4u64 }
+    assert line_col_at(lf, 7u64) == LineCol { line: 2u64, column: 1u64 }
+    assert line_col_at(lf, 9u64) == LineCol { line: 2u64, column: 1u64 }
+    assert line_col_at(lf, 11u64) == LineCol { line: 2u64, column: 2u64 }
+    assert line_col_at(lf, 12u64) == LineCol { line: 2u64, column: 3u64 }
+    assert line_col_at(lf, 999u64) == LineCol { line: 2u64, column: 3u64 }
+
+    // CRLF: "ab\r\ncd\r\n" -> 'a'(0),'b'(1),'\r'(2),'\n'(3),'c'(4),'d'(5),'\r'(6),'\n'(7)
+    let crlf = "ab\r\ncd\r\n"
+    assert line_col_at(crlf, 2u64) == LineCol { line: 1u64, column: 3u64 }
+    assert line_col_at(crlf, 3u64) == LineCol { line: 1u64, column: 3u64 }
+    assert line_col_at(crlf, 4u64) == LineCol { line: 2u64, column: 1u64 }
+    assert line_col_at(crlf, 8u64) == LineCol { line: 3u64, column: 1u64 }
+
+    // Lone CR: "a\rb\rc"
+    let cr = "a\rb\rc"
+    assert line_col_at(cr, 0u64) == LineCol { line: 1u64, column: 1u64 }
+    assert line_col_at(cr, 1u64) == LineCol { line: 1u64, column: 2u64 }
+    assert line_col_at(cr, 2u64) == LineCol { line: 2u64, column: 1u64 }
+    assert line_col_at(cr, 4u64) == LineCol { line: 3u64, column: 1u64 }
+
+    // Leading UTF-8 BOM is zero-width before (1, 1); BOM-only string stays at (1, 1)
+    assert line_col_at("\u{FEFF}", 0u64) == LineCol { line: 1u64, column: 1u64 }
+    assert line_col_at("\u{FEFF}", 3u64) == LineCol { line: 1u64, column: 1u64 }
+    let bom_doc = "\u{FEFF}hi\r\nthere"
+    assert line_col_at(bom_doc, 0u64) == LineCol { line: 1u64, column: 1u64 }
+    assert line_col_at(bom_doc, 1u64) == LineCol { line: 1u64, column: 1u64 }
+    assert line_col_at(bom_doc, 3u64) == LineCol { line: 1u64, column: 1u64 }
+    assert line_col_at(bom_doc, 4u64) == LineCol { line: 1u64, column: 2u64 }
+    assert line_col_at(bom_doc, 7u64) == LineCol { line: 2u64, column: 1u64 }
+}
+
+test "SourceSpan preserves physical BOM and frontmatter offsets with diag_with_span" {
+    let doc = "\u{FEFF}---\r\ntitle: \"Guide\"\r\n---\r\n# Café\r\nBody text\r\n"
+    let split = try {
+        bdocs.core.split_and_parse_frontmatter(doc)?
+    } catch {
+        bdocs.core.FrontmatterError { .. } => {
+            assert false
+            return
+        }
+    }
+
+    assert split.body_line == 4u64
+    assert line_col_at(doc, split.body_offset) == LineCol { line: 4u64, column: 1u64 }
+
+    // Heading text "Café" starts 2 bytes into the body ("# ") and spans 5 UTF-8 bytes
+    let body_rel = SourceSpan.new(2u64, 7u64)
+    let physical = body_rel.shift(split.body_offset)
+    assert physical.slice_of(doc) == .Some("Café")
+    assert line_col_at(doc, physical.start) == LineCol { line: 4u64, column: 3u64 }
+
+    let base_diag = bdocs.core.Diagnostic.warning("BD_HEADING", "duplicate heading")
+        .with_hint("rename the heading")
+    let located = diag_with_span(base_diag, doc, "docs/guide.md", physical)
+    assert located.file == "docs/guide.md"
+    assert located.line == 4u64
+    assert located.col == 3u64
+    assert located.code == "BD_HEADING"
+    assert located.hint == .Some("rename the heading")
+}
+
+test "property: SourceSpan.slice_of and line_col_at are total and monotonic on UTF-8" {
+    verify.property(seed: 1101u64, trials: 300u64, name: "span_utf8_safety") { mut t =>
+        let src = t.utf8(64u64)
+        let len = src.len()
+        let a = t.uint_span(0u64, len + 8u64)
+        let b = t.uint_span(0u64, len + 8u64)
+        let span = SourceSpan { start: a, end: b }
+        let sliced = span.slice_of(src)
+        let expected_some = a <= b && b <= len && src.is_char_boundary(a) && src.is_char_boundary(b)
+        let slice_ok = match sliced {
+            .Some(s) => expected_some && s.len() == (b - a),
+            .None => !expected_some,
+        }
+
+        let lo = std.num.min<u64>(a, b)
+        let hi = std.num.max<u64>(a, b)
+        let loc_lo = line_col_at(src, lo)
+        let loc_hi = line_col_at(src, hi)
+        let mono = loc_hi.line > loc_lo.line
+            || (loc_hi.line == loc_lo.line && loc_hi.column >= loc_lo.column)
+
+        slice_ok
+            && loc_lo.line >= 1u64
+            && loc_lo.column >= 1u64
+            && loc_hi.line >= 1u64
+            && loc_hi.column >= 1u64
+            && mono
+    }
+}

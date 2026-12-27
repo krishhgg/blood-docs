@@ -1,0 +1,664 @@
+/// Phase 1A parser baseline benchmark harness: YAML frontmatter + stock `md` GFM HTML rendering
+/// (pre-extensions), separate from the future Phase 1M integrated compiler gate.
+namespace bdocs.bench
+
+pub const MAX_PAGES: u64 = 1_000_000u64
+pub const MAX_WORKERS: u64 = 256u64
+pub const MAX_RUNS: u64 = 10_000u64
+pub const MAX_WARMUP: u64 = 1_000u64
+
+/// Parsed benchmark harness CLI parameters.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub pages: u64 = 10_000u64,
+    pub workers: u64 = 4u64,
+    pub runs: u64 = 5u64,
+    pub warmup: u64 = 1u64,
+    pub show_help: bool = false,
+}
+
+/// CLI argument parsing failure.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str,
+}
+
+/// Metrics collected for a single full-corpus benchmark pass.
+@derive(Copy, Eq, Show)
+pub struct RunMetrics {
+    pub pages: u64,
+    pub elapsed_ns: u64,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub error_count: u64,
+    pub checksum: u64,
+}
+
+/// Aggregated statistics across warmup and measured runs.
+///
+/// `cold_ns` is the first executed pass (warmup pass 1 when `warmup_runs > 0`, or measured pass 1
+/// when `warmup_runs == 0`). `measured_median_ns` and `measured_p95_ns` summarize all `R`
+/// measured runs; `warm_median_ns` and `warm_p95_ns` are `.Some(...)` when `warmup_runs > 0` and
+/// `.None` (reported as `n/a`) when `warmup_runs == 0`.
+@derive(Eq, Show)
+pub struct Summary {
+    pub warmup_runs: u64,
+    pub cold_ns: u64,
+    pub measured_median_ns: u64,
+    pub measured_p95_ns: u64,
+    pub warm_median_ns: Option<u64>,
+    pub warm_p95_ns: Option<u64>,
+    pub pages_per_sec: f64,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub error_count: u64,
+    pub checksum: u64,
+}
+
+priv struct WorkerChunkResult {
+    priv outputs: Vec<str>,
+    priv page_hashes: Vec<u64>,
+    priv input_bytes: u64,
+    priv output_bytes: u64,
+    priv error_count: u64,
+}
+
+pub fn help_text() -> str {
+    "Usage: bdocs-bench [options]\n\nPhase 1A parser baseline: frontmatter + stock md GFM HTML (pre-extensions).\n\nOptions:\n  --pages N      Number of distinct synthetic pages (default: 10000, range: 1..=1000000)\n  --workers W    Number of worker threads via PoolTasks (default: 4, range: 1..=256)\n  --runs R       Number of measured runs (default: 5, range: 1..=10000)\n  --warmup K     Number of warmup runs (default: 1, range: 0..=1000)\n  -h, --help     Show this help message\n\nNotes:\n  - checksum folds all parsed frontmatter fields (including sorted custom metadata)\n    combined with rendered HTML in page index order.\n  - cold_ms is the first executed pass (warmup 1 if --warmup > 0, else measured run 1).\n  - When --warmup 0, warm_median_ms and warm_p95_ms are reported as n/a alongside\n    measured_median_ms and measured_p95_ms.\n"
+}
+
+priv fn parse_u64_flag(flag: str, raw: str, min_value: u64, max_value: u64) -> u64 fails { CliError } {
+    let val = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError {
+                message: "invalid integer '$raw' for $flag (expected $min_value..=$max_value)",
+            }
+        }
+    }
+    if val < min_value || val > max_value {
+        fail CliError {
+            message: "$flag must be in $min_value..=$max_value, got $val",
+        }
+    }
+    val
+}
+
+/// Parses and range-checks CLI arguments for `bdocs-bench`.
+pub fn parse_args(args: [str]) -> Options fails { CliError } {
+    let options = Options {}
+    let i: u64 = 0u64
+    let len = args.len()
+    while i < len {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            options.show_help = true
+            i += 1u64
+        } else if arg == "--pages" {
+            if i + 1u64 >= len {
+                fail CliError { message: "missing value for --pages" }
+            }
+            options.pages = parse_u64_flag("--pages", args[i + 1u64], 1u64, MAX_PAGES)?
+            i += 2u64
+        } else if arg.starts_with("--pages=") {
+            options.pages = parse_u64_flag("--pages", arg[8u64..arg.len()], 1u64, MAX_PAGES)?
+            i += 1u64
+        } else if arg == "--workers" {
+            if i + 1u64 >= len {
+                fail CliError { message: "missing value for --workers" }
+            }
+            options.workers = parse_u64_flag("--workers", args[i + 1u64], 1u64, MAX_WORKERS)?
+            i += 2u64
+        } else if arg.starts_with("--workers=") {
+            options.workers = parse_u64_flag("--workers", arg[10u64..arg.len()], 1u64, MAX_WORKERS)?
+            i += 1u64
+        } else if arg == "--runs" {
+            if i + 1u64 >= len {
+                fail CliError { message: "missing value for --runs" }
+            }
+            options.runs = parse_u64_flag("--runs", args[i + 1u64], 1u64, MAX_RUNS)?
+            i += 2u64
+        } else if arg.starts_with("--runs=") {
+            options.runs = parse_u64_flag("--runs", arg[7u64..arg.len()], 1u64, MAX_RUNS)?
+            i += 1u64
+        } else if arg == "--warmup" {
+            if i + 1u64 >= len {
+                fail CliError { message: "missing value for --warmup" }
+            }
+            options.warmup = parse_u64_flag("--warmup", args[i + 1u64], 0u64, MAX_WARMUP)?
+            i += 2u64
+        } else if arg.starts_with("--warmup=") {
+            options.warmup = parse_u64_flag("--warmup", arg[9u64..arg.len()], 0u64, MAX_WARMUP)?
+            i += 1u64
+        } else {
+            fail CliError { message: "unknown argument '$arg'" }
+        }
+    }
+    options
+}
+
+priv fn section_name(idx: u64) -> str {
+    match idx % 8u64 {
+        0u64 => "guides",
+        1u64 => "reference",
+        2u64 => "tutorials",
+        3u64 => "concepts",
+        4u64 => "api",
+        5u64 => "internals",
+        6u64 => "recipes",
+        _ => "operations",
+    }
+}
+
+priv fn topic_tag(idx: u64) -> str {
+    match idx % 6u64 {
+        0u64 => "compiler",
+        1u64 => "routing",
+        2u64 => "frontmatter",
+        3u64 => "incremental",
+        4u64 => "search",
+        _ => "deployment",
+    }
+}
+
+/// Deterministically synthesizes a distinct representative documentation page for index `idx`.
+pub fn generate_page(idx: u64) -> str {
+    let sec = section_name(idx)
+    let tag_a = topic_tag(idx)
+    let tag_b = topic_tag(idx + 2u64)
+    let page_num = idx + 1u64
+    let prev_num = if idx > 0u64 { idx } else { 1u64 }
+    let next_num = page_num + 1u64
+    let day = (idx % 28u64) + 1u64
+    let day_str = if day < 10u64 { "0$day" } else { "$day" }
+    let month = (idx % 12u64) + 1u64
+    let month_str = if month < 10u64 { "0$month" } else { "$month" }
+
+    let out = std.text.Builder.with_capacity(1536u64)
+    out.push_str("---\n")
+    out.push_str("title: \"Module $page_num: $sec ($tag_a)\"\n")
+    out.push_str("description: \"Technical guide for $sec page $page_num covering $tag_a and $tag_b.\"\n")
+    out.push_str("slug: \"/$sec/page-$page_num\"\n")
+    out.push_str("sidebar_position: $page_num\n")
+    out.push_str("date: \"2026-$month_str-$day_str\"\n")
+    out.push_str("author: \"author-${idx % 32u64}\"\n")
+    out.push_str("tags:\n")
+    out.push_str("  - \"$sec\"\n")
+    out.push_str("  - \"$tag_a\"\n")
+    out.push_str("  - \"batch-${idx % 100u64}\"\n")
+    out.push_str("---\n\n")
+
+    out.push_str("# Module $page_num: $sec Overview\n\n")
+    out.push_str("This document describes **pipeline stage $page_num** for the *$sec* subsystem, ")
+    out.push_str("combining `$tag_a` with `$tag_b` and ~~legacy shims~~. ")
+    out.push_str("See the [previous chapter](/$sec/page-$prev_num), ")
+    out.push_str("the [configuration section](#configuration-$page_num), ")
+    out.push_str("and the [architecture reference][arch-ref-$page_num] for full details.\n\n")
+
+    out.push_str("## Configuration $page_num\n\n")
+    out.push_str("> Note $page_num: All compiler passes remain strictly capability-free and deterministic ")
+    out.push_str("across worker partitions (see [runtime contract][contract-ref-$page_num]).\n\n")
+
+    out.push_str("- Primary domain: `$sec` (partition `${idx % 16u64}`)\n")
+    out.push_str("- Content key: `doc-$page_num-$tag_a`\n")
+    out.push_str("- Upstream link: [next page](/$sec/page-$next_num#overview)\n")
+    out.push_str("- [x] Verified frontmatter schema for module $page_num\n")
+    out.push_str("- [ ] Pending extension integration in Phase 1B ($tag_b)\n\n")
+
+    out.push_str("| Parameter | Value | Scope |\n")
+    out.push_str("| :--- | :---: | ---: |\n")
+    out.push_str("| `page_id` | `$page_num` | `$sec` |\n")
+    out.push_str("| `budget_kb` | `${(idx % 64u64) + 16u64}` | `$tag_a` |\n")
+    out.push_str("| `shard` | `${idx % 8u64}` | `$tag_b` |\n\n")
+
+    out.push_str("### TypeScript Client Example $page_num\n\n")
+    out.push_str("```ts\n")
+    out.push_str("export interface PageConfig$page_num {\n")
+    out.push_str("  readonly id: number;\n")
+    out.push_str("  readonly route: \"/$sec/page-$page_num\";\n")
+    out.push_str("  readonly tags: readonly string[];\n")
+    out.push_str("}\n\n")
+    out.push_str("export function loadModule$page_num(): PageConfig$page_num {\n")
+    out.push_str("  return { id: $page_num, route: \"/$sec/page-$page_num\", tags: [\"$tag_a\", \"$tag_b\"] };\n")
+    out.push_str("}\n")
+    out.push_str("```\n\n")
+
+    out.push_str("### Blood Core Contract $page_num\n\n")
+    out.push_str("```blood\n")
+    out.push_str("pub fn hash_page_$page_num(src: str) -> bdocs.core.ContentHash {\n")
+    out.push_str("    let span = bdocs.compiler.SourceSpan.new(0u64, src.len())\n")
+    out.push_str("    bdocs.core.ContentHash.from_str(span.slice_of(src) ?? \"\")\n")
+    out.push_str("}\n")
+    out.push_str("```\n\n")
+
+    out.push_str("[arch-ref-$page_num]: /docs/$sec/architecture-$page_num \"Architecture $page_num\"\n")
+    out.push_str("[contract-ref-$page_num]: https://docs.example.test/$sec/page-$page_num\n")
+    out.finish()
+}
+
+/// Generates `pages` distinct deterministic synthetic documentation pages.
+pub fn generate_corpus(pages: u64) -> Vec<str> {
+    let corpus = Vec.with_capacity<str>(pages)
+    for i in 0u64..pages {
+        corpus.push(generate_page(i))
+    }
+    corpus
+}
+
+priv fn push_len_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64_le(s.len())
+    buf.push_str(s)
+}
+
+priv fn push_opt_str(mut buf: std.bytes.Bytes, opt: Option<str>) {
+    if opt is .Some(s) {
+        buf.push_byte(1u8)
+        push_len_str(mut buf, s)
+    } else {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn push_opt_i64(mut buf: std.bytes.Bytes, opt: Option<i64>) {
+    if opt is .Some(n) {
+        buf.push_byte(1u8)
+        push_len_str(mut buf, "$n")
+    } else {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn push_opt_u64(mut buf: std.bytes.Bytes, opt: Option<u64>) {
+    if opt is .Some(n) {
+        buf.push_byte(1u8)
+        buf.push_u64_le(n)
+    } else {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn hash_frontmatter_and_html(fm: bdocs.core.Frontmatter, html: str) -> u64 {
+    let bdocs.core.Frontmatter {
+        title,
+        description,
+        slug,
+        layout,
+        sidebar_label,
+        sidebar_position,
+        draft,
+        hidden,
+        toc,
+        toc_depth,
+        tags,
+        author,
+        date,
+        canonical,
+        og_image,
+        openapi,
+        badge,
+        custom,
+    } = fm
+
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_bytes(b"bdocs.bench.fm.v2\0")
+    push_opt_str(mut buf, title)
+    push_opt_str(mut buf, description)
+    push_opt_str(mut buf, slug)
+    push_opt_str(mut buf, layout)
+    push_opt_str(mut buf, sidebar_label)
+    push_opt_i64(mut buf, sidebar_position)
+    buf.push_byte(if draft { 1u8 } else { 0u8 })
+    buf.push_byte(if hidden { 1u8 } else { 0u8 })
+    buf.push_byte(if toc { 1u8 } else { 0u8 })
+    push_opt_u64(mut buf, toc_depth)
+    buf.push_u64_le(tags.len())
+    for tag in tags {
+        push_len_str(mut buf, tag)
+    }
+    push_opt_str(mut buf, author)
+    push_opt_str(mut buf, date)
+    push_opt_str(mut buf, canonical)
+    push_opt_str(mut buf, og_image)
+    push_opt_str(mut buf, openapi)
+    push_opt_str(mut buf, badge)
+    buf.push_u64_le(custom.len())
+    if custom.len() > 0u64 {
+        let keys = Vec.with_capacity<str>(custom.len())
+        for k in custom.keys_view() {
+            keys.push(k.clone())
+        }
+        keys.sort()
+        for k in keys {
+            push_len_str(mut buf, k)
+            push_opt_str(mut buf, custom.get_cloned(k))
+        }
+    }
+
+    let fm_hash = bdocs.core.ContentHash.from_bytes(buf.view_of())
+    let html_hash = bdocs.core.ContentHash.from_str(html)
+    bdocs.core.ContentHash.combine(fm_hash, html_hash).value
+}
+
+priv fn render_worker_chunk(corpus: [str], start: u64, end: u64) -> WorkerChunkResult {
+    let count = end - start
+    let renderer = md.Renderer.html(md.Options.gfm())
+    let outputs = Vec.with_capacity<str>(count)
+    let page_hashes = Vec.with_capacity<u64>(count)
+    let input_bytes: u64 = 0u64
+    let output_bytes: u64 = 0u64
+    let error_count: u64 = 0u64
+
+    for i in start..end {
+        let src = corpus[i]
+        input_bytes += src.len()
+        let split_res = try bdocs.core.split_and_parse_frontmatter(src)
+        match split_res {
+            .Ok(split) => {
+                let body: view str = split.body_view(src)
+                let body_bytes: [u8] = body
+                renderer.reset()
+                let out = md.Out.new(body_bytes.len() + 256u64)
+                renderer.feed(body_bytes, mut out)
+                renderer.finish_into(mut out)
+                let html = out.finish()
+                output_bytes += html.len()
+                let h = hash_frontmatter_and_html(split.frontmatter, html)
+                page_hashes.push(h)
+                outputs.push(move html)
+            },
+            .Err(_) => {
+                error_count += 1u64
+                page_hashes.push(0u64)
+                outputs.push("")
+            },
+        }
+    }
+
+    WorkerChunkResult {
+        outputs,
+        page_hashes,
+        input_bytes,
+        output_bytes,
+        error_count,
+    }
+}
+
+priv fn fold_chunk_results(
+    results: [WorkerChunkResult],
+    expected_pages: u64,
+    elapsed_ns: u64,
+) -> RunMetrics {
+    let hash_buf = std.bytes.Bytes.with_capacity(expected_pages * 8u64)
+    let input_bytes: u64 = 0u64
+    let output_bytes: u64 = 0u64
+    let error_count: u64 = 0u64
+    let retained_pages: u64 = 0u64
+
+    for res in results {
+        input_bytes += res.input_bytes
+        output_bytes += res.output_bytes
+        error_count += res.error_count
+        retained_pages += res.outputs.len()
+        for h in res.page_hashes {
+            hash_buf.push_u64_le(h)
+        }
+    }
+
+    let checksum = bdocs.core.hash_bytes(hash_buf.view_of())
+    RunMetrics {
+        pages: retained_pages,
+        elapsed_ns,
+        input_bytes,
+        output_bytes,
+        error_count,
+        checksum,
+    }
+}
+
+/// Computes the contiguous `[start, end)` page slice owned by `worker_idx` in `0..workers`.
+pub fn worker_chunk_range(total: u64, workers: u64, worker_idx: u64) -> (u64, u64) {
+    if workers == 0u64 || worker_idx >= workers {
+        return (total, total)
+    }
+    let base = total / workers
+    let rem = total % workers
+    let start = worker_idx * base + std.num.min<u64>(worker_idx, rem)
+    let count = base + if worker_idx < rem { 1u64 } else { 0u64 }
+    (start, start + count)
+}
+
+/// Executes one deterministic pass partitioned across `workers` independent per-worker renderers
+/// without requiring host threads or clocks (portable across native and VM test execution).
+pub fn execute_partitioned(corpus: [str], workers: u64) -> RunMetrics {
+    let total = corpus.len()
+    let eff_workers = if total == 0u64 || workers <= 1u64 {
+        1u64
+    } else {
+        std.num.min<u64>(workers, total)
+    }
+
+    let chunks = Vec.with_capacity<WorkerChunkResult>(eff_workers)
+    for w in 0u64..eff_workers {
+        let (chunk_start, chunk_end) = worker_chunk_range(total, eff_workers, w)
+        chunks.push(render_worker_chunk(corpus, chunk_start, chunk_end))
+    }
+    fold_chunk_results(chunks.view_of(), total, 0u64)
+}
+
+/// Runs one timed full pass over `corpus` using `std.tasks.Tasks` (`PoolTasks` in `main`).
+pub fn run_once(corpus: [str], workers: u64) -> RunMetrics needs { std.tasks.Tasks } {
+    let total = corpus.len()
+    let eff_workers = if total == 0u64 || workers <= 1u64 {
+        1u64
+    } else {
+        std.num.min<u64>(workers, total)
+    }
+
+    let start_ns = std.perf.now_ns()
+    let metrics = if eff_workers <= 1u64 {
+        execute_partitioned(corpus, 1u64)
+    } else {
+        let chunks = std.tasks.run_workers<WorkerChunkResult>(eff_workers) { w =>
+            let (chunk_start, chunk_end) = worker_chunk_range(total, eff_workers, w)
+            render_worker_chunk(corpus, chunk_start, chunk_end)
+        }
+        fold_chunk_results(chunks.view_of(), total, 0u64)
+    }
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    RunMetrics { elapsed_ns, ..metrics }
+}
+
+/// Computes cold, measured median/p95, warm median/p95 (when `warmup_runs > 0`), and throughput
+/// summary across measured runs.
+pub fn summarize_runs(warmup_runs: u64, cold_ns: u64, measured: [RunMetrics]) -> Summary {
+    let count = measured.len()
+    if count == 0u64 {
+        return Summary {
+            warmup_runs,
+            cold_ns,
+            measured_median_ns: 0u64,
+            measured_p95_ns: 0u64,
+            warm_median_ns: .None,
+            warm_p95_ns: .None,
+            pages_per_sec: 0.0,
+            input_bytes: 0u64,
+            output_bytes: 0u64,
+            error_count: 0u64,
+            checksum: 0u64,
+        }
+    }
+    let times = Vec.with_capacity<u64>(count)
+    for m in measured {
+        times.push(m.elapsed_ns)
+    }
+    times.sort()
+
+    let measured_median_ns: u64 = if (count % 2u64) == 1u64 {
+        times[count / 2u64]
+    } else {
+        (times[(count / 2u64) - 1u64] + times[count / 2u64]) / 2u64
+    }
+
+    let r = ((95u64 * count) + 99u64) / 100u64
+    let p95_rank = if r == 0u64 { 0u64 } else { std.num.min<u64>(r - 1u64, count - 1u64) }
+    let measured_p95_ns: u64 = times[p95_rank]
+
+    let warm_median_ns: Option<u64> = if warmup_runs > 0u64 { .Some(measured_median_ns) } else { .None }
+    let warm_p95_ns: Option<u64> = if warmup_runs > 0u64 { .Some(measured_p95_ns) } else { .None }
+
+    let last = measured[count - 1u64]
+    let pages_per_sec = if measured_median_ns > 0u64 {
+        (last.pages.to_f64() * 1_000_000_000.0) / measured_median_ns.to_f64()
+    } else {
+        0.0
+    }
+
+    Summary {
+        warmup_runs,
+        cold_ns,
+        measured_median_ns,
+        measured_p95_ns,
+        warm_median_ns,
+        warm_p95_ns,
+        pages_per_sec,
+        input_bytes: last.input_bytes,
+        output_bytes: last.output_bytes,
+        error_count: last.error_count,
+        checksum: last.checksum,
+    }
+}
+
+priv fn ns_to_ms_str(ns: u64) -> str {
+    std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2u64)
+}
+
+priv fn opt_ns_to_ms_str(opt: Option<u64>) -> str {
+    match opt {
+        .Some(ns) => ns_to_ms_str(ns),
+        .None => "n/a",
+    }
+}
+
+priv fn format_run_line(label: str, m: RunMetrics) -> str {
+    let ms = ns_to_ms_str(m.elapsed_ns)
+    let pps = if m.elapsed_ns > 0u64 {
+        std.text.fmt_f64_fixed((m.pages.to_f64() * 1_000_000_000.0) / m.elapsed_ns.to_f64(), 1u64)
+    } else {
+        "0.0"
+    }
+    let hex = bdocs.core.format_hash_hex(m.checksum)
+    "$label: elapsed_ms=$ms pages_per_sec=$pps input_bytes=${m.input_bytes} output_bytes=${m.output_bytes} errors=${m.error_count} checksum=$hex\n"
+}
+
+/// Formats the final benchmark summary report.
+pub fn format_summary(summary: Summary, peak_rss_bytes: Option<u64>) -> str {
+    let rss_str = match peak_rss_bytes {
+        .Some(bytes) => {
+            let mib = std.text.fmt_f64_fixed(bytes.to_f64() / (1024.0 * 1024.0), 2u64)
+            "${mib} MiB ($bytes bytes)"
+        },
+        .None => "unavailable",
+    }
+    let sum_out = std.text.Builder.new()
+    sum_out.push_str("summary:\n")
+    sum_out.push_str("  warmup_runs: ${summary.warmup_runs}\n")
+    sum_out.push_str("  cold_ms: ${ns_to_ms_str(summary.cold_ns)}\n")
+    sum_out.push_str("  measured_median_ms: ${ns_to_ms_str(summary.measured_median_ns)}\n")
+    sum_out.push_str("  measured_p95_ms: ${ns_to_ms_str(summary.measured_p95_ns)}\n")
+    sum_out.push_str("  warm_median_ms: ${opt_ns_to_ms_str(summary.warm_median_ns)}\n")
+    sum_out.push_str("  warm_p95_ms: ${opt_ns_to_ms_str(summary.warm_p95_ns)}\n")
+    sum_out.push_str("  pages_per_sec: ${std.text.fmt_f64_fixed(summary.pages_per_sec, 1u64)}\n")
+    sum_out.push_str("  total_input_bytes: ${summary.input_bytes}\n")
+    sum_out.push_str("  total_output_bytes: ${summary.output_bytes}\n")
+    sum_out.push_str("  errors: ${summary.error_count}\n")
+    sum_out.push_str("  checksum: ${bdocs.core.format_hash_hex(summary.checksum)} (frontmatter+html, index-ordered)\n")
+    sum_out.push_str("  peak_rss: $rss_str\n")
+    sum_out.finish()
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let parsed = try parse_args(args.view_of())
+        let opts = match parsed {
+            .Ok(o) => o,
+            .Err(CliError { message }) => {
+                std.sys.Stdio.eprintln("error: $message\n${help_text()}".trim())
+                return 2u8
+            },
+        }
+        if opts.show_help {
+            return if write_stdout(help_text()) { 0u8 } else { 1u8 }
+        }
+
+        let out = std.text.Builder.new()
+        out.push_str("Blood Docs Phase 1A Parser Baseline Benchmark (frontmatter + stock md GFM HTML, pre-extensions)\n")
+        out.push_str("config: pages=${opts.pages} workers=${opts.workers} runs=${opts.runs} warmup=${opts.warmup}\n")
+        if !write_stdout(out.finish()) {
+            return 1u8
+        }
+
+        let gen_start_ns = std.perf.now_ns()
+        let corpus = generate_corpus(opts.pages)
+        let gen_elapsed_ns = std.perf.now_ns() - gen_start_ns
+        if !write_stdout("corpus_generated: pages=${corpus.len()} elapsed_ms=${ns_to_ms_str(gen_elapsed_ns)}\n") {
+            return 1u8
+        }
+
+        let cold_ns: u64 = 0u64
+        let expected_checksum: Option<u64> = .None
+
+        for w in 0u64..opts.warmup {
+            let m = run_once(corpus.view_of(), opts.workers)
+            if w == 0u64 {
+                cold_ns = m.elapsed_ns
+                expected_checksum = .Some(m.checksum)
+            } else if expected_checksum is .Some(prev) && prev != m.checksum {
+                std.sys.Stdio.eprintln("error: non-deterministic checksum during warmup run ${w + 1u64}")
+                return 1u8
+            }
+            if !write_stdout(format_run_line("warmup ${w + 1u64}/${opts.warmup}", m)) {
+                return 1u8
+            }
+        }
+
+        let measured = Vec.with_capacity<RunMetrics>(opts.runs)
+        for r in 0u64..opts.runs {
+            let m = run_once(corpus.view_of(), opts.workers)
+            if opts.warmup == 0u64 && r == 0u64 {
+                cold_ns = m.elapsed_ns
+            }
+            if expected_checksum is .Some(prev) {
+                if prev != m.checksum {
+                    std.sys.Stdio.eprintln("error: non-deterministic checksum during run ${r + 1u64}")
+                    return 1u8
+                }
+            } else {
+                expected_checksum = .Some(m.checksum)
+            }
+            if !write_stdout(format_run_line("run ${r + 1u64}/${opts.runs}", m)) {
+                return 1u8
+            }
+            measured.push(m)
+        }
+
+        let summary = summarize_runs(opts.warmup, cold_ns, measured.view_of())
+        if !write_stdout(format_summary(summary, std.perf.peak_rss_bytes())) {
+            return 1u8
+        }
+        if summary.error_count > 0u64 {
+            return 1u8
+        }
+        0u8
+    }
+}

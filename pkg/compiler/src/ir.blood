@@ -1,0 +1,178 @@
+namespace bdocs.compiler
+
+/// Input authoring dialect for a documentation page.
+@derive(Copy, Eq, Hash, Show)
+pub enum DocDialect {
+    Markdown,
+    Mdx,
+}
+
+/// Determines the document dialect from a source file path.
+///
+/// Matches `.mdx` case-insensitively as `.Mdx`; `.md`, `.markdown`, and all other paths default
+/// to `.Markdown`.
+pub fn DocDialect.from_path(path: str) -> DocDialect {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".mdx") {
+        .Mdx
+    } else {
+        .Markdown
+    }
+}
+
+/// Explicit HTML `<script>` emission policy for a compiled page, orthogonal to `requires_js`.
+///
+/// - `NoScripts`: strictly zero `<script>` tags may be emitted.
+/// - `DataOnly`: only compiler-approved inert data scripts (such as JSON-LD) may be emitted.
+/// - `Interactive`: compiler-authorized interactive runtime assets may be emitted.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScriptPolicy {
+    NoScripts,
+    DataOnly,
+    Interactive,
+}
+
+/// Explicit per-page resource bounds enforced by the compiler pipeline.
+@derive(Eq, Show)
+pub struct CompileLimits {
+    pub max_input_bytes: u64 = 4_194_304u64,
+    pub max_output_bytes: u64 = 8_388_608u64,
+    pub max_headings: u64 = 2_048u64,
+    pub max_links: u64 = 8_192u64,
+    pub max_diagnostics: u64 = 256u64,
+    pub max_equations: u64 = 512u64,
+    pub max_diagrams: u64 = 128u64,
+    pub max_expanded_nodes: u64 = 16_384u64,
+    pub max_deferred_md_bytes: u64 = 1_048_576u64,
+}
+
+pub fn CompileLimits.default() -> CompileLimits {
+    CompileLimits {}
+}
+
+/// Deterministic page compilation configuration and cache-key parameters.
+@derive(Eq, Show)
+pub struct CompileOptions {
+    pub dialect: DocDialect = .Markdown,
+    pub allow_raw_html: bool = false,
+    pub math_enabled: bool = true,
+    pub mermaid_enabled: bool = true,
+    pub toc_min_depth: u64 = 2u64,
+    pub toc_max_depth: u64 = 4u64,
+    pub limits: CompileLimits = CompileLimits.default(),
+    pub compiler_version: str = "0.1.0",
+}
+
+pub fn CompileOptions.default() -> CompileOptions {
+    CompileOptions {}
+}
+
+priv fn push_bool_byte(mut buf: std.bytes.Bytes, v: bool) {
+    buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Computes a deterministic content hash covering every field of `CompileOptions`, every field of
+/// `CompileLimits`, and `compiler_version`.
+pub fn CompileOptions.fingerprint(options: CompileOptions) -> bdocs.core.ContentHash {
+    let buf = std.bytes.Bytes.with_capacity(144u64 + options.compiler_version.len())
+    buf.push_bytes(b"bdocs.compiler.options.v1\0")
+    let dialect_tag: u8 = match options.dialect {
+        .Markdown => 0u8,
+        .Mdx => 1u8,
+    }
+    buf.push_byte(dialect_tag)
+    push_bool_byte(mut buf, options.allow_raw_html)
+    push_bool_byte(mut buf, options.math_enabled)
+    push_bool_byte(mut buf, options.mermaid_enabled)
+    buf.push_u64_le(options.toc_min_depth)
+    buf.push_u64_le(options.toc_max_depth)
+    buf.push_u64_le(options.limits.max_input_bytes)
+    buf.push_u64_le(options.limits.max_output_bytes)
+    buf.push_u64_le(options.limits.max_headings)
+    buf.push_u64_le(options.limits.max_links)
+    buf.push_u64_le(options.limits.max_diagnostics)
+    buf.push_u64_le(options.limits.max_equations)
+    buf.push_u64_le(options.limits.max_diagrams)
+    buf.push_u64_le(options.limits.max_expanded_nodes)
+    buf.push_u64_le(options.limits.max_deferred_md_bytes)
+    buf.push_u64_le(options.compiler_version.len())
+    buf.push_str(options.compiler_version)
+    bdocs.core.ContentHash.from_bytes(buf.view_of())
+}
+
+/// Owned heading extracted from a compiled document.
+@derive(Eq, Show)
+pub struct Heading {
+    pub level: u64,
+    pub id: str,
+    pub text: str,
+    pub span: SourceSpan,
+}
+
+/// Hierarchical table-of-contents node derived from extracted headings.
+@derive(Eq, Show)
+pub struct TocEntry {
+    pub level: u64,
+    pub id: str,
+    pub text: str,
+    pub children: Vec<TocEntry> = [],
+}
+
+/// Classification of a hyperlink or asset reference extracted from a page.
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkKind {
+    InternalPage,
+    Anchor,
+    External,
+    Mailto,
+    Asset,
+}
+
+/// Owned link record extracted from a page for cross-page verification and rewriting.
+@derive(Eq, Show)
+pub struct ExtractedLink {
+    pub target: str,
+    pub resolved_route: Option<bdocs.core.RoutePath> = .None,
+    pub anchor: Option<str> = .None,
+    pub kind: LinkKind,
+    pub text: str,
+    pub span: SourceSpan,
+}
+
+/// Kind of external file dependency referenced during page compilation.
+@derive(Copy, Eq, Hash, Show)
+pub enum PageDependencyKind {
+    Import,
+    Partial,
+    Asset,
+    OpenApiSpec,
+}
+
+/// Owned dependency edge recorded for incremental cache invalidation.
+@derive(Eq, Show)
+pub struct PageDependency {
+    pub path: str,
+    pub kind: PageDependencyKind,
+    pub span: SourceSpan,
+}
+
+/// Fully owned compiled page IR produced by the capability-free compiler pipeline.
+@derive(Eq, Show)
+pub struct CompiledPage {
+    pub source_path: str,
+    pub dialect: DocDialect,
+    pub frontmatter: bdocs.core.Frontmatter,
+    pub body_offset: u64,
+    pub html: str,
+    pub plain_text: str,
+    pub headings: Vec<Heading>,
+    pub toc: Vec<TocEntry>,
+    pub links: Vec<ExtractedLink>,
+    pub dependencies: Vec<PageDependency>,
+    pub requires_js: bool,
+    pub script_policy: ScriptPolicy,
+    pub diagnostics: Vec<bdocs.core.Diagnostic>,
+    pub source_hash: bdocs.core.ContentHash,
+    pub output_hash: bdocs.core.ContentHash,
+    pub options_hash: bdocs.core.ContentHash,
+}
