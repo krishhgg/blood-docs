@@ -251,30 +251,57 @@ priv fn toml_parse_theme(val: toml.Value, mut theme: ThemeConfig) fails { Config
     }
 }
 
+priv fn first_some2(move a: Option<str>, move b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v),
+        .None => b,
+    }
+}
+
+priv fn first_some3(move a: Option<str>, move b: Option<str>, move c: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v),
+        .None => first_some2(move b, move c),
+    }
+}
+
+priv fn resolve_plugin_options(move opt_json_str: Option<str>, move opt_obj_str: Option<str>) -> str {
+    match first_some2(move opt_json_str, move opt_obj_str) {
+        .Some(s) => s,
+        .None => "{}",
+    }
+}
+
 priv fn toml_parse_nav_link(val: toml.Value, path: str) -> NavLink fails { ConfigError } {
     match val {
         .Table { entries } => {
-            let label: Option<str> = .None
-            let href: Option<str> = .None
+            let label_primary: Option<str> = .None
+            let label_title: Option<str> = .None
+            let href_primary: Option<str> = .None
+            let href_url: Option<str> = .None
             let external = false
             for entry in entries {
                 let p = join_path(path, entry.key)
-                if entry.key == "label" || entry.key == "title" {
-                    label = .Some(toml_expect_str(entry.value, p)?)
-                } else if entry.key == "href" || entry.key == "url" {
-                    href = .Some(toml_expect_str(entry.value, p)?)
+                if entry.key == "label" {
+                    label_primary = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "title" {
+                    label_title = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "href" {
+                    href_primary = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "url" {
+                    href_url = .Some(toml_expect_str(entry.value, p)?)
                 } else if entry.key == "external" {
                     external = toml_expect_bool(entry.value, p)?
                 }
             }
-            let .Some(lbl) = label else {
+            let .Some(lbl) = first_some2(move label_primary, move label_title) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "label"),
                     message: "navigation link requires 'label'",
                 }
             }
-            let .Some(url) = href else {
+            let .Some(url) = first_some2(move href_primary, move href_url) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "href"),
@@ -310,27 +337,33 @@ priv fn toml_parse_nav_item(val: toml.Value, path: str) -> NavItem fails { Confi
                 return .Group { group: grp }
             }
             if has_href {
-                let label: Option<str> = .None
-                let href: Option<str> = .None
+                let label_primary: Option<str> = .None
+                let label_title: Option<str> = .None
+                let href_primary: Option<str> = .None
+                let href_url: Option<str> = .None
                 let external = true
                 for entry in entries {
                     let p = join_path(path, entry.key)
-                    if entry.key == "label" || entry.key == "title" {
-                        label = .Some(toml_expect_str(entry.value, p)?)
-                    } else if entry.key == "href" || entry.key == "url" {
-                        href = .Some(toml_expect_str(entry.value, p)?)
+                    if entry.key == "label" {
+                        label_primary = .Some(toml_expect_str(entry.value, p)?)
+                    } else if entry.key == "title" {
+                        label_title = .Some(toml_expect_str(entry.value, p)?)
+                    } else if entry.key == "href" {
+                        href_primary = .Some(toml_expect_str(entry.value, p)?)
+                    } else if entry.key == "url" {
+                        href_url = .Some(toml_expect_str(entry.value, p)?)
                     } else if entry.key == "external" {
                         external = toml_expect_bool(entry.value, p)?
                     }
                 }
-                let .Some(lbl) = label else {
+                let .Some(lbl) = first_some2(move label_primary, move label_title) else {
                     fail ConfigError {
                         kind: .MissingField,
                         path: join_path(path, "label"),
                         message: "navigation link item requires 'label'",
                     }
                 }
-                let .Some(url) = href else {
+                let .Some(url) = first_some2(move href_primary, move href_url) else {
                     fail ConfigError {
                         kind: .MissingField,
                         path: join_path(path, "href"),
@@ -339,26 +372,33 @@ priv fn toml_parse_nav_item(val: toml.Value, path: str) -> NavItem fails { Confi
                 }
                 return .Link { label: lbl, href: url, external }
             }
-            let page_path: Option<str> = .None
-            let label: Option<str> = .None
+            let path_primary: Option<str> = .None
+            let path_page: Option<str> = .None
+            let label_primary: Option<str> = .None
+            let label_title: Option<str> = .None
             let badge: Option<str> = .None
             for entry in entries {
                 let p = join_path(path, entry.key)
-                if entry.key == "path" || entry.key == "page" {
-                    page_path = .Some(toml_expect_str(entry.value, p)?)
-                } else if entry.key == "label" || entry.key == "title" {
-                    label = .Some(toml_expect_str(entry.value, p)?)
+                if entry.key == "path" {
+                    path_primary = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "page" {
+                    path_page = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "label" {
+                    label_primary = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "title" {
+                    label_title = .Some(toml_expect_str(entry.value, p)?)
                 } else if entry.key == "badge" {
                     badge = .Some(toml_expect_str(entry.value, p)?)
                 }
             }
-            let .Some(pp) = page_path else {
+            let .Some(pp) = first_some2(move path_primary, move path_page) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "path"),
                     message: "navigation item requires 'path', 'href', or 'items'",
                 }
             }
+            let label = first_some2(move label_primary, move label_title)
             .Page { path: pp, label, badge }
         },
         _ => fail ConfigError {
@@ -372,23 +412,40 @@ priv fn toml_parse_nav_item(val: toml.Value, path: str) -> NavItem fails { Confi
 priv fn toml_parse_nav_group(val: toml.Value, path: str) -> NavGroup fails { ConfigError } {
     match val {
         .Table { entries } => {
-            let title: Option<str> = .None
+            let title_primary: Option<str> = .None
+            let title_group: Option<str> = .None
             let collapsed = false
             let icon: Option<str> = .None
-            let items: Vec<NavItem> = []
+            let pages_items: Vec<NavItem> = []
+            let items_items: Vec<NavItem> = []
             for entry in entries {
                 let p = join_path(path, entry.key)
-                if entry.key == "title" || entry.key == "group" {
-                    title = .Some(toml_expect_str(entry.value, p)?)
+                if entry.key == "title" {
+                    title_primary = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "group" {
+                    title_group = .Some(toml_expect_str(entry.value, p)?)
                 } else if entry.key == "collapsed" {
                     collapsed = toml_expect_bool(entry.value, p)?
                 } else if entry.key == "icon" {
                     icon = .Some(toml_expect_str(entry.value, p)?)
-                } else if entry.key == "items" || entry.key == "pages" {
+                } else if entry.key == "pages" {
                     match entry.value {
                         .Array { items: arr } => {
                             for i in 0u64..arr.len() {
-                                items.push(toml_parse_nav_item(arr[i], join_index(p, i))?)
+                                pages_items.push(toml_parse_nav_item(arr[i], join_index(p, i))?)
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation items",
+                        },
+                    }
+                } else if entry.key == "items" {
+                    match entry.value {
+                        .Array { items: arr } => {
+                            for i in 0u64..arr.len() {
+                                items_items.push(toml_parse_nav_item(arr[i], join_index(p, i))?)
                             }
                         },
                         _ => fail ConfigError {
@@ -399,12 +456,19 @@ priv fn toml_parse_nav_group(val: toml.Value, path: str) -> NavGroup fails { Con
                     }
                 }
             }
-            let .Some(t) = title else {
+            let .Some(t) = first_some2(move title_primary, move title_group) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "title"),
                     message: "navigation group requires 'title'",
                 }
+            }
+            let items: Vec<NavItem> = []
+            for pi in move pages_items {
+                items.push(pi)
+            }
+            for ii in move items_items {
+                items.push(ii)
             }
             NavGroup { title: t, collapsed, icon, items }
         },
@@ -917,7 +981,8 @@ priv fn toml_parse_plugin(val: toml.Value, path: str) -> PluginConfig fails { Co
             let name: Option<str> = .None
             let command: Option<str> = .None
             let enabled = true
-            let options_json = "{}"
+            let opt_json_str: Option<str> = .None
+            let opt_obj_str: Option<str> = .None
             for entry in entries {
                 let p = join_path(path, entry.key)
                 if entry.key == "name" {
@@ -928,9 +993,9 @@ priv fn toml_parse_plugin(val: toml.Value, path: str) -> PluginConfig fails { Co
                     enabled = toml_expect_bool(entry.value, p)?
                 } else if entry.key == "options_json" {
                     let raw_json = toml_expect_str(entry.value, p)?
-                    options_json = validate_options_json_str(raw_json, p)?
+                    opt_json_str = .Some(validate_options_json_str(raw_json, p)?)
                 } else if entry.key == "options" {
-                    options_json = toml_value_to_json(entry.value)
+                    opt_obj_str = .Some(toml_value_to_json(entry.value))
                 }
             }
             let .Some(pname) = name else {
@@ -940,6 +1005,7 @@ priv fn toml_parse_plugin(val: toml.Value, path: str) -> PluginConfig fails { Co
                     message: "plugin entry requires 'name'",
                 }
             }
+            let options_json = resolve_plugin_options(move opt_json_str, move opt_obj_str)
             PluginConfig { name: pname, command, enabled, options_json }
         },
         _ => fail ConfigError {
@@ -1128,30 +1194,39 @@ priv fn push_unique_link(mut links: Vec<NavLink>, move link: NavLink) {
 priv fn json_parse_nav_link(val: std.json.Value, path: str) -> NavLink fails { ConfigError } {
     match val {
         .Object { keys, values } => {
-            let label: Option<str> = .None
-            let href: Option<str> = .None
+            let label_primary: Option<str> = .None
+            let label_title: Option<str> = .None
+            let label_name: Option<str> = .None
+            let href_primary: Option<str> = .None
+            let href_url: Option<str> = .None
             let external = false
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
                 let k = keys.get(i)
                 let v = values.get(i)
                 let p = join_path(path, k)
-                if k == "label" || k == "title" || k == "name" {
-                    label = .Some(json_expect_str(v, p)?)
-                } else if k == "href" || k == "url" {
-                    href = .Some(json_expect_str(v, p)?)
+                if k == "label" {
+                    label_primary = .Some(json_expect_str(v, p)?)
+                } else if k == "title" {
+                    label_title = .Some(json_expect_str(v, p)?)
+                } else if k == "name" {
+                    label_name = .Some(json_expect_str(v, p)?)
+                } else if k == "href" {
+                    href_primary = .Some(json_expect_str(v, p)?)
+                } else if k == "url" {
+                    href_url = .Some(json_expect_str(v, p)?)
                 } else if k == "external" {
                     external = json_expect_bool(v, p)?
                 }
             }
-            let .Some(lbl) = label else {
+            let .Some(lbl) = first_some3(move label_primary, move label_title, move label_name) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "label"),
                     message: "navigation link requires 'label'",
                 }
             }
-            let .Some(url) = href else {
+            let .Some(url) = first_some2(move href_primary, move href_url) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "href"),
@@ -1200,19 +1275,24 @@ priv fn json_parse_nav_group_with(
 ) -> NavGroup fails { ConfigError } {
     match val {
         .Object { keys, values } => {
-            let title: Option<str> = .None
+            let title_primary: Option<str> = .None
+            let title_group: Option<str> = .None
             let collapsed = false
             let icon: Option<str> = .None
-            let items: Vec<NavItem> = []
+            let pages_items: Vec<NavItem> = []
+            let items_items: Vec<NavItem> = []
             let own_specs: Vec<str> = []
-            let child_specs: Vec<str> = []
+            let pages_specs: Vec<str> = []
+            let items_specs: Vec<str> = []
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
                 let k = keys.get(i)
                 let v = values.get(i)
                 let p = join_path(path, k)
-                if k == "title" || k == "group" {
-                    title = .Some(json_expect_str(v, p)?)
+                if k == "title" {
+                    title_primary = .Some(json_expect_str(v, p)?)
+                } else if k == "group" {
+                    title_group = .Some(json_expect_str(v, p)?)
                 } else if k == "collapsed" {
                     collapsed = json_expect_bool(v, p)?
                 } else if k == "icon" {
@@ -1220,15 +1300,33 @@ priv fn json_parse_nav_group_with(
                 } else if allow_mintlify && k == "openapi" {
                     let gspecs = json_expect_str_or_vec(v, p)?
                     append_unique_specs(mut own_specs, gspecs)
-                } else if k == "items" || k == "pages" {
+                } else if k == "pages" {
                     match v {
                         .List { items: arr } => {
                             for idx in 0u64..arr.len() {
-                                items.push(json_parse_nav_item_with(
+                                pages_items.push(json_parse_nav_item_with(
                                     arr.get(idx),
                                     join_index(p, idx),
                                     allow_mintlify,
-                                    mut child_specs,
+                                    mut pages_specs,
+                                )?)
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation items",
+                        },
+                    }
+                } else if k == "items" {
+                    match v {
+                        .List { items: arr } => {
+                            for idx in 0u64..arr.len() {
+                                items_items.push(json_parse_nav_item_with(
+                                    arr.get(idx),
+                                    join_index(p, idx),
+                                    allow_mintlify,
+                                    mut items_specs,
                                 )?)
                             }
                         },
@@ -1240,7 +1338,7 @@ priv fn json_parse_nav_group_with(
                     }
                 }
             }
-            let .Some(t) = title else {
+            let .Some(t) = first_some2(move title_primary, move title_group) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "title"),
@@ -1248,7 +1346,15 @@ priv fn json_parse_nav_group_with(
                 }
             }
             append_unique_specs(mut specs, own_specs)
-            append_unique_specs(mut specs, child_specs)
+            append_unique_specs(mut specs, pages_specs)
+            append_unique_specs(mut specs, items_specs)
+            let items: Vec<NavItem> = []
+            for pi in move pages_items {
+                items.push(pi)
+            }
+            for ii in move items_items {
+                items.push(ii)
+            }
             NavGroup { title: t, collapsed, icon, items }
         },
         _ => fail ConfigError {
@@ -1285,29 +1391,35 @@ priv fn json_parse_nav_item_with(
                 return .Group { group: grp }
             }
             if has_href {
-                let label: Option<str> = .None
-                let href: Option<str> = .None
+                let label_primary: Option<str> = .None
+                let label_title: Option<str> = .None
+                let href_primary: Option<str> = .None
+                let href_url: Option<str> = .None
                 let external = true
                 for i in 0u64..n {
                     let k = keys.get(i)
                     let v = values.get(i)
                     let p = join_path(path, k)
-                    if k == "label" || k == "title" {
-                        label = .Some(json_expect_str(v, p)?)
-                    } else if k == "href" || k == "url" {
-                        href = .Some(json_expect_str(v, p)?)
+                    if k == "label" {
+                        label_primary = .Some(json_expect_str(v, p)?)
+                    } else if k == "title" {
+                        label_title = .Some(json_expect_str(v, p)?)
+                    } else if k == "href" {
+                        href_primary = .Some(json_expect_str(v, p)?)
+                    } else if k == "url" {
+                        href_url = .Some(json_expect_str(v, p)?)
                     } else if k == "external" {
                         external = json_expect_bool(v, p)?
                     }
                 }
-                let .Some(lbl) = label else {
+                let .Some(lbl) = first_some2(move label_primary, move label_title) else {
                     fail ConfigError {
                         kind: .MissingField,
                         path: join_path(path, "label"),
                         message: "navigation link item requires 'label'",
                     }
                 }
-                let .Some(url) = href else {
+                let .Some(url) = first_some2(move href_primary, move href_url) else {
                     fail ConfigError {
                         kind: .MissingField,
                         path: join_path(path, "href"),
@@ -1316,28 +1428,35 @@ priv fn json_parse_nav_item_with(
                 }
                 return .Link { label: lbl, href: url, external }
             }
-            let page_path: Option<str> = .None
-            let label: Option<str> = .None
+            let path_primary: Option<str> = .None
+            let path_page: Option<str> = .None
+            let label_primary: Option<str> = .None
+            let label_title: Option<str> = .None
             let badge: Option<str> = .None
             for i in 0u64..n {
                 let k = keys.get(i)
                 let v = values.get(i)
                 let p = join_path(path, k)
-                if k == "path" || k == "page" {
-                    page_path = .Some(json_expect_str(v, p)?)
-                } else if k == "label" || k == "title" {
-                    label = .Some(json_expect_str(v, p)?)
+                if k == "path" {
+                    path_primary = .Some(json_expect_str(v, p)?)
+                } else if k == "page" {
+                    path_page = .Some(json_expect_str(v, p)?)
+                } else if k == "label" {
+                    label_primary = .Some(json_expect_str(v, p)?)
+                } else if k == "title" {
+                    label_title = .Some(json_expect_str(v, p)?)
                 } else if k == "badge" {
                     badge = .Some(json_expect_str(v, p)?)
                 }
             }
-            let .Some(pp) = page_path else {
+            let .Some(pp) = first_some2(move path_primary, move path_page) else {
                 fail ConfigError {
                     kind: .MissingField,
                     path: join_path(path, "path"),
                     message: "navigation item requires 'path', 'href', or 'items'",
                 }
             }
+            let label = first_some2(move label_primary, move label_title)
             .Page { path: pp, label, badge }
         },
         _ => fail ConfigError {
@@ -1430,39 +1549,68 @@ priv fn json_collect_mintlify_tabs(
                 let tab_val = items.get(i)
                 match tab_val {
                     .Object { keys, values } => {
+                        let tab_primary: Option<str> = .None
+                        let tab_title: Option<str> = .None
                         let tab_name: Option<str> = .None
                         let tab_icon: Option<str> = .None
-                        let tab_href: Option<str> = .None
+                        let href_primary: Option<str> = .None
+                        let href_url: Option<str> = .None
                         let tab_group_items: Vec<NavItem> = []
-                        let tab_page_items: Vec<NavItem> = []
+                        let tab_pages_items: Vec<NavItem> = []
+                        let tab_items_items: Vec<NavItem> = []
                         let tab_own_specs: Vec<str> = []
                         let tab_groups_specs: Vec<str> = []
                         let tab_pages_specs: Vec<str> = []
+                        let tab_items_specs: Vec<str> = []
                         let n = std.num.min<u64>(keys.len(), values.len())
                         for j in 0u64..n {
                             let k = keys.get(j)
                             let v = values.get(j)
                             let fp = join_path(tp, k)
-                            if k == "tab" || k == "name" || k == "title" {
+                            if k == "tab" {
+                                tab_primary = .Some(json_expect_str(v, fp)?)
+                            } else if k == "title" {
+                                tab_title = .Some(json_expect_str(v, fp)?)
+                            } else if k == "name" {
                                 tab_name = .Some(json_expect_str(v, fp)?)
                             } else if k == "icon" {
                                 tab_icon = json_parse_icon(v, fp, true)?
-                            } else if k == "href" || k == "url" {
-                                tab_href = .Some(json_expect_str(v, fp)?)
+                            } else if k == "href" {
+                                href_primary = .Some(json_expect_str(v, fp)?)
+                            } else if k == "url" {
+                                href_url = .Some(json_expect_str(v, fp)?)
                             } else if k == "groups" {
                                 let sub_groups = json_parse_nav_groups(v, fp, true, mut tab_groups_specs)?
                                 for g in move sub_groups {
                                     tab_group_items.push(.Group { group: g })
                                 }
-                            } else if k == "pages" || k == "items" {
+                            } else if k == "pages" {
                                 match v {
                                     .List { items: arr } => {
                                         for pi in 0u64..arr.len() {
-                                            tab_page_items.push(json_parse_nav_item_with(
+                                            tab_pages_items.push(json_parse_nav_item_with(
                                                 arr.get(pi),
                                                 join_index(fp, pi),
                                                 true,
                                                 mut tab_pages_specs,
+                                            )?)
+                                        }
+                                    },
+                                    _ => fail ConfigError {
+                                        kind: .InvalidType,
+                                        path: fp,
+                                        message: "expected array of pages",
+                                    },
+                                }
+                            } else if k == "items" {
+                                match v {
+                                    .List { items: arr } => {
+                                        for pi in 0u64..arr.len() {
+                                            tab_items_items.push(json_parse_nav_item_with(
+                                                arr.get(pi),
+                                                join_index(fp, pi),
+                                                true,
+                                                mut tab_items_specs,
                                             )?)
                                         }
                                     },
@@ -1483,7 +1631,7 @@ priv fn json_collect_mintlify_tabs(
                                 }
                             }
                         }
-                        let title = match tab_name {
+                        let title = match first_some3(move tab_primary, move tab_title, move tab_name) {
                             .Some(s) => s,
                             .None => fail ConfigError {
                                 kind: .MissingField,
@@ -1494,7 +1642,8 @@ priv fn json_collect_mintlify_tabs(
                         append_unique_specs(mut specs, tab_own_specs)
                         append_unique_specs(mut specs, tab_groups_specs)
                         append_unique_specs(mut specs, tab_pages_specs)
-                        if tab_href is .Some(href) {
+                        append_unique_specs(mut specs, tab_items_specs)
+                        if first_some2(move href_primary, move href_url) is .Some(href) {
                             let is_ext = href.starts_with("http://") || href.starts_with("https://")
                             push_unique_link(mut header_links, NavLink {
                                 label: title.clone(),
@@ -1506,8 +1655,11 @@ priv fn json_collect_mintlify_tabs(
                         for gi in move tab_group_items {
                             tab_items.push(gi)
                         }
-                        for pi in move tab_page_items {
+                        for pi in move tab_pages_items {
                             tab_items.push(pi)
+                        }
+                        for ii in move tab_items_items {
+                            tab_items.push(ii)
                         }
                         if !tab_items.is_empty() {
                             sidebar.push(NavGroup {
@@ -1548,42 +1700,71 @@ priv fn json_collect_mintlify_anchors(
                 let av = items.get(ai)
                 match av {
                     .Object { keys, values } => {
-                        let anchor_name: Option<str> = .None
+                        let anchor_primary: Option<str> = .None
+                        let anchor_title: Option<str> = .None
+                        let anchor_name_alias: Option<str> = .None
                         let anchor_icon: Option<str> = .None
-                        let anchor_href: Option<str> = .None
+                        let href_primary: Option<str> = .None
+                        let href_url: Option<str> = .None
                         let anchor_group_items: Vec<NavItem> = []
                         let anchor_tab_items: Vec<NavItem> = []
-                        let anchor_page_items: Vec<NavItem> = []
+                        let anchor_pages_items: Vec<NavItem> = []
+                        let anchor_items_items: Vec<NavItem> = []
                         let anchor_tab_links: Vec<NavLink> = []
                         let anchor_own_specs: Vec<str> = []
                         let anchor_groups_specs: Vec<str> = []
                         let anchor_tabs_specs: Vec<str> = []
                         let anchor_pages_specs: Vec<str> = []
+                        let anchor_items_specs: Vec<str> = []
                         let n = std.num.min<u64>(keys.len(), values.len())
                         for j in 0u64..n {
                             let k = keys.get(j)
                             let v = values.get(j)
                             let fp = join_path(ap, k)
-                            if k == "anchor" || k == "name" || k == "title" {
-                                anchor_name = .Some(json_expect_str(v, fp)?)
+                            if k == "anchor" {
+                                anchor_primary = .Some(json_expect_str(v, fp)?)
+                            } else if k == "title" {
+                                anchor_title = .Some(json_expect_str(v, fp)?)
+                            } else if k == "name" {
+                                anchor_name_alias = .Some(json_expect_str(v, fp)?)
                             } else if k == "icon" {
                                 anchor_icon = json_parse_icon(v, fp, true)?
-                            } else if k == "href" || k == "url" {
-                                anchor_href = .Some(json_expect_str(v, fp)?)
+                            } else if k == "href" {
+                                href_primary = .Some(json_expect_str(v, fp)?)
+                            } else if k == "url" {
+                                href_url = .Some(json_expect_str(v, fp)?)
                             } else if k == "groups" {
                                 let sub_groups = json_parse_nav_groups(v, fp, true, mut anchor_groups_specs)?
                                 for g in move sub_groups {
                                     anchor_group_items.push(.Group { group: g })
                                 }
-                            } else if k == "pages" || k == "items" {
+                            } else if k == "pages" {
                                 match v {
                                     .List { items: arr } => {
                                         for pi in 0u64..arr.len() {
-                                            anchor_page_items.push(json_parse_nav_item_with(
+                                            anchor_pages_items.push(json_parse_nav_item_with(
                                                 arr.get(pi),
                                                 join_index(fp, pi),
                                                 true,
                                                 mut anchor_pages_specs,
+                                            )?)
+                                        }
+                                    },
+                                    _ => fail ConfigError {
+                                        kind: .InvalidType,
+                                        path: fp,
+                                        message: "expected array of pages",
+                                    },
+                                }
+                            } else if k == "items" {
+                                match v {
+                                    .List { items: arr } => {
+                                        for pi in 0u64..arr.len() {
+                                            anchor_items_items.push(json_parse_nav_item_with(
+                                                arr.get(pi),
+                                                join_index(fp, pi),
+                                                true,
+                                                mut anchor_items_specs,
                                             )?)
                                         }
                                     },
@@ -1616,11 +1797,13 @@ priv fn json_collect_mintlify_anchors(
                                 }
                             }
                         }
+                        let anchor_name = first_some3(move anchor_primary, move anchor_title, move anchor_name_alias)
                         append_unique_specs(mut specs, anchor_own_specs)
                         append_unique_specs(mut specs, anchor_groups_specs)
                         append_unique_specs(mut specs, anchor_tabs_specs)
                         append_unique_specs(mut specs, anchor_pages_specs)
-                        if anchor_href is .Some(href) {
+                        append_unique_specs(mut specs, anchor_items_specs)
+                        if first_some2(move href_primary, move href_url) is .Some(href) {
                             let label = match anchor_name {
                                 .Some(ref_name) => ref_name.clone(),
                                 .None => href.clone(),
@@ -1642,8 +1825,11 @@ priv fn json_collect_mintlify_anchors(
                         for ti in move anchor_tab_items {
                             anchor_items.push(ti)
                         }
-                        for pi in move anchor_page_items {
+                        for pi in move anchor_pages_items {
                             anchor_items.push(pi)
+                        }
+                        for ii in move anchor_items_items {
+                            anchor_items.push(ii)
                         }
                         if !anchor_items.is_empty() {
                             let title = match anchor_name {
@@ -1862,7 +2048,9 @@ priv fn json_parse_mintlify_navigation(
                                     .Object { keys: vkeys, values: vvals } => {
                                         let ver_name: Option<str> = .None
                                         let ver_label: Option<str> = .None
-                                        let ver_path: Option<str> = .None
+                                        let ver_base_camel: Option<str> = .None
+                                        let ver_base_snake: Option<str> = .None
+                                        let ver_path_alias: Option<str> = .None
                                         let ver_banner: Option<str> = .None
                                         let ver_deprecated = false
                                         let is_default = false
@@ -1876,8 +2064,12 @@ priv fn json_parse_mintlify_navigation(
                                                 ver_name = .Some(json_expect_str(vval, fp)?)
                                             } else if vk == "label" {
                                                 ver_label = .Some(json_expect_str(vval, fp)?)
-                                            } else if vk == "basePath" || vk == "base_path" || vk == "path" {
-                                                ver_path = .Some(json_expect_str(vval, fp)?)
+                                            } else if vk == "basePath" {
+                                                ver_base_camel = .Some(json_expect_str(vval, fp)?)
+                                            } else if vk == "base_path" {
+                                                ver_base_snake = .Some(json_expect_str(vval, fp)?)
+                                            } else if vk == "path" {
+                                                ver_path_alias = .Some(json_expect_str(vval, fp)?)
                                             } else if vk == "banner" {
                                                 ver_banner = if vval.is_null() { .None } else { .Some(json_expect_str(vval, fp)?) }
                                             } else if vk == "deprecated" {
@@ -1941,7 +2133,11 @@ priv fn json_parse_mintlify_navigation(
                                             .Some(s) => s,
                                             .None => vid.clone(),
                                         }
-                                        let resolved_path = match ver_path {
+                                        let resolved_path = match first_some3(
+                                            move ver_base_camel,
+                                            move ver_base_snake,
+                                            move ver_path_alias,
+                                        ) {
                                             .Some(s) => s,
                                             .None => vid.clone(),
                                         }
@@ -2873,13 +3069,7 @@ priv fn json_parse_plugin(val: std.json.Value, path: str) -> PluginConfig fails 
                     opt_obj_str = .Some(v.encode())
                 }
             }
-            let options_json = match opt_json_str {
-                .Some(s) => s,
-                .None => match opt_obj_str {
-                    .Some(s) => s,
-                    .None => "{}",
-                },
-            }
+            let options_json = resolve_plugin_options(move opt_json_str, move opt_obj_str)
             let .Some(pname) = name else {
                 fail ConfigError {
                     kind: .MissingField,

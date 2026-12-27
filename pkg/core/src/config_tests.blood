@@ -1231,6 +1231,102 @@ test "parse_json_config produces canonical openapi.specs order independent of JS
     assert cta.openapi.specs == ["top.yaml", "api.yaml", "nav.yaml"]
 }
 
+test "parse_json_config and parse_toml_config keep pages vs items and alias precedence key-order invariant" {
+    // Group with both `pages` and `items` (including nested subgroup openapi specs) in both key orders
+    let grp_a = r##"{
+        "name": "Group Pages Items",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "API",
+                    "pages": [
+                        "p1",
+                        { "group": "SubP", "openapi": "sub-p.yaml", "pages": ["sp1"] }
+                    ],
+                    "items": [
+                        "i1",
+                        { "group": "SubI", "openapi": "sub-i.yaml", "pages": ["si1"] }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let grp_b = r##"{
+        "name": "Group Pages Items",
+        "navigation": {
+            "groups": [
+                {
+                    "items": [
+                        "i1",
+                        { "pages": ["si1"], "openapi": "sub-i.yaml", "group": "SubI" }
+                    ],
+                    "pages": [
+                        "p1",
+                        { "pages": ["sp1"], "openapi": "sub-p.yaml", "group": "SubP" }
+                    ],
+                    "group": "API"
+                }
+            ]
+        }
+    }"##
+    let ga = parse_json_config(grp_a)?
+    let gb = parse_json_config(grp_b)?
+    assert ga == gb
+    assert ga.nav.sidebar[0u64].items.len() == 4u64
+    assert ga.nav.sidebar[0u64].items[0u64] == .Page { path: "p1", label: .None, badge: .None }
+    assert ga.nav.sidebar[0u64].items[2u64] == .Page { path: "i1", label: .None, badge: .None }
+    assert ga.openapi.specs == ["sub-p.yaml", "sub-i.yaml"]
+
+    // Same `pages` vs `items` canonical order inside TOML nav groups
+    let toml_grp_a = r##"
+[[nav.sidebar]]
+title = "G"
+pages = ["p1"]
+items = ["i1"]
+"##
+    let toml_grp_b = r##"
+[[nav.sidebar]]
+title = "G"
+items = ["i1"]
+pages = ["p1"]
+"##
+    let tga = parse_toml_config(toml_grp_a)?
+    let tgb = parse_toml_config(toml_grp_b)?
+    assert tga == tgb
+    assert tga.nav.sidebar[0u64].items[0u64] == .Page { path: "p1", label: .None, badge: .None }
+    assert tga.nav.sidebar[0u64].items[1u64] == .Page { path: "i1", label: .None, badge: .None }
+}
+
+test "parse_toml_config and parse_json_config agree on options_json vs options precedence in both key orders" {
+    let toml_a = r##"
+[[plugins]]
+name = "p"
+options_json = "{}"
+options = { a = 1 }
+"##
+    let toml_b = r##"
+[[plugins]]
+name = "p"
+options = { a = 1 }
+options_json = "{}"
+"##
+    let json_a = r##"{
+        "plugins": [{ "name": "p", "options_json": "{}", "options": { "a": 1 } }]
+    }"##
+    let json_b = r##"{
+        "plugins": [{ "name": "p", "options": { "a": 1 }, "options_json": "{}" }]
+    }"##
+
+    let pta = parse_toml_config(toml_a)?
+    let ptb = parse_toml_config(toml_b)?
+    let pja = parse_json_config(json_a)?
+    let pjb = parse_json_config(json_b)?
+    assert pta == ptb
+    assert pja == pjb
+    assert pta == pja
+    assert pta.plugins[0u64].options_json == "{}"
+}
+
 test "validate_config catches invalid config invariants" {
     let bad = SiteConfig {
         base_url: "ftp://invalid.example.com",
