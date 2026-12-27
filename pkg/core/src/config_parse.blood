@@ -3345,14 +3345,14 @@ priv fn is_valid_url_segment(seg: str) -> bool {
         return false
     }
     let trimmed = text.trim()
-    !trimmed.is_empty() && trimmed != "." && trimmed != ".."
+    text == trimmed && !trimmed.is_empty() && trimmed != "." && trimmed != ".."
 }
 
 /// Validates a configured URL path prefix structurally without requiring byte-for-byte
-/// equality with canonical RFC 3986 output (so `/C++`, `/caf%c3%a9`, `/café`, and
-/// `/v1.2.3+build.42` are accepted while `?`, `#`, `\`, control bytes, whitespace, `//`,
-/// malformed `%`, invalid UTF-8 percent escapes, and raw or encoded `.`/`..`/`/`/`\` segments
-/// are rejected).
+/// equality with canonical RFC 3986 output (so `/C++`, `/caf%c3%a9`, `/café`, `/my%20docs`,
+/// and `/v1.2.3+build.42` are accepted while `?`, `#`, `\`, control bytes, whitespace, `//`,
+/// malformed `%`, invalid UTF-8 percent escapes, encoded leading/trailing segment whitespace,
+/// and raw or encoded `.`/`..`/`/`/`\` segments are rejected).
 priv fn is_valid_url_path(path: str, require_leading_slash: bool) -> bool {
     if path.is_empty() {
         return false

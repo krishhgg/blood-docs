@@ -1522,6 +1522,55 @@ test "validate_config rejects query, fragment, backslash, control, and dot segme
         validate_config(SiteConfig { base_path: "/a/100%" }),
         "BD_CFG_INVALID_BASE_PATH",
     )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/%20docs" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs%20" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/%20" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/%20api" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api%20" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/%20rss.xml" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss.xml%20" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+
+    // Mintlify version with trailing encoded space must fail validation
+    let mintlify_space_ver = r##"{
+        "name": "Space Version",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1%20",
+                    "groups": [{ "group": "Guide", "pages": ["intro"] }]
+                }
+            ]
+        }
+    }"##
+    let sv_cfg = parse_json_config(mintlify_space_ver)?
+    assert has_diag_code(validate_config(sv_cfg), "BD_CFG_INVALID_VERSION_PATH")
+
+    // Interior encoded spaces remain valid and map cleanly to decoded output paths
+    assert validate_config(SiteConfig { base_path: "/my%20docs" }).is_empty()
+    let interior_space_route = source_path_to_route("intro.md", base_path: "/my%20docs")
+    assert interior_space_route.path == "/my%20docs/intro"
+    assert interior_space_route.to_output_rel_path(true) == "my docs/intro/index.html"
 
     // Valid unencoded, lowercase percent-encoded, UTF-8, and Mintlify SemVer+build URL prefixes
     assert validate_config(SiteConfig { base_path: "/C++" }).is_empty()
