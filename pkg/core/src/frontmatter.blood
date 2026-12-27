@@ -1,0 +1,1305 @@
+namespace bdocs.core
+
+/// Parsed page frontmatter metadata from YAML (`---`) or TOML (`+++`) headers.
+@derive(Eq, Show)
+pub struct Frontmatter {
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub slug: Option<str> = .None,
+    pub layout: Option<str> = .None,
+    pub sidebar_label: Option<str> = .None,
+    pub sidebar_position: Option<i64> = .None,
+    pub draft: bool = false,
+    pub hidden: bool = false,
+    pub toc: bool = true,
+    pub toc_depth: Option<u64> = .None,
+    pub tags: Vec<str> = [],
+    pub author: Option<str> = .None,
+    pub date: Option<str> = .None,
+    pub canonical: Option<str> = .None,
+    pub og_image: Option<str> = .None,
+    pub openapi: Option<str> = .None,
+    pub badge: Option<str> = .None,
+    pub custom: Map<str, str> = Map.new<str, str>(),
+}
+
+pub fn Frontmatter.default() -> Frontmatter {
+    Frontmatter {}
+}
+
+/// Result of splitting frontmatter from a Markdown/MDX source document without copying the body.
+@derive(Eq, Show)
+pub struct SplitDocument {
+    pub frontmatter: Frontmatter,
+    pub body_offset: u64,
+    pub body_line: u64,
+}
+
+/// Returns a zero-copy view of the Markdown body slice within the original source string.
+pub fn SplitDocument.body_view(doc: SplitDocument, src: str) -> view str {
+    if doc.body_offset <= src.len() && src.is_char_boundary(doc.body_offset) {
+        src[doc.body_offset..src.len()]
+    } else {
+        ""
+    }
+}
+
+/// Failure category returned when splitting or parsing document frontmatter.
+@derive(Copy, Eq, Show)
+pub enum FrontmatterErrorKind {
+    Unterminated,
+    YamlSyntax,
+    TomlSyntax,
+    InvalidRoot,
+    InvalidFieldType,
+    AliasCycle,
+    AliasLimit,
+    OutputLimit,
+}
+
+/// Frontmatter parsing error with 1-based line and column in the source document.
+@derive(Eq, Show)
+pub struct FrontmatterError {
+    pub kind: FrontmatterErrorKind,
+    pub line: u64,
+    pub col: u64 = 1u64,
+    pub message: str,
+}
+
+pub fn FrontmatterError.to_diagnostic(err: FrontmatterError, file: str) -> Diagnostic {
+    let code = match err.kind {
+        .Unterminated => "BD_FM_UNTERMINATED",
+        .YamlSyntax => "BD_FM_YAML",
+        .TomlSyntax => "BD_FM_TOML",
+        .InvalidRoot => "BD_FM_ROOT",
+        .InvalidFieldType => "BD_FM_TYPE",
+        .AliasCycle => "BD_FM_ALIAS_CYCLE",
+        .AliasLimit => "BD_FM_ALIAS_LIMIT",
+        .OutputLimit => "BD_FM_OUTPUT_LIMIT",
+    }
+    Diagnostic {
+        severity: .Error,
+        code,
+        file: file.clone(),
+        line: err.line,
+        col: err.col,
+        message: err.message.clone(),
+        hint: .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FrontmatterFormat {
+    Yaml,
+    Toml,
+}
+
+@derive(Copy, Eq)
+priv enum TomlScanState {
+    None,
+    MultiBasic,
+    MultiLiteral,
+}
+
+priv const YAML_MAX_ALIAS_EXPANSIONS: u64 = 1024u64
+priv const YAML_MAX_CUSTOM_NODES: u64 = 4096u64
+priv const YAML_MAX_CUSTOM_DEPTH: u64 = 64u64
+priv const YAML_MAX_CUSTOM_VALUE_BYTES: u64 = 65536u64
+priv const YAML_MAX_CUSTOM_TOTAL_BYTES: u64 = 262144u64
+
+priv fn has_utf8_bom(bytes: [u8]) -> bool {
+    bytes.len() >= 3u64
+        && bytes[0u64] == 0xEFu8
+        && bytes[1u64] == 0xBBu8
+        && bytes[2u64] == 0xBFu8
+}
+
+priv fn is_horiz_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_delimiter_line(line: [u8], delim: u8) -> bool {
+    if line.len() < 3u64 {
+        return false
+    }
+    if line[0u64] != delim || line[1u64] != delim || line[2u64] != delim {
+        return false
+    }
+    for i in 3u64..line.len() {
+        if !is_horiz_space(line[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_yaml_closing_line(line: [u8]) -> bool {
+    is_delimiter_line(line, '-') || is_delimiter_line(line, '.')
+}
+
+priv fn is_only_whitespace(bytes: [u8]) -> bool {
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' {
+            i += 1u64
+        } else if b == '\r' && i + 1u64 < len && bytes[i + 1u64] == '\n' {
+            i += 2u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Tracks TOML multiline basic (`"""..."""`) and multiline literal (`'''...'''`) string state
+/// across lines so a column-0 `+++` inside a multiline string does not prematurely terminate
+/// TOML frontmatter.
+priv fn advance_toml_scan_state(
+    line: [u8],
+    init_state: TomlScanState,
+    mut bracket_depth: u64,
+) -> TomlScanState {
+    let state = init_state
+    let len = line.len()
+    let i: u64 = 0u64
+    while i < len {
+        match state {
+            .None => {
+                let b = line[i]
+                if b == '#' {
+                    return .None
+                }
+                if b == '[' || b == '{' {
+                    bracket_depth += 1u64
+                    i += 1u64
+                } else if b == ']' || b == '}' {
+                    if bracket_depth > 0u64 {
+                        bracket_depth -= 1u64
+                    }
+                    i += 1u64
+                } else if b == '"' {
+                    if i + 2u64 < len && line[i + 1u64] == '"' && line[i + 2u64] == '"' {
+                        state = .MultiBasic
+                        i += 3u64
+                    } else {
+                        i += 1u64
+                        while i < len {
+                            let sb = line[i]
+                            if sb == '\\' {
+                                i = if i + 1u64 < len { i + 2u64 } else { len }
+                            } else if sb == '"' {
+                                i += 1u64
+                                break
+                            } else {
+                                i += 1u64
+                            }
+                        }
+                    }
+                } else if b == '\'' {
+                    if i + 2u64 < len && line[i + 1u64] == '\'' && line[i + 2u64] == '\'' {
+                        state = .MultiLiteral
+                        i += 3u64
+                    } else {
+                        i += 1u64
+                        while i < len {
+                            if line[i] == '\'' {
+                                i += 1u64
+                                break
+                            }
+                            i += 1u64
+                        }
+                    }
+                } else {
+                    i += 1u64
+                }
+            },
+            .MultiBasic => {
+                let b = line[i]
+                if b == '\\' {
+                    i = if i + 1u64 < len { i + 2u64 } else { len }
+                } else if b == '"' {
+                    let q: u64 = 0u64
+                    while i + q < len && line[i + q] == '"' {
+                        q += 1u64
+                    }
+                    i += q
+                    if q >= 3u64 {
+                        state = .None
+                    }
+                } else {
+                    i += 1u64
+                }
+            },
+            .MultiLiteral => {
+                if line[i] == '\'' {
+                    let q: u64 = 0u64
+                    while i + q < len && line[i + q] == '\'' {
+                        q += 1u64
+                    }
+                    i += q
+                    if q >= 3u64 {
+                        state = .None
+                    }
+                } else {
+                    i += 1u64
+                }
+            },
+        }
+    }
+    state
+}
+
+priv fn advance_toml_string_state(line: [u8], init_state: TomlScanState) -> TomlScanState {
+    let depth: u64 = 0u64
+    advance_toml_scan_state(line, init_state, mut depth)
+}
+
+// ---------------------------------------------------------------------------
+// Error-path TOML key line locator (zero overhead on valid documents)
+// ---------------------------------------------------------------------------
+
+priv fn extract_toml_first_key_token(line: [u8], is_table: bool) -> Option<str> {
+    let len = line.len()
+    let i: u64 = 0u64
+    if is_table {
+        if len < 3u64 || line[0u64] != '[' {
+            return .None
+        }
+        i = 1u64
+        if i < len && line[i] == '[' {
+            i += 1u64
+        }
+        while i < len && is_horiz_space(line[i]) {
+            i += 1u64
+        }
+    }
+    if i >= len {
+        return .None
+    }
+    let tok_start = i
+    if line[i] == '"' {
+        i += 1u64
+        while i < len {
+            let b = line[i]
+            if b == '\\' {
+                i = if i + 1u64 < len { i + 2u64 } else { len }
+            } else if b == '"' {
+                i += 1u64
+                break
+            } else {
+                i += 1u64
+            }
+        }
+        if i < tok_start + 2u64 || line[i - 1u64] != '"' {
+            return .None
+        }
+    } else if line[i] == '\'' {
+        i += 1u64
+        while i < len && line[i] != '\'' {
+            i += 1u64
+        }
+        if i >= len || line[i] != '\'' {
+            return .None
+        }
+        i += 1u64
+    } else {
+        while i < len {
+            let b = line[i]
+            if is_horiz_space(b) || b == '.' || b == '=' || b == ']' || b == '#' {
+                break
+            }
+            i += 1u64
+        }
+        if i == tok_start {
+            return .None
+        }
+    }
+    let tok_end = i
+    while i < len && is_horiz_space(line[i]) {
+        i += 1u64
+    }
+    if i >= len {
+        return .None
+    }
+    let valid_delim = if is_table {
+        line[i] == ']' || line[i] == '.'
+    } else {
+        line[i] == '=' || line[i] == '.'
+    }
+    if !valid_delim {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(line[tok_start..tok_end]))
+}
+
+priv fn decode_toml_key_token(token: str) -> Option<str> {
+    let probe = "$token = 1"
+    let parsed = try toml.parse(probe)
+    match parsed {
+        .Ok(.Table { entries }) => {
+            if entries.len() == 1u64 {
+                .Some(entries[0u64].key.clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn line_matches_toml_key(line: [u8], is_table: bool, key: str) -> bool {
+    let .Some(token) = extract_toml_first_key_token(line, is_table) else {
+        return false
+    }
+    let .Some(decoded) = decode_toml_key_token(token) else {
+        return false
+    }
+    decoded == key
+}
+
+priv fn find_toml_key_line(block: str, key: str, content_start_line: u64) -> u64 {
+    let bytes: [u8] = block
+    let len = bytes.len()
+    let at: u64 = 0u64
+    let cur_line = content_start_line
+    let state: TomlScanState = .None
+    let bracket_depth: u64 = 0u64
+    let in_table = false
+    while at < len {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let line = bytes[start..end]
+        if state == .None && bracket_depth == 0u64 {
+            let trimmed_start: u64 = 0u64
+            while trimmed_start < line.len() && is_horiz_space(line[trimmed_start]) {
+                trimmed_start += 1u64
+            }
+            if trimmed_start < line.len() && line[trimmed_start] != '#' {
+                let sub = line[trimmed_start..line.len()]
+                if sub[0u64] == '[' {
+                    in_table = true
+                    if line_matches_toml_key(sub, true, key) {
+                        return cur_line
+                    }
+                } else if !in_table && line_matches_toml_key(sub, false, key) {
+                    return cur_line
+                }
+            }
+        }
+        state = advance_toml_scan_state(line, state, mut bracket_depth)
+        cur_line += 1u64
+    }
+    content_start_line
+}
+
+priv fn toml_with_field_line(
+    block: str,
+    key: str,
+    content_start_line: u64,
+    err: FrontmatterError,
+) -> FrontmatterError {
+    FrontmatterError {
+        line: find_toml_key_line(block, key, content_start_line),
+        col: err.col,
+        kind: err.kind,
+        message: err.message.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full YAML 1.2.2 frontmatter parser via pkg/yaml
+// ---------------------------------------------------------------------------
+
+priv fn yaml_resolve_checked(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    mut alias_budget: u64,
+    line: u64,
+) -> yaml.NodeId fails { FrontmatterError } {
+    if doc.kind(id) != .Alias {
+        return id
+    }
+    if doc.resolve_with_budget(id, mut alias_budget) is .Some(target) {
+        return target
+    }
+    if alias_budget == 0u64 {
+        fail FrontmatterError {
+            kind: .AliasLimit,
+            line,
+            message: "YAML alias expansion limit exceeded in frontmatter",
+        }
+    }
+    fail FrontmatterError {
+        kind: .YamlSyntax,
+        line,
+        message: "undefined YAML alias in frontmatter",
+    }
+}
+
+priv fn yaml_check_writer_budget(
+    writer_len: u64,
+    value_limit: u64,
+    line: u64,
+) fails { FrontmatterError } {
+    if writer_len > value_limit {
+        fail FrontmatterError {
+            kind: .OutputLimit,
+            line,
+            message: "YAML frontmatter custom value exceeds output byte limit",
+        }
+    }
+}
+
+priv fn yaml_write_scalar_json(
+    doc: yaml.Doc,
+    src: [u8],
+    resolved: yaml.NodeId,
+    mut writer: std.json.Writer,
+    node_budget: u64,
+    value_limit: u64,
+    line: u64,
+) fails { FrontmatterError } {
+    let scalar_len: u64 = 0u64
+    if doc.is_null_with(src, resolved) {
+        writer.null()
+    } else if doc.as_str_with(src, resolved) is .Some(s) {
+        scalar_len = s.len()
+        writer.str(s)
+    } else {
+        writer.null()
+    }
+    if scalar_len >= 64u64 || (node_budget & 15u64) == 0u64 {
+        yaml_check_writer_budget(writer.len(), value_limit, line)?
+    }
+}
+
+/// Serializes any nested YAML collection/scalar directly into a single shared JSON writer
+/// without re-escaping child JSON as strings, enforcing cycle detection, node/alias caps,
+/// and a strict output-byte budget.
+priv fn yaml_write_json_value(
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    mut writer: std.json.Writer,
+    mut visiting: Set<u32>,
+    mut alias_budget: u64,
+    mut node_budget: u64,
+    value_limit: u64,
+    depth: u64,
+    line: u64,
+) fails { FrontmatterError } {
+    if node_budget == 0u64 {
+        fail FrontmatterError {
+            kind: .AliasLimit,
+            line,
+            message: "YAML frontmatter expansion node limit exceeded",
+        }
+    }
+    node_budget -= 1u64
+    if depth > YAML_MAX_CUSTOM_DEPTH {
+        fail FrontmatterError {
+            kind: .AliasLimit,
+            line,
+            message: "YAML frontmatter nesting depth limit exceeded",
+        }
+    }
+
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if visiting.contains(resolved.idx) {
+        fail FrontmatterError {
+            kind: .AliasCycle,
+            line,
+            message: "cyclic YAML alias detected in frontmatter",
+        }
+    }
+
+    match doc.kind(resolved) {
+        .Scalar => {
+            yaml_write_scalar_json(doc, src, resolved, mut writer, node_budget, value_limit, line)?
+        },
+        .Seq => {
+            let _ = visiting.insert(resolved.idx)
+            writer.begin_array()
+            if (node_budget & 15u64) == 0u64 {
+                yaml_check_writer_budget(writer.len(), value_limit, line)?
+            }
+            let cur = doc.first_child(resolved)
+            while cur is .Some(child) {
+                if doc.kind(child) == .Scalar {
+                    if node_budget == 0u64 {
+                        fail FrontmatterError {
+                            kind: .AliasLimit,
+                            line,
+                            message: "YAML frontmatter expansion node limit exceeded",
+                        }
+                    }
+                    node_budget -= 1u64
+                    if depth + 1u64 > YAML_MAX_CUSTOM_DEPTH {
+                        fail FrontmatterError {
+                            kind: .AliasLimit,
+                            line,
+                            message: "YAML frontmatter nesting depth limit exceeded",
+                        }
+                    }
+                    yaml_write_scalar_json(doc, src, child, mut writer, node_budget, value_limit, line)?
+                } else {
+                    yaml_write_json_value(
+                        doc,
+                        src,
+                        child,
+                        mut writer,
+                        mut visiting,
+                        mut alias_budget,
+                        mut node_budget,
+                        value_limit,
+                        depth + 1u64,
+                        line,
+                    )?
+                }
+                cur = doc.next_child(resolved, child)
+            }
+            writer.end_array()
+            yaml_check_writer_budget(writer.len(), value_limit, line)?
+            let _ = visiting.remove(resolved.idx)
+        },
+        .Map => {
+            let _ = visiting.insert(resolved.idx)
+            let seen_map_keys = Set.new<str>()
+            writer.begin_object()
+            yaml_check_writer_budget(writer.len(), value_limit, line)?
+            let cur = doc.first_child(resolved)
+            while cur is .Some(key_node) {
+                let .Some(val_node) = doc.next_child(resolved, key_node) else { break }
+                let k_resolved = yaml_resolve_checked(doc, key_node, mut alias_budget, line)?
+                if visiting.contains(k_resolved.idx) {
+                    fail FrontmatterError {
+                        kind: .AliasCycle,
+                        line,
+                        message: "cyclic YAML alias detected in frontmatter",
+                    }
+                }
+                if doc.kind(k_resolved) != .Scalar {
+                    fail FrontmatterError {
+                        kind: .InvalidFieldType,
+                        line,
+                        message: "YAML frontmatter mapping keys must be scalar strings",
+                    }
+                }
+                let .Some(k_str) = doc.as_str_with(src, k_resolved) else {
+                    fail FrontmatterError {
+                        kind: .InvalidFieldType,
+                        line,
+                        message: "YAML frontmatter mapping keys must be scalar strings",
+                    }
+                }
+                if !seen_map_keys.insert(k_str.clone()) {
+                    fail FrontmatterError {
+                        kind: .YamlSyntax,
+                        line,
+                        message: "duplicate YAML mapping key '$k_str' in frontmatter",
+                    }
+                }
+                writer.key(k_str)
+                if k_str.len() >= 64u64 || (node_budget & 15u64) == 0u64 {
+                    yaml_check_writer_budget(writer.len(), value_limit, line)?
+                }
+                if doc.kind(val_node) == .Scalar {
+                    if node_budget == 0u64 {
+                        fail FrontmatterError {
+                            kind: .AliasLimit,
+                            line,
+                            message: "YAML frontmatter expansion node limit exceeded",
+                        }
+                    }
+                    node_budget -= 1u64
+                    if depth + 1u64 > YAML_MAX_CUSTOM_DEPTH {
+                        fail FrontmatterError {
+                            kind: .AliasLimit,
+                            line,
+                            message: "YAML frontmatter nesting depth limit exceeded",
+                        }
+                    }
+                    yaml_write_scalar_json(doc, src, val_node, mut writer, node_budget, value_limit, line)?
+                } else {
+                    yaml_write_json_value(
+                        doc,
+                        src,
+                        val_node,
+                        mut writer,
+                        mut visiting,
+                        mut alias_budget,
+                        mut node_budget,
+                        value_limit,
+                        depth + 1u64,
+                        line,
+                    )?
+                }
+                cur = doc.next_child(resolved, val_node)
+            }
+            writer.end_object()
+            yaml_check_writer_budget(writer.len(), value_limit, line)?
+            let _ = visiting.remove(resolved.idx)
+        },
+        .Doc | .Alias => {
+            writer.null()
+            yaml_check_writer_budget(writer.len(), value_limit, line)?
+        },
+    }
+}
+
+priv fn yaml_node_to_custom_str(
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    mut visiting: Set<u32>,
+    mut alias_budget: u64,
+    mut node_budget: u64,
+    mut total_bytes_remaining: u64,
+    line: u64,
+) -> Option<str> fails { FrontmatterError } {
+    if node_budget == 0u64 {
+        fail FrontmatterError {
+            kind: .AliasLimit,
+            line,
+            message: "YAML frontmatter expansion node limit exceeded",
+        }
+    }
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if visiting.contains(resolved.idx) {
+        fail FrontmatterError {
+            kind: .AliasCycle,
+            line,
+            message: "cyclic YAML alias detected in frontmatter",
+        }
+    }
+    let value_limit = std.num.min<u64>(YAML_MAX_CUSTOM_VALUE_BYTES, total_bytes_remaining)
+    match doc.kind(resolved) {
+        .Scalar => {
+            node_budget -= 1u64
+            if doc.is_null_with(src, resolved) {
+                return .None
+            }
+            let .Some(s) = doc.as_str_with(src, resolved) else { return .None }
+            if s.len() > value_limit {
+                fail FrontmatterError {
+                    kind: .OutputLimit,
+                    line,
+                    message: "YAML frontmatter custom value exceeds output byte limit",
+                }
+            }
+            total_bytes_remaining -= s.len()
+            .Some(s)
+        },
+        .Seq | .Map => {
+            let writer = std.json.Writer.new()
+            yaml_write_json_value(
+                doc,
+                src,
+                resolved,
+                mut writer,
+                mut visiting,
+                mut alias_budget,
+                mut node_budget,
+                value_limit,
+                0u64,
+                line,
+            )?
+            let encoded = writer.finish()
+            if encoded.len() > value_limit {
+                fail FrontmatterError {
+                    kind: .OutputLimit,
+                    line,
+                    message: "YAML frontmatter custom value exceeds output byte limit",
+                }
+            }
+            if encoded.len() > total_bytes_remaining {
+                fail FrontmatterError {
+                    kind: .OutputLimit,
+                    line,
+                    message: "YAML frontmatter custom metadata exceeds total output byte limit",
+                }
+            }
+            total_bytes_remaining -= encoded.len()
+            .Some(encoded)
+        },
+        .Doc | .Alias => .None,
+    }
+}
+
+priv fn yaml_expect_opt_str(
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    mut alias_budget: u64,
+    field: str,
+    line: u64,
+) -> Option<str> fails { FrontmatterError } {
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if doc.kind(resolved) != .Scalar {
+        fail FrontmatterError {
+            kind: .InvalidFieldType,
+            line,
+            message: "frontmatter field '$field' must be a string scalar",
+        }
+    }
+    if doc.is_null_with(src, resolved) {
+        return .None
+    }
+    doc.as_str_with(src, resolved)
+}
+
+priv fn yaml_expect_bool(
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    mut alias_budget: u64,
+    field: str,
+    line: u64,
+) -> bool fails { FrontmatterError } {
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if doc.as_bool_with(src, resolved) is .Some(b) {
+        return b
+    }
+    fail FrontmatterError {
+        kind: .InvalidFieldType,
+        line,
+        message: "frontmatter field '$field' must be a boolean",
+    }
+}
+
+priv fn yaml_expect_opt_i64(
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    mut alias_budget: u64,
+    field: str,
+    line: u64,
+) -> Option<i64> fails { FrontmatterError } {
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if doc.kind(resolved) == .Scalar && doc.is_null_with(src, resolved) {
+        return .None
+    }
+    if doc.as_i64_with(src, resolved) is .Some(n) {
+        return .Some(n)
+    }
+    fail FrontmatterError {
+        kind: .InvalidFieldType,
+        line,
+        message: "frontmatter field '$field' must be an integer",
+    }
+}
+
+priv fn yaml_expect_opt_u64(
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    mut alias_budget: u64,
+    field: str,
+    line: u64,
+) -> Option<u64> fails { FrontmatterError } {
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if doc.kind(resolved) == .Scalar && doc.is_null_with(src, resolved) {
+        return .None
+    }
+    if doc.as_u64_with(src, resolved) is .Some(n) {
+        return .Some(n)
+    }
+    fail FrontmatterError {
+        kind: .InvalidFieldType,
+        line,
+        message: "frontmatter field '$field' must be a non-negative integer",
+    }
+}
+
+priv fn parse_yaml_frontmatter(
+    bytes: [u8],
+    content_start_line: u64,
+) -> Frontmatter fails { FrontmatterError } {
+    let scratch = yaml.ParseScratch.new()
+    let doc = yaml.Doc.new()
+    let opts = yaml.Options { allow_duplicate_keys: false }
+    try {
+        yaml.Doc.parse_view_into_with(bytes, opts, mut scratch, mut doc)?
+    } catch {
+        yaml.Error { line, col, msg, .. } => {
+            let doc_line = if line > 0u64 { content_start_line + line - 1u64 } else { content_start_line }
+            fail FrontmatterError {
+                kind: .YamlSyntax,
+                line: doc_line,
+                col,
+                message: msg.clone(),
+            }
+        }
+    }
+
+    let .Some(root_raw) = doc.root_id() else {
+        return Frontmatter.default()
+    }
+    let alias_budget = YAML_MAX_ALIAS_EXPANSIONS
+    let node_budget = YAML_MAX_CUSTOM_NODES
+    let total_custom_bytes = YAML_MAX_CUSTOM_TOTAL_BYTES
+    let root = yaml_resolve_checked(doc, root_raw, mut alias_budget, content_start_line)?
+    if doc.kind(root) == .Scalar && doc.is_null_with(bytes, root) {
+        return Frontmatter.default()
+    }
+    if doc.kind(root) != .Map {
+        fail FrontmatterError {
+            kind: .InvalidRoot,
+            line: content_start_line,
+            message: "YAML frontmatter root must be a key-value mapping",
+        }
+    }
+    // Frontmatter has 17 known fields; any root mapping with more than
+    // `YAML_MAX_CUSTOM_NODES + 17` unique keys is guaranteed to exceed the custom-node budget.
+    if doc.pair_count(root) > YAML_MAX_CUSTOM_NODES + 17u64 {
+        fail FrontmatterError {
+            kind: .AliasLimit,
+            line: content_start_line,
+            message: "YAML frontmatter expansion node limit exceeded",
+        }
+    }
+
+    let fm = Frontmatter.default()
+    let seen_root_keys = Set.new<str>()
+    let visiting = Set.new<u32>()
+    let _ = visiting.insert(root.idx)
+    let cur = doc.first_child(root)
+    while cur is .Some(key_node) {
+        let .Some(val_node) = doc.next_child(root, key_node) else { break }
+        let k_resolved = yaml_resolve_checked(doc, key_node, mut alias_budget, content_start_line)?
+        if visiting.contains(k_resolved.idx) {
+            fail FrontmatterError {
+                kind: .AliasCycle,
+                line: content_start_line,
+                message: "cyclic YAML alias detected in frontmatter",
+            }
+        }
+        if doc.kind(k_resolved) != .Scalar {
+            fail FrontmatterError {
+                kind: .InvalidFieldType,
+                line: content_start_line,
+                message: "YAML frontmatter keys must be scalar strings",
+            }
+        }
+        let .Some(key) = doc.as_str_with(bytes, k_resolved) else {
+            fail FrontmatterError {
+                kind: .InvalidFieldType,
+                line: content_start_line,
+                message: "YAML frontmatter keys must be scalar strings",
+            }
+        }
+        if !seen_root_keys.insert(key.clone()) {
+            fail FrontmatterError {
+                kind: .YamlSyntax,
+                line: content_start_line,
+                message: "duplicate YAML frontmatter key '$key'",
+            }
+        }
+
+        if key == "title" {
+            fm.title = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "title", content_start_line)?
+        } else if key == "description" {
+            fm.description = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "description", content_start_line)?
+        } else if key == "slug" {
+            fm.slug = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "slug", content_start_line)?
+        } else if key == "layout" {
+            fm.layout = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "layout", content_start_line)?
+        } else if key == "sidebar_label" {
+            fm.sidebar_label = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "sidebar_label", content_start_line)?
+        } else if key == "sidebar_position" {
+            fm.sidebar_position = yaml_expect_opt_i64(doc, bytes, val_node, mut alias_budget, "sidebar_position", content_start_line)?
+        } else if key == "draft" {
+            fm.draft = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "draft", content_start_line)?
+        } else if key == "hidden" {
+            fm.hidden = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "hidden", content_start_line)?
+        } else if key == "toc" {
+            fm.toc = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "toc", content_start_line)?
+        } else if key == "toc_depth" {
+            fm.toc_depth = yaml_expect_opt_u64(doc, bytes, val_node, mut alias_budget, "toc_depth", content_start_line)?
+        } else if key == "tags" {
+            let resolved = yaml_resolve_checked(doc, val_node, mut alias_budget, content_start_line)?
+            if visiting.contains(resolved.idx) {
+                fail FrontmatterError {
+                    kind: .AliasCycle,
+                    line: content_start_line,
+                    message: "cyclic YAML alias detected in frontmatter field 'tags'",
+                }
+            }
+            if doc.kind(resolved) == .Scalar && doc.is_null_with(bytes, resolved) {
+                fm.tags = []
+            } else if doc.kind(resolved) == .Seq {
+                let tags: Vec<str> = []
+                let elem = doc.first_child(resolved)
+                while elem is .Some(item_id) {
+                    let item = yaml_resolve_checked(doc, item_id, mut alias_budget, content_start_line)?
+                    if item.idx == resolved.idx || visiting.contains(item.idx) {
+                        fail FrontmatterError {
+                            kind: .AliasCycle,
+                            line: content_start_line,
+                            message: "cyclic YAML alias detected in frontmatter field 'tags'",
+                        }
+                    }
+                    if doc.kind(item) != .Scalar {
+                        fail FrontmatterError {
+                            kind: .InvalidFieldType,
+                            line: content_start_line,
+                            message: "frontmatter 'tags' entries must be string scalars",
+                        }
+                    }
+                    if doc.as_str_with(bytes, item) is .Some(tag_str) {
+                        tags.push(tag_str)
+                    }
+                    elem = doc.next_child(resolved, item_id)
+                }
+                fm.tags = move tags
+            } else {
+                fail FrontmatterError {
+                    kind: .InvalidFieldType,
+                    line: content_start_line,
+                    message: "frontmatter field 'tags' must be a sequence of strings",
+                }
+            }
+        } else if key == "author" {
+            fm.author = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "author", content_start_line)?
+        } else if key == "date" {
+            fm.date = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "date", content_start_line)?
+        } else if key == "canonical" {
+            fm.canonical = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "canonical", content_start_line)?
+        } else if key == "og_image" {
+            fm.og_image = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "og_image", content_start_line)?
+        } else if key == "openapi" {
+            fm.openapi = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "openapi", content_start_line)?
+        } else if key == "badge" {
+            fm.badge = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "badge", content_start_line)?
+        } else {
+            if yaml_node_to_custom_str(
+                doc,
+                bytes,
+                val_node,
+                mut visiting,
+                mut alias_budget,
+                mut node_budget,
+                mut total_custom_bytes,
+                content_start_line,
+            )? is .Some(custom_val) {
+                fm.custom.insert(key.clone(), move custom_val)
+            }
+        }
+
+        cur = doc.next_child(root, val_node)
+    }
+
+    fm
+}
+
+// ---------------------------------------------------------------------------
+// TOML frontmatter parser via pkg/toml
+// ---------------------------------------------------------------------------
+
+priv fn toml_fm_expect_str(val: toml.Value, field: str, line: u64) -> str fails { FrontmatterError } {
+    match val {
+        .Str { v } => v.clone(),
+        _ => fail FrontmatterError {
+            kind: .InvalidFieldType,
+            line,
+            message: "frontmatter field '$field' must be a string",
+        },
+    }
+}
+
+priv fn toml_fm_expect_date_str(val: toml.Value, field: str, line: u64) -> str fails { FrontmatterError } {
+    match val {
+        .Str { v } => v.clone(),
+        .DateTime { raw, .. } => raw.clone(),
+        _ => fail FrontmatterError {
+            kind: .InvalidFieldType,
+            line,
+            message: "frontmatter field '$field' must be a string or TOML date",
+        },
+    }
+}
+
+priv fn toml_fm_expect_bool(val: toml.Value, field: str, line: u64) -> bool fails { FrontmatterError } {
+    match val {
+        .Bool { v } => v,
+        _ => fail FrontmatterError {
+            kind: .InvalidFieldType,
+            line,
+            message: "frontmatter field '$field' must be a boolean",
+        },
+    }
+}
+
+priv fn toml_fm_expect_i64(val: toml.Value, field: str, line: u64) -> i64 fails { FrontmatterError } {
+    match val {
+        .Int { v } => v,
+        _ => fail FrontmatterError {
+            kind: .InvalidFieldType,
+            line,
+            message: "frontmatter field '$field' must be an integer",
+        },
+    }
+}
+
+priv fn toml_fm_expect_u64(val: toml.Value, field: str, line: u64) -> u64 fails { FrontmatterError } {
+    match val {
+        .Int { v } => {
+            if v < 0i64 {
+                fail FrontmatterError {
+                    kind: .InvalidFieldType,
+                    line,
+                    message: "frontmatter field '$field' must be a non-negative integer",
+                }
+            }
+            v.to_u64()
+        },
+        _ => fail FrontmatterError {
+            kind: .InvalidFieldType,
+            line,
+            message: "frontmatter field '$field' must be a non-negative integer",
+        },
+    }
+}
+
+priv fn toml_fm_value_to_custom_str(
+    val: toml.Value,
+    field: str,
+    line: u64,
+) -> str fails { FrontmatterError } {
+    match val {
+        .Str { v } => v.clone(),
+        .Int { v } => "$v",
+        .Float { v } => "$v",
+        .Bool { v } => if v { "true" } else { "false" },
+        .DateTime { raw, .. } => raw.clone(),
+        .Array { .. } | .Table { .. } => {
+            let .Some(encoded) = toml_value_to_json_checked(val) else {
+                fail FrontmatterError {
+                    kind: .InvalidFieldType,
+                    line,
+                    message: "TOML frontmatter field '$field' cannot contain non-finite floats (nan, inf, -inf) in JSON-encoded collections",
+                }
+            }
+            encoded
+        },
+    }
+}
+
+priv fn parse_toml_frontmatter(
+    block: str,
+    content_start_line: u64,
+) -> Frontmatter fails { FrontmatterError } {
+    let doc = try {
+        toml.parse(block)?
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            let doc_line = if line > 0u64 { content_start_line + line - 1u64 } else { content_start_line }
+            fail FrontmatterError {
+                kind: .TomlSyntax,
+                line: doc_line,
+                col,
+                message: msg.clone(),
+            }
+        }
+    }
+
+    let fm = Frontmatter.default()
+    match doc {
+        .Table { entries } => {
+            for entry in entries {
+                let entry_res = try {
+                    if entry.key == "title" {
+                        fm.title = .Some(toml_fm_expect_str(entry.value, "title", content_start_line)?)
+                    } else if entry.key == "description" {
+                        fm.description = .Some(toml_fm_expect_str(entry.value, "description", content_start_line)?)
+                    } else if entry.key == "slug" {
+                        fm.slug = .Some(toml_fm_expect_str(entry.value, "slug", content_start_line)?)
+                    } else if entry.key == "layout" {
+                        fm.layout = .Some(toml_fm_expect_str(entry.value, "layout", content_start_line)?)
+                    } else if entry.key == "sidebar_label" {
+                        fm.sidebar_label = .Some(toml_fm_expect_str(entry.value, "sidebar_label", content_start_line)?)
+                    } else if entry.key == "sidebar_position" {
+                        fm.sidebar_position = .Some(toml_fm_expect_i64(entry.value, "sidebar_position", content_start_line)?)
+                    } else if entry.key == "draft" {
+                        fm.draft = toml_fm_expect_bool(entry.value, "draft", content_start_line)?
+                    } else if entry.key == "hidden" {
+                        fm.hidden = toml_fm_expect_bool(entry.value, "hidden", content_start_line)?
+                    } else if entry.key == "toc" {
+                        fm.toc = toml_fm_expect_bool(entry.value, "toc", content_start_line)?
+                    } else if entry.key == "toc_depth" {
+                        fm.toc_depth = .Some(toml_fm_expect_u64(entry.value, "toc_depth", content_start_line)?)
+                    } else if entry.key == "tags" {
+                        match entry.value {
+                            .Array { items } => {
+                                let tags: Vec<str> = []
+                                for item in items {
+                                    tags.push(toml_fm_expect_str(item, "tags", content_start_line)?)
+                                }
+                                fm.tags = move tags
+                            },
+                            _ => fail FrontmatterError {
+                                kind: .InvalidFieldType,
+                                line: content_start_line,
+                                message: "frontmatter field 'tags' must be an array of strings",
+                            },
+                        }
+                    } else if entry.key == "author" {
+                        fm.author = .Some(toml_fm_expect_str(entry.value, "author", content_start_line)?)
+                    } else if entry.key == "date" {
+                        fm.date = .Some(toml_fm_expect_date_str(entry.value, "date", content_start_line)?)
+                    } else if entry.key == "canonical" {
+                        fm.canonical = .Some(toml_fm_expect_str(entry.value, "canonical", content_start_line)?)
+                    } else if entry.key == "og_image" {
+                        fm.og_image = .Some(toml_fm_expect_str(entry.value, "og_image", content_start_line)?)
+                    } else if entry.key == "openapi" {
+                        fm.openapi = .Some(toml_fm_expect_str(entry.value, "openapi", content_start_line)?)
+                    } else if entry.key == "badge" {
+                        fm.badge = .Some(toml_fm_expect_str(entry.value, "badge", content_start_line)?)
+                    } else {
+                        let custom_val = toml_fm_value_to_custom_str(
+                            entry.value,
+                            entry.key,
+                            content_start_line,
+                        )?
+                        fm.custom.insert(entry.key.clone(), move custom_val)
+                    }
+                }
+                if entry_res is .Err(err) {
+                    fail toml_with_field_line(block, entry.key, content_start_line, err)
+                }
+            }
+        },
+        _ => fail FrontmatterError {
+            kind: .InvalidRoot,
+            line: content_start_line,
+            message: "TOML frontmatter root must be a table",
+        },
+    }
+
+    fm
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Splits optional YAML (`---`) or TOML (`+++`) frontmatter from a document and parses it.
+///
+/// Handles UTF-8 BOM, LF and CRLF line endings, `+++` inside TOML multiline strings, empty
+/// frontmatter, and no-frontmatter documents in an O(1) zero-allocation fast path without
+/// copying the Markdown body.
+pub fn split_and_parse_frontmatter(src: str) -> SplitDocument fails { FrontmatterError } {
+    let bytes: [u8] = src
+    let len = bytes.len()
+    let start: u64 = if has_utf8_bom(bytes) { 3u64 } else { 0u64 }
+
+    // O(1) zero-alloc fast path checking only the 3-byte opening delimiter prefix and immediate
+    // horizontal whitespace + line break (never scans arbitrarily long first lines).
+    if len - start < 3u64 {
+        return SplitDocument {
+            frontmatter: Frontmatter.default(),
+            body_offset: start,
+            body_line: 1u64,
+        }
+    }
+
+    let b0 = bytes[start]
+    let b1 = bytes[start + 1u64]
+    let b2 = bytes[start + 2u64]
+    let format: FrontmatterFormat = if b0 == '-' && b1 == '-' && b2 == '-' {
+        .Yaml
+    } else if b0 == '+' && b1 == '+' && b2 == '+' {
+        .Toml
+    } else {
+        return SplitDocument {
+            frontmatter: Frontmatter.default(),
+            body_offset: start,
+            body_line: 1u64,
+        }
+    }
+
+    let pos = start + 3u64
+    while pos < len && is_horiz_space(bytes[pos]) {
+        pos += 1u64
+    }
+    let at = if pos == len {
+        pos
+    } else if bytes[pos] == '\n' {
+        pos + 1u64
+    } else if bytes[pos] == '\r' && pos + 1u64 < len && bytes[pos + 1u64] == '\n' {
+        pos + 2u64
+    } else {
+        return SplitDocument {
+            frontmatter: Frontmatter.default(),
+            body_offset: start,
+            body_line: 1u64,
+        }
+    }
+
+    let block_start = at
+    let cur_line: u64 = 2u64
+    let found_close = false
+    let block_end = at
+    let body_offset = len
+    let body_line = cur_line
+    let toml_state: TomlScanState = .None
+
+    while at < len {
+        let line_start = at
+        let line_end = std.bytes.next_line(bytes, mut at)
+        let line = bytes[line_start..line_end]
+        let is_close = match format {
+            .Yaml => is_yaml_closing_line(line),
+            .Toml => toml_state == .None && is_delimiter_line(line, '+'),
+        }
+        if is_close {
+            found_close = true
+            block_end = line_start
+            body_offset = at
+            body_line = cur_line + 1u64
+            break
+        }
+        if format == .Toml {
+            toml_state = advance_toml_string_state(line, toml_state)
+        }
+        cur_line += 1u64
+    }
+
+    if !found_close {
+        let msg = match format {
+            .Yaml => "unterminated YAML frontmatter (expected closing '---')",
+            .Toml => "unterminated TOML frontmatter (expected closing '+++')",
+        }
+        fail FrontmatterError {
+            kind: .Unterminated,
+            line: 1u64,
+            col: 1u64,
+            message: msg,
+        }
+    }
+
+    let raw_bytes: [u8] = bytes[block_start..block_end]
+    if raw_bytes.is_empty() || is_only_whitespace(raw_bytes) {
+        return SplitDocument {
+            frontmatter: Frontmatter.default(),
+            body_offset,
+            body_line,
+        }
+    }
+
+    let fm = match format {
+        .Yaml => parse_yaml_frontmatter(raw_bytes, 2u64)?,
+        .Toml => {
+            let raw_block: view str = src[block_start..block_end]
+            parse_toml_frontmatter(raw_block.to_owned(), 2u64)?
+        },
+    }
+
+    SplitDocument {
+        frontmatter: fm,
+        body_offset,
+        body_line,
+    }
+}

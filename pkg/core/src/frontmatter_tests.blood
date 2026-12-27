@@ -1,0 +1,705 @@
+namespace bdocs.core
+
+@budget(max_heap_allocs: 0)
+priv fn check_no_frontmatter_zero_alloc(src: str) -> u64 {
+    let res = try split_and_parse_frontmatter(src)
+    match res {
+        .Ok(doc) => doc.body_offset + doc.body_line,
+        .Err(_) => 0u64,
+    }
+}
+
+test "split_and_parse_frontmatter no-frontmatter fast path performs zero heap allocations" {
+    let plain = "# Zero Allocation Check\n\nThis body is never copied or heap-allocated.\n"
+    assert check_no_frontmatter_zero_alloc(plain) == 1u64
+
+    // Plain markdown starting with a single '-' or '+' bullet list also exits O(1) zero-alloc
+    let bullet = "- First bullet item with a long line that should never be scanned for frontmatter\n"
+    assert check_no_frontmatter_zero_alloc(bullet) == 1u64
+    let plus_bullet = "+ Plus bullet item\n"
+    assert check_no_frontmatter_zero_alloc(plus_bullet) == 1u64
+}
+
+test "split_and_parse_frontmatter handles no-frontmatter documents in O(1) path" {
+    let empty = split_and_parse_frontmatter("")?
+    assert empty.body_offset == 0u64
+    assert empty.body_line == 1u64
+    assert empty.frontmatter.title == .None
+    assert empty.frontmatter.toc
+
+    let plain = "# Welcome\n\nBody paragraph.\n"
+    let doc = split_and_parse_frontmatter(plain)?
+    assert doc.body_offset == 0u64
+    assert doc.body_line == 1u64
+    assert doc.body_view(plain) == plain
+
+    // Four dashes is a Markdown thematic break, not frontmatter
+    let hr = "----\n\n# Heading\n"
+    let hr_doc = split_and_parse_frontmatter(hr)?
+    assert hr_doc.body_offset == 0u64
+    assert hr_doc.body_line == 1u64
+
+    // UTF-8 BOM without frontmatter skips the 3-byte BOM cleanly
+    let bom_plain = "\u{FEFF}# Hello BOM\n"
+    let bom_doc = split_and_parse_frontmatter(bom_plain)?
+    assert bom_doc.body_offset == 3u64
+    assert bom_doc.body_line == 1u64
+    assert bom_doc.body_view(bom_plain) == "# Hello BOM\n"
+}
+
+test "split_and_parse_frontmatter parses flat YAML frontmatter with exact offsets" {
+    let src = "---\ntitle: Getting Started\ndescription: Fast native docs\nslug: /start\nlayout: guide\nsidebar_label: Start Here\nsidebar_position: 3\ndraft: true\nhidden: false\ntoc: false\ntoc_depth: 3\nauthor: Ada\ndate: 2026-04-12\ncanonical: https://docs.example.com/start\nog_image: /og/start.png\nopenapi: GET /v1/users\nbadge: Beta\n# comment line\ncustom_key: custom_val\n---\n# Body\nHello!\n"
+
+    let doc = split_and_parse_frontmatter(src)?
+    let fm = doc.frontmatter
+    assert fm.title == .Some("Getting Started")
+    assert fm.description == .Some("Fast native docs")
+    assert fm.slug == .Some("/start")
+    assert fm.layout == .Some("guide")
+    assert fm.sidebar_label == .Some("Start Here")
+    assert fm.sidebar_position == .Some(3i64)
+    assert fm.draft
+    assert !fm.hidden
+    assert !fm.toc
+    assert fm.toc_depth == .Some(3u64)
+    assert fm.author == .Some("Ada")
+    assert fm.date == .Some("2026-04-12")
+    assert fm.canonical == .Some("https://docs.example.com/start")
+    assert fm.og_image == .Some("/og/start.png")
+    assert fm.openapi == .Some("GET /v1/users")
+    assert fm.badge == .Some("Beta")
+    assert fm.custom.get_cloned("custom_key") == .Some("custom_val")
+    assert doc.body_line == 21u64
+    assert doc.body_view(src) == "# Body\nHello!\n"
+}
+
+test "split_and_parse_frontmatter parses complex YAML lists, quotes, multiline, anchors, and nulls" {
+    let src = "---\ntitle: \"Guide: \\\"YAML\\\" & More\"\ndescription: |\n  First line of summary.\n  Second line of summary.\nsidebar_position: -5\ndraft: false # inline comment\ntags:\n  - blood\n  - docs\n  - \"zero-js\"\nauthor: ~\ncanonical: null\nmeta:\n  tier: core\n  stable: true\n...\n# Complex Body\n"
+
+    let doc = split_and_parse_frontmatter(src)?
+    let fm = doc.frontmatter
+    assert fm.title == .Some("Guide: \"YAML\" & More")
+    assert fm.description == .Some("First line of summary.\nSecond line of summary.\n")
+    assert fm.sidebar_position == .Some(-5i64)
+    assert !fm.draft
+    assert fm.toc
+    assert fm.tags == ["blood", "docs", "zero-js"]
+    assert fm.author == .None
+    assert fm.canonical == .None
+    assert fm.custom.get_cloned("meta") == .Some("{\"tier\":\"core\",\"stable\":\"true\"}")
+    assert doc.body_line == 18u64
+    assert doc.body_view(src) == "# Complex Body\n"
+
+    // Flow tags list + single quotes + folded scalar
+    let flow = "---\ntitle: 'Single: Quoted'\ntags: [cli, config, fast]\ndescription: >\n  Folded\n  text\n---\nBody"
+    let flow_doc = split_and_parse_frontmatter(flow)?
+    assert flow_doc.frontmatter.title == .Some("Single: Quoted")
+    assert flow_doc.frontmatter.tags == ["cli", "config", "fast"]
+    assert flow_doc.frontmatter.description == .Some("Folded text\n")
+    assert flow_doc.body_view(flow) == "Body"
+
+    // YAML anchors and aliases + multi-byte UTF-8
+    let anchored = "---\nshared: &shared_title \"日本語ガイド 🚀\"\ntitle: *shared_title\ndescription: こんにちは世界\n---\n# 本文\n"
+    let anc_doc = split_and_parse_frontmatter(anchored)?
+    assert anc_doc.frontmatter.title == .Some("日本語ガイド 🚀")
+    assert anc_doc.frontmatter.description == .Some("こんにちは世界")
+    assert anc_doc.frontmatter.custom.get_cloned("shared") == .Some("日本語ガイド 🚀")
+    assert anc_doc.body_view(anchored) == "# 本文\n"
+}
+
+test "split_and_parse_frontmatter preserves UTF-8 boundaries on YAML and TOML" {
+    let flat_utf8 = "---\ntitle: 日本語ドキュメント\nauthor: René\n---\n# ようこそ\n"
+    let d1 = split_and_parse_frontmatter(flat_utf8)?
+    assert d1.frontmatter.title == .Some("日本語ドキュメント")
+    assert d1.frontmatter.author == .Some("René")
+    assert flat_utf8.is_char_boundary(d1.body_offset)
+    assert d1.body_view(flat_utf8) == "# ようこそ\n"
+
+    let toml_utf8 = "+++\ntitle = \"Übersicht\"\n+++\n# Inhalt\n"
+    let d2 = split_and_parse_frontmatter(toml_utf8)?
+    assert d2.frontmatter.title == .Some("Übersicht")
+    assert toml_utf8.is_char_boundary(d2.body_offset)
+    assert d2.body_view(toml_utf8) == "# Inhalt\n"
+}
+
+test "split_and_parse_frontmatter handles CRLF, UTF-8 BOM, and empty frontmatter" {
+    let crlf_flat = "---\r\ntitle: Windows Doc\r\ndraft: true\r\n---\r\n# Heading\r\n"
+    let d1 = split_and_parse_frontmatter(crlf_flat)?
+    assert d1.frontmatter.title == .Some("Windows Doc")
+    assert d1.frontmatter.draft
+    assert d1.body_line == 5u64
+    assert d1.body_view(crlf_flat) == "# Heading\r\n"
+
+    let bom_yaml = "\u{FEFF}---\r\ntitle: BOM YAML\r\ntags: [a, b]\r\n---\r\nBody"
+    let d2 = split_and_parse_frontmatter(bom_yaml)?
+    assert d2.frontmatter.title == .Some("BOM YAML")
+    assert d2.frontmatter.tags == ["a", "b"]
+    assert d2.body_line == 5u64
+    assert d2.body_view(bom_yaml) == "Body"
+
+    let empty_yaml = "---\n# only a comment\n---\n# After\n"
+    let d3 = split_and_parse_frontmatter(empty_yaml)?
+    assert d3.frontmatter.title == .None
+    assert d3.frontmatter.toc
+    assert d3.body_line == 4u64
+    assert d3.body_view(empty_yaml) == "# After\n"
+
+    let empty_toml = "+++\n# only a toml comment\n+++\n# After TOML\n"
+    let d3_toml = split_and_parse_frontmatter(empty_toml)?
+    assert d3_toml.frontmatter.title == .None
+    assert d3_toml.frontmatter.toc
+    assert d3_toml.body_line == 4u64
+    assert d3_toml.body_view(empty_toml) == "# After TOML\n"
+
+    let eof_close = "---\n---"
+    let d4 = split_and_parse_frontmatter(eof_close)?
+    assert d4.body_offset == eof_close.len()
+    assert d4.body_line == 3u64
+    assert d4.body_view(eof_close) == ""
+}
+
+test "split_and_parse_frontmatter parses TOML +++ frontmatter including native dates" {
+    let src = "\u{FEFF}+++\ntitle = \"TOML Page\"\ndescription = \"Written in TOML\"\nslug = \"/toml-page\"\nlayout = \"api\"\nsidebar_label = \"TOML\"\nsidebar_position = -2\ndraft = false\nhidden = true\ntoc = true\ntoc_depth = 4\ntags = [\"toml\", \"frontmatter\"]\nauthor = \"Grace\"\ndate = 2026-04-12\ncanonical = \"https://example.com/toml\"\nog_image = \"/og/toml.png\"\nopenapi = \"POST /v1/items\"\nbadge = \"Stable\"\nweight = 42\nextra = { team = \"core\" }\n+++\n# TOML Body\n"
+
+    let doc = split_and_parse_frontmatter(src)?
+    let fm = doc.frontmatter
+    assert fm.title == .Some("TOML Page")
+    assert fm.description == .Some("Written in TOML")
+    assert fm.slug == .Some("/toml-page")
+    assert fm.layout == .Some("api")
+    assert fm.sidebar_label == .Some("TOML")
+    assert fm.sidebar_position == .Some(-2i64)
+    assert !fm.draft
+    assert fm.hidden
+    assert fm.toc
+    assert fm.toc_depth == .Some(4u64)
+    assert fm.tags == ["toml", "frontmatter"]
+    assert fm.author == .Some("Grace")
+    assert fm.date == .Some("2026-04-12")
+    assert fm.canonical == .Some("https://example.com/toml")
+    assert fm.og_image == .Some("/og/toml.png")
+    assert fm.openapi == .Some("POST /v1/items")
+    assert fm.badge == .Some("Stable")
+    assert fm.custom.get_cloned("weight") == .Some("42")
+    assert fm.custom.get_cloned("extra") == .Some("{\"team\":\"core\"}")
+    assert doc.body_line == 22u64
+    assert doc.body_view(src) == "# TOML Body\n"
+}
+
+test "split_and_parse_frontmatter reports accurate errors for malformed or unterminated blocks" {
+    let unterm_yaml = try split_and_parse_frontmatter("---\ntitle: Oops\n# Body without close\n")
+    assert unterm_yaml.is_err()
+    if unterm_yaml is .Err(err) {
+        assert err.kind == .Unterminated
+        assert err.line == 1u64
+        assert err.to_diagnostic("page.md").code == "BD_FM_UNTERMINATED"
+    }
+
+    let unterm_toml = try split_and_parse_frontmatter("+++\ntitle = \"Oops\"\n")
+    assert unterm_toml.is_err()
+    if unterm_toml is .Err(err) {
+        assert err.kind == .Unterminated
+        assert err.line == 1u64
+    }
+
+    let bare_delim = try split_and_parse_frontmatter("---")
+    assert bare_delim.is_err()
+    if bare_delim is .Err(err) {
+        assert err.kind == .Unterminated
+        assert err.line == 1u64
+    }
+
+    let bad_yaml = try split_and_parse_frontmatter("---\ntitle: ok\nbad: [unclosed\n---\nBody")
+    assert bad_yaml.is_err()
+    if bad_yaml is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.line >= 3u64
+    }
+
+    let bad_toml = try split_and_parse_frontmatter("+++\ntitle = \"ok\"\nbad = [1, 2\n+++\nBody")
+    assert bad_toml.is_err()
+    if bad_toml is .Err(err) {
+        assert err.kind == .TomlSyntax
+        assert err.line >= 3u64
+    }
+
+    let non_map = try split_and_parse_frontmatter("---\n- one\n- two\n---\nBody")
+    assert non_map.is_err()
+    if non_map is .Err(err) {
+        assert err.kind == .InvalidRoot
+    }
+
+    let bad_bool = try split_and_parse_frontmatter("---\ntitle: Good\nauthor: Ada\ndraft: maybe\n---\nBody")
+    assert bad_bool.is_err()
+    if bad_bool is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
+    }
+
+    let bad_tags = try split_and_parse_frontmatter("---\ntitle: Good\ntags: not-a-list\n---\nBody")
+    assert bad_tags.is_err()
+    if bad_tags is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 2u64
+        assert err.message.contains("'tags'")
+    }
+
+    let bad_toml_depth = try split_and_parse_frontmatter("+++\ntitle = \"Good\"\nauthor = \"Ada\"\ntoc_depth = -1\n+++\nBody")
+    assert bad_toml_depth.is_err()
+    if bad_toml_depth is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 4u64
+    }
+
+    // YAML field-type diagnostics report frontmatter start line and the offending field name
+    // consistently across block, indented, escaped, and flow mappings
+    let indented_bad = try split_and_parse_frontmatter("---\n# leading comment\n  title: Hello\n  meta:\n    draft: nested\n  draft: wrong\n---\nBody")
+    assert indented_bad.is_err()
+    if indented_bad is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
+    }
+}
+
+test "split_and_parse_frontmatter handles +++ inside TOML multiline basic and literal strings" {
+    let toml_basic = "+++\ntitle = \"Multiline Basic\"\ndescription = \"\"\"\nFirst line\n+++\nStill inside description\n\"\"\"\n+++\n# Real Body\n"
+    let d1 = split_and_parse_frontmatter(toml_basic)?
+    assert d1.frontmatter.title == .Some("Multiline Basic")
+    assert d1.frontmatter.description == .Some("First line\n+++\nStill inside description\n")
+    assert d1.body_line == 9u64
+    assert d1.body_view(toml_basic) == "# Real Body\n"
+
+    let toml_literal = "+++\ntitle = \"Multiline Literal\"\ndescription = '''\nLine one\n+++\nLine two\n'''\n+++\n# Literal Body\n"
+    let d2 = split_and_parse_frontmatter(toml_literal)?
+    assert d2.frontmatter.title == .Some("Multiline Literal")
+    assert d2.frontmatter.description == .Some("Line one\n+++\nLine two\n")
+    assert d2.body_line == 9u64
+    assert d2.body_view(toml_literal) == "# Literal Body\n"
+}
+
+test "split_and_parse_frontmatter catches cyclic YAML aliases and bounds alias fanout" {
+    // Non-cyclic shared alias DAG must still succeed and emit clean JSON
+    let valid_dag = "---\nbase: &b\n  env: prod\nuse1: *b\nuse2: *b\npair:\n  - *b\n  - *b\n---\nBody"
+    let ok_doc = split_and_parse_frontmatter(valid_dag)?
+    assert ok_doc.frontmatter.custom.get_cloned("use1") == .Some("{\"env\":\"prod\"}")
+    assert ok_doc.frontmatter.custom.get_cloned("use2") == .Some("{\"env\":\"prod\"}")
+    assert ok_doc.frontmatter.custom.get_cloned("pair") == .Some("[{\"env\":\"prod\"},{\"env\":\"prod\"}]")
+
+    // Direct cyclic sequence alias
+    let cyc_seq = "---\nloop: &self\n  - *self\n---\nBody"
+    let res_seq = try split_and_parse_frontmatter(cyc_seq)
+    assert res_seq.is_err()
+    if res_seq is .Err(err) {
+        assert err.kind == .AliasCycle
+        assert err.to_diagnostic("doc.md").code == "BD_FM_ALIAS_CYCLE"
+    }
+
+    // Nested cyclic mapping alias
+    let cyc_map = "---\nroot_map: &m\n  inner:\n    back: *m\n---\nBody"
+    let res_map = try split_and_parse_frontmatter(cyc_map)
+    assert res_map.is_err()
+    if res_map is .Err(err) {
+        assert err.kind == .AliasCycle
+    }
+
+    // Cyclic alias in tags list
+    let cyc_tags = "---\ntags: &t\n  - *t\n---\nBody"
+    let res_tags = try split_and_parse_frontmatter(cyc_tags)
+    assert res_tags.is_err()
+    if res_tags is .Err(err) {
+        assert err.kind == .AliasCycle
+    }
+
+    // Exponential alias fanout ("billion laughs") exceeds shared expansion budget
+    let fanout = "---\na: &a [x, x]\nb: &b [*a, *a]\nc: &c [*b, *b]\nd: &d [*c, *c]\ne: &e [*d, *d]\nf: &f [*e, *e]\ng: &g [*f, *f]\nh: &h [*g, *g]\ni: &i [*h, *h]\nj: &j [*i, *i]\nk: &k [*j, *j]\n---\nBody"
+    let res_fanout = try split_and_parse_frontmatter(fanout)
+    assert res_fanout.is_err()
+    if res_fanout is .Err(err) {
+        assert err.kind == .AliasLimit
+        assert err.to_diagnostic("doc.md").code == "BD_FM_ALIAS_LIMIT"
+    }
+}
+
+test "split_and_parse_frontmatter serializes deeply nested YAML maps linearly" {
+    // Build a 20-level nested single-key map: must produce linear-size JSON, NOT exponential escaping
+    let nested_b = std.text.Builder.from_str("---\nnested:\n")
+    for depth in 1u64..=20u64 {
+        nested_b.push_str(std.text.repeat("  ", depth))
+        if depth == 20u64 {
+            nested_b.push_str("a: leaf\n")
+        } else {
+            nested_b.push_str("a:\n")
+        }
+    }
+    nested_b.push_str("---\nBody\n")
+    let nested_doc = split_and_parse_frontmatter(nested_b.finish())?
+    let .Some(encoded) = nested_doc.frontmatter.custom.get_cloned("nested") else {
+        assert false
+        return
+    }
+    // 20 nested `{"a":...}` around `"leaf"` is 20 * 6 + 6 = 126 bytes (strictly linear)
+    assert encoded.len() == 126u64
+    let parsed_json = try std.json.Value.parse(encoded)
+    assert parsed_json.is_ok()
+}
+
+test "split_and_parse_frontmatter enforces per-value custom YAML output byte budget" {
+    // Per-value output byte budget (64 KiB) catches repeated-alias amplification with few aliases
+    let chunk = std.text.repeat("x", 8000u64)
+    let big_arr = "---\nbig: &b $chunk\nexpanded: [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n---\nBody"
+    let res_big = try split_and_parse_frontmatter(big_arr)
+    assert res_big.is_err()
+    if res_big is .Err(err) {
+        assert err.kind == .OutputLimit
+        assert err.to_diagnostic("doc.md").code == "BD_FM_OUTPUT_LIMIT"
+    }
+}
+
+test "split_and_parse_frontmatter enforces cumulative custom YAML output byte budget" {
+    // Cumulative total custom byte budget (256 KiB) across multiple custom fields reusing one anchor
+    let chunk = std.text.repeat("y", 8000u64)
+    let total_over = "---\nc: &c $chunk\na: &a [*c, *c, *c, *c, *c, *c, *c]\nf1: *a\nf2: *a\nf3: *a\nf4: *a\nf5: *a\n---\nBody"
+    let res_total = try split_and_parse_frontmatter(total_over)
+    assert res_total.is_err()
+    if res_total is .Err(err) {
+        assert err.kind == .OutputLimit
+        assert err.to_diagnostic("doc.md").code == "BD_FM_OUTPUT_LIMIT"
+    }
+}
+
+test "frontmatter rejects disallowed Unicode non-characters and comment control chars via pkg/yaml and pkg/toml" {
+    let ufffe = "title: bad\u{FFFE}char\n"
+    let f1 = try split_and_parse_frontmatter("---\n${ufffe}---\nBody")
+    assert f1.is_err()
+    if f1 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    let uffff = "title: bad\u{FFFF}char\n"
+    let f2 = try split_and_parse_frontmatter("---\n${uffff}---\nBody")
+    assert f2.is_err()
+    if f2 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    let ctrl_comment = "title: ok\n# comment with \x01 control\n"
+    let f3 = try split_and_parse_frontmatter("---\n${ctrl_comment}---\nBody")
+    assert f3.is_err()
+    if f3 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    // Bare CR matches pkg/yaml behavior directly
+    let bare_cr = "title: hello\rworld\n"
+    let f4 = try split_and_parse_frontmatter("---\n${bare_cr}---\nBody")
+    let p4 = try yaml.parse_with(bare_cr, yaml.Options { allow_duplicate_keys: false })
+    assert f4.is_ok() == p4.is_ok()
+
+    // Comment-only headers go through pkg/yaml and pkg/toml so invalid comment chars fail
+    let yaml_bad_ctrl = try split_and_parse_frontmatter("---\n# bad\x01\n---\nBody")
+    assert yaml_bad_ctrl.is_err()
+    if yaml_bad_ctrl is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    let yaml_bad_ffff = try split_and_parse_frontmatter("---\n# bad\u{FFFF}\n---\nBody")
+    assert yaml_bad_ffff.is_err()
+    if yaml_bad_ffff is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    let toml_bad_ctrl = try split_and_parse_frontmatter("+++\n# bad\x01\n+++\nBody")
+    assert toml_bad_ctrl.is_err()
+    if toml_bad_ctrl is .Err(err) {
+        assert err.kind == .TomlSyntax
+    }
+}
+
+test "YAML frontmatter handles >64 flat lines via pkg/yaml" {
+    let b65 = std.text.Builder.new()
+    for i in 0u64..65u64 {
+        b65.push_str("k")
+        b65.push_u64(i)
+        b65.push_str(": v\n")
+    }
+    let block65 = b65.finish()
+    let doc65 = split_and_parse_frontmatter("---\n${block65}---\nBody")?
+    assert doc65.frontmatter.custom.len() == 65u64
+    assert doc65.frontmatter.custom.get_cloned("k0") == .Some("v")
+    assert doc65.frontmatter.custom.get_cloned("k64") == .Some("v")
+}
+
+test "YAML frontmatter exceeding 4096 custom nodes hits consistent node limit" {
+    // >4,096 expanded custom nodes across 65 small anchored sequences (65 * 69 = 4,485 nodes,
+    // only 329 alias expansions < 1,024 alias cap, ~18 KiB < 256 KiB byte cap) hits the 4,096
+    // custom-node limit cleanly on native, VM, and release
+    let many_buf = std.text.Builder.from_str(
+        "a: &a [x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a]\n",
+    )
+    for i in 0u64..65u64 {
+        many_buf.push_byte('g')
+        many_buf.push_u64(i)
+        many_buf.push_str(": *b\n")
+    }
+    let many_block = many_buf.finish()
+    let res = try split_and_parse_frontmatter("---\n${many_block}---\nBody")
+    assert res.is_err()
+    if res is .Err(err) {
+        assert err.kind == .AliasLimit
+        assert err.message.contains("node limit")
+    }
+}
+
+test "YAML frontmatter rejects duplicate keys across scalar, canonical, escaped, alias, and nested maps" {
+    // Duplicate known field
+    let r1 = try split_and_parse_frontmatter("---\ndraft: true\ndraft: false\n---\nBody")
+    assert r1.is_err()
+    if r1 is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+        assert err.line == 3u64
+    }
+
+    // Duplicate custom key
+    let r2 = try split_and_parse_frontmatter("---\nfoo: 1\nfoo: 2\n---\nBody")
+    assert r2.is_err()
+    if r2 is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+        assert err.line == 3u64
+    }
+
+    // Canonical YAML 1.2 Core Schema duplicates (`1` vs `01`, `true` vs `TRUE`)
+    let r_canon_int = try split_and_parse_frontmatter("---\n1: first\n01: second\n---\nBody")
+    assert r_canon_int.is_err()
+    if r_canon_int is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+    }
+
+    let r_canon_bool = try split_and_parse_frontmatter("---\ntrue: first\nTRUE: second\n---\nBody")
+    assert r_canon_bool.is_err()
+    if r_canon_bool is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+    }
+
+    // Escaped duplicate key
+    let r3 = try split_and_parse_frontmatter("---\ndraft: true\n\"dr\\u0061ft\": false\n---\nBody")
+    assert r3.is_err()
+    if r3 is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+    }
+
+    // Duplicate key in nested YAML mapping
+    let r4 = try split_and_parse_frontmatter("---\nmeta:\n  a: 1\n  a: 2\n---\nBody")
+    assert r4.is_err()
+    if r4 is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+    }
+
+    // Positive control: valid non-duplicate YAML alias key (`*k : true`) succeeds
+    let alias_ok = split_and_parse_frontmatter("---\nseed: &k draft\n*k : true\n---\nBody")?
+    assert alias_ok.frontmatter.draft == true
+    assert alias_ok.frontmatter.custom.get_cloned("seed") == .Some("draft")
+
+    // Duplicate key created via valid YAML alias key (`*k : true` followed by `draft: false`)
+    let r5 = try split_and_parse_frontmatter("---\nseed: &k draft\n*k : true\ndraft: false\n---\nBody")
+    assert r5.is_err()
+    if r5 is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+    }
+}
+
+test "YAML frontmatter rejects non-scalar mapping keys at root and nested levels" {
+    let nested_seq_key = try split_and_parse_frontmatter("---\nmeta: { [a, b]: pair, ok: retained }\n---\nBody")
+    assert nested_seq_key.is_err()
+    if nested_seq_key is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+
+    let nested_map_key = try split_and_parse_frontmatter("---\nmeta:\n  ? { k: v }\n  : val\n---\nBody")
+    assert nested_map_key.is_err()
+    if nested_map_key is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+
+    let root_seq_key = try split_and_parse_frontmatter("---\n[a, b]: pair\n---\nBody")
+    assert root_seq_key.is_err()
+    if root_seq_key is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+}
+
+test "YAML frontmatter field-type errors report offending field name across escaped and flow mappings" {
+    let esc_src = "---\ntitle: Hello\n\"dr\\u0061ft\": wrong\n---\nBody"
+    let r1 = try split_and_parse_frontmatter(esc_src)
+    assert r1.is_err()
+    if r1 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
+    }
+
+    let flow_src = "---\n{ title: What's new,\n draft: wrong }\n---\nBody"
+    let r2 = try split_and_parse_frontmatter(flow_src)
+    assert r2.is_err()
+    if r2 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
+    }
+
+    let nested_flow_src = "---\n{\n  nested: { draft: true },\n  \"dr\\u0061ft\": wrong\n}\n---\nBody"
+    let r3 = try split_and_parse_frontmatter(nested_flow_src)
+    assert r3.is_err()
+    if r3 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
+    }
+}
+
+test "TOML frontmatter rejects non-finite floats in nested custom collections" {
+    let cases: Vec<str> = [
+        "+++\ntitle = \"Hello\"\nmeta = { score = nan }\n+++\nBody",
+        "+++\ntitle = \"Hello\"\nmeta = { score = +inf }\n+++\nBody",
+        "+++\ntitle = \"Hello\"\nmeta = { score = -inf }\n+++\nBody",
+        "+++\ntitle = \"Hello\"\nscores = [1.0, inf]\n+++\nBody",
+    ]
+    for src in cases {
+        let res = try split_and_parse_frontmatter(src)
+        assert res.is_err()
+        if res is .Err(err) {
+            assert err.kind == .InvalidFieldType
+            assert err.line == 3u64
+        }
+    }
+}
+
+test "TOML frontmatter diagnostics report exact line for table headers and dotted keys" {
+    let table_src = "+++\ntitle = \"Hello\"\n[draft]\nflag = true\n+++\nBody"
+    let r1 = try split_and_parse_frontmatter(table_src)
+    assert r1.is_err()
+    if r1 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let array_table_src = "+++\ntitle = \"Hello\"\n[[draft]]\nflag = true\n+++\nBody"
+    let r2 = try split_and_parse_frontmatter(array_table_src)
+    assert r2.is_err()
+    if r2 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let subtable_src = "+++\ntitle = \"Hello\"\n[draft.sub]\nflag = true\n+++\nBody"
+    let r3 = try split_and_parse_frontmatter(subtable_src)
+    assert r3.is_err()
+    if r3 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let quoted_table_src = "+++\ntitle = \"Hello\"\n[ \"draft\" ]\nflag = true\n+++\nBody"
+    let r4 = try split_and_parse_frontmatter(quoted_table_src)
+    assert r4.is_err()
+    if r4 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let dotted_src = "+++\ntitle = \"Hello\"\ndraft.flag = true\n+++\nBody"
+    let r5 = try split_and_parse_frontmatter(dotted_src)
+    assert r5.is_err()
+    if r5 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    // Nested `draft = ...` inside an earlier unrelated table must not shadow root `[draft]`
+    let shadowed_src = "+++\n[other]\ndraft = \"nested\"\n[draft]\nflag = true\n+++\nBody"
+    let r6 = try split_and_parse_frontmatter(shadowed_src)
+    assert r6.is_err()
+    if r6 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 4u64
+    }
+
+    // Nested `[...]` inside a multiline array must not be mistaken for a table header
+    let multiline_arr_src = "+++\nmatrix = [\n  [1, 2],\n]\ndraft = \"bad\"\n+++\nBody"
+    let r7 = try split_and_parse_frontmatter(multiline_arr_src)
+    assert r7.is_err()
+    if r7 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 5u64
+    }
+
+    // Escaped TOML basic-quoted keys (`\uXXXX`, `\UXXXXXXXX`) in both table headers and assignments
+    let esc_table_src = "+++\ntitle = \"Hello\"\n[\"dr\\u0061ft\"]\nflag = true\n+++\nBody"
+    let r8 = try split_and_parse_frontmatter(esc_table_src)
+    assert r8.is_err()
+    if r8 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let esc_assign_src = "+++\ntitle = \"Hello\"\n\"dr\\u0061ft\" = \"bad\"\n+++\nBody"
+    let r9 = try split_and_parse_frontmatter(esc_assign_src)
+    assert r9.is_err()
+    if r9 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let esc_subtable_src = "+++\ntitle = \"Hello\"\n[[\"dr\\U00000061ft\".sub]]\nflag = true\n+++\nBody"
+    let r10 = try split_and_parse_frontmatter(esc_subtable_src)
+    assert r10.is_err()
+    if r10 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+}
+
+test "YAML frontmatter rejects invalid syntax, indicators, and >1024-char implicit keys" {
+    let invalid_cases: Vec<str> = [
+        "title: ]invalid\n",
+        "title: }invalid\n",
+        "title: [unclosed\n",
+        "title: {unclosed\n",
+        "title: bad: colon\n",
+        "title: \"unclosed quote\n",
+        "title:\tbad\n\t: indent\n",
+    ]
+    for bad in invalid_cases {
+        let res = try split_and_parse_frontmatter("---\n${bad}---\nBody")
+        assert res.is_err()
+    }
+
+    // Key exceeding YAML 1.2.2's 1024-character implicit key limit must be rejected
+    let long_key = "${std.text.repeat("a", 1030u64)}: value\n"
+    let long_res = try split_and_parse_frontmatter("---\n${long_key}---\nBody")
+    assert long_res.is_err()
+
+    // Valid tricky scalars: punctuation without space before #, escapes, quotes, inline comments
+    assert split_and_parse_frontmatter("---\ntitle: foo#bar\n---\nBody")?.frontmatter.title
+        == .Some("foo#bar")
+    assert split_and_parse_frontmatter("---\ntitle: https://docs.example.com/v1#section\n---\nBody")?.frontmatter.title
+        == .Some("https://docs.example.com/v1#section")
+    assert split_and_parse_frontmatter("---\ntitle: value # trailing comment\n---\nBody")?.frontmatter.title
+        == .Some("value")
+    assert split_and_parse_frontmatter("---\ntitle: \"escaped\\nquote\\\"ok\"\n---\nBody")?.frontmatter.title
+        == .Some("escaped\nquote\"ok")
+    assert split_and_parse_frontmatter("---\ntitle: 'single''quote'\n---\nBody")?.frontmatter.title
+        == .Some("single'quote")
+    assert split_and_parse_frontmatter("---\ntitle: a]b\n---\nBody")?.frontmatter.title
+        == .Some("a]b")
+    assert split_and_parse_frontmatter("---\ntitle: a}b\n---\nBody")?.frontmatter.title
+        == .Some("a}b")
+}

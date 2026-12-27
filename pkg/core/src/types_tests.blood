@@ -1,0 +1,617 @@
+namespace bdocs.core
+
+test "normalize_route_path handles root, slashes, traversal, and whitespace" {
+    assert normalize_route_path("") == "/"
+    assert normalize_route_path("/") == "/"
+    assert normalize_route_path("///") == "/"
+    assert normalize_route_path("   ") == "/"
+    assert normalize_route_path("guide/getting-started") == "/guide/getting-started"
+    assert normalize_route_path("/guide/getting-started/") == "/guide/getting-started"
+    assert normalize_route_path("/guide//intro/../setup/./") == "/guide/setup"
+    assert normalize_route_path("../../../etc/passwd") == "/etc/passwd"
+    assert normalize_route_path("/a/b/../../..") == "/"
+    assert normalize_route_path("\\windows\\docs\\page\\") == "/windows/docs/page"
+    assert normalize_route_path(" / docs / api / ") == "/docs/api"
+    assert normalize_route_path("/guide/v1..v2") == "/guide/v1..v2"
+    assert normalize_route_path("/...") == "/..."
+    // Percent-encoded traversal/separator normalization, split control+percent sequences,
+    // query/fragment stripping, invalid UTF-8 lossy normalization, and canonical RFC 3986 encoding
+    assert normalize_route_path("/docs/%2e%2e/secret") == "/secret"
+    assert normalize_route_path("/docs/%2E%2E/%2f/api%5cguide") == "/api/guide"
+    assert normalize_route_path("/a/%\x012e%2e/b") == "/b"
+    assert normalize_route_path(normalize_route_path("/a/%\x012e%2e/b")) == "/b"
+    assert normalize_route_path("/a/%2\x7fe%2\x00e/b") == "/b"
+    assert normalize_route_path("/a/%\x012f../b") == "/b"
+    assert normalize_route_path("/a/%\x015c%2e%2e/b") == "/b"
+    assert normalize_route_path("/docs/page?tab=1#install") == "/docs/page"
+    assert normalize_route_path("/guides/my page/") == "/guides/my%20page"
+    assert normalize_route_path(normalize_route_path("/guides/my page/")) == "/guides/my%20page"
+    assert normalize_route_path("/C++") == "/C%2B%2B"
+    assert normalize_route_path("/C%2b%2b/") == "/C%2B%2B"
+    assert normalize_route_path("/café") == "/caf%C3%A9"
+    assert normalize_route_path("/caf%c3%a9/") == "/caf%C3%A9"
+    assert normalize_route_path("/100%") == "/100%25"
+    assert normalize_route_path(normalize_route_path("/100%")) == "/100%25"
+    assert normalize_route_path("/bad%FF") == "/bad%EF%BF%BD"
+    assert normalize_route_path(normalize_route_path("/bad%FF")) == "/bad%EF%BF%BD"
+}
+
+test "source_path_to_route treats source filenames literally and remains idempotent under URL normalization" {
+    // Source filenames are filesystem paths, so literal `%` sequences are percent-encoded (`%25`)
+    // rather than decoded as URL traversal
+    let r1 = source_path_to_route("a/%\x012e%2e.md", base_path: "/docs")
+    assert r1.path == "/docs/a/%252e%252e"
+    assert normalize_route_path(r1.path) == r1.path
+    assert r1.to_output_rel_path(true) == "docs/a/%2e%2e/index.html"
+
+    let r2 = source_path_to_route("a/%\x012e%2e.md", base_path: "/docs", clean_urls: false)
+    assert r2.path == "/docs/a/%252e%252e.html"
+    assert normalize_route_path(r2.path) == r2.path
+    assert r2.to_output_rel_path(false) == "docs/a/%2e%2e.html"
+}
+
+test "source_path_to_route preserves normalization invariants when extension removal yields dot stems" {
+    assert source_path_to_route("./.md", .{}).path == "/"
+    assert source_path_to_route("foo/.md", .{}).path == "/foo"
+    assert source_path_to_route("foo/..md", .{}).path == "/foo"
+    assert source_path_to_route("foo/...md", .{}).path == "/"
+    assert source_path_to_route("foo/bar/...mdx", .{}).path == "/foo"
+    assert source_path_to_route("foo/..markdown", .{}).path == "/foo"
+    // Filesystem filename literally named `%2e%2e.md` encodes `%` to `%25` without traversal
+    assert source_path_to_route("foo/%2e%2e.md", .{}).path == "/foo/%252e%252e"
+    assert source_path_to_route("foo/%2e%2e.md", .{}).to_output_rel_path(true)
+        == "foo/%2e%2e/index.html"
+
+    // Dot-stem traversal must never escape base_path, locale, or version prefixes
+    let pref = source_path_to_route(
+        "foo/...md",
+        base_path: "/docs",
+        locale_prefix: .Some("fr"),
+        version_prefix: .Some("v2"),
+    )
+    assert pref.path == "/docs/fr/v2"
+    assert normalize_route_path(pref.path) == pref.path
+    assert pref.to_output_rel_path(true) == "docs/fr/v2/index.html"
+
+    // Non-clean URLs keep route and output relative path aligned even on dot stems
+    let dot_html = source_path_to_route("foo/..md", clean_urls: false)
+    assert dot_html.path == "/foo/index.html"
+    assert normalize_route_path(dot_html.path) == dot_html.path
+    assert dot_html.to_output_rel_path(false) == "foo/index.html"
+
+    let root_html = source_path_to_route("foo/...md", clean_urls: false)
+    assert root_html.path == "/index.html"
+    assert normalize_route_path(root_html.path) == root_html.path
+    assert root_html.to_output_rel_path(false) == "index.html"
+}
+
+test "source_path_to_route maps index, README, extensions, prefixes, and clean URLs" {
+    assert source_path_to_route("index.md", .{}).path == "/"
+    assert source_path_to_route("index.mdx", .{}).path == "/"
+    assert source_path_to_route("README.md", .{}).path == "/"
+    assert source_path_to_route("guides/index.mdx", .{}).path == "/guides"
+    assert source_path_to_route("guides/README.md", .{}).path == "/guides"
+    assert source_path_to_route("guides/setup.md", .{}).path == "/guides/setup"
+    assert source_path_to_route("guides/setup.MDX", .{}).path == "/guides/setup"
+    assert source_path_to_route("guides/setup.markdown", .{}).path == "/guides/setup"
+    assert source_path_to_route("guides/index-guide.md", .{}).path == "/guides/index-guide"
+
+    // Prefixes: base_path -> locale -> version -> page
+    let prefixed = source_path_to_route(
+        "guides/quickstart.mdx",
+        base_path: "/docs",
+        locale_prefix: .Some("fr"),
+        version_prefix: .Some("v2"),
+    )
+    assert prefixed.path == "/docs/fr/v2/guides/quickstart"
+
+    let prefixed_idx = source_path_to_route(
+        "README.md",
+        base_path: "/docs/",
+        locale_prefix: .Some("/ja/"),
+        version_prefix: .Some("v1"),
+    )
+    assert prefixed_idx.path == "/docs/ja/v1"
+
+    // Trailing slash mode with clean URLs
+    assert source_path_to_route("index.md", trailing_slash: true).path == "/"
+    assert source_path_to_route("guides/setup.md", trailing_slash: true).path == "/guides/setup/"
+
+    // Non-clean URLs (.html)
+    assert source_path_to_route("index.md", clean_urls: false).path == "/index.html"
+    assert source_path_to_route("guides/index.md", clean_urls: false).path == "/guides/index.html"
+    assert source_path_to_route("guides/README.md", clean_urls: false).path == "/guides/index.html"
+    assert source_path_to_route("guides/setup.md", clean_urls: false).path == "/guides/setup.html"
+    assert source_path_to_route(
+        "guides/index.md",
+        base_path: "/docs",
+        version_prefix: .Some("v2"),
+        clean_urls: false,
+    ).path == "/docs/v2/guides/index.html"
+}
+
+test "slug_to_route and output relative paths" {
+    let route = slug_to_route("/custom/intro/", base_path: "/docs", locale_prefix: .Some("es"))
+    assert route.path == "/docs/es/custom/intro"
+    assert PageId.from_route(route).value == "/docs/es/custom/intro"
+
+    assert RoutePath.root().to_output_rel_path(true) == "index.html"
+    assert RoutePath.root().to_output_rel_path(false) == "index.html"
+    assert RoutePath.from_raw("/guides/intro").to_output_rel_path(true) == "guides/intro/index.html"
+    assert RoutePath.from_raw("/guides/intro").to_output_rel_path(false) == "guides/intro.html"
+    assert RoutePath { path: "/guides/index.html" }.to_output_rel_path(false) == "guides/index.html"
+}
+
+test "source_path_to_route and to_output_rel_path handle .html-suffixed routes consistently" {
+    // Under `clean_urls: true`, every non-root route maps unconditionally to `<trimmed>/index.html`,
+    // so `RoutePath.from_raw(route.path)` produces the exact same output path as `route`.
+    let html_trailing = source_path_to_route("guide.html.md", trailing_slash: true)
+    assert html_trailing.path == "/guide.html/"
+    assert html_trailing.to_output_rel_path(true) == "guide.html/index.html"
+    assert RoutePath.from_raw(html_trailing.path).to_output_rel_path(true) == "guide.html/index.html"
+    assert html_trailing.to_output_rel_path(false) == "guide.html/index.html"
+
+    // Clean URLs without trailing slash also map `/guide.html` to `guide.html/index.html`
+    let html_clean = source_path_to_route("guide.html.md", clean_urls: true, trailing_slash: false)
+    assert html_clean.path == "/guide.html"
+    assert html_clean.to_output_rel_path(true) == "guide.html/index.html"
+    assert RoutePath.from_raw(html_clean.path).to_output_rel_path(true) == "guide.html/index.html"
+
+    // Non-clean URLs append `.html` after doc extension removal so `guide.html.md` stays distinct
+    // from `guide.md` (`/guide.html`)
+    let html_non_clean = source_path_to_route("guide.html.md", clean_urls: false)
+    assert html_non_clean.path == "/guide.html.html"
+    assert html_non_clean.to_output_rel_path(false) == "guide.html.html"
+    assert RoutePath.from_raw(html_non_clean.path).to_output_rel_path(false) == "guide.html.html"
+    assert source_path_to_route("guide.md", clean_urls: false).path == "/guide.html"
+
+    // `index.html.md` stays distinct from `index.md` under both `clean_urls: true` and `false`
+    let idx_clean = source_path_to_route("index.md", clean_urls: true)
+    let idx_html_clean = source_path_to_route("index.html.md", clean_urls: true)
+    assert idx_clean.to_output_rel_path(true) == "index.html"
+    assert idx_html_clean.path == "/index.html"
+    assert idx_html_clean.to_output_rel_path(true) == "index.html/index.html"
+
+    let idx_html_trailing = source_path_to_route("index.html.md", trailing_slash: true)
+    assert idx_html_trailing.path == "/index.html/"
+    assert idx_html_trailing.to_output_rel_path(true) == "index.html/index.html"
+    assert RoutePath.from_raw(idx_html_trailing.path).to_output_rel_path(true)
+        == "index.html/index.html"
+
+    let idx_html_non_clean = source_path_to_route("index.html.md", clean_urls: false)
+    assert idx_html_non_clean.path == "/index.html.html"
+    assert idx_html_non_clean.to_output_rel_path(false) == "index.html.html"
+
+    // Raw `.html` inputs without a doc extension do not double-append `.html`
+    assert source_path_to_route("guide.html", clean_urls: false).path == "/guide.html"
+    assert slug_to_route("/guide.html", clean_urls: false).path == "/guide.html"
+    assert slug_to_route("/guide.html", trailing_slash: true).path == "/guide.html/"
+    assert slug_to_route("/guide.html", trailing_slash: true).to_output_rel_path(true)
+        == "guide.html/index.html"
+
+    // Under `clean_urls: false`, trailing slash detection ignores query/fragment suffixes
+    assert RoutePath { path: "/guide.html?next=/" }.to_output_rel_path(false) == "guide.html"
+    assert RoutePath { path: "/guide.html/?tab=1" }.to_output_rel_path(false)
+        == "guide.html/index.html"
+}
+
+test "detect_output_path_collisions flags exact and POSIX file-vs-directory conflicts" {
+    // Under `clean_urls: true`, `index.md` ("index.html") vs `index.html.md` ("index.html/index.html")
+    // is a POSIX file-vs-directory-prefix conflict in either order
+    let r_idx = source_path_to_route("index.md", clean_urls: true)
+    let r_idx_html = source_path_to_route("index.html.md", clean_urls: true)
+    let fwd = detect_output_path_collisions([r_idx.clone(), r_idx_html.clone()], true)
+    assert fwd.len() == 1u64
+    assert fwd[0u64].severity == .Error
+    assert fwd[0u64].code == "BD_ROUTE_COLLISION"
+
+    let rev = detect_output_path_collisions([r_idx_html, r_idx], true)
+    assert rev.len() == 1u64
+    assert rev[0u64].code == "BD_ROUTE_COLLISION"
+
+    // Under `clean_urls: false`, `index.md` ("index.html") and `index.html.md` ("index.html.html")
+    // do not collide
+    let nc_idx = source_path_to_route("index.md", clean_urls: false)
+    let nc_idx_html = source_path_to_route("index.html.md", clean_urls: false)
+    assert detect_output_path_collisions([nc_idx, nc_idx_html], false).is_empty()
+
+    // `guide.md` and `guide.html.md` have zero collisions under both URL modes
+    assert detect_output_path_collisions(
+        [source_path_to_route("guide.md", clean_urls: true), source_path_to_route("guide.html.md", clean_urls: true)],
+        true,
+    ).is_empty()
+    assert detect_output_path_collisions(
+        [source_path_to_route("guide.md", clean_urls: false), source_path_to_route("guide.html.md", clean_urls: false)],
+        false,
+    ).is_empty()
+
+    // Exact output-path collision: `guide.md` and `guide/index.md` both write `guide/index.html`
+    let exact = detect_output_path_collisions(
+        [source_path_to_route("guide.md", clean_urls: true), source_path_to_route("guide/index.md", clean_urls: true)],
+        true,
+    )
+    assert exact.len() == 1u64
+    assert exact[0u64].code == "BD_ROUTE_COLLISION"
+
+    // Deep POSIX file-vs-directory collision under `clean_urls: false`: `guide.html` vs `guide.html/sub.html`
+    let deep = detect_output_path_collisions(
+        [
+            source_path_to_route("guide.md", clean_urls: false),
+            source_path_to_route("guide.html/sub.md", clean_urls: false),
+        ],
+        false,
+    )
+    assert deep.len() == 1u64
+    assert deep[0u64].code == "BD_ROUTE_COLLISION"
+}
+
+test "RFC 3986 URL encoding and filesystem output paths form an exact bijection" {
+    // Spaces
+    let sp_clean = source_path_to_route("hello world.md", clean_urls: true)
+    assert sp_clean.path == "/hello%20world"
+    assert sp_clean.to_output_rel_path(true) == "hello world/index.html"
+    assert RoutePath.from_raw(sp_clean.path).to_output_rel_path(true) == "hello world/index.html"
+
+    let sp_trailing = source_path_to_route("hello world.md", clean_urls: true, trailing_slash: true)
+    assert sp_trailing.path == "/hello%20world/"
+    assert sp_trailing.to_output_rel_path(true) == "hello world/index.html"
+    assert RoutePath.from_raw(sp_trailing.path).to_output_rel_path(true) == "hello world/index.html"
+
+    let sp_html = source_path_to_route("hello world.md", clean_urls: false)
+    assert sp_html.path == "/hello%20world.html"
+    assert sp_html.to_output_rel_path(false) == "hello world.html"
+
+    // Reserved ASCII (`+`, `%`) and non-ASCII UTF-8 (`é`)
+    let cpp = source_path_to_route("C++.md", clean_urls: true)
+    assert cpp.path == "/C%2B%2B"
+    assert cpp.to_output_rel_path(true) == "C++/index.html"
+
+    let cpp_lit_pct = source_path_to_route("C%2B%2B.md", clean_urls: true)
+    assert cpp_lit_pct.path == "/C%252B%252B"
+    assert cpp_lit_pct.to_output_rel_path(true) == "C%2B%2B/index.html"
+    // Distinct source filenames `C++.md` and `C%2B%2B.md` produce distinct URLs and output files
+    assert detect_output_path_collisions([cpp.clone(), cpp_lit_pct], true).is_empty()
+
+    let cafe_clean = source_path_to_route("café.md", clean_urls: true)
+    assert cafe_clean.path == "/caf%C3%A9"
+    assert cafe_clean.to_output_rel_path(true) == "café/index.html"
+
+    let cafe_html = source_path_to_route("café.md", clean_urls: false)
+    assert cafe_html.path == "/caf%C3%A9.html"
+    assert cafe_html.to_output_rel_path(false) == "café.html"
+
+    let pct100 = source_path_to_route("100%.md", clean_urls: true)
+    assert pct100.path == "/100%25"
+    assert pct100.to_output_rel_path(true) == "100%/index.html"
+
+    // Raw URL normalization and output decoding agree with static HTTP server lookup
+    let raw_cpp = RoutePath.from_raw("/C%2B%2B/")
+    assert raw_cpp.path == "/C%2B%2B"
+    assert raw_cpp.to_output_rel_path(true) == "C++/index.html"
+
+    let raw_cpp_plain = RoutePath.from_raw("/C++")
+    assert raw_cpp_plain.path == "/C%2B%2B"
+    assert raw_cpp_plain.to_output_rel_path(true) == "C++/index.html"
+
+    let raw_cafe_html = RoutePath.from_raw("/caf%C3%A9.html")
+    assert raw_cafe_html.path == "/caf%C3%A9.html"
+    assert raw_cafe_html.to_output_rel_path(false) == "café.html"
+
+    // Equivalent URLs `/C%2B%2B` and `/C++` (and `/caf%C3%A9` and `/café`) collide on output path
+    let cpp_coll = detect_output_path_collisions([raw_cpp, raw_cpp_plain], true)
+    assert cpp_coll.len() == 1u64
+    assert cpp_coll[0u64].code == "BD_ROUTE_COLLISION"
+
+    let cafe_coll = detect_output_path_collisions(
+        [RoutePath.from_raw("/caf%C3%A9"), RoutePath.from_raw("/café")],
+        true,
+    )
+    assert cafe_coll.len() == 1u64
+    assert cafe_coll[0u64].code == "BD_ROUTE_COLLISION"
+}
+
+test "format_diagnostic renders severity, code, location, message, and hint" {
+    let full = Diagnostic.error("BD001", "invalid base_path")
+        .with_location("blood-docs.toml", 4u64, 13u64)
+        .with_hint("start base_path with '/'")
+    assert format_diagnostic(full)
+        == "error[BD001] blood-docs.toml:4:13: invalid base_path\n  hint: start base_path with '/'"
+
+    let line_only = Diagnostic.warning("BD002", "trailing slash")
+        .with_location("docs.json", 9u64, 0u64)
+    assert format_diagnostic(line_only) == "warning[BD002] docs.json:9: trailing slash"
+
+    let bare = Diagnostic.info("BD003", "loaded 12 pages")
+    assert format_diagnostic(bare) == "info[BD003]: loaded 12 pages"
+}
+
+test "ContentHash uses deterministic 64-bit FNV-1a and 16-char lowercase hex" {
+    // Standard FNV-1a 64-bit test vectors
+    assert hash_str("") == 0xcbf29ce484222325u64
+    assert format_hash_hex(hash_str("")) == "cbf29ce484222325"
+    assert hash_str("foobar") == 0x85944171f73967e8u64
+    assert ContentHash.from_str("foobar").to_hex() == "85944171f73967e8"
+    assert ContentHash.from_bytes(b"foobar") == ContentHash.from_str("foobar")
+
+    // Ordering sensitivity of combine
+    let a = ContentHash.from_str("page-a")
+    let b = ContentHash.from_str("page-b")
+    assert ContentHash.combine(a, b) == ContentHash.combine(a, b)
+    assert ContentHash.combine(a, b) != ContentHash.combine(b, a)
+    assert ContentHash.combine(a, b).to_hex().len() == 16u64
+}
+
+priv fn has_dot_or_dotdot_segment(path: str) -> bool {
+    let parts = path.split("/")
+    for part in parts {
+        if part == "." || part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// Independent test-only RFC 3986 percent decoder (never calls production helpers).
+priv fn test_oracle_hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i64()
+    }
+    if b >= 'A' && b <= 'F' {
+        return (10u8 + (b - 'A')).to_i64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (10u8 + (b - 'a')).to_i64()
+    }
+    -1i64
+}
+
+priv fn test_oracle_percent_decode(url_slice: str) -> str {
+    let raw: [u8] = url_slice
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let idx: u64 = 0u64
+    while idx < raw.len() {
+        if raw[idx] == '%' && idx + 2u64 < raw.len() {
+            let h = test_oracle_hex_val(raw[idx + 1u64])
+            let l = test_oracle_hex_val(raw[idx + 2u64])
+            if h >= 0i64 && l >= 0i64 {
+                out.push_byte(((h * 16i64) + l).to_u8())
+                idx += 3u64
+                continue
+            }
+        }
+        out.push_byte(raw[idx])
+        idx += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Independent test-only validator confirming every byte of a canonical URL path is `/`,
+/// RFC 3986 unreserved `[A-Za-z0-9._~-]`, or uppercase `%XX`.
+priv fn test_oracle_is_canonical_rfc3986(url: str) -> bool {
+    let raw: [u8] = url
+    let idx: u64 = 0u64
+    while idx < raw.len() {
+        let b = raw[idx]
+        if b == '/'
+            || (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || b == '~'
+        {
+            idx += 1u64
+        } else if b == '%' && idx + 2u64 < raw.len() {
+            let h = raw[idx + 1u64]
+            let l = raw[idx + 2u64]
+            let h_ok = (h >= '0' && h <= '9') || (h >= 'A' && h <= 'F')
+            let l_ok = (l >= '0' && l <= '9') || (l >= 'A' && l <= 'F')
+            if !h_ok || !l_ok {
+                return false
+            }
+            idx += 3u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+test "property: normalize_route_path is idempotent and traversal-free on path tokens" {
+    let tokens: Vec<str> = [
+        "", "/", "//", "\\", ".", "..", "docs", "api", "guide", "index.md", " foo ", " .. ", " . ", "v2",
+    ]
+    verify.property(seed: 101u64, trials: 300u64, name: "route_path_tokens") { mut t =>
+        let count = t.uint_span(0u64, 12u64)
+        let raw = std.text.Builder.new()
+        for _ in 0u64..count {
+            let tok = tokens[t.pick(tokens.len())]
+            raw.push_str(tok)
+            let sep = t.pick(3u64)
+            if sep == 0u64 {
+                raw.push_byte('/')
+            } else if sep == 1u64 {
+                raw.push_str("//")
+            } else {
+                raw.push_byte('\\')
+            }
+        }
+        let input = raw.finish()
+        let norm = normalize_route_path(input)
+        let twice = normalize_route_path(norm)
+        let no_trailing = norm == "/" || !norm.ends_with("/")
+        t.show("input", input)
+        t.show("norm", norm)
+        norm.starts_with("/")
+            && !norm.contains("//")
+            && !norm.contains("\\")
+            && !norm.contains("..")
+            && !has_dot_or_dotdot_segment(norm)
+            && no_trailing
+            && twice == norm
+    }
+}
+
+test "property: normalize_route_path invariants hold on arbitrary UTF-8 strings" {
+    verify.property(seed: 202u64, trials: 300u64, name: "route_path_utf8") { mut t =>
+        let input = t.utf8(64u64)
+        let norm = normalize_route_path(input)
+        let twice = normalize_route_path(norm)
+        let no_trailing = norm == "/" || !norm.ends_with("/")
+        norm.starts_with("/")
+            && !norm.contains("//")
+            && !norm.contains("\\")
+            && !has_dot_or_dotdot_segment(norm)
+            && test_oracle_is_canonical_rfc3986(norm)
+            && no_trailing
+            && twice == norm
+    }
+}
+
+test "property: normalize_route_path and source_path_to_route are idempotent with control bytes and percent sequences" {
+    let frags: Vec<str> = [
+        "/", "\\", ".", "..", "%", "2", "5", "e", "E", "f", "F", "c", "C", "+", "é",
+        "a", "b", " ", "?", "#", ".html", ".md", ".mdx", ".markdown", "%FF",
+        "\x00", "\x01", "\x07", "\x09", "\x0a", "\x0d", "\x1f", "\x7f",
+    ]
+    verify.property(seed: 606u64, trials: 500u64, name: "route_control_percent_idempotence") { mut t =>
+        let count = t.uint_span(0u64, 18u64)
+        let raw = std.text.Builder.new()
+        for _ in 0u64..count {
+            raw.push_str(frags[t.pick(frags.len())])
+        }
+        let input = raw.finish()
+        let norm1 = normalize_route_path(input)
+        let norm2 = normalize_route_path(norm1)
+        let clean = t.bool()
+        let trailing = t.bool()
+        let route = source_path_to_route(
+            input,
+            base_path: if t.bool() { "/docs" } else { "/" },
+            clean_urls: clean,
+            trailing_slash: trailing,
+        )
+        let rn = normalize_route_path(route.path)
+        let route_idempotent = if clean && trailing && route.path != "/" {
+            route.path == "$rn/"
+        } else {
+            route.path == rn
+        }
+        let out_rel = route.to_output_rel_path(clean)
+        let roundtrip_out = RoutePath.from_raw(route.path).to_output_rel_path(clean)
+        let out_matches = if !clean {
+            out_rel == test_oracle_percent_decode(route.path[1u64..route.path.len()].clone())
+        } else if rn == "/" {
+            out_rel == "index.html"
+        } else {
+            out_rel == "${test_oracle_percent_decode(rn[1u64..rn.len()].clone())}/index.html"
+        }
+        t.show("norm1", norm1)
+        t.show("norm2", norm2)
+        t.show("route", route.path)
+        t.show("out_rel", out_rel)
+        norm1.starts_with("/")
+            && !norm1.contains("//")
+            && !norm1.contains("\\")
+            && !has_dot_or_dotdot_segment(norm1)
+            && test_oracle_is_canonical_rfc3986(norm1)
+            && norm2 == norm1
+            && route.path.starts_with("/")
+            && !route.path.contains("//")
+            && !route.path.contains("\\")
+            && !has_dot_or_dotdot_segment(route.path)
+            && test_oracle_is_canonical_rfc3986(route.path)
+            && route_idempotent
+            && !out_rel.starts_with("/")
+            && !has_dot_or_dotdot_segment(out_rel)
+            && out_matches
+            && roundtrip_out == out_rel
+    }
+}
+
+test "property: source_path_to_route always produces normalized root-anchored URLs and consistent output paths" {
+    let parts: Vec<str> = [
+        "guides",
+        "api",
+        "..",
+        ".",
+        ".md",
+        "..md",
+        "...md",
+        "..mdx",
+        "...mdx",
+        "..markdown",
+        "%2e%2e.md",
+        "%2e%2e",
+        "C++.md",
+        "C%2B%2B.md",
+        "café.md",
+        "100%.md",
+        "index.md",
+        "index.mdx",
+        "index.html.md",
+        "guide.html.md",
+        "README.md",
+        "setup.md",
+        "my page.mdx",
+        "foo?q=1#h",
+        "",
+    ]
+    verify.property(seed: 303u64, trials: 400u64, name: "source_path_to_route") { mut t =>
+        let count = t.uint_span(1u64, 6u64)
+        let raw = std.text.Builder.new()
+        for i in 0u64..count {
+            if i > 0u64 {
+                raw.push_byte('/')
+            }
+            raw.push_str(parts[t.pick(parts.len())])
+        }
+        let clean = t.bool()
+        let trailing = t.bool()
+        let use_locale = t.bool()
+        let use_ver = t.bool()
+        let src_path = raw.finish()
+        let route = source_path_to_route(
+            src_path,
+            base_path: if t.bool() { "/docs" } else { "/" },
+            locale_prefix: if use_locale { .Some("fr") } else { .None },
+            version_prefix: if use_ver { .Some("v2") } else { .None },
+            clean_urls: clean,
+            trailing_slash: trailing,
+        )
+        let norm = normalize_route_path(route.path)
+        let norm_ok = if clean && trailing && route.path != "/" {
+            route.path == "$norm/"
+        } else {
+            route.path == norm
+        }
+        let out_rel = route.to_output_rel_path(clean)
+        let roundtrip_out = RoutePath.from_raw(route.path).to_output_rel_path(clean)
+        let out_matches = if !clean {
+            out_rel == test_oracle_percent_decode(route.path[1u64..route.path.len()].clone())
+        } else if norm == "/" {
+            out_rel == "index.html"
+        } else {
+            out_rel == "${test_oracle_percent_decode(norm[1u64..norm.len()].clone())}/index.html"
+        }
+        t.show("src_path", src_path)
+        t.show("route", route.path)
+        t.show("out_rel", out_rel)
+        route.path.starts_with("/")
+            && !route.path.contains("//")
+            && !route.path.contains("\\")
+            && !route.path.contains("?")
+            && !route.path.contains("#")
+            && !has_dot_or_dotdot_segment(route.path)
+            && test_oracle_is_canonical_rfc3986(route.path)
+            && norm_ok
+            && !out_rel.starts_with("/")
+            && !out_rel.contains("//")
+            && !out_rel.contains("\\")
+            && !has_dot_or_dotdot_segment(out_rel)
+            && std.text.ascii_lower_str(out_rel).ends_with(".html")
+            && out_matches
+            && roundtrip_out == out_rel
+    }
+}

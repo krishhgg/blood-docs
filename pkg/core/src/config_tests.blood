@@ -1,0 +1,1753 @@
+namespace bdocs.core
+
+priv fn has_diag_code(diags: Vec<Diagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "SiteConfig.default has expected defaults and passes validation cleanly" {
+    let cfg = SiteConfig.default()
+    assert cfg.src_dir == "docs"
+    assert cfg.out_dir == "dist"
+    assert cfg.cache_dir == ".blood-docs/cache"
+    assert cfg.base_path == "/"
+    assert cfg.clean_urls
+    assert cfg.theme.preset == "default"
+    assert cfg.theme.dark_mode == "system"
+    assert cfg.theme.zero_js_reading
+    assert cfg.nav.auto_sidebar
+    assert cfg.search.enabled
+    assert cfg.search.mode == .Lexical
+    assert cfg.search.modal == .Dedicated
+    assert cfg.search.max_results == 10u64
+    assert cfg.search.typo_tolerance
+    assert cfg.search.max_edit_distance == 2u64
+    assert !cfg.versions.enabled
+    assert cfg.i18n.default_locale == "en"
+    assert cfg.openapi.route_prefix == "/api"
+    assert cfg.openapi.playground
+    assert cfg.openapi.code_languages == ["curl", "js", "python", "go", "rust", "blood"]
+    assert cfg.seo.sitemap
+    assert cfg.seo.robots
+    assert cfg.seo.json_ld
+    assert !cfg.rss.enabled
+    assert cfg.llms.enabled
+    assert cfg.llms.full_text
+    assert cfg.llms.raw_markdown
+    assert !cfg.mcp.enabled
+    assert cfg.mcp.transport == "stdio"
+    assert cfg.markdown.gfm
+    assert cfg.markdown.syntax_highlight
+    assert cfg.markdown.strict_links
+    assert cfg.markdown.toc_min_depth == 2u64
+    assert cfg.markdown.toc_max_depth == 4u64
+    assert cfg.plugins.is_empty()
+
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_toml_config parses full Blood Docs configuration" {
+    let toml_src = r##"
+title = "Blood Docs"
+description = "Native documentation engine"
+base_url = "https://docs.blood-lang.org"
+base_path = "/docs"
+src_dir = "content"
+out_dir = "public"
+cache_dir = ".cache/bdocs"
+clean_urls = false
+
+[theme]
+preset = "editorial"
+accent_light = "#b91c1c"
+accent_dark = "#f87171"
+dark_mode = "toggle"
+custom_css = ["styles/custom.css", "styles/print.css"]
+logo_light = "/img/logo-light.svg"
+logo_dark = "/img/logo-dark.svg"
+favicon = "/favicon.svg"
+font_sans = "Inter"
+font_mono = "JetBrains Mono"
+zero_js_reading = true
+
+[nav]
+repo_url = "https://github.com/example/docs"
+edit_link_base = "https://github.com/example/docs/edit/main/content/"
+
+[[nav.header_links]]
+label = "GitHub"
+href = "https://github.com/example/docs"
+external = true
+
+[[nav.footer_links]]
+label = "License"
+href = "/license"
+
+[[nav.sidebar]]
+title = "Getting Started"
+icon = "rocket"
+items = [
+    "index",
+    { path = "install", label = "Installation", badge = "New" },
+    { label = "Playground", href = "https://play.example.com", external = true },
+    { title = "Advanced", collapsed = true, items = ["advanced/cache"] },
+]
+
+[search]
+enabled = true
+mode = "hybrid"
+modal = "inline"
+max_results = 20
+typo_tolerance = true
+max_edit_distance = 1
+
+[versions]
+enabled = true
+current_label = "v2 (Latest)"
+default_version = "v2"
+
+[[versions.versions]]
+id = "v2"
+label = "2.0"
+path = "v2"
+
+[[versions.versions]]
+id = "v1"
+label = "1.0"
+path = "v1"
+banner = "Upgrade to v2"
+deprecated = true
+
+[i18n]
+default_locale = "en"
+
+[[i18n.locales]]
+code = "en"
+label = "English"
+dir = "ltr"
+
+[[i18n.locales]]
+code = "ar"
+label = "Arabic"
+dir = "rtl"
+fallback = "en"
+
+[openapi]
+specs = ["specs/v2.yaml"]
+route_prefix = "/reference"
+playground = true
+proxy_url = "https://proxy.example.com"
+code_languages = ["curl", "blood", "rust"]
+
+[seo]
+sitemap = true
+robots = true
+og_image = "/img/og.png"
+auto_og_cards = true
+twitter_handle = "@bloodlang"
+json_ld = true
+
+[rss]
+enabled = true
+changelog_dir = "changelog"
+feed_path = "/changelog.xml"
+limit = 25
+
+[llms]
+enabled = true
+full_text = false
+raw_markdown = true
+
+[mcp]
+enabled = true
+transport = "http"
+host = "0.0.0.0"
+port = 8080
+
+[markdown]
+gfm = true
+math = true
+mermaid = true
+syntax_highlight = true
+line_numbers = true
+strict_links = false
+toc_min_depth = 2
+toc_max_depth = 5
+
+[[plugins]]
+name = "analytics"
+command = "bdocs-analytics"
+enabled = true
+options = { domain = "docs.blood-lang.org", sample = 100 }
+
+[[plugins]]
+name = "raw-plugin"
+enabled = false
+options_json = "{\"mode\":\"strict\"}"
+"##
+
+    let cfg = parse_config_auto("blood-docs.toml", toml_src)?
+    assert cfg.title == "Blood Docs"
+    assert cfg.description == "Native documentation engine"
+    assert cfg.base_url == "https://docs.blood-lang.org"
+    assert cfg.base_path == "/docs"
+    assert cfg.src_dir == "content"
+    assert cfg.out_dir == "public"
+    assert cfg.cache_dir == ".cache/bdocs"
+    assert !cfg.clean_urls
+
+    assert cfg.theme.preset == "editorial"
+    assert cfg.theme.accent_light == "#b91c1c"
+    assert cfg.theme.accent_dark == "#f87171"
+    assert cfg.theme.dark_mode == "toggle"
+    assert cfg.theme.custom_css == ["styles/custom.css", "styles/print.css"]
+    assert cfg.theme.logo_light == .Some("/img/logo-light.svg")
+    assert cfg.theme.logo_dark == .Some("/img/logo-dark.svg")
+    assert cfg.theme.favicon == .Some("/favicon.svg")
+    assert cfg.theme.font_sans == .Some("Inter")
+    assert cfg.theme.font_mono == .Some("JetBrains Mono")
+    assert cfg.theme.zero_js_reading
+
+    // Sidebar explicitly provided -> auto_sidebar defaults to false
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar.len() == 1u64
+    assert cfg.nav.sidebar[0u64].title == "Getting Started"
+    assert cfg.nav.sidebar[0u64].icon == .Some("rocket")
+    assert cfg.nav.sidebar[0u64].items.len() == 4u64
+    assert cfg.nav.sidebar[0u64].items[0u64] == .Page { path: "index", label: .None, badge: .None }
+    assert cfg.nav.sidebar[0u64].items[1u64]
+        == .Page { path: "install", label: .Some("Installation"), badge: .Some("New") }
+    assert cfg.nav.sidebar[0u64].items[2u64]
+        == .Link { label: "Playground", href: "https://play.example.com", external: true }
+    assert cfg.nav.sidebar[0u64].items[3u64]
+        == .Group {
+            group: NavGroup {
+                title: "Advanced",
+                collapsed: true,
+                icon: .None,
+                items: [.Page { path: "advanced/cache", label: .None, badge: .None }],
+            },
+        }
+    assert cfg.nav.header_links.len() == 1u64
+    assert cfg.nav.footer_links.len() == 1u64
+    assert cfg.nav.repo_url == .Some("https://github.com/example/docs")
+
+    assert cfg.search.mode == .Hybrid
+    assert cfg.search.modal == .Inline
+    assert cfg.search.max_results == 20u64
+    assert cfg.search.max_edit_distance == 1u64
+
+    assert cfg.versions.enabled
+    assert cfg.versions.default_version == "v2"
+    assert cfg.versions.versions.len() == 2u64
+    assert cfg.versions.versions[1u64].deprecated
+    assert cfg.versions.versions[1u64].banner == .Some("Upgrade to v2")
+
+    assert cfg.i18n.locales.len() == 2u64
+    assert cfg.i18n.locales[1u64].dir == .Rtl
+    assert cfg.i18n.locales[1u64].fallback == .Some("en")
+
+    assert cfg.openapi.specs == ["specs/v2.yaml"]
+    assert cfg.openapi.route_prefix == "/reference"
+    assert cfg.openapi.proxy_url == .Some("https://proxy.example.com")
+    assert cfg.openapi.code_languages == ["curl", "blood", "rust"]
+
+    assert cfg.seo.auto_og_cards
+    assert cfg.seo.twitter_handle == .Some("@bloodlang")
+
+    assert cfg.rss.enabled
+    assert cfg.rss.changelog_dir == .Some("changelog")
+    assert cfg.rss.feed_path == "/changelog.xml"
+    assert cfg.rss.limit == 25u64
+
+    assert cfg.llms.enabled
+    assert !cfg.llms.full_text
+    assert cfg.llms.raw_markdown
+
+    assert cfg.mcp.enabled
+    assert cfg.mcp.transport == "http"
+    assert cfg.mcp.port == 8080u64
+
+    assert cfg.markdown.math
+    assert cfg.markdown.mermaid
+    assert cfg.markdown.line_numbers
+    assert !cfg.markdown.strict_links
+    assert cfg.markdown.toc_max_depth == 5u64
+
+    assert cfg.plugins.len() == 2u64
+    assert cfg.plugins[0u64].name == "analytics"
+    assert cfg.plugins[0u64].command == .Some("bdocs-analytics")
+    assert cfg.plugins[0u64].options_json == "{\"domain\":\"docs.blood-lang.org\",\"sample\":100}"
+    assert cfg.plugins[1u64].options_json == "{\"mode\":\"strict\"}"
+    assert !cfg.plugins[1u64].enabled
+
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_json_config parses native blood-docs.json schema" {
+    let json_src = r##"{
+        "title": "Native JSON Docs",
+        "base_url": "https://example.com",
+        "base_path": "/guide",
+        "src_dir": "pages",
+        "out_dir": "build",
+        "theme": {
+            "preset": "minimal",
+            "accent_light": "#111827",
+            "dark_mode": "dark",
+            "logo_light": null,
+            "zero_js_reading": false
+        },
+        "search": {
+            "mode": "semantic",
+            "modal": "inline",
+            "max_results": 15,
+            "max_edit_distance": 3
+        },
+        "openapi": {
+            "specs": ["openapi.json"],
+            "route_prefix": "/api/v1",
+            "playground": false
+        },
+        "plugins": [
+            {
+                "name": "mermaid-cache",
+                "options": { "theme": "dark", "scale": 2 }
+            }
+        ]
+    }"##
+
+    let cfg = parse_config_auto("blood-docs.json", json_src)?
+    assert cfg.title == "Native JSON Docs"
+    assert cfg.base_path == "/guide"
+    assert cfg.src_dir == "pages"
+    assert cfg.out_dir == "build"
+    assert cfg.theme.preset == "minimal"
+    assert cfg.theme.accent_light == "#111827"
+    assert cfg.theme.dark_mode == "dark"
+    assert cfg.theme.logo_light == .None
+    assert !cfg.theme.zero_js_reading
+    assert cfg.search.mode == .Semantic
+    assert cfg.search.modal == .Inline
+    assert cfg.search.max_results == 15u64
+    assert cfg.search.max_edit_distance == 3u64
+    assert cfg.openapi.specs == ["openapi.json"]
+    assert cfg.openapi.route_prefix == "/api/v1"
+    assert !cfg.openapi.playground
+    assert cfg.plugins.len() == 1u64
+    assert cfg.plugins[0u64].options_json == "{\"theme\":\"dark\",\"scale\":2}"
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_json_config supports Mintlify docs.json drop-in compatibility" {
+    let mintlify_src = r##"{
+        "$schema": "https://mintlify.com/docs.json",
+        "theme": "maple",
+        "name": "Acme Developer Hub",
+        "description": "SDK and API documentation",
+        "favicon": "/favicon.svg",
+        "logo": {
+            "light": "/logo/light.svg",
+            "dark": "/logo/dark.svg"
+        },
+        "colors": {
+            "primary": "#0D9373",
+            "light": "#07C983",
+            "dark": "#0D9373"
+        },
+        "appearance": {
+            "default": "dark"
+        },
+        "fonts": {
+            "body": { "family": "Plus Jakarta Sans" }
+        },
+        "openapi": ["api/core.yaml", "api/webhooks.yaml"],
+        "api": {
+            "openapi": "api/billing.yaml",
+            "playground": { "mode": "hide" }
+        },
+        "navbar": {
+            "links": [
+                { "label": "Support", "href": "mailto:support@acme.dev" }
+            ]
+        },
+        "footer": {
+            "links": [
+                {
+                    "header": "Resources",
+                    "items": [
+                        { "label": "Status", "href": "https://status.acme.dev" }
+                    ]
+                }
+            ]
+        },
+        "navigation": {
+            "tabs": [
+                {
+                    "tab": "Guides",
+                    "groups": [
+                        {
+                            "group": "Getting Started",
+                            "pages": [
+                                "introduction",
+                                "quickstart",
+                                {
+                                    "group": "SDKs",
+                                    "pages": ["sdks/python", "sdks/blood"]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "tab": "API Reference",
+                    "openapi": "api/extra.yaml",
+                    "pages": ["api/overview"]
+                },
+                {
+                    "tab": "Blog",
+                    "href": "https://acme.dev/blog"
+                }
+            ]
+        }
+    }"##
+
+    let cfg = parse_config_auto("docs.json", mintlify_src)?
+    assert cfg.title == "Acme Developer Hub"
+    assert cfg.description == "SDK and API documentation"
+    assert cfg.theme.preset == "minimal"
+    assert cfg.theme.accent_light == "#0D9373"
+    assert cfg.theme.accent_dark == "#07C983"
+    assert cfg.theme.dark_mode == "dark"
+    assert cfg.theme.logo_light == .Some("/logo/light.svg")
+    assert cfg.theme.logo_dark == .Some("/logo/dark.svg")
+    assert cfg.theme.favicon == .Some("/favicon.svg")
+    assert cfg.theme.font_sans == .Some("Plus Jakarta Sans")
+
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar.len() == 2u64
+    assert cfg.nav.sidebar[0u64].title == "Guides"
+    assert cfg.nav.sidebar[1u64].title == "API Reference"
+    assert cfg.nav.header_links.len() == 2u64
+    assert cfg.nav.header_links[0u64].label == "Support"
+    assert cfg.nav.header_links[1u64].label == "Blog"
+    assert cfg.nav.header_links[1u64].external
+    assert cfg.nav.footer_links.len() == 1u64
+    assert cfg.nav.footer_links[0u64].label == "Status"
+
+    assert cfg.openapi.specs == ["api/core.yaml", "api/webhooks.yaml", "api/billing.yaml", "api/extra.yaml"]
+    assert !cfg.openapi.playground
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_json_config supports Mintlify single-string openapi, navigation.groups, and native override" {
+    let src = r##"{
+        "name": "Mintlify Name",
+        "title": "Native Title Wins",
+        "colors": { "primary": "#16A34A" },
+        "openapi": "openapi.yaml",
+        "navigation": {
+            "groups": [
+                { "group": "Start", "pages": ["intro", "install"] }
+            ],
+            "versions": [
+                { "version": "v2", "default": true },
+                { "version": "v1" }
+            ],
+            "languages": [
+                { "language": "en", "default": true },
+                { "language": "es" }
+            ]
+        }
+    }"##
+
+    let cfg = parse_json_config(src)?
+    assert cfg.title == "Native Title Wins"
+    assert cfg.theme.accent_light == "#16A34A"
+    assert cfg.theme.accent_dark == "#16A34A"
+    assert cfg.openapi.specs == ["openapi.yaml"]
+    assert cfg.nav.sidebar.len() == 1u64
+    assert cfg.nav.sidebar[0u64].title == "Start"
+    assert cfg.versions.enabled
+    assert cfg.versions.default_version == "v2"
+    assert cfg.versions.versions.len() == 2u64
+    assert cfg.i18n.default_locale == "en"
+    assert cfg.i18n.locales.len() == 2u64
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_config_auto rejects unsupported extensions and malformed inputs" {
+    let bad_ext = try parse_config_auto("blood-docs.yaml", "title: bad")
+    assert bad_ext.is_err()
+    if bad_ext is .Err(err) {
+        assert err.kind == .UnsupportedFormat
+        assert err.to_diagnostic("blood-docs.yaml").code == "BD_CFG_FORMAT"
+    }
+
+    let bad_toml = try parse_toml_config("title = [unterminated")
+    assert bad_toml.is_err()
+    if bad_toml is .Err(err) {
+        assert err.kind == .Syntax
+        assert err.line == 1u64
+    }
+
+    let bad_json = try parse_json_config("{\"title\": }")
+    assert bad_json.is_err()
+    if bad_json is .Err(err) {
+        assert err.kind == .Syntax
+        assert err.line == 1u64
+    }
+
+    let bad_type = try parse_toml_config("clean_urls = \"yes\"")
+    assert bad_type.is_err()
+    if bad_type is .Err(err) {
+        assert err.kind == .InvalidType
+        assert err.path == "clean_urls"
+    }
+
+    let bad_enum = try parse_json_config("{\"search\":{\"mode\":\"fuzzy-magic\"}}")
+    assert bad_enum.is_err()
+    if bad_enum is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "search.mode"
+    }
+
+    let neg_u64 = try parse_toml_config("[search]\nmax_results = -5\n")
+    assert neg_u64.is_err()
+    if neg_u64 is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "search.max_results"
+    }
+
+    let missing_plugin_name = try parse_toml_config("[[plugins]]\nenabled = true\n")
+    assert missing_plugin_name.is_err()
+    if missing_plugin_name is .Err(err) {
+        assert err.kind == .MissingField
+        assert err.path == "plugins[0].name"
+    }
+
+    let non_obj_json = try parse_json_config("[1, 2, 3]")
+    assert non_obj_json.is_err()
+    if non_obj_json is .Err(err) {
+        assert err.kind == .InvalidType
+    }
+}
+
+test "parse_json_config supports legacy Mintlify navigation array, anchors, and string logo" {
+    let legacy = r##"{
+        "name": "Legacy Mint",
+        "logo": "/brand/logo.svg",
+        "favicon": { "light": "/fav-light.ico", "dark": "/fav-dark.ico" },
+        "navigation": [
+            { "group": "Core", "pages": ["intro", "architecture"] }
+        ]
+    }"##
+
+    let cfg = parse_json_config(legacy)?
+    assert cfg.title == "Legacy Mint"
+    assert cfg.theme.logo_light == .Some("/brand/logo.svg")
+    assert cfg.theme.logo_dark == .Some("/brand/logo.svg")
+    assert cfg.theme.favicon == .Some("/fav-light.ico")
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar.len() == 1u64
+    assert cfg.nav.sidebar[0u64].title == "Core"
+    assert cfg.nav.sidebar[0u64].items.len() == 2u64
+
+    let with_anchors = r##"{
+        "name": "Anchored",
+        "navigation": {
+            "pages": ["overview"],
+            "anchors": [
+                { "anchor": "Community", "href": "https://discord.gg/example" }
+            ]
+        }
+    }"##
+    let cfg2 = parse_json_config(with_anchors)?
+    assert cfg2.nav.sidebar.len() == 1u64
+    assert cfg2.nav.sidebar[0u64].title == "Documentation"
+    assert cfg2.nav.header_links.len() == 1u64
+    assert cfg2.nav.header_links[0u64].label == "Community"
+    assert cfg2.nav.header_links[0u64].external
+}
+
+test "parse_json_config preserves Mintlify per-version default sidebar, pages, basePath, and per-locale nav" {
+    let versioned = r##"{
+        "name": "Versioned Mintlify",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "basePath": "/legacy-v1",
+                    "groups": [
+                        { "group": "Legacy Guide", "pages": ["v1/intro"] }
+                    ]
+                },
+                {
+                    "version": "v2",
+                    "default": true,
+                    "basePath": "/v2-current",
+                    "pages": ["v2/welcome", "v2/quickstart"]
+                }
+            ]
+        }
+    }"##
+
+    let cfg = parse_json_config(versioned)?
+    assert cfg.versions.enabled
+    assert cfg.versions.default_version == "v2"
+    assert cfg.versions.versions.len() == 2u64
+    assert cfg.versions.versions[0u64].id == "v1"
+    assert cfg.versions.versions[0u64].path == "/legacy-v1"
+    assert cfg.versions.versions[0u64].sidebar.len() == 1u64
+    assert cfg.versions.versions[0u64].sidebar[0u64].title == "Legacy Guide"
+    assert cfg.versions.versions[1u64].id == "v2"
+    assert cfg.versions.versions[1u64].path == "/v2-current"
+    assert cfg.versions.versions[1u64].sidebar.len() == 1u64
+    assert cfg.versions.versions[1u64].sidebar[0u64].title == "Documentation"
+    assert cfg.versions.versions[1u64].sidebar[0u64].items.len() == 2u64
+    // Top-level sidebar must come from the default version (v2), not v1
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar == cfg.versions.versions[1u64].sidebar
+    assert validate_config(cfg).is_empty()
+
+    let localized = r##"{
+        "name": "Localized Mintlify",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "groups": [
+                        { "group": "English Start", "pages": ["en/intro"] }
+                    ]
+                },
+                {
+                    "language": "fr",
+                    "default": true,
+                    "tabs": [
+                        {
+                            "tab": "Guides FR",
+                            "pages": ["fr/debut"]
+                        }
+                    ]
+                },
+                {
+                    "language": "ar",
+                    "dir": "rtl",
+                    "pages": ["ar/index"]
+                }
+            ]
+        }
+    }"##
+
+    let lcfg = parse_json_config(localized)?
+    assert lcfg.i18n.default_locale == "fr"
+    assert lcfg.i18n.locales.len() == 3u64
+    assert lcfg.i18n.locales[0u64].sidebar.len() == 1u64
+    assert lcfg.i18n.locales[0u64].sidebar[0u64].title == "English Start"
+    assert lcfg.i18n.locales[1u64].sidebar.len() == 1u64
+    assert lcfg.i18n.locales[1u64].sidebar[0u64].title == "Guides FR"
+    assert lcfg.i18n.locales[2u64].dir == .Rtl
+    assert lcfg.i18n.locales[2u64].sidebar.len() == 1u64
+    assert lcfg.i18n.locales[2u64].sidebar[0u64].items.len() == 1u64
+    // Default locale (fr) sidebar populates top-level sidebar
+    assert !lcfg.nav.auto_sidebar
+    assert lcfg.nav.sidebar == lcfg.i18n.locales[1u64].sidebar
+    assert validate_config(lcfg).is_empty()
+}
+
+test "parse_json_config rejects unsupported Mintlify navigation constructs, invalid icons, and malformed options_json" {
+    let unsupported_root = try parse_json_config(r##"{
+        "name": "Dropdown Site",
+        "navigation": {
+            "dropdowns": [{ "dropdown": "SDKs", "pages": ["sdk/intro"] }]
+        }
+    }"##)
+    assert unsupported_root.is_err()
+    if unsupported_root is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.dropdowns"
+    }
+
+    let unsupported_lang_ver = try parse_json_config(r##"{
+        "name": "Nested Lang Versions",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "versions": [{ "version": "v1", "pages": ["intro"] }]
+                }
+            ]
+        }
+    }"##)
+    assert unsupported_lang_ver.is_err()
+    if unsupported_lang_ver is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.languages[0].versions"
+    }
+
+    let bad_native_icon = try parse_json_config(r##"{
+        "nav": {
+            "sidebar": [
+                { "title": "Start", "icon": 42, "items": ["index"] }
+            ]
+        }
+    }"##)
+    assert bad_native_icon.is_err()
+    if bad_native_icon is .Err(err) {
+        assert err.kind == .InvalidType
+        assert err.path == "nav.sidebar[0].icon"
+    }
+
+    // Mintlify object icon `{ "name": "book" }` is accepted, while numeric icon fails
+    let ok_mint_icon = parse_json_config(r##"{
+        "name": "Icons",
+        "navigation": {
+            "groups": [
+                { "group": "Start", "icon": { "name": "book", "type": "solid" }, "pages": ["intro"] }
+            ]
+        }
+    }"##)?
+    assert ok_mint_icon.nav.sidebar[0u64].icon == .Some("book")
+
+    let bad_toml_opts = try parse_toml_config("[[plugins]]\nname = \"p\"\noptions_json = \"{not json\"\n")
+    assert bad_toml_opts.is_err()
+    if bad_toml_opts is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "plugins[0].options_json"
+    }
+
+    let bad_json_opts = try parse_json_config(r##"{
+        "plugins": [{ "name": "p", "options_json": "[unterminated" }]
+    }"##)
+    assert bad_json_opts.is_err()
+    if bad_json_opts is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "plugins[0].options_json"
+    }
+
+    // validate_config also catches malformed options_json on programmatically built SiteConfig
+    let bad_prog = SiteConfig {
+        plugins: [PluginConfig { name: "p", options_json: "{bad" }],
+    }
+    assert has_diag_code(validate_config(bad_prog), "BD_CFG_PLUGIN_OPTIONS_JSON")
+}
+
+test "parse_json_config resolves Mintlify sidebar deterministically across overrides, key order, and scoped links" {
+    // (a) Native versions.default_version override selects that version's sidebar
+    let ver_override = r##"{
+        "name": "Override Version",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "default": true,
+                    "groups": [{ "group": "V1 Docs", "pages": ["v1/intro"] }]
+                },
+                {
+                    "version": "v2",
+                    "groups": [{ "group": "V2 Docs", "pages": ["v2/intro"] }]
+                }
+            ]
+        },
+        "versions": {
+            "default_version": "v2"
+        }
+    }"##
+    let cfg_ver = parse_json_config(ver_override)?
+    assert cfg_ver.versions.default_version == "v2"
+    assert !cfg_ver.nav.auto_sidebar
+    assert cfg_ver.nav.sidebar.len() == 1u64
+    assert cfg_ver.nav.sidebar[0u64].title == "V2 Docs"
+
+    // (b) Native i18n.default_locale override selects that locale's sidebar
+    let loc_override = r##"{
+        "name": "Override Locale",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "default": true,
+                    "groups": [{ "group": "English Docs", "pages": ["en/intro"] }]
+                },
+                {
+                    "language": "fr",
+                    "groups": [{ "group": "French Docs", "pages": ["fr/intro"] }]
+                }
+            ]
+        },
+        "i18n": {
+            "default_locale": "fr"
+        }
+    }"##
+    let cfg_loc = parse_json_config(loc_override)?
+    assert cfg_loc.i18n.default_locale == "fr"
+    assert !cfg_loc.nav.auto_sidebar
+    assert cfg_loc.nav.sidebar.len() == 1u64
+    assert cfg_loc.nav.sidebar[0u64].title == "French Docs"
+
+    // (c) Key-order invariance: navigation.groups before navigation.versions == versions before groups
+    let order_a = r##"{
+        "name": "Order Test",
+        "navigation": {
+            "groups": [{ "group": "Top Group", "pages": ["top/intro"] }],
+            "versions": [
+                {
+                    "version": "v1",
+                    "groups": [{ "group": "V1 Group", "pages": ["v1/intro"] }]
+                }
+            ]
+        }
+    }"##
+    let order_b = r##"{
+        "name": "Order Test",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "groups": [{ "group": "V1 Group", "pages": ["v1/intro"] }]
+                }
+            ],
+            "groups": [{ "group": "Top Group", "pages": ["top/intro"] }]
+        }
+    }"##
+    let cfg_a = parse_json_config(order_a)?
+    let cfg_b = parse_json_config(order_b)?
+    assert cfg_a == cfg_b
+    assert cfg_a.nav.sidebar.len() == 1u64
+    assert cfg_a.nav.sidebar[0u64].title == "Top Group"
+    assert cfg_a.versions.versions[0u64].sidebar.len() == 1u64
+    assert cfg_a.versions.versions[0u64].sidebar[0u64].title == "V1 Group"
+
+    // (d) Version-scoped and locale-scoped tab links stay scoped and do not leak into global header_links
+    let scoped_links = r##"{
+        "name": "Scoped Links",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "tabs": [
+                        { "tab": "V1 Guide", "pages": ["v1/start"] },
+                        { "tab": "V1 Changelog", "href": "https://example.com/v1/changelog" }
+                    ]
+                },
+                {
+                    "version": "v2",
+                    "default": true,
+                    "tabs": [
+                        { "tab": "V2 Guide", "pages": ["v2/start"] },
+                        { "tab": "V2 Changelog", "href": "https://example.com/v2/changelog" }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let cfg_scoped = parse_json_config(scoped_links)?
+    assert cfg_scoped.nav.header_links.is_empty()
+    assert cfg_scoped.versions.versions[0u64].header_links.len() == 1u64
+    assert cfg_scoped.versions.versions[0u64].header_links[0u64].label == "V1 Changelog"
+    assert cfg_scoped.versions.versions[1u64].header_links.len() == 1u64
+    assert cfg_scoped.versions.versions[1u64].header_links[0u64].label == "V2 Changelog"
+    assert cfg_scoped.nav.sidebar == cfg_scoped.versions.versions[1u64].sidebar
+}
+
+test "parse_toml_config and parse_json_config produce identical SiteConfig for equivalent versioned and localized sidebars" {
+    let toml_ver = r##"
+title = "Parity Docs"
+
+[versions]
+enabled = true
+default_version = "v1"
+
+[[versions.versions]]
+id = "v1"
+label = "1.0"
+path = "v1"
+sidebar = [{ title = "V1 Guide", items = ["v1/intro", "v1/api"] }]
+header_links = [{ label = "V1 Notes", href = "https://example.com/v1", external = true }]
+"##
+    let json_ver = r##"{
+        "title": "Parity Docs",
+        "versions": {
+            "enabled": true,
+            "default_version": "v1",
+            "versions": [
+                {
+                    "id": "v1",
+                    "label": "1.0",
+                    "path": "v1",
+                    "sidebar": [{ "title": "V1 Guide", "items": ["v1/intro", "v1/api"] }],
+                    "header_links": [{ "label": "V1 Notes", "href": "https://example.com/v1", "external": true }]
+                }
+            ]
+        }
+    }"##
+    let tv = parse_toml_config(toml_ver)?
+    let jv = parse_json_config(json_ver)?
+    assert tv == jv
+    assert !tv.nav.auto_sidebar
+    assert tv.nav.sidebar.len() == 1u64
+    assert tv.nav.sidebar[0u64].title == "V1 Guide"
+    assert validate_config(tv).is_empty()
+
+    let toml_loc = r##"
+title = "Locale Parity"
+
+[i18n]
+default_locale = "fr"
+
+[[i18n.locales]]
+code = "en"
+label = "English"
+sidebar = [{ title = "English", items = ["en/intro"] }]
+
+[[i18n.locales]]
+code = "fr"
+label = "Francais"
+sidebar = [{ title = "Francais", items = ["fr/debut"] }]
+"##
+    let json_loc = r##"{
+        "title": "Locale Parity",
+        "i18n": {
+            "default_locale": "fr",
+            "locales": [
+                { "code": "en", "label": "English", "sidebar": [{ "title": "English", "items": ["en/intro"] }] },
+                { "code": "fr", "label": "Francais", "sidebar": [{ "title": "Francais", "items": ["fr/debut"] }] }
+            ]
+        }
+    }"##
+    let tl = parse_toml_config(toml_loc)?
+    let jl = parse_json_config(json_loc)?
+    assert tl == jl
+    assert !tl.nav.auto_sidebar
+    assert tl.nav.sidebar.len() == 1u64
+    assert tl.nav.sidebar[0u64].title == "Francais"
+    assert validate_config(tl).is_empty()
+}
+
+test "parse_json_config preserves key-order invariance inside nested Mintlify tabs, versions, and languages" {
+    // Reordering `groups` and `pages` inside a Mintlify tab yields identical sidebar items
+    let tab_a = r##"{
+        "name": "Tab Order",
+        "navigation": {
+            "tabs": [
+                {
+                    "tab": "Docs",
+                    "groups": [{ "group": "Sub", "pages": ["sub/a"] }],
+                    "pages": ["root/b"]
+                }
+            ]
+        }
+    }"##
+    let tab_b = r##"{
+        "name": "Tab Order",
+        "navigation": {
+            "tabs": [
+                {
+                    "tab": "Docs",
+                    "pages": ["root/b"],
+                    "groups": [{ "group": "Sub", "pages": ["sub/a"] }]
+                }
+            ]
+        }
+    }"##
+    let ta = parse_json_config(tab_a)?
+    let tb = parse_json_config(tab_b)?
+    assert ta == tb
+    assert ta.nav.sidebar[0u64].items.len() == 2u64
+
+    // Reordering `tabs` and `anchors` inside a Mintlify version yields identical sidebar and header_links
+    let ver_a = r##"{
+        "name": "Ver Link Order",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "tabs": [
+                        { "tab": "TabLink", "href": "https://example.com/t" },
+                        { "tab": "Guides", "pages": ["v1/g"] }
+                    ],
+                    "anchors": [
+                        { "anchor": "AnchorLink", "href": "https://example.com/a" }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let ver_b = r##"{
+        "name": "Ver Link Order",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "anchors": [
+                        { "anchor": "AnchorLink", "href": "https://example.com/a" }
+                    ],
+                    "tabs": [
+                        { "tab": "TabLink", "href": "https://example.com/t" },
+                        { "tab": "Guides", "pages": ["v1/g"] }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let va = parse_json_config(ver_a)?
+    let vb = parse_json_config(ver_b)?
+    assert va == vb
+    assert va.versions.versions[0u64].header_links.len() == 2u64
+    assert va.versions.versions[0u64].header_links[0u64].label == "TabLink"
+    assert va.versions.versions[0u64].header_links[1u64].label == "AnchorLink"
+
+    // Reordering `tabs` and `anchors` inside a Mintlify language yields identical sidebar and header_links
+    let lang_a = r##"{
+        "name": "Lang Link Order",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "tabs": [{ "tab": "TabL", "href": "https://example.com/lt" }],
+                    "anchors": [{ "anchor": "AnchL", "href": "https://example.com/la" }]
+                }
+            ]
+        }
+    }"##
+    let lang_b = r##"{
+        "name": "Lang Link Order",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "anchors": [{ "anchor": "AnchL", "href": "https://example.com/la" }],
+                    "tabs": [{ "tab": "TabL", "href": "https://example.com/lt" }]
+                }
+            ]
+        }
+    }"##
+    let la = parse_json_config(lang_a)?
+    let lb = parse_json_config(lang_b)?
+    assert la == lb
+    assert la.i18n.locales[0u64].header_links.len() == 2u64
+    assert la.i18n.locales[0u64].header_links[0u64].label == "TabL"
+    assert la.i18n.locales[0u64].header_links[1u64].label == "AnchL"
+}
+
+test "validate_config rejects surrounding whitespace on version and locale identifiers" {
+    let padded_locale = parse_json_config(r##"{
+        "i18n": {
+            "default_locale": " fr ",
+            "locales": [
+                { "code": "fr", "label": "French", "sidebar": [{ "title": "FR", "items": ["fr/a"] }] }
+            ]
+        }
+    }"##)?
+    assert padded_locale.nav.sidebar.is_empty()
+    let loc_diags = validate_config(padded_locale)
+    assert has_diag_code(loc_diags, "BD_CFG_INVALID_DEFAULT_LOCALE")
+
+    let padded_version = parse_json_config(r##"{
+        "versions": {
+            "enabled": true,
+            "default_version": " v2 ",
+            "versions": [
+                { "id": "v2", "label": "2.0", "sidebar": [{ "title": "V2", "items": ["v2/a"] }] }
+            ]
+        }
+    }"##)?
+    assert padded_version.nav.sidebar.is_empty()
+    let ver_diags = validate_config(padded_version)
+    assert has_diag_code(ver_diags, "BD_CFG_INVALID_DEFAULT_VERSION")
+
+    let padded_entries = SiteConfig {
+        versions: VersionsConfig {
+            enabled: true,
+            default_version: "v1",
+            versions: [VersionEntry { id: " v1 ", label: "1.0" }],
+        },
+        i18n: I18nConfig {
+            default_locale: "en",
+            locales: [LocaleEntry { code: " en ", label: "English" }],
+        },
+    }
+    let entry_diags = validate_config(padded_entries)
+    assert has_diag_code(entry_diags, "BD_CFG_INVALID_VERSION_ID")
+    assert has_diag_code(entry_diags, "BD_CFG_INVALID_LOCALE_CODE")
+}
+
+test "parse_json_config collects Mintlify group and nested subgroup openapi specs" {
+    let grouped = r##"{
+        "name": "Group OpenAPI",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "Core API",
+                    "openapi": "specs/core.yaml",
+                    "pages": [
+                        "api/overview",
+                        {
+                            "group": "Billing Subgroup",
+                            "openapi": ["specs/billing.yaml", "specs/invoices.yaml"],
+                            "pages": ["api/billing"]
+                        }
+                    ]
+                },
+                {
+                    "group": "Endpoints Only",
+                    "openapi": ["specs/admin.yaml"]
+                }
+            ]
+        }
+    }"##
+    let cfg = parse_json_config(grouped)?
+    assert cfg.openapi.specs == [
+        "specs/core.yaml",
+        "specs/billing.yaml",
+        "specs/invoices.yaml",
+        "specs/admin.yaml",
+    ]
+    assert cfg.nav.sidebar.len() == 2u64
+
+    let bad_group_openapi = try parse_json_config(r##"{
+        "name": "Bad Group OpenAPI",
+        "navigation": {
+            "groups": [
+                { "group": "API", "openapi": 123 }
+            ]
+        }
+    }"##)
+    assert bad_group_openapi.is_err()
+    if bad_group_openapi is .Err(err) {
+        assert err.kind == .InvalidType
+        assert err.path == "navigation.groups[0].openapi"
+    }
+}
+
+test "parse_json_config produces canonical openapi.specs order independent of JSON key order" {
+    // (a) Top-level navigation: tabs vs anchors vs groups
+    let nav_a = r##"{
+        "name": "Nav Spec Order",
+        "navigation": {
+            "groups": [{ "group": "G", "openapi": "g.yaml", "pages": ["g"] }],
+            "tabs": [{ "tab": "T", "openapi": "t.yaml", "pages": ["t"] }],
+            "anchors": [{ "anchor": "A", "openapi": "a.yaml", "pages": ["a"] }]
+        }
+    }"##
+    let nav_b = r##"{
+        "name": "Nav Spec Order",
+        "navigation": {
+            "anchors": [{ "anchor": "A", "pages": ["a"], "openapi": "a.yaml" }],
+            "tabs": [{ "tab": "T", "pages": ["t"], "openapi": "t.yaml" }],
+            "groups": [{ "group": "G", "pages": ["g"], "openapi": "g.yaml" }]
+        }
+    }"##
+    let ca = parse_json_config(nav_a)?
+    let cb = parse_json_config(nav_b)?
+    assert ca == cb
+    assert ca.openapi.specs == ["g.yaml", "t.yaml", "a.yaml"]
+
+    // (b) Inside versions and languages: openapi vs groups vs tabs vs anchors
+    let vl_a = r##"{
+        "name": "VL Spec Order",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "openapi": "v1-own.yaml",
+                    "groups": [{ "group": "VG", "openapi": "v1-g.yaml", "pages": ["v1/g"] }],
+                    "tabs": [{ "tab": "VT", "openapi": "v1-t.yaml", "pages": ["v1/t"] }],
+                    "anchors": [{ "anchor": "VA", "openapi": "v1-a.yaml", "pages": ["v1/a"] }]
+                }
+            ],
+            "languages": [
+                {
+                    "language": "en",
+                    "openapi": "en-own.yaml",
+                    "groups": [{ "group": "LG", "openapi": "en-g.yaml", "pages": ["en/g"] }],
+                    "tabs": [{ "tab": "LT", "openapi": "en-t.yaml", "pages": ["en/t"] }],
+                    "anchors": [{ "anchor": "LA", "openapi": "en-a.yaml", "pages": ["en/a"] }]
+                }
+            ]
+        }
+    }"##
+    let vl_b = r##"{
+        "name": "VL Spec Order",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "anchors": [{ "anchor": "LA", "pages": ["en/a"], "openapi": "en-a.yaml" }],
+                    "tabs": [{ "tab": "LT", "pages": ["en/t"], "openapi": "en-t.yaml" }],
+                    "groups": [{ "group": "LG", "pages": ["en/g"], "openapi": "en-g.yaml" }],
+                    "openapi": "en-own.yaml"
+                }
+            ],
+            "versions": [
+                {
+                    "version": "v1",
+                    "anchors": [{ "anchor": "VA", "pages": ["v1/a"], "openapi": "v1-a.yaml" }],
+                    "tabs": [{ "tab": "VT", "pages": ["v1/t"], "openapi": "v1-t.yaml" }],
+                    "groups": [{ "group": "VG", "pages": ["v1/g"], "openapi": "v1-g.yaml" }],
+                    "openapi": "v1-own.yaml"
+                }
+            ]
+        }
+    }"##
+    let cva = parse_json_config(vl_a)?
+    let cvb = parse_json_config(vl_b)?
+    assert cva == cvb
+    assert cva.openapi.specs == [
+        "v1-own.yaml",
+        "v1-g.yaml",
+        "v1-t.yaml",
+        "v1-a.yaml",
+        "en-own.yaml",
+        "en-g.yaml",
+        "en-t.yaml",
+        "en-a.yaml",
+    ]
+
+    // (c) Top-level openapi vs api.openapi vs navigation specs
+    let top_a = r##"{
+        "name": "Top Spec Order",
+        "openapi": "top.yaml",
+        "api": { "openapi": "api.yaml" },
+        "navigation": {
+            "groups": [{ "group": "G", "openapi": "nav.yaml", "pages": ["p"] }]
+        }
+    }"##
+    let top_b = r##"{
+        "name": "Top Spec Order",
+        "navigation": {
+            "groups": [{ "group": "G", "pages": ["p"], "openapi": "nav.yaml" }]
+        },
+        "api": { "openapi": "api.yaml" },
+        "openapi": "top.yaml"
+    }"##
+    let cta = parse_json_config(top_a)?
+    let ctb = parse_json_config(top_b)?
+    assert cta == ctb
+    assert cta.openapi.specs == ["top.yaml", "api.yaml", "nav.yaml"]
+}
+
+test "parse_json_config and parse_toml_config keep pages vs items and alias precedence key-order invariant" {
+    // Group with both `pages` and `items` (including nested subgroup openapi specs) in both key orders
+    let grp_a = r##"{
+        "name": "Group Pages Items",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "API",
+                    "pages": [
+                        "p1",
+                        { "group": "SubP", "openapi": "sub-p.yaml", "pages": ["sp1"] }
+                    ],
+                    "items": [
+                        "i1",
+                        { "group": "SubI", "openapi": "sub-i.yaml", "pages": ["si1"] }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let grp_b = r##"{
+        "name": "Group Pages Items",
+        "navigation": {
+            "groups": [
+                {
+                    "items": [
+                        "i1",
+                        { "pages": ["si1"], "openapi": "sub-i.yaml", "group": "SubI" }
+                    ],
+                    "pages": [
+                        "p1",
+                        { "pages": ["sp1"], "openapi": "sub-p.yaml", "group": "SubP" }
+                    ],
+                    "group": "API"
+                }
+            ]
+        }
+    }"##
+    let ga = parse_json_config(grp_a)?
+    let gb = parse_json_config(grp_b)?
+    assert ga == gb
+    assert ga.nav.sidebar[0u64].items.len() == 4u64
+    assert ga.nav.sidebar[0u64].items[0u64] == .Page { path: "p1", label: .None, badge: .None }
+    assert ga.nav.sidebar[0u64].items[2u64] == .Page { path: "i1", label: .None, badge: .None }
+    assert ga.openapi.specs == ["sub-p.yaml", "sub-i.yaml"]
+
+    // Same `pages` vs `items` canonical order inside TOML nav groups
+    let toml_grp_a = r##"
+[[nav.sidebar]]
+title = "G"
+pages = ["p1"]
+items = ["i1"]
+"##
+    let toml_grp_b = r##"
+[[nav.sidebar]]
+title = "G"
+items = ["i1"]
+pages = ["p1"]
+"##
+    let tga = parse_toml_config(toml_grp_a)?
+    let tgb = parse_toml_config(toml_grp_b)?
+    assert tga == tgb
+    assert tga.nav.sidebar[0u64].items[0u64] == .Page { path: "p1", label: .None, badge: .None }
+    assert tga.nav.sidebar[0u64].items[1u64] == .Page { path: "i1", label: .None, badge: .None }
+}
+
+test "parse_toml_config and parse_json_config agree on options_json vs options precedence in both key orders" {
+    let toml_a = r##"
+[[plugins]]
+name = "p"
+options_json = "{}"
+options = { a = 1 }
+"##
+    let toml_b = r##"
+[[plugins]]
+name = "p"
+options = { a = 1 }
+options_json = "{}"
+"##
+    let json_a = r##"{
+        "plugins": [{ "name": "p", "options_json": "{}", "options": { "a": 1 } }]
+    }"##
+    let json_b = r##"{
+        "plugins": [{ "name": "p", "options": { "a": 1 }, "options_json": "{}" }]
+    }"##
+
+    let pta = parse_toml_config(toml_a)?
+    let ptb = parse_toml_config(toml_b)?
+    let pja = parse_json_config(json_a)?
+    let pjb = parse_json_config(json_b)?
+    assert pta == ptb
+    assert pja == pjb
+    assert pta == pja
+    assert pta.plugins[0u64].options_json == "{}"
+}
+
+test "validate_config catches invalid config invariants" {
+    let bad = SiteConfig {
+        base_url: "ftp://invalid.example.com",
+        base_path: "docs/../secret",
+        src_dir: "  ",
+        out_dir: "",
+        cache_dir: "",
+        theme: ThemeConfig { preset: "neon", dark_mode: "auto" },
+        search: SearchConfig { enabled: true, max_results: 0u64, max_edit_distance: 4u64 },
+        versions: VersionsConfig {
+            enabled: true,
+            default_version: "v9",
+            versions: [
+                VersionEntry { id: "v1", label: "1.0" },
+                VersionEntry { id: "v1", label: "1.0 duplicate" },
+            ],
+        },
+        i18n: I18nConfig {
+            default_locale: "de",
+            locales: [
+                LocaleEntry { code: "en", label: "English" },
+                LocaleEntry { code: "en", label: "English Dup", fallback: .Some("fr") },
+            ],
+        },
+        openapi: OpenApiConfig { route_prefix: "api" },
+        rss: RssConfig { enabled: true, feed_path: "rss.xml", limit: 0u64 },
+        mcp: McpConfig { enabled: true, transport: "grpc", port: 0u64 },
+        markdown: MarkdownConfig { toc_min_depth: 5u64, toc_max_depth: 2u64 },
+        plugins: [
+            PluginConfig { name: "" },
+            PluginConfig { name: "dup" },
+            PluginConfig { name: "dup" },
+        ],
+    }
+
+    let diags = validate_config(bad)
+    assert has_diag_code(diags, "BD_CFG_EMPTY_SRC_DIR")
+    assert has_diag_code(diags, "BD_CFG_EMPTY_OUT_DIR")
+    assert has_diag_code(diags, "BD_CFG_EMPTY_CACHE_DIR")
+    assert has_diag_code(diags, "BD_CFG_INVALID_BASE_PATH")
+    assert has_diag_code(diags, "BD_CFG_INVALID_BASE_URL")
+    assert has_diag_code(diags, "BD_CFG_THEME_PRESET")
+    assert has_diag_code(diags, "BD_CFG_THEME_DARK_MODE")
+    assert has_diag_code(diags, "BD_CFG_SEARCH_EDIT_DISTANCE")
+    assert has_diag_code(diags, "BD_CFG_SEARCH_MAX_RESULTS")
+    assert has_diag_code(diags, "BD_CFG_TOC_RANGE")
+    assert has_diag_code(diags, "BD_CFG_DUP_VERSION")
+    assert has_diag_code(diags, "BD_CFG_UNKNOWN_DEFAULT_VERSION")
+    assert has_diag_code(diags, "BD_CFG_DUP_LOCALE")
+    assert has_diag_code(diags, "BD_CFG_UNKNOWN_DEFAULT_LOCALE")
+    assert has_diag_code(diags, "BD_CFG_UNKNOWN_LOCALE_FALLBACK")
+    assert has_diag_code(diags, "BD_CFG_OPENAPI_PREFIX")
+    assert has_diag_code(diags, "BD_CFG_RSS_FEED_PATH")
+    assert has_diag_code(diags, "BD_CFG_RSS_LIMIT")
+    assert has_diag_code(diags, "BD_CFG_MCP_TRANSPORT")
+    assert has_diag_code(diags, "BD_CFG_EMPTY_PLUGIN_NAME")
+    assert has_diag_code(diags, "BD_CFG_DUP_PLUGIN")
+
+    // Same src_dir and out_dir
+    let same_dir = SiteConfig { src_dir: "./docs", out_dir: "docs/" }
+    assert has_diag_code(validate_config(same_dir), "BD_CFG_SAME_SRC_OUT")
+
+    // Trailing slash base_path warning
+    let slash_cfg = SiteConfig { base_path: "/docs/" }
+    let slash_diags = validate_config(slash_cfg)
+    assert slash_diags.len() == 1u64
+    assert slash_diags[0u64].severity == .Warning
+    assert slash_diags[0u64].code == "BD_CFG_BASE_PATH_SLASH"
+
+    // HTTP MCP port validation
+    let bad_port = SiteConfig { mcp: McpConfig { enabled: true, transport: "http", port: 70000u64 } }
+    assert has_diag_code(validate_config(bad_port), "BD_CFG_MCP_PORT")
+}
+
+test "validate_config compares src_dir, out_dir, and cache_dir with lexical filesystem paths" {
+    // Leading `..` and absolute vs relative paths are distinct filesystem directories
+    assert validate_config(SiteConfig { src_dir: "../docs", out_dir: "docs" }).is_empty()
+    assert validate_config(SiteConfig { src_dir: "/docs", out_dir: "docs" }).is_empty()
+    assert validate_config(SiteConfig { src_dir: "../../docs", out_dir: "../docs" }).is_empty()
+    assert validate_config(SiteConfig {
+        src_dir: "../.blood-docs/cache",
+        cache_dir: ".blood-docs/cache",
+    }).is_empty()
+
+    // Equivalent normalized filesystem paths still emit collision diagnostics
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "./docs/", out_dir: "docs" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "a/../docs", out_dir: "docs" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "docs\\sub/", out_dir: "./docs/sub" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "../docs", out_dir: "./../docs/" }),
+        "BD_CFG_SAME_SRC_OUT",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { src_dir: "./docs/", cache_dir: "docs" }),
+        "BD_CFG_SAME_SRC_CACHE",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { out_dir: "./dist/", cache_dir: "dist" }),
+        "BD_CFG_SAME_OUT_CACHE",
+    )
+}
+
+test "parse_toml_config and parse_json_config deduplicate openapi.specs identically" {
+    let toml_obj = r##"
+[openapi]
+specs = ["a.yaml", "b.yaml", "a.yaml"]
+"##
+    let json_obj = r##"{
+        "openapi": { "specs": ["a.yaml", "b.yaml", "a.yaml"] }
+    }"##
+    let to = parse_toml_config(toml_obj)?
+    let jo = parse_json_config(json_obj)?
+    assert to == jo
+    assert to.openapi.specs == ["a.yaml", "b.yaml"]
+
+    let toml_top = r##"
+openapi = ["a.yaml", "b.yaml", "a.yaml"]
+"##
+    let json_top = r##"{
+        "openapi": ["a.yaml", "b.yaml", "a.yaml"]
+    }"##
+    let tt = parse_toml_config(toml_top)?
+    let jt = parse_json_config(json_top)?
+    assert tt == jt
+    assert tt.openapi.specs == ["a.yaml", "b.yaml"]
+}
+
+test "parse_toml_config rejects non-finite floats in plugin options" {
+    let cases: Vec<str> = [
+        "[[plugins]]\nname = \"p\"\noptions = { score = nan }\n",
+        "[[plugins]]\nname = \"p\"\noptions = { score = +inf }\n",
+        "[[plugins]]\nname = \"p\"\noptions = { score = -inf }\n",
+        "[[plugins]]\nname = \"p\"\noptions = { nested = [1.5, nan] }\n",
+    ]
+    for src in cases {
+        let res = try parse_toml_config(src)
+        assert res.is_err()
+        if res is .Err(err) {
+            assert err.kind == .InvalidValue
+            assert err.path == "plugins[0].options"
+        }
+    }
+}
+
+test "validate_config rejects query, fragment, backslash, control, and dot segments in URL paths" {
+    // base_path
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/manual?lang=en/sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/manual#frag" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs/./sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs\x01/sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs/%2e%2e/sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%2fb" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%5cb" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%00/b" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%FF/b" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/100%" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/%20docs" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs%20" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/%20" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/%20api" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api%20" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/%20rss.xml" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss.xml%20" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+
+    // Mintlify version with trailing encoded space must fail validation
+    let mintlify_space_ver = r##"{
+        "name": "Space Version",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1%20",
+                    "groups": [{ "group": "Guide", "pages": ["intro"] }]
+                }
+            ]
+        }
+    }"##
+    let sv_cfg = parse_json_config(mintlify_space_ver)?
+    assert has_diag_code(validate_config(sv_cfg), "BD_CFG_INVALID_VERSION_PATH")
+
+    // Interior encoded spaces remain valid and map cleanly to decoded output paths
+    assert validate_config(SiteConfig { base_path: "/my%20docs" }).is_empty()
+    let interior_space_route = source_path_to_route("intro.md", base_path: "/my%20docs")
+    assert interior_space_route.path == "/my%20docs/intro"
+    assert interior_space_route.to_output_rel_path(true) == "my docs/intro/index.html"
+
+    // Valid unencoded, lowercase percent-encoded, UTF-8, and Mintlify SemVer+build URL prefixes
+    assert validate_config(SiteConfig { base_path: "/C++" }).is_empty()
+    assert validate_config(SiteConfig { base_path: "/caf%c3%a9" }).is_empty()
+    assert validate_config(SiteConfig { base_path: "/café" }).is_empty()
+
+    let mintlify_build_ver = r##"{
+        "name": "SemVer Docs",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1.2.3+build.42",
+                    "groups": [{ "group": "Guide", "pages": ["intro"] }]
+                }
+            ]
+        }
+    }"##
+    let mv_cfg = parse_json_config(mintlify_build_ver)?
+    assert mv_cfg.versions.versions.len() == 1u64
+    assert mv_cfg.versions.versions[0u64].path == "v1.2.3+build.42"
+    assert validate_config(mv_cfg).is_empty()
+    let mv_route = source_path_to_route(
+        "intro.md",
+        version_prefix: .Some(mv_cfg.versions.versions[0u64].path.clone()),
+    )
+    assert mv_route.path == "/v1.2.3%2Bbuild.42/intro"
+    assert mv_route.to_output_rel_path(true) == "v1.2.3+build.42/intro/index.html"
+
+    // openapi.route_prefix
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api?v=2" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api#ref" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api/./v1" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+
+    // rss.feed_path
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss.xml?fmt=1" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss.xml#top" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/../rss.xml" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss\\feed.xml" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+
+    // VersionEntry.path
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "/v2?draft=1" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "/v2#latest" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "v2/../v1" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "v2\x01" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+
+    // Locale route-prefix collisions after case-insensitive / route normalization
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            i18n: I18nConfig {
+                default_locale: "en",
+                locales: [
+                    LocaleEntry { code: "en", label: "English" },
+                    LocaleEntry { code: "EN", label: "English Upper" },
+                ],
+            },
+        }),
+        "BD_CFG_DUP_LOCALE",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            i18n: I18nConfig {
+                default_locale: "en",
+                locales: [
+                    LocaleEntry { code: "en/", label: "English Slash" },
+                    LocaleEntry { code: "en", label: "English" },
+                ],
+            },
+        }),
+        "BD_CFG_DUP_LOCALE",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            i18n: I18nConfig {
+                default_locale: "en",
+                locales: [
+                    LocaleEntry { code: "en", label: "English" },
+                    LocaleEntry { code: "fr?v=1", label: "French" },
+                ],
+            },
+        }),
+        "BD_CFG_INVALID_LOCALE_CODE",
+    )
+}
+
+test "parse_json_config rejects unsupported nested Mintlify navigation keys inside a group" {
+    let nested_tabs = r##"{
+        "name": "Nested Group Tabs",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "Guides",
+                    "tabs": [
+                        { "tab": "Install", "pages": ["intro"], "openapi": "api.yaml" }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let res_tabs = try parse_json_config(nested_tabs)
+    assert res_tabs.is_err()
+    if res_tabs is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.groups[0].tabs"
+    }
+
+    let nested_anchors = r##"{
+        "name": "Nested Group Anchors",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "Guides",
+                    "anchors": [{ "anchor": "API", "pages": ["api"] }]
+                }
+            ]
+        }
+    }"##
+    let res_anchors = try parse_json_config(nested_anchors)
+    assert res_anchors.is_err()
+    if res_anchors is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.groups[0].anchors"
+    }
+}
