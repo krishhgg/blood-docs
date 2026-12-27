@@ -75,6 +75,11 @@ priv fn table_cell_open(is_head: bool, align: md.Align) -> str {
     }
 }
 
+priv struct RawTagFrame {
+    priv tag: str,
+    priv child_ns: NsKind,
+}
+
 priv struct RenderScratch {
     priv html_buf: html.Buffer,
     priv plain_buf: std.bytes.Bytes,
@@ -88,7 +93,8 @@ priv struct RenderScratch {
     priv output_truncated: bool,
     priv clean_block_mark: html.Buffer.Mark,
     priv clean_headings_len: u64,
-    priv raw_open_tags: Vec<str>,
+    priv raw_open_tags: Vec<RawTagFrame>,
+    priv raw_pending_raw_text: Option<str>,
     priv raw_html_ambiguous: bool,
     priv rollback_on_limit: bool,
     priv rolled_back_headings_len: Option<u64>,
@@ -113,6 +119,7 @@ priv fn RenderScratch.new() -> RenderScratch {
         clean_block_mark: init_mark,
         clean_headings_len: 0u64,
         raw_open_tags: [],
+        raw_pending_raw_text: .None,
         raw_html_ambiguous: false,
         rollback_on_limit: false,
         rolled_back_headings_len: .None,
@@ -135,6 +142,7 @@ priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.output_truncated = false
     s.clean_headings_len = 0u64
     s.raw_open_tags.clear()
+    s.raw_pending_raw_text = .None
     s.raw_html_ambiguous = false
     s.rollback_on_limit = false
     s.rolled_back_headings_len = .None
@@ -439,22 +447,95 @@ priv fn is_raw_text_tag(name: str) -> bool {
         || name == "noscript"
         || name == "noembed"
         || name == "noframes"
-        || name == "plaintext"
 }
 
-/// Conservatively tracks balanced raw HTML elements across emitted raw HTML snippets so
-/// `clean_block_mark` advances past demonstrably balanced raw-HTML blocks while staying frozen
-/// across unclosed, mismatched, or ambiguous raw HTML.
+priv fn current_raw_ns(stack: [RawTagFrame]) -> NsKind {
+    let n = stack.len()
+    if n == 0u64 { .Html } else { stack[n - 1u64].child_ns }
+}
+
+priv fn annotation_xml_has_html_encoding(raw: [u8], attr_from: u64, attr_to: u64, mut dec: std.bytes.Bytes) -> bool {
+    let p = attr_from
+    while p < attr_to {
+        while p < attr_to && (is_html_space(raw[p]) || raw[p] == '/') {
+            p += 1u64
+        }
+        if p >= attr_to || raw[p] == '>' {
+            break
+        }
+        let a_start = p
+        while p < attr_to && !is_attr_name_delim(raw[p]) {
+            p += 1u64
+        }
+        let a_end = p
+        if a_end == a_start {
+            p += 1u64
+            continue
+        }
+        while p < attr_to && is_html_space(raw[p]) {
+            p += 1u64
+        }
+        let has_val = false
+        let v_start = p
+        let v_end = p
+        if p < attr_to && raw[p] == '=' {
+            has_val = true
+            p += 1u64
+            while p < attr_to && is_html_space(raw[p]) {
+                p += 1u64
+            }
+            if p < attr_to && (raw[p] == '"' || raw[p] == '\'') {
+                let q = raw[p]
+                p += 1u64
+                v_start = p
+                let close = std.bytes.find_byte(raw, p, attr_to, q)
+                v_end = close
+                p = if close < attr_to { close + 1u64 } else { attr_to }
+            } else {
+                v_start = p
+                while p < attr_to && !is_html_space(raw[p]) && raw[p] != '>' {
+                    p += 1u64
+                }
+                v_end = p
+            }
+        }
+        if std.bytes.eq_ignore_ascii_case(raw, a_start, a_end, "encoding") {
+            if !has_val {
+                return false
+            }
+            decode_attr_value_into(raw[v_start..v_end], mut dec)
+            return is_html_annotation_encoding(dec.view_of())
+        }
+    }
+    false
+}
+
+/// Conservatively tracks balanced raw HTML elements across emitted raw HTML snippets with HTML5
+/// namespace awareness (HTML, SVG, MathML, and WHATWG integration points) and cross-snippet
+/// raw-text/RCDATA tracking so `clean_block_mark` advances past demonstrably balanced raw-HTML
+/// blocks while staying frozen across unclosed, non-void HTML `<tag/>`, or ambiguous raw HTML.
 priv fn update_raw_html_balance(
     raw: [u8],
-    mut raw_open_tags: Vec<str>,
+    mut raw_open_tags: Vec<RawTagFrame>,
+    mut pending_raw_text: Option<str>,
     mut ambiguous: bool,
+    mut dec: std.bytes.Bytes,
 ) {
     if ambiguous {
         return
     }
     let len = raw.len()
     let pos: u64 = 0u64
+
+    if pending_raw_text is .Some(pending_tag) {
+        if find_raw_text_close(raw, 0u64, pending_tag) is .Some(after_close) {
+            pending_raw_text = .None
+            pos = after_close
+        } else {
+            return
+        }
+    }
+
     while pos < len {
         let lt = std.bytes.find_byte(raw, pos, len, '<')
         if lt >= len {
@@ -504,7 +585,7 @@ priv fn update_raw_html_balance(
                 }
                 let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
                 let n = raw_open_tags.len()
-                if n > 0u64 && raw_open_tags[n - 1u64] == tag_name {
+                if n > 0u64 && raw_open_tags[n - 1u64].tag == tag_name {
                     raw_open_tags.truncate(n - 1u64)
                 } else {
                     ambiguous = true
@@ -532,23 +613,59 @@ priv fn update_raw_html_balance(
                 return
             }
             let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
-            if is_raw_void_tag(tag_name) || self_closing {
+            let cur_ns = current_raw_ns(raw_open_tags.view_of())
+
+            if cur_ns == .Html && is_raw_void_tag(tag_name) {
                 pos = after_gt
                 continue
             }
-            if is_raw_text_tag(tag_name) {
-                if find_raw_text_close(raw, after_gt, tag_name) is .Some(after_close) {
-                    pos = after_close
-                    continue
+            if self_closing && (cur_ns != .Html || tag_name == "svg" || tag_name == "math") {
+                pos = after_gt
+                continue
+            }
+            if cur_ns == .Html {
+                if tag_name == "plaintext" {
+                    ambiguous = true
+                    return
                 }
-                ambiguous = true
-                return
+                if is_raw_text_tag(tag_name) {
+                    if find_raw_text_close(raw, after_gt, tag_name) is .Some(after_close) {
+                        pos = after_close
+                        continue
+                    }
+                    pending_raw_text = .Some(move tag_name)
+                    return
+                }
             }
             if raw_open_tags.len() >= MAX_RAW_HTML_OPEN_DEPTH {
                 ambiguous = true
                 return
             }
-            raw_open_tags.push(move tag_name)
+            let next_ns: NsKind = if tag_name == "svg" {
+                .Svg
+            } else if tag_name == "math" {
+                .Math
+            } else if cur_ns == .Svg
+                && (tag_name == "foreignobject" || tag_name == "desc" || tag_name == "title")
+            {
+                .Html
+            } else if cur_ns == .Math
+                && (tag_name == "mi"
+                    || tag_name == "mo"
+                    || tag_name == "mn"
+                    || tag_name == "ms"
+                    || tag_name == "mtext")
+            {
+                .Html
+            } else if cur_ns == .Math
+                && tag_name == "annotation-xml"
+                && annotation_xml_has_html_encoding(raw, name_end, after_gt, mut dec)
+            {
+                .Html
+            } else {
+                cur_ns
+            }
+            raw_open_tags.push(RawTagFrame { tag: move tag_name, child_ns: next_ns })
             pos = after_gt
             continue
         }
@@ -560,6 +677,7 @@ priv fn checkpoint_if_clean(mut s: RenderScratch, headings_len: u64) {
     if !s.output_truncated
         && s.open_tags.is_empty()
         && s.raw_open_tags.is_empty()
+        && s.raw_pending_raw_text.is_none()
         && !s.raw_html_ambiguous
     {
         s.clean_block_mark = s.html_buf.mark()
@@ -582,7 +700,11 @@ priv fn trigger_output_limit(mut s: RenderScratch) {
     }
     s.output_truncated = true
     s.truncated_span = s.cur_span
-    if s.rollback_on_limit || !s.raw_open_tags.is_empty() || s.raw_html_ambiguous {
+    if s.rollback_on_limit
+        || !s.raw_open_tags.is_empty()
+        || s.raw_pending_raw_text.is_some()
+        || s.raw_html_ambiguous
+    {
         rollback_to_clean_boundary(mut s)
     } else {
         unwind_open_tags(mut s)
@@ -593,7 +715,11 @@ priv fn rollback_on_overflow(mut s: RenderScratch, local_mark: html.Buffer.Mark)
     if s.output_truncated {
         return
     }
-    if s.rollback_on_limit || !s.raw_open_tags.is_empty() || s.raw_html_ambiguous {
+    if s.rollback_on_limit
+        || !s.raw_open_tags.is_empty()
+        || s.raw_pending_raw_text.is_some()
+        || s.raw_html_ambiguous
+    {
         trigger_output_limit(mut s)
     } else {
         let _ = s.html_buf.rollback(local_mark)
@@ -680,7 +806,13 @@ priv fn write_raw(mut s: RenderScratch, raw: [u8], max_out: u64) -> bool {
         rollback_on_overflow(mut s, mark)
         return false
     }
-    update_raw_html_balance(raw, mut s.raw_open_tags, mut s.raw_html_ambiguous)
+    update_raw_html_balance(
+        raw,
+        mut s.raw_open_tags,
+        mut s.raw_pending_raw_text,
+        mut s.raw_html_ambiguous,
+        mut s.dec_buf,
+    )
     true
 }
 

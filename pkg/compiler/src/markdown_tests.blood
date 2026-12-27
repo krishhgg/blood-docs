@@ -580,6 +580,91 @@ test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_
     assert def_raw_full.html.contains("<h1 id=\"a\">A</h1>\n")
     assert def_raw_full.html.contains("</div>\n")
     assert def_raw_full.headings.len() == 1u64
+
+    // HTML5 non-void <div/> is an opening tag, not self-closing: rollback on output and deferred limits
+    let div_slash_out_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 38u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let div_slash_out = compile_markdown(
+        "div-slash.md",
+        "Intro\n\n<div/>\n\n# A\n\n</div>\n",
+        div_slash_out_opts,
+    )
+    assert div_slash_out.html.len() <= 38u64
+    assert count_diag_code(div_slash_out.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert div_slash_out.html == "<p>Intro</p>\n"
+    assert div_slash_out.headings.is_empty()
+
+    let div_slash_def_buf = std.text.Builder.new()
+    div_slash_def_buf.push_str("Intro\n\n<div/>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        div_slash_def_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    div_slash_def_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let div_slash_def = compile_markdown("div-slash-def.md", div_slash_def_buf.finish(), def_raw_limited)
+    assert count_diag_code(div_slash_def.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert div_slash_def.html == "<p>Intro</p>\n"
+    assert div_slash_def.headings.is_empty()
+
+    // Positive control: foreign self-closing <svg><path d="M0 0"/></svg> and <svg/> stay balanced
+    let svg_path_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 50u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let svg_path = compile_markdown(
+        "svg-self.md",
+        "A <svg><path d=\"M0 0\"/></svg>\n\nSecond <i>truncated paragraph</i>.\n",
+        svg_path_opts,
+    )
+    assert count_diag_code(svg_path.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_path.html == "<p>A <svg><path d=\"M0 0\"/></svg></p>\n"
+
+    let svg_root_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 25u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let svg_root = compile_markdown(
+        "svg-root.md",
+        "A <svg/>\n\nSecond <i>truncated</i>.\n",
+        svg_root_opts,
+    )
+    assert count_diag_code(svg_root.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_root.html == "<p>A <svg/></p>\n"
+
+    // Inline raw-text/RCDATA <textarea>ok</textarea> across separate Inline.Html events stays balanced
+    let ta_balanced = "First <textarea>ok</textarea>.\n\nSecond <i>truncated</i>.\n"
+    for cap in [40u64, 46u64] {
+        let ta_opts = CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        }
+        let ta_page = compile_markdown("ta-balanced.md", ta_balanced, ta_opts)
+        assert ta_page.html.len() <= cap
+        assert count_diag_code(ta_page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+        assert ta_page.html == "<p>First <textarea>ok</textarea>.</p>\n"
+        assert !ta_page.html.contains("<i>")
+    }
+
+    // Negative control: unclosed <textarea> before overflow rolls back cleanly with headings cleared
+    let ta_unclosed_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 70u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let ta_unclosed = compile_markdown(
+        "ta-unclosed.md",
+        "Intro\n\nStart <textarea>unclosed\n\n# A\n\nOverflowing tail paragraph text.\n",
+        ta_unclosed_opts,
+    )
+    assert ta_unclosed.html.len() <= 70u64
+    assert count_diag_code(ta_unclosed.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert ta_unclosed.html == "<p>Intro</p>\n"
+    assert ta_unclosed.headings.is_empty()
 }
 
 test "compile_markdown reports honest generated-HTML coordinates on post-render ScriptPolicy diagnostics" {
