@@ -1,0 +1,401 @@
+namespace bdocs.compiler
+
+priv fn has_diag_code(diags: [bdocs.core.Diagnostic], code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "verify_html_script_policy accepts safe semantic HTML and avoids false positives" {
+    let safe_html = """
+<!DOCTYPE html>
+<article data-note="onclick=1 <script>">
+  <h1 id="intro" title="onclick &lt;script&gt;">Intro to onclick and javascript: URLs</h1>
+  <p>Escaped code: <code>&lt;script&gt;alert(1)&lt;/script&gt;</code></p>
+  <pre><code class="language-html">&lt;img src="x" onerror="alert(1)"&gt;</code></pre>
+  <!-- <script>alert(1)</script> <img src=x onerror=alert(1)> -->
+  <style>a::before { content: "<script onclick=1>"; }</style>
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="preload" as="style" href="/assets/print.css">
+  <a href="/docs/guide#top">Guide</a>
+  <a href="https://example.com/?a=1&amp;tab=2">External</a>
+  <a href="mailto:docs@example.com">Mail</a>
+  <a href="javascript&amp;colon;alert(1)">Double-escaped literal</a>
+  <img src="data:image/png;base64,iVBORw0KGgo=" alt="pixel">
+  <span on="two-letter-ok">ok</span>
+</article>
+"""
+
+    assert is_strict_zero_js_html(safe_html)
+    assert verify_html_script_policy(safe_html, .NoScripts).is_empty()
+    assert verify_html_script_policy(safe_html, .DataOnly).is_empty()
+    assert verify_html_script_policy(safe_html, .Interactive).is_empty()
+}
+
+test "verify_html_script_policy enforces script rules across NoScripts, DataOnly, and Interactive" {
+    let raw_script = "<p>ok</p><script>alert(1)</script>"
+    assert !is_strict_zero_js_html(raw_script)
+    assert has_diag_code(verify_html_script_policy(raw_script, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(raw_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(raw_script, .Interactive).is_empty()
+
+    let mixed_case = "<ScRiPt>console.log(1)</ScRiPt>"
+    assert has_diag_code(verify_html_script_policy(mixed_case, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(mixed_case, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(mixed_case, .Interactive).is_empty()
+
+    let slash_sep = "<script/src=https://evil.test/x.js></script>"
+    assert has_diag_code(verify_html_script_policy(slash_sep, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(slash_sep, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(slash_sep, .Interactive).is_empty()
+
+    let unclosed_script = "<p>before</p><script"
+    assert has_diag_code(verify_html_script_policy(unclosed_script, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(unclosed_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    // JSON-LD and application/json data scripts: forbidden in NoScripts, allowed in DataOnly without src
+    let json_ld = "<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"html\":\"<img onerror=1>\"}</script>"
+    assert has_diag_code(verify_html_script_policy(json_ld, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(json_ld, .DataOnly).is_empty()
+    assert verify_html_script_policy(json_ld, .Interactive).is_empty()
+
+    let json_charset = "<script type=\"APPLICATION/JSON; charset=utf-8\">{\"ok\":true}</script>"
+    assert has_diag_code(verify_html_script_policy(json_charset, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(json_charset, .DataOnly).is_empty()
+
+    // DataOnly MUST reject JSON-LD if src/href/xlink:href is present or tag is unclosed
+    let json_ld_with_src = "<script type=\"application/ld+json\" src=\"/data.json\"></script>"
+    assert has_diag_code(verify_html_script_policy(json_ld_with_src, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let json_ld_unclosed = "<script type=\"application/ld+json\""
+    assert has_diag_code(verify_html_script_policy(json_ld_unclosed, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let module_script = "<script type=\"module\">import './a.js'</script>"
+    assert has_diag_code(verify_html_script_policy(module_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(module_script, .Interactive).is_empty()
+
+    let importmap_script = "<script type=\"importmap\">{}</script>"
+    assert has_diag_code(verify_html_script_policy(importmap_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    // Raw-text closing recovery: catches malicious tag immediately after </script> or </style>
+    let after_json_ld = "<script type=\"application/ld+json\">{\"x\":\"</scripture>\"}</script><img src=\"a\" onerror=\"alert(1)\">"
+    let after_diags = verify_html_script_policy(after_json_ld, .DataOnly)
+    assert after_diags.len() == 1u64
+    assert after_diags[0u64].code == "BD_SAFE_EVENT_HANDLER"
+
+    let after_style = "<style>/* <script> */</style><script>alert(1)</script>"
+    let style_diags = verify_html_script_policy(after_style, .NoScripts)
+    assert style_diags.len() == 1u64
+    assert style_diags[0u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+}
+
+test "verify_html_script_policy catches comment breakouts and link script preloads" {
+    let abrupt1 = "<!--><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(abrupt1, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let abrupt2 = "<!---><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(abrupt2, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let bang_close = "<!-- safe --!><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(bang_close, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let link_cases: Vec<str> = [
+        "<link rel=\"modulepreload\" href=\"/app.js\">",
+        "<link rel=\"preload ModulePreload\" href=\"/app.js\">",
+        "<link rel=\"preload\" as=\"script\" href=\"/app.js\">",
+        "<link rel=\"preload\" as=\"worker\" href=\"/w.js\">",
+        "<link rel=\"preload\" as=\"sharedworker\" href=\"/sw.js\">",
+        "<link rel=\"preload\" as=\"serviceworker\" href=\"/svc.js\">",
+    ]
+
+    for tag in link_cases {
+        assert has_diag_code(verify_html_script_policy(tag, .NoScripts).view_of(), "BD_SAFE_JS_RESOURCE")
+        assert has_diag_code(verify_html_script_policy(tag, .DataOnly).view_of(), "BD_SAFE_JS_RESOURCE")
+        assert verify_html_script_policy(tag, .Interactive).is_empty()
+    }
+}
+
+test "verify_html_script_policy blocks event handlers, srcdoc, and obfuscated executable URLs in all policies" {
+    let event_cases: Vec<str> = [
+        "<button onclick=\"alert(1)\">click</button>",
+        "<img src=\"x\" ONERROR=alert(1)>",
+        "<body onload='run()'>",
+        "<input onfocus=x>",
+        "<img/onerror=alert(1)>",
+        "<img src=\"x\"/onmouseover=\"x\">",
+        "<script onload=\"alert(1)\" src=\"/ok.js\"></script>",
+    ]
+
+    for html_case in event_cases {
+        assert has_diag_code(verify_html_script_policy(html_case, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+        assert has_diag_code(verify_html_script_policy(html_case, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+        assert has_diag_code(verify_html_script_policy(html_case, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+    }
+
+    let url_cases: Vec<str> = [
+        "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>",
+        "<iframe SRCDOC=\"hello\"></iframe>",
+        "<a href=\"javascript:alert(1)\">x</a>",
+        "<a href=\"&#106;avascript:alert(1)\">x</a>",
+        "<a href=\"&#106avascript:alert(1)\">x</a>",
+        "<a href=\"&#x6A;avascript:alert(1)\">x</a>",
+        "<a href=\"java&#x09;script:alert(1)\">x</a>",
+        "<a href=\"java&tab;script:alert(1)\">x</a>",
+        "<a href=\"java&Tab;script:alert(1)\">x</a>",
+        "<a href=\"java&newline;script:alert(1)\">x</a>",
+        "<a href=\"java&NewLine;script:alert(1)\">x</a>",
+        "<a href=\"javascript&colon;alert(1)\">x</a>",
+        "<a href=\"  \t\n JaVaScRiPt:alert(1)\">x</a>",
+        "<a href=\"vbscript:msgbox(1)\">x</a>",
+        "<a href=\"data:text/html,<script>alert(1)</script>\">x</a>",
+        "<object data=\"data:text/html;base64,PHNjcmlwdD4=\"></object>",
+        "<svg><use xlink:href=\"data:image/svg+xml,<svg/>\"></use></svg>",
+        "<a href=\"data:application/xhtml+xml,<html/>\">x</a>",
+        "<form action=\"javascript:x\"></form>",
+        "<button formaction=\"vbscript:y\">go</button>",
+        "<video poster=\"javascript:z\"></video>",
+        "<a href=\"/ok\" ping=\"https://ok.test javascript:alert(1)\">ping</a>",
+        "<script src=\"javascript:alert(1)\"></script>",
+    ]
+
+    for html_case in url_cases {
+        assert has_diag_code(verify_html_script_policy(html_case, .NoScripts).view_of(), "BD_SAFE_EXECUTABLE_URL")
+        assert has_diag_code(verify_html_script_policy(html_case, .DataOnly).view_of(), "BD_SAFE_EXECUTABLE_URL")
+        assert has_diag_code(verify_html_script_policy(html_case, .Interactive).view_of(), "BD_SAFE_EXECUTABLE_URL")
+    }
+}
+
+test "verify_html_script_policy reports accurate 1-based line and column locations" {
+    let html_doc = "<p>ok</p>\n<div>\n  <a href=\"javascript:alert(1)\">bad</a>\n</div>\n"
+    let diags = verify_html_script_policy(html_doc, .NoScripts)
+    assert diags.len() == 1u64
+    assert diags[0u64].code == "BD_SAFE_EXECUTABLE_URL"
+    assert diags[0u64].line == 3u64
+    assert diags[0u64].col == 6u64
+}
+
+test "verify_html_script_policy handles HTML5 end-tag attribute states without quote desync" {
+    let dq_name = "</div \" ><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(dq_name, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(dq_name, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(dq_name, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let sq_name = "</div ' ><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(sq_name, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(sq_name, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let quoted_gt = "</div a=\">\"><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(quoted_gt, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(quoted_gt, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let eq_in_name = "</a=\"><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(eq_in_name, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let bare_eq = "</div =\"><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(bare_eq, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+}
+
+test "verify_html_script_policy enforces foreign-content scanning and HTML RCDATA elements" {
+    // Foreign content (<svg> / <math>): <style> and <title> do NOT skip nested tags
+    let svg_style = "<svg><style><img src=x onerror=alert(1)></style></svg>"
+    assert has_diag_code(verify_html_script_policy(svg_style, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_style, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_style, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let math_style = "<math><style><img src=x onerror=alert(1)></style></math>"
+    assert has_diag_code(verify_html_script_policy(math_style, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(math_style, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(math_style, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let svg_title = "<svg><title><img src=x onerror=alert(1)></title></svg>"
+    assert has_diag_code(verify_html_script_policy(svg_title, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_title, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_title, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    // Normal HTML namespace: <style>, <title>, and <textarea> treat bodies as raw text / RCDATA
+    let html_style = "<style>body::after { content: \"<script>\"; }</style>"
+    assert is_strict_zero_js_html(html_style)
+
+    let html_title = "<title>Using the <script> tag</title>"
+    assert is_strict_zero_js_html(html_title)
+
+    let html_textarea = "<textarea>Example of a <script> element</textarea>"
+    assert is_strict_zero_js_html(html_textarea)
+
+    // Opening-tag attributes on <title> and <textarea> are still enforced
+    let bad_textarea = "<textarea onfocus=\"alert(1)\">ok</textarea>"
+    assert has_diag_code(verify_html_script_policy(bad_textarea, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(bad_textarea, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    // Exiting </svg> restores normal HTML RCDATA handling for subsequent <title>
+    let after_svg = "<svg><circle r=\"5\" /></svg><title>Using <script></title>"
+    assert is_strict_zero_js_html(after_svg)
+}
+
+test "verify_html_script_policy tracks WHATWG HTML integration points inside svg and math" {
+    // HTML integration points inside <svg> enter HTML namespace for descendants
+    assert is_strict_zero_js_html(
+        "<svg><foreignObject><textarea>Using the <script> tag</textarea></foreignObject></svg>",
+    )
+    assert is_strict_zero_js_html(
+        "<svg><foreignObject><title>Using <script></title></foreignObject></svg>",
+    )
+    assert is_strict_zero_js_html(
+        "<svg><desc><textarea>Using <script></textarea></desc></svg>",
+    )
+
+    // Real <script> inside <foreignObject> is still rejected
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><foreignObject><script>alert(1)</script></foreignObject></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_SCRIPT_FORBIDDEN",
+    )
+
+    // Nested <svg> inside <foreignObject> re-enters SVG namespace
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><foreignObject><svg><style><img src=x onerror=alert(1)></style></svg></foreignObject></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+
+    // <svg><title> itself stays in Data state so nested tags are scanned
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><title><img src=x onerror=alert(1)></title></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><style><img src=x onerror=alert(1)></style></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+
+    // MathML text integration points and HTML-encoded annotation-xml
+    assert is_strict_zero_js_html(
+        "<math><mtext><textarea>Using <script></textarea></mtext></math>",
+    )
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml encoding=\"text/html\"><textarea>Using <script></textarea></annotation-xml></math>",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><annotation-xml><style><img src=x onerror=alert(1)></style></annotation-xml></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+
+    // WHATWG foreign-content breakout tags (<div/>, <font color=...>, </br>) exit foreign content
+    assert is_strict_zero_js_html("<svg><div/><textarea>Using <script></textarea></svg>")
+    assert is_strict_zero_js_html("<svg><font color=\"red\"><textarea>Using <script></textarea></font></svg>")
+    assert is_strict_zero_js_html("<svg></br><textarea>Using <script></textarea></svg>")
+
+    // <font> without color/face/size and <mglyph> inside <svg> stay in SVG namespace
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><font><style><img src=x onerror=alert(1)></style></font></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><mglyph><style><img src=x onerror=alert(1)></style></mglyph></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    // <mglyph> inside MathML text integration point stays MathML foreign content
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><mi><mglyph><style><img src=x onerror=alert(1)></style></mglyph></mi></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    // <math> directly inside <svg> stays SVG (not MathML); <svg> directly inside <math> stays MathML
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><math><mi><textarea><img src=x onerror=alert(1)></textarea></mi></math></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><svg><foreignObject><textarea><img src=x onerror=alert(1)></textarea></foreignObject></svg></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+
+    // WHATWG §13.2.5: <svg> directly inside MathML <annotation-xml> enters SVG namespace
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml encoding=\"image/svg+xml\"><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>",
+    )
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>",
+    )
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml><g></g><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>",
+    )
+    // Negative controls: <style> inside SVG-in-annotation-xml is still foreign, and intervening <g> blocks the transition
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><annotation-xml encoding=\"image/svg+xml\"><svg><style><img src=x onerror=alert(1)></style></svg></annotation-xml></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><annotation-xml><g><svg><foreignObject><textarea><img src=x onerror=alert(1)></textarea></foreignObject></svg></g></annotation-xml></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+}
+
+test "verify_html_script_policy_bounded reports exact incremental UTF-8/CRLF line-col and caps output" {
+    let html_doc = "\u{FEFF}<p>Café 日本</p>\r\n<div><img src=\"x\" onerror=\"1\"></div>\n  <a href=\"javascript:2\">🚀</a>\r\n<script onload=\"3\">x</script>\n"
+    let all = verify_html_script_policy(html_doc, .NoScripts)
+    assert all.len() == 4u64
+
+    // Violation 0: onerror on line 2, col 19 ("<div><img src=\"x\" " is 18 chars)
+    assert all[0u64].code == "BD_SAFE_EVENT_HANDLER"
+    assert all[0u64].line == 2u64
+    assert all[0u64].col == 19u64
+
+    // Violation 1: href on line 3, col 6 ("  <a " is 5 chars)
+    assert all[1u64].code == "BD_SAFE_EXECUTABLE_URL"
+    assert all[1u64].line == 3u64
+    assert all[1u64].col == 6u64
+
+    // Violation 2: onload on line 4, col 9 ("<script " is 8 chars)
+    assert all[2u64].code == "BD_SAFE_EVENT_HANDLER"
+    assert all[2u64].line == 4u64
+    assert all[2u64].col == 9u64
+
+    // Violation 3: <script> tag on line 4, col 1 (using pre-captured tag_loc)
+    assert all[3u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+    assert all[3u64].line == 4u64
+    assert all[3u64].col == 1u64
+
+    // Bounded verification caps diagnostics cleanly
+    assert verify_html_script_policy_bounded(html_doc, .NoScripts, 0u64).is_empty()
+    let capped = verify_html_script_policy_bounded(html_doc, .NoScripts, 2u64)
+    assert capped.len() == 2u64
+    assert capped[0u64] == all[0u64]
+    assert capped[1u64] == all[1u64]
+}

@@ -1,0 +1,1213 @@
+namespace bdocs.compiler
+
+priv fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn is_tag_name_delim(b: u8) -> bool {
+    is_html_space(b) || b == '/' || b == '>'
+}
+
+priv fn is_attr_name_delim(b: u8) -> bool {
+    is_html_space(b) || b == '=' || b == '/' || b == '>'
+}
+
+priv fn trim_ascii_ws_bounds(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
+    let st = from
+    while st < to && bytes[st] <= 0x20u8 {
+        st += 1u64
+    }
+    let en = to
+    while en > st && bytes[en - 1u64] <= 0x20u8 {
+        en -= 1u64
+    }
+    (st, en)
+}
+
+priv fn is_event_handler_attr(bytes: [u8], from: u64, to: u64) -> bool {
+    to - from >= 3u64
+        && std.text.ascii_lower(bytes[from]) == 'o'
+        && std.text.ascii_lower(bytes[from + 1u64]) == 'n'
+}
+
+priv fn is_url_bearing_attr(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, from, to, "href")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "src")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "action")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "formaction")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "xlink:href")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "poster")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "data")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ping")
+}
+
+priv fn lookup_ascii_named_entity(name: [u8], terminated: bool) -> Option<u8> {
+    let n = name.len()
+    if !terminated {
+        return match n {
+            2u64 => if std.bytes.eq_ignore_ascii_case(name, 0u64, 2u64, "lt") { .Some('<') }
+                else if std.bytes.eq_ignore_ascii_case(name, 0u64, 2u64, "gt") { .Some('>') }
+                else { .None },
+            3u64 => if std.bytes.eq_ignore_ascii_case(name, 0u64, 3u64, "amp") { .Some('&') }
+                else { .None },
+            4u64 => if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "quot") { .Some('"') }
+                else { .None },
+            _ => .None,
+        }
+    }
+    match n {
+        2u64 => {
+            if std.bytes.eq_ignore_ascii_case(name, 0u64, 2u64, "lt") { .Some('<') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 2u64, "gt") { .Some('>') }
+            else { .None }
+        },
+        3u64 => {
+            if std.bytes.eq_ignore_ascii_case(name, 0u64, 3u64, "tab") { .Some('\t') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 3u64, "amp") { .Some('&') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 3u64, "sol") { .Some('/') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 3u64, "num") { .Some('#') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 3u64, "ast") { .Some('*') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 3u64, "hat") { .Some('^') }
+            else { .None }
+        },
+        4u64 => {
+            if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "quot") { .Some('"') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "apos") { .Some('\'') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "bsol") { .Some('\\') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "semi") { .Some(';') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "plus") { .Some('+') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "excl") { .Some('!') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "lpar") { .Some('(') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "rpar") { .Some(')') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "lsqb") { .Some('[') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "rsqb") { .Some(']') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "lcub") { .Some('{') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "vert") { .Some('|') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 4u64, "rcub") { .Some('}') }
+            else { .None }
+        },
+        5u64 => {
+            if std.bytes.eq_ignore_ascii_case(name, 0u64, 5u64, "colon") { .Some(':') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 5u64, "comma") { .Some(',') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 5u64, "quest") { .Some('?') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 5u64, "grave") { .Some('`') }
+            else { .None }
+        },
+        6u64 => {
+            if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "period") { .Some('.') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "equals") { .Some('=') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "dollar") { .Some('$') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "percnt") { .Some('%') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "midast") { .Some('*') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "commat") { .Some('@') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "lbrack") { .Some('[') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "rbrack") { .Some(']') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "lowbar") { .Some('_') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "lbrace") { .Some('{') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "verbar") { .Some('|') }
+            else if std.bytes.eq_ignore_ascii_case(name, 0u64, 6u64, "rbrace") { .Some('}') }
+            else { .None }
+        },
+        7u64 => if std.bytes.eq_ignore_ascii_case(name, 0u64, 7u64, "newline") { .Some('\n') } else { .None },
+        8u64 => if std.bytes.eq_ignore_ascii_case(name, 0u64, 8u64, "underbar") { .Some('_') } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn hex_digit_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        10u64 + (b - 'a').to_u64()
+    } else if b >= 'A' && b <= 'F' {
+        10u64 + (b - 'A').to_u64()
+    } else {
+        255u64
+    }
+}
+
+/// Appends `raw` to `out` with HTML character references decoded in a single pass (decimal
+/// `&#...;`, hex `&#x...;` with optional trailing `;`, and all ASCII-producing WHATWG named
+/// entities including `&colon;`, `&tab;`/`&Tab;`, `&newline;`/`&NewLine;`, `&amp;`, `&sol;`).
+priv fn decode_attr_value_append(raw: [u8], mut out: std.bytes.Bytes) {
+    let len = raw.len()
+    if len == 0u64 {
+        return
+    }
+    let first_amp = std.bytes.find_byte(raw, 0u64, len, '&')
+    if first_amp == len {
+        out.push_bytes(raw)
+        return
+    }
+
+    out.reserve(len)
+    let seg: u64 = 0u64
+    let i = first_amp
+    while i < len {
+        let amp = if raw[i] == '&' { i } else { std.bytes.find_byte(raw, i, len, '&') }
+        if amp >= len || amp + 1u64 >= len {
+            break
+        }
+        let b1 = raw[amp + 1u64]
+        if b1 == '#' {
+            let k = amp + 2u64
+            let is_hex = k < len && (raw[k] == 'x' || raw[k] == 'X')
+            if is_hex {
+                k += 1u64
+            }
+            let digits_start = k
+            let radix: u64 = if is_hex { 16u64 } else { 10u64 }
+            let val: u64 = 0u64
+            while k < len {
+                let d = hex_digit_val(raw[k])
+                if d >= radix {
+                    break
+                }
+                if val < 0x11_0000u64 {
+                    val = val * radix + d
+                    if val > 0x11_0000u64 {
+                        val = 0x11_0000u64
+                    }
+                }
+                k += 1u64
+            }
+            if k > digits_start {
+                if k < len && raw[k] == ';' {
+                    k += 1u64
+                }
+                if amp > seg {
+                    out.push_bytes(raw[seg..amp])
+                }
+                let cp: u32 = if val == 0u64 || val > 0x10_FFFFu64 || (val >= 0xD800u64 && val <= 0xDFFFu64) {
+                    0xFFFDu32
+                } else if val >= 0x80u64 && val <= 0x9Fu64 {
+                    std.text.windows_1252_char(val.to_u8())
+                } else {
+                    val.to_u32()
+                }
+                let _ = out.push_scalar(cp)
+                seg = k
+            }
+            i = k
+        } else if std.text.is_ascii_alpha(b1) {
+            let k = amp + 1u64
+            let lim = std.num.min<u64>(len, amp + 32u64)
+            while k < lim && std.text.is_ascii_alnum(raw[k]) {
+                k += 1u64
+            }
+            let terminated = k < len && raw[k] == ';'
+            let next_after = if terminated { k + 1u64 } else { k }
+            let allow_no_semi = !terminated
+                && (k >= len || (raw[k] != '=' && !std.text.is_ascii_alnum(raw[k])))
+            if terminated || allow_no_semi {
+                if lookup_ascii_named_entity(raw[amp + 1u64..k], terminated) is .Some(decoded_byte) {
+                    if amp > seg {
+                        out.push_bytes(raw[seg..amp])
+                    }
+                    out.push_byte(decoded_byte)
+                    seg = next_after
+                }
+            }
+            i = next_after
+        } else {
+            i = amp + 1u64
+        }
+    }
+    if seg < len {
+        out.push_bytes(raw[seg..len])
+    }
+}
+
+priv fn decode_attr_value_into(raw: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    decode_attr_value_append(raw, mut out)
+}
+
+priv fn stack_starts_with(buf: [u8; 64], len: u64, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    let plen = pb.len()
+    if len < plen {
+        return false
+    }
+    for i in 0u64..plen {
+        if buf[i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn stack_range_eq(buf: [u8; 64], from: u64, to: u64, target: str) -> bool {
+    let tb: [u8] = target
+    let tlen = tb.len()
+    if to - from != tlen {
+        return false
+    }
+    for i in 0u64..tlen {
+        if buf[from + i] != tb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether a decoded URL starts with an executable scheme (`javascript:`, `vbscript:`, or
+/// active `data:` media types) after stripping ASCII controls `<= 0x20` and `0x7F` and lowercasing.
+priv fn is_executable_url_bytes(decoded: [u8]) -> bool {
+    let head: [u8; 64] = [0u8; 64]
+    let hlen: u64 = 0u64
+    for i in 0u64..decoded.len() {
+        let b = decoded[i]
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            continue
+        }
+        if hlen < 64u64 {
+            head[hlen] = std.text.ascii_lower(b)
+            hlen += 1u64
+        } else {
+            break
+        }
+    }
+
+    if stack_starts_with(head, hlen, "javascript:") || stack_starts_with(head, hlen, "vbscript:") {
+        return true
+    }
+    if !stack_starts_with(head, hlen, "data:") {
+        return false
+    }
+
+    let mt_end: u64 = 5u64
+    while mt_end < hlen && head[mt_end] != ',' && head[mt_end] != ';' {
+        mt_end += 1u64
+    }
+    stack_range_eq(head, 5u64, mt_end, "text/html")
+        || stack_range_eq(head, 5u64, mt_end, "image/svg+xml")
+        || stack_range_eq(head, 5u64, mt_end, "application/xhtml+xml")
+        || stack_range_eq(head, 5u64, mt_end, "text/javascript")
+        || stack_range_eq(head, 5u64, mt_end, "application/javascript")
+        || stack_range_eq(head, 5u64, mt_end, "text/ecmascript")
+        || stack_range_eq(head, 5u64, mt_end, "application/ecmascript")
+        || stack_range_eq(head, 5u64, mt_end, "text/xml")
+        || stack_range_eq(head, 5u64, mt_end, "application/xml")
+        || stack_range_eq(head, 5u64, mt_end, "text/xsl")
+        || stack_range_eq(head, 5u64, mt_end, "application/xslt+xml")
+}
+
+priv fn has_executable_url(decoded: [u8], is_ping: bool) -> bool {
+    if is_executable_url_bytes(decoded) {
+        return true
+    }
+    if !is_ping {
+        return false
+    }
+    let len = decoded.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        while pos < len && decoded[pos] <= 0x20u8 {
+            pos += 1u64
+        }
+        let tok_start = pos
+        while pos < len && decoded[pos] > 0x20u8 {
+            pos += 1u64
+        }
+        if pos > tok_start && is_executable_url_bytes(decoded[tok_start..pos]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_allowed_data_script_type(decoded: [u8]) -> bool {
+    let (st, en) = trim_ascii_ws_bounds(decoded, 0u64, decoded.len())
+    let semi = std.bytes.find_byte(decoded, st, en, ';')
+    let (_, essence_end) = trim_ascii_ws_bounds(decoded, st, semi)
+    std.bytes.eq_ignore_ascii_case(decoded, st, essence_end, "application/ld+json")
+        || std.bytes.eq_ignore_ascii_case(decoded, st, essence_end, "application/json")
+}
+
+priv fn rel_has_modulepreload(decoded: [u8]) -> bool {
+    let len = decoded.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        while pos < len && is_html_space(decoded[pos]) {
+            pos += 1u64
+        }
+        let tok_start = pos
+        while pos < len && !is_html_space(decoded[pos]) {
+            pos += 1u64
+        }
+        if pos > tok_start && std.bytes.eq_ignore_ascii_case(decoded, tok_start, pos, "modulepreload") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn as_is_script_resource(decoded: [u8]) -> bool {
+    let (st, en) = trim_ascii_ws_bounds(decoded, 0u64, decoded.len())
+    std.bytes.eq_ignore_ascii_case(decoded, st, en, "script")
+        || std.bytes.eq_ignore_ascii_case(decoded, st, en, "worker")
+        || std.bytes.eq_ignore_ascii_case(decoded, st, en, "sharedworker")
+        || std.bytes.eq_ignore_ascii_case(decoded, st, en, "serviceworker")
+}
+
+/// Finds the byte offset immediately after the end of an HTML comment starting at `open_pos`
+/// (`<!--`), returning `.None` if the comment is unclosed. Handles WHATWG abrupt closings
+/// (`<!-->`, `<!--->`) and both `-->` and `--!>` terminators.
+priv fn find_html_comment_end(bytes: [u8], open_pos: u64) -> Option<u64> {
+    let len = bytes.len()
+    let p = open_pos + 4u64
+    if p < len && bytes[p] == '>' {
+        return .Some(p + 1u64)
+    }
+    if p + 1u64 < len && bytes[p] == '-' && bytes[p + 1u64] == '>' {
+        return .Some(p + 2u64)
+    }
+    while p < len {
+        let hit = std.bytes.find_byte(bytes, p, len, '-')
+        if hit >= len {
+            return .None
+        }
+        if hit + 2u64 < len && bytes[hit + 1u64] == '-' {
+            if bytes[hit + 2u64] == '>' {
+                return .Some(hit + 3u64)
+            }
+            if bytes[hit + 2u64] == '!' && hit + 3u64 < len && bytes[hit + 3u64] == '>' {
+                return .Some(hit + 4u64)
+            }
+        }
+        p = hit + 1u64
+    }
+    .None
+}
+
+priv fn skip_html_comment(bytes: [u8], open_pos: u64) -> u64 {
+    find_html_comment_end(bytes, open_pos) ?? bytes.len()
+}
+
+@derive(Copy, Eq)
+priv enum TagSkipState {
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrVal,
+    DoubleQuoted,
+    SingleQuoted,
+    Unquoted,
+}
+
+/// Scans tag attributes starting after the tag name until the closing `>`, following WHATWG
+/// HTML5 attribute states so `"`/`'` inside an attribute name never swallow `>`. Returns
+/// `.Some((after_gt, self_closing))` when closed or `.None` if EOF is reached before `>`.
+priv fn scan_tag_attrs_end(bytes: [u8], start_pos: u64) -> Option<(u64, bool)> {
+    let len = bytes.len()
+    let pos = start_pos
+    let state: TagSkipState = .BeforeAttrName
+    while pos < len {
+        let b = bytes[pos]
+        match state {
+            .BeforeAttrName => {
+                if b == '>' {
+                    return .Some((pos + 1u64, false))
+                }
+                if b == '/' {
+                    if pos + 1u64 < len && bytes[pos + 1u64] == '>' {
+                        return .Some((pos + 2u64, true))
+                    }
+                } else if !is_html_space(b) {
+                    state = .AttrName
+                }
+            },
+            .AttrName => {
+                if b == '>' {
+                    return .Some((pos + 1u64, false))
+                }
+                if is_html_space(b) {
+                    state = .AfterAttrName
+                } else if b == '/' {
+                    if pos + 1u64 < len && bytes[pos + 1u64] == '>' {
+                        return .Some((pos + 2u64, true))
+                    }
+                    state = .BeforeAttrName
+                } else if b == '=' {
+                    state = .BeforeAttrVal
+                }
+            },
+            .AfterAttrName => {
+                if b == '>' {
+                    return .Some((pos + 1u64, false))
+                }
+                if b == '/' {
+                    if pos + 1u64 < len && bytes[pos + 1u64] == '>' {
+                        return .Some((pos + 2u64, true))
+                    }
+                    state = .BeforeAttrName
+                } else if b == '=' {
+                    state = .BeforeAttrVal
+                } else if !is_html_space(b) {
+                    state = .AttrName
+                }
+            },
+            .BeforeAttrVal => {
+                if b == '>' {
+                    return .Some((pos + 1u64, false))
+                }
+                if b == '"' {
+                    state = .DoubleQuoted
+                } else if b == '\'' {
+                    state = .SingleQuoted
+                } else if !is_html_space(b) {
+                    state = .Unquoted
+                }
+            },
+            .DoubleQuoted => {
+                if b == '"' {
+                    state = .BeforeAttrName
+                }
+            },
+            .SingleQuoted => {
+                if b == '\'' {
+                    state = .BeforeAttrName
+                }
+            },
+            .Unquoted => {
+                if b == '>' {
+                    return .Some((pos + 1u64, false))
+                }
+                if is_html_space(b) {
+                    state = .BeforeAttrName
+                }
+            },
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
+    match scan_tag_attrs_end(bytes, start_pos) {
+        .Some((after_gt, _)) => after_gt,
+        .None => bytes.len(),
+    }
+}
+
+priv fn find_raw_text_close(bytes: [u8], start_pos: u64, tag_name: str) -> Option<u64> {
+    let len = bytes.len()
+    let tlen = tag_name.len()
+    let pos = start_pos
+    while pos < len {
+        let lt = std.bytes.find_byte(bytes, pos, len, '<')
+        if lt + 2u64 + tlen > len {
+            return .None
+        }
+        if bytes[lt + 1u64] == '/' {
+            let name_start = lt + 2u64
+            let name_end = name_start + tlen
+            if std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, tag_name) {
+                if name_end < len && is_tag_name_delim(bytes[name_end]) {
+                    if scan_tag_attrs_end(bytes, name_end) is .Some((after_gt, _)) {
+                        return .Some(after_gt)
+                    }
+                    return .None
+                }
+            }
+        }
+        pos = lt + 1u64
+    }
+    .None
+}
+
+priv fn skip_raw_text_element(bytes: [u8], start_pos: u64, tag_name: str) -> u64 {
+    find_raw_text_close(bytes, start_pos, tag_name) ?? bytes.len()
+}
+
+@derive(Copy, Eq)
+priv enum NsKind {
+    Html,
+    Svg,
+    Math,
+    MathTextIntegration,
+}
+
+priv fn is_foreign_ns(ns: NsKind) -> bool {
+    ns == .Svg || ns == .Math
+}
+
+/// Complete WHATWG HTML §13.2.6.5 foreign-content breakout start-tag check (44 unconditional HTML
+/// elements plus `<font>` when carrying a `color`, `face`, or `size` attribute).
+priv fn is_foreign_breakout_tag_bytes(
+    bytes: [u8],
+    from: u64,
+    to: u64,
+    has_font_breakout_attr: bool,
+) -> bool {
+    match to - from {
+        1u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "b")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "i")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "p")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "s")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "u")
+        },
+        2u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "br")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "dd")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "dl")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "dt")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "em")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h1")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h2")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h3")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h4")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h5")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "h6")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "hr")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "li")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ol")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "tt")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ul")
+        },
+        3u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "big")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "div")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "img")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "pre")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "sub")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "sup")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "var")
+        },
+        4u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "body")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "code")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "head")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "menu")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "meta")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "nobr")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ruby")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "span")
+                || (has_font_breakout_attr && std.bytes.eq_ignore_ascii_case(bytes, from, to, "font"))
+        },
+        5u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "embed")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "small")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "table")
+        },
+        6u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "center")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "strike")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "strong")
+        },
+        7u64 => std.bytes.eq_ignore_ascii_case(bytes, from, to, "listing"),
+        10u64 => std.bytes.eq_ignore_ascii_case(bytes, from, to, "blockquote"),
+        _ => false,
+    }
+}
+
+priv fn is_foreign_breakout_end_tag_bytes(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, from, to, "br")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "p")
+}
+
+priv fn is_font_breakout_attr_bytes(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, from, to, "color")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "face")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "size")
+}
+
+priv fn is_math_text_exception_bytes(bytes: [u8], from: u64, to: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, from, to, "mglyph")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "malignmark")
+}
+
+priv fn eq_bytes_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// WHATWG HTML §13.2.5 tree-construction dispatcher namespace for a start tag given the current
+/// open-element namespace (`top_ns`) and whether the adjusted current node is a MathML
+/// `annotation-xml` element.
+priv fn effective_start_tag_ns(
+    top_ns: NsKind,
+    top_is_math_annotation_xml: bool,
+    tag_name: [u8],
+) -> NsKind {
+    if top_ns == .MathTextIntegration {
+        if is_math_text_exception_bytes(tag_name, 0u64, tag_name.len()) { .Math } else { .Html }
+    } else if top_is_math_annotation_xml
+        && std.bytes.eq_ignore_ascii_case(tag_name, 0u64, tag_name.len(), "svg")
+    {
+        .Html
+    } else {
+        top_ns
+    }
+}
+
+/// WHATWG HTML §13.2.6.4.7 / §13.2.6.5 child namespace entered by a non-self-closing start tag
+/// after dispatching in `effective_ns`.
+priv fn child_ns_for_start_tag(
+    effective_ns: NsKind,
+    tag_name: [u8],
+    is_html_annotation_xml: bool,
+) -> NsKind {
+    let n = tag_name.len()
+    if !is_foreign_ns(effective_ns) {
+        if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "svg") {
+            .Svg
+        } else if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "math") {
+            .Math
+        } else {
+            .Html
+        }
+    } else if effective_ns == .Svg {
+        if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "foreignobject")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "desc")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "title")
+        {
+            .Html
+        } else {
+            .Svg
+        }
+    } else {
+        if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mi")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mo")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mn")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "ms")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mtext")
+        {
+            .MathTextIntegration
+        } else if is_html_annotation_xml
+            && std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "annotation-xml")
+        {
+            .Html
+        } else {
+            .Math
+        }
+    }
+}
+
+priv const MAX_NS_STACK_DEPTH: u64 = 256u64
+
+@derive(Copy, Eq)
+priv struct NsFrame {
+    priv ns: NsKind,
+    priv is_math_annotation_xml: bool,
+    priv name_start: u64,
+    priv name_end: u64,
+}
+
+priv fn current_ns(stack: [NsFrame]) -> NsKind {
+    let n = stack.len()
+    if n == 0u64 { .Html } else { stack[n - 1u64].ns }
+}
+
+priv fn is_html_annotation_encoding(decoded: [u8]) -> bool {
+    let (st, en) = trim_ascii_ws_bounds(decoded, 0u64, decoded.len())
+    std.bytes.eq_ignore_ascii_case(decoded, st, en, "text/html")
+        || std.bytes.eq_ignore_ascii_case(decoded, st, en, "application/xhtml+xml")
+}
+
+priv fn pop_foreign_frames(mut stack: Vec<NsFrame>) {
+    while !stack.is_empty() && is_foreign_ns(stack[stack.len() - 1u64].ns) {
+        stack.truncate(stack.len() - 1u64)
+    }
+}
+
+priv fn pop_ns_on_end_tag(mut stack: Vec<NsFrame>, bytes: [u8], end_name: [u8]) {
+    let n = stack.len()
+    if n == 0u64 {
+        return
+    }
+    if is_foreign_ns(stack[n - 1u64].ns) {
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            let frame = stack[i]
+            if eq_bytes_ignore_ascii_case(bytes[frame.name_start..frame.name_end], end_name) {
+                stack.truncate(i)
+                return
+            }
+            if !is_foreign_ns(frame.ns) {
+                return
+            }
+        }
+        return
+    }
+    let top = stack[n - 1u64]
+    if eq_bytes_ignore_ascii_case(bytes[top.name_start..top.name_end], end_name) {
+        stack.truncate(n - 1u64)
+    }
+}
+
+/// Forward-only incremental `LineCol` cursor matching `line_col_at` in O(N) total time across a
+/// document (including leading UTF-8 BOM, LF, CRLF, lone CR, and UTF-8 scalar columns).
+@derive(Copy)
+priv struct LineColCursor {
+    priv pos: u64,
+    priv line: u64,
+    priv column: u64,
+}
+
+priv fn LineColCursor.new(src: str) -> LineColCursor {
+    let bytes: [u8] = src
+    let start: u64 = if bytes.len() >= 3u64
+        && bytes[0u64] == 0xEFu8
+        && bytes[1u64] == 0xBBu8
+        && bytes[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    LineColCursor { pos: start, line: 1u64, column: 1u64 }
+}
+
+priv fn LineColCursor.advance_to(mut cur: LineColCursor, src: str, byte_offset: u64) -> LineCol {
+    let bytes: [u8] = src
+    let len = bytes.len()
+    let clamped = std.num.min<u64>(byte_offset, len)
+    let target = src.floor_char_boundary(clamped)
+    if target < cur.pos {
+        return line_col_at(src, byte_offset)
+    }
+    while cur.pos < target {
+        let b = bytes[cur.pos]
+        if b == '\n' {
+            cur.line += 1u64
+            cur.column = 1u64
+            cur.pos += 1u64
+        } else if b == '\r' {
+            if cur.pos + 1u64 < len && bytes[cur.pos + 1u64] == '\n' {
+                if cur.pos + 2u64 <= target {
+                    cur.line += 1u64
+                    cur.column = 1u64
+                    cur.pos += 2u64
+                } else {
+                    break
+                }
+            } else {
+                cur.line += 1u64
+                cur.column = 1u64
+                cur.pos += 1u64
+            }
+        } else if b < 0x80u8 {
+            cur.column += 1u64
+            cur.pos += 1u64
+        } else {
+            let dec = std.text.decode_char(src, cur.pos)
+            cur.column += 1u64
+            cur.pos += dec.len
+        }
+    }
+    LineCol { line: cur.line, column: cur.column }
+}
+
+priv fn make_safety_diag_at(loc: LineCol, code: str, message: str) -> bdocs.core.Diagnostic {
+    bdocs.core.Diagnostic {
+        severity: .Error,
+        code: code.clone(),
+        file: "",
+        line: loc.line,
+        col: loc.column,
+        message: message.clone(),
+        hint: .None,
+    }
+}
+
+/// Verifies rendered HTML against `policy`, stopping once `max_diagnostics` violations have been
+/// recorded. Uses a byte-level HTML tag, attribute, comment, quoted-value, WHATWG namespace /
+/// integration-point, and raw-text (`<script>` / `<style>` / `<title>` / `<textarea>`) scanner
+/// with an O(N) incremental line/column cursor.
+pub fn verify_html_script_policy_bounded(
+    html_str: str,
+    policy: ScriptPolicy,
+    max_diagnostics: u64,
+) -> Vec<bdocs.core.Diagnostic> {
+    let diags: Vec<bdocs.core.Diagnostic> = []
+    if max_diagnostics == 0u64 {
+        return diags
+    }
+    let bytes: [u8] = html_str
+    let len = bytes.len()
+    let dec_buf = std.bytes.Bytes.new()
+    let ns_stack: Vec<NsFrame> = []
+    let cursor = LineColCursor.new(html_str)
+    let pos: u64 = 0u64
+
+    while pos < len {
+        let lt = std.bytes.find_byte(bytes, pos, len, '<')
+        if lt >= len || lt + 1u64 >= len {
+            break
+        }
+
+        let b1 = bytes[lt + 1u64]
+        if b1 == '!' {
+            if lt + 3u64 < len && bytes[lt + 2u64] == '-' && bytes[lt + 3u64] == '-' {
+                pos = skip_html_comment(bytes, lt)
+            } else {
+                let gt = std.bytes.find_byte(bytes, lt + 2u64, len, '>')
+                pos = if gt < len { gt + 1u64 } else { len }
+            }
+            continue
+        }
+        if b1 == '?' {
+            let gt = std.bytes.find_byte(bytes, lt + 2u64, len, '>')
+            pos = if gt < len { gt + 1u64 } else { len }
+            continue
+        }
+        if b1 == '/' {
+            if lt + 2u64 < len && std.text.is_ascii_alpha(bytes[lt + 2u64]) {
+                let end_name_start = lt + 2u64
+                let end_name_end = end_name_start + 1u64
+                while end_name_end < len && !is_tag_name_delim(bytes[end_name_end]) {
+                    end_name_end += 1u64
+                }
+                if is_foreign_ns(current_ns(ns_stack.view_of()))
+                    && is_foreign_breakout_end_tag_bytes(bytes, end_name_start, end_name_end)
+                {
+                    pop_foreign_frames(mut ns_stack)
+                } else {
+                    pop_ns_on_end_tag(mut ns_stack, bytes, bytes[end_name_start..end_name_end])
+                }
+                pos = skip_tag_attrs_to_gt(bytes, end_name_end)
+            } else {
+                let gt = std.bytes.find_byte(bytes, lt + 2u64, len, '>')
+                pos = if gt < len { gt + 1u64 } else { len }
+            }
+            continue
+        }
+        if !std.text.is_ascii_alpha(b1) {
+            pos = lt + 1u64
+            continue
+        }
+
+        let tag_start = lt
+        let name_start = lt + 1u64
+        let p = name_start + 1u64
+        while p < len && !is_tag_name_delim(bytes[p]) {
+            p += 1u64
+        }
+        let name_end = p
+
+        let is_script_tag = std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "script")
+        let is_style_tag = !is_script_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "style")
+        let is_textarea_tag = !is_script_tag
+            && !is_style_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "textarea")
+        let is_title_tag = !is_script_tag
+            && !is_style_tag
+            && !is_textarea_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "title")
+        let is_link_tag = !is_script_tag
+            && !is_style_tag
+            && !is_textarea_tag
+            && !is_title_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "link")
+        let is_font_tag = !is_script_tag
+            && !is_style_tag
+            && !is_textarea_tag
+            && !is_title_tag
+            && !is_link_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "font")
+        let is_annotation_xml = !is_script_tag
+            && !is_style_tag
+            && !is_textarea_tag
+            && !is_title_tag
+            && !is_link_tag
+            && !is_font_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "annotation-xml")
+
+        let tag_loc = if is_script_tag || is_link_tag {
+            cursor.advance_to(html_str, tag_start)
+        } else {
+            LineCol { line: 1u64, column: 1u64 }
+        }
+
+        let script_has_src = false
+        let script_type_seen = false
+        let script_type_allowed = false
+        let link_is_js_resource = false
+        let annotation_encoding_seen = false
+        let annotation_is_html = false
+        let font_has_breakout_attr = false
+        let tag_closed = false
+        let self_closing = false
+
+        while p < len {
+            while p < len && is_html_space(bytes[p]) {
+                p += 1u64
+            }
+            if p >= len {
+                break
+            }
+            if bytes[p] == '>' {
+                p += 1u64
+                tag_closed = true
+                break
+            }
+            if bytes[p] == '/' {
+                p += 1u64
+                if p < len && bytes[p] == '>' {
+                    p += 1u64
+                    tag_closed = true
+                    self_closing = true
+                    break
+                }
+                continue
+            }
+
+            let attr_start = p
+            while p < len && !is_attr_name_delim(bytes[p]) {
+                p += 1u64
+            }
+            let attr_end = p
+            if attr_end == attr_start {
+                p += 1u64
+                continue
+            }
+
+            while p < len && is_html_space(bytes[p]) {
+                p += 1u64
+            }
+            let has_value = false
+            let val_start = p
+            let val_end = p
+            if p < len && bytes[p] == '=' {
+                has_value = true
+                p += 1u64
+                while p < len && is_html_space(bytes[p]) {
+                    p += 1u64
+                }
+                if p < len && (bytes[p] == '"' || bytes[p] == '\'') {
+                    let quote = bytes[p]
+                    p += 1u64
+                    val_start = p
+                    let close_q = std.bytes.find_byte(bytes, p, len, quote)
+                    val_end = close_q
+                    p = if close_q < len { close_q + 1u64 } else { len }
+                } else {
+                    val_start = p
+                    while p < len && !is_html_space(bytes[p]) && bytes[p] != '>' {
+                        p += 1u64
+                    }
+                    val_end = p
+                }
+            }
+
+            if is_event_handler_attr(bytes, attr_start, attr_end) {
+                let loc = cursor.advance_to(html_str, attr_start)
+                let attr_text = std.text.from_utf8_lossy(bytes[attr_start..attr_end])
+                diags.push(make_safety_diag_at(
+                    loc,
+                    "BD_SAFE_EVENT_HANDLER",
+                    "inline event handler attribute '$attr_text' is forbidden",
+                ))
+                if diags.len() >= max_diagnostics {
+                    return diags
+                }
+            }
+            if std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "srcdoc") {
+                let loc = cursor.advance_to(html_str, attr_start)
+                diags.push(make_safety_diag_at(
+                    loc,
+                    "BD_SAFE_EXECUTABLE_URL",
+                    "attribute 'srcdoc' is forbidden",
+                ))
+                if diags.len() >= max_diagnostics {
+                    return diags
+                }
+            }
+            if has_value && is_url_bearing_attr(bytes, attr_start, attr_end) {
+                decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
+                let is_ping = std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "ping")
+                if has_executable_url(dec_buf.view_of(), is_ping) {
+                    let loc = cursor.advance_to(html_str, attr_start)
+                    let attr_text = std.text.from_utf8_lossy(bytes[attr_start..attr_end])
+                    diags.push(make_safety_diag_at(
+                        loc,
+                        "BD_SAFE_EXECUTABLE_URL",
+                        "executable URL in attribute '$attr_text' is forbidden",
+                    ))
+                    if diags.len() >= max_diagnostics {
+                        return diags
+                    }
+                }
+            }
+
+            if is_script_tag {
+                if std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "src")
+                    || std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "href")
+                    || std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "xlink:href")
+                {
+                    script_has_src = true
+                } else if !script_type_seen
+                    && std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "type")
+                {
+                    script_type_seen = true
+                    if has_value {
+                        decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
+                        script_type_allowed = is_allowed_data_script_type(dec_buf.view_of())
+                    }
+                }
+            } else if is_link_tag && has_value && !link_is_js_resource {
+                if std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "rel") {
+                    decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
+                    if rel_has_modulepreload(dec_buf.view_of()) {
+                        link_is_js_resource = true
+                    }
+                } else if std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "as") {
+                    decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
+                    if as_is_script_resource(dec_buf.view_of()) {
+                        link_is_js_resource = true
+                    }
+                }
+            } else if is_annotation_xml
+                && !annotation_encoding_seen
+                && std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "encoding")
+            {
+                annotation_encoding_seen = true
+                if has_value {
+                    decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
+                    annotation_is_html = is_html_annotation_encoding(dec_buf.view_of())
+                }
+            } else if is_font_tag
+                && !font_has_breakout_attr
+                && is_font_breakout_attr_bytes(bytes, attr_start, attr_end)
+            {
+                font_has_breakout_attr = true
+            }
+        }
+
+        let cur_ns = current_ns(ns_stack.view_of())
+        if is_foreign_ns(cur_ns)
+            && is_foreign_breakout_tag_bytes(bytes, name_start, name_end, font_has_breakout_attr)
+        {
+            pop_foreign_frames(mut ns_stack)
+            cur_ns = current_ns(ns_stack.view_of())
+        }
+        let top_is_math_ann_xml = !ns_stack.is_empty()
+            && ns_stack[ns_stack.len() - 1u64].is_math_annotation_xml
+        let tag_bytes = bytes[name_start..name_end]
+        let effective_ns = effective_start_tag_ns(cur_ns, top_is_math_ann_xml, tag_bytes)
+        let in_foreign = is_foreign_ns(effective_ns)
+        let is_html_ann_xml = effective_ns == .Math && is_annotation_xml && annotation_is_html
+        let child_ns = child_ns_for_start_tag(effective_ns, tag_bytes, is_html_ann_xml)
+
+        if is_script_tag {
+            match policy {
+                .NoScripts => {
+                    diags.push(make_safety_diag_at(
+                        tag_loc,
+                        "BD_SAFE_SCRIPT_FORBIDDEN",
+                        "<script> tags are forbidden under ScriptPolicy.NoScripts",
+                    ))
+                    if diags.len() >= max_diagnostics {
+                        return diags
+                    }
+                },
+                .DataOnly => {
+                    if !tag_closed || script_has_src || !script_type_seen || !script_type_allowed {
+                        diags.push(make_safety_diag_at(
+                            tag_loc,
+                            "BD_SAFE_SCRIPT_FORBIDDEN",
+                            "<script> under ScriptPolicy.DataOnly requires a closed tag with no src and type application/ld+json or application/json",
+                        ))
+                        if diags.len() >= max_diagnostics {
+                            return diags
+                        }
+                    }
+                },
+                .Interactive => {},
+            }
+            if in_foreign && tag_closed && !self_closing && ns_stack.len() < MAX_NS_STACK_DEPTH {
+                ns_stack.push(NsFrame {
+                    ns: child_ns,
+                    is_math_annotation_xml: false,
+                    name_start: name_start,
+                    name_end: name_end,
+                })
+            }
+            pos = if !tag_closed {
+                len
+            } else if in_foreign {
+                p
+            } else {
+                skip_raw_text_element(bytes, p, "script")
+            }
+        } else if is_style_tag || is_textarea_tag || is_title_tag {
+            if in_foreign && tag_closed && !self_closing && ns_stack.len() < MAX_NS_STACK_DEPTH {
+                ns_stack.push(NsFrame {
+                    ns: child_ns,
+                    is_math_annotation_xml: false,
+                    name_start: name_start,
+                    name_end: name_end,
+                })
+            }
+            pos = if !tag_closed {
+                len
+            } else if in_foreign {
+                p
+            } else if is_style_tag {
+                skip_raw_text_element(bytes, p, "style")
+            } else if is_textarea_tag {
+                skip_raw_text_element(bytes, p, "textarea")
+            } else {
+                skip_raw_text_element(bytes, p, "title")
+            }
+        } else {
+            if is_link_tag && link_is_js_resource {
+                match policy {
+                    .NoScripts | .DataOnly => {
+                        diags.push(make_safety_diag_at(
+                            tag_loc,
+                            "BD_SAFE_JS_RESOURCE",
+                            "<link> script or worker preload is forbidden under active ScriptPolicy",
+                        ))
+                        if diags.len() >= max_diagnostics {
+                            return diags
+                        }
+                    },
+                    .Interactive => {},
+                }
+            }
+            if tag_closed
+                && !self_closing
+                && (in_foreign || is_foreign_ns(child_ns))
+                && ns_stack.len() < MAX_NS_STACK_DEPTH
+            {
+                let is_math_ann_xml = effective_ns == .Math && is_annotation_xml && !annotation_is_html
+                ns_stack.push(NsFrame {
+                    ns: child_ns,
+                    is_math_annotation_xml: is_math_ann_xml,
+                    name_start: name_start,
+                    name_end: name_end,
+                })
+            }
+            pos = p
+        }
+    }
+
+    diags
+}
+
+/// Verifies rendered HTML against `policy` using a byte-level HTML tag, attribute, comment,
+/// quoted-value, WHATWG namespace / integration-point, and raw-text scanner.
+pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdocs.core.Diagnostic> {
+    verify_html_script_policy_bounded(html_str, policy, std.u64.MAX)
+}
+
+/// Returns `true` when `html_str` satisfies `ScriptPolicy.NoScripts` with zero violations.
+pub fn is_strict_zero_js_html(html_str: str) -> bool {
+    verify_html_script_policy_bounded(html_str, .NoScripts, 1u64).is_empty()
+}

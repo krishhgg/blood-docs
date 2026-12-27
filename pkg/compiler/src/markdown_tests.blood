@@ -1,0 +1,840 @@
+namespace bdocs.compiler
+
+priv fn count_diag_code(diags: [bdocs.core.Diagnostic], code: str) -> u64 {
+    let n: u64 = 0u64
+    for d in diags {
+        if d.code == code {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "compile_markdown renders all GFM blocks, tight vs loose lists, tasks, ordered start, and tables" {
+    let doc = """
+# Heading One
+
+## Heading **Two** `code`
+
+Paragraph with *em*, **strong**, ~~del~~, `a < b & c`, and soft
+break plus hard  
+break.
+
+> Outer quote
+> > Inner quote
+
+- tight one
+- tight two
+  - nested item
+
+* loose one
+
+* loose two
+
++ [x] shipped
++ [ ] pending
+
+3. third
+4. fourth
+
+---
+
+```rust title="demo.rs"
+fn main() { println!("<ok & \\"safe\\">"); }
+```
+
+```c\\+\\+
+int x = 1;
+```
+
+```ts" onclick="alert(1)
+const ok = true;
+```
+
+| Plain | Left | Center | Right |
+| --- | :--- | :---: | ---: |
+| a | `x|y` | p\\|q | **9** |
+| short |
+"""
+
+    let options = CompileOptions.default()
+    let page = compile_markdown("docs/guide.md", doc, options)
+
+    assert page.source_path == "docs/guide.md"
+    assert page.dialect == .Markdown
+    assert page.body_offset == 0u64
+    assert !page.requires_js
+    assert page.script_policy == .NoScripts
+    assert page.plain_text == ""
+    assert page.toc.is_empty()
+    assert page.links.is_empty()
+    assert page.dependencies.is_empty()
+    assert page.diagnostics.is_empty()
+    assert is_strict_zero_js_html(page.html)
+    assert page.source_hash == bdocs.core.ContentHash.from_str(doc)
+    assert page.output_hash == bdocs.core.ContentHash.from_str(page.html)
+    assert page.options_hash == options.fingerprint()
+
+    // Headings
+    assert page.headings.len() == 2u64
+    assert page.headings[0u64].level == 1u64
+    assert page.headings[0u64].id == "heading-one"
+    assert page.headings[0u64].text == "Heading One"
+    assert page.headings[1u64].level == 2u64
+    assert page.headings[1u64].id == "heading-two-code"
+    assert page.headings[1u64].text == "Heading Two code"
+
+    assert page.html.contains("<h1 id=\"heading-one\">Heading One</h1>\n")
+    assert page.html.contains("<h2 id=\"heading-two-code\">Heading <strong>Two</strong> <code>code</code></h2>\n")
+
+    // Inlines & breaks
+    assert page.html.contains("<em>em</em>")
+    assert page.html.contains("<strong>strong</strong>")
+    assert page.html.contains("<del>del</del>")
+    assert page.html.contains("<code>a &lt; b &amp; c</code>")
+    assert page.html.contains("soft\nbreak plus hard<br>break.")
+
+    // Blockquotes
+    assert page.html.contains("<blockquote>\n<p>Outer quote</p>\n<blockquote>\n<p>Inner quote</p>\n</blockquote>\n</blockquote>\n")
+
+    // Tight vs loose lists
+    assert page.html.contains("<ul>\n<li>tight one</li>\n<li>tight two\n<ul>\n<li>nested item</li>\n</ul>\n</li>\n</ul>\n")
+    assert page.html.contains("<ul>\n<li><p>loose one</p>\n</li>\n<li><p>loose two</p>\n</li>\n</ul>\n")
+
+    // Task list
+    assert page.html.contains("<li><input type=\"checkbox\" disabled checked> shipped</li>\n")
+    assert page.html.contains("<li><input type=\"checkbox\" disabled> pending</li>\n")
+
+    // Ordered list start attribute
+    assert page.html.contains("<ol start=\"3\">\n<li>third</li>\n<li>fourth</li>\n</ol>\n")
+
+    // Thematic break
+    assert page.html.contains("<hr>\n")
+
+    // Code blocks with language sanitization and escaping
+    assert page.html.contains("<pre><code class=\"language-rust\">fn main() { println!(&quot;&lt;ok &amp; \\&quot;safe\\&quot;&gt;&quot;); }\n</code></pre>\n")
+    assert page.html.contains("<pre><code class=\"language-c++\">int x = 1;\n</code></pre>\n")
+    assert page.html.contains("<pre><code class=\"language-ts\">const ok = true;\n</code></pre>\n")
+    assert !page.html.contains("onclick=")
+
+    // Table with alignment, escaped pipes, code pipes, and padded ragged row
+    assert page.html.contains("<table>\n<thead>\n<tr>\n<th>Plain</th>\n<th style=\"text-align:left\">Left</th>\n<th style=\"text-align:center\">Center</th>\n<th style=\"text-align:right\">Right</th>\n</tr>\n</thead>\n<tbody>\n")
+    assert page.html.contains("<td>a</td>\n<td style=\"text-align:left\"><code>x|y</code></td>\n<td style=\"text-align:center\">p|q</td>\n<td style=\"text-align:right\"><strong>9</strong></td>\n")
+    assert page.html.contains("<td>short</td>\n<td style=\"text-align:left\"></td>\n<td style=\"text-align:center\"></td>\n<td style=\"text-align:right\"></td>\n")
+}
+
+test "compile_markdown handles links, nested image alt text, autolinks, and unsafe URLs" {
+    let doc = """
+[Safe *link*](https://example.com/a?x=1&y=2 "Title \\"quoted\\"")
+[Relative](/docs/start#top)
+[BadJS](javascript:alert(1))
+[BadEnc](java&#x09;script:alert(1))
+[BadVbs](vbscript:msgbox(1))
+[BadData](data:text/html,<script>alert(1)</script>)
+
+![outer *bold* `code` ![inner](/b.png)](/a.png "Pic")
+![bad pic](javascript:alert(1))
+
+<https://blood.test> <user@example.com> www.example.com <javascript:alert(1)>
+"""
+
+    let page = compile_markdown("docs/links.md", doc, CompileOptions.default())
+    assert is_strict_zero_js_html(page.html)
+
+    assert page.html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\" title=\"Title &quot;quoted&quot;\">Safe <em>link</em></a>")
+    assert page.html.contains("<a href=\"/docs/start#top\">Relative</a>")
+    assert !page.html.contains("href=\"javascript:")
+    assert !page.html.contains("href=\"vbscript:")
+    assert !page.html.contains("href=\"data:text/html")
+    assert page.html.contains("BadJS")
+    assert page.html.contains("BadEnc")
+    assert page.html.contains("BadVbs")
+    assert page.html.contains("BadData")
+
+    // Image nested alt text and unsafe image rejection
+    assert page.html.contains("<img src=\"/a.png\" alt=\"outer bold code inner\" title=\"Pic\">")
+    assert !page.html.contains("src=\"javascript:")
+    assert page.html.contains("bad pic")
+
+    // Autolinks: mailto: for Email, https:// for Www, safe Uri kept, unsafe Uri plain
+    assert page.html.contains("<a href=\"https://blood.test\">https://blood.test</a>")
+    assert page.html.contains("<a href=\"mailto:user@example.com\">user@example.com</a>")
+    assert page.html.contains("<a href=\"https://www.example.com\">www.example.com</a>")
+    assert page.html.contains("javascript:alert(1)")
+
+    // 4 unsafe links + 1 unsafe image + 1 unsafe autolink = 6 BD_MD_UNSAFE_URL warnings
+    assert count_diag_code(page.diagnostics.view_of(), "BD_MD_UNSAFE_URL") == 6u64
+}
+
+test "compile_markdown deduplicates heading IDs and preserves physical SourceSpan with BOM and frontmatter" {
+    let doc = "\u{FEFF}---\r\ntitle: \"Guide\"\r\n---\r\n# Café\r\n\r\n## Foo\r\n\r\n## Foo 1\r\n\r\n### Foo\r\n"
+    let page = compile_markdown("docs/bom.md", doc, CompileOptions.default())
+
+    assert page.frontmatter.title == .Some("Guide")
+    assert page.diagnostics.is_empty()
+    assert page.headings.len() == 4u64
+
+    assert page.headings[0u64].id == "café"
+    assert page.headings[0u64].text == "Café"
+    assert page.headings[0u64].span.slice_of(doc) == .Some("Café")
+    assert line_col_at(doc, page.headings[0u64].span.start) == LineCol { line: 4u64, column: 3u64 }
+
+    assert page.headings[1u64].id == "foo"
+    assert page.headings[1u64].span.slice_of(doc) == .Some("Foo")
+    assert line_col_at(doc, page.headings[1u64].span.start) == LineCol { line: 6u64, column: 4u64 }
+
+    assert page.headings[2u64].id == "foo-1"
+    assert page.headings[2u64].span.slice_of(doc) == .Some("Foo 1")
+    assert line_col_at(doc, page.headings[2u64].span.start) == LineCol { line: 8u64, column: 4u64 }
+
+    assert page.headings[3u64].id == "foo-2"
+    assert page.headings[3u64].span.slice_of(doc) == .Some("Foo")
+    assert line_col_at(doc, page.headings[3u64].span.start) == LineCol { line: 10u64, column: 5u64 }
+}
+
+test "compile_markdown escapes raw HTML by default and flags policy violations when allow_raw_html is true" {
+    let doc = "Intro <span onclick=\"alert(1)\">hi</span>\n\n<script>alert(1)</script>\n"
+
+    // Default safe mode: escapes raw HTML, emits BD_MD_RAW_HTML warnings, zero JS
+    let safe_page = compile_markdown("docs/raw.md", doc, CompileOptions.default())
+    assert is_strict_zero_js_html(safe_page.html)
+    assert safe_page.html.contains("&lt;span onclick=&quot;alert(1)&quot;&gt;")
+    assert safe_page.html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert count_diag_code(safe_page.diagnostics.view_of(), "BD_MD_RAW_HTML") >= 2u64
+    assert count_diag_code(safe_page.diagnostics.view_of(), "BD_SAFE_SCRIPT_FORBIDDEN") == 0u64
+
+    // allow_raw_html == true: emits raw HTML and post-render ScriptPolicy verifier catches violations
+    let raw_opts = CompileOptions { allow_raw_html: true, ..CompileOptions.default() }
+    let raw_page = compile_markdown("docs/raw.md", doc, raw_opts)
+    assert !is_strict_zero_js_html(raw_page.html)
+    assert count_diag_code(raw_page.diagnostics.view_of(), "BD_MD_RAW_HTML") == 0u64
+    assert count_diag_code(raw_page.diagnostics.view_of(), "BD_SAFE_EVENT_HANDLER") == 1u64
+    assert count_diag_code(raw_page.diagnostics.view_of(), "BD_SAFE_SCRIPT_FORBIDDEN") == 1u64
+}
+
+test "MarkdownCompiler reuse resets reference links, heading IDs, buffers, and error state completely" {
+    let comp = MarkdownCompiler.new()
+    let opts = CompileOptions.default()
+
+    let page1_src = "# Intro\n\nSee [ref].\n\n[ref]: https://a.test \"A\"\n"
+    let page2_src = "# Intro\n\nSee [ref].\n"
+    let page3_src = "# Intro\n\n[other][ref]\n\n[ref]: https://b.test\n"
+
+    let r1 = comp.compile_page("p1.md", page1_src, opts)
+    let f1 = compile_markdown("p1.md", page1_src, opts)
+    assert r1 == f1
+    assert r1.html.contains("<a href=\"https://a.test\" title=\"A\">ref</a>")
+
+    // Page 2 MUST NOT see [ref] from Page 1 and MUST get id="intro" (not "intro-1")
+    let r2 = comp.compile_page("p2.md", page2_src, opts)
+    let f2 = compile_markdown("p2.md", page2_src, opts)
+    assert r2 == f2
+    assert !r2.html.contains("https://a.test")
+    assert r2.html.contains("<p>See [ref].</p>\n")
+    assert r2.headings[0u64].id == "intro"
+
+    // Trigger limits and errors on intermediate calls, then confirm clean recovery
+    let tiny_out = CompileOptions {
+        limits: CompileLimits { max_output_bytes: 12u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let truncated = comp.compile_page("trunc.md", page1_src, tiny_out)
+    assert count_diag_code(truncated.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert truncated.html.len() <= 12u64
+
+    let bad_fm = comp.compile_page("bad.md", "---\ntitle: [unterminated\n", opts)
+    assert count_diag_code(bad_fm.diagnostics.view_of(), "BD_FM_ERROR") == 1u64
+
+    let r3 = comp.compile_page("p3.md", page3_src, opts)
+    let f3 = compile_markdown("p3.md", page3_src, opts)
+    assert r3 == f3
+    assert r3.html.contains("<a href=\"https://b.test\">other</a>")
+}
+
+test "compile_markdown enforces input, output, deferred, heading, diagnostic limits and frontmatter errors" {
+    // 1. max_input_bytes
+    let input_opts = CompileOptions {
+        limits: CompileLimits { max_input_bytes: 16u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let big_in = compile_markdown("big.md", "# This exceeds sixteen bytes easily\n", input_opts)
+    assert big_in.html == ""
+    assert big_in.headings.is_empty()
+    assert count_diag_code(big_in.diagnostics.view_of(), "BD_CMP_INPUT_TOO_LARGE") == 1u64
+    assert big_in.diagnostics[0u64].file == "big.md"
+
+    // 2. max_output_bytes with nested containers: cleanly closed and <= max_output_bytes
+    let nested_doc = "> - item one\n> - item two with **bold** text and more words\n> - item three\n"
+    let out_opts = CompileOptions {
+        limits: CompileLimits { max_output_bytes: 64u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let capped_out = compile_markdown("nested.md", nested_doc, out_opts)
+    assert capped_out.html.len() <= 64u64
+    assert count_diag_code(capped_out.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert is_strict_zero_js_html(capped_out.html)
+    assert capped_out.html.ends_with("</blockquote>\n")
+
+    // 3. max_deferred_md_bytes with forward reference marker followed by bulk text
+    let def_buf = std.text.Builder.new()
+    def_buf.push_str("See [later-ref].\n\n")
+    for _ in 0u64..40u64 {
+        def_buf.push_str("This paragraph waits in the deferred reference buffer until EOF.\n\n")
+    }
+    let def_doc = def_buf.finish()
+    let def_opts = CompileOptions {
+        limits: CompileLimits { max_deferred_md_bytes: 512u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let def_page = compile_markdown("deferred.md", def_doc, def_opts)
+    assert count_diag_code(def_page.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert is_strict_zero_js_html(def_page.html)
+
+    // 4. max_headings
+    let h_opts = CompileOptions {
+        limits: CompileLimits { max_headings: 2u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let h_page = compile_markdown("h.md", "# A\n## B\n### C\n#### D\n", h_opts)
+    assert h_page.headings.len() == 2u64
+
+    // 5. max_diagnostics
+    let d_opts = CompileOptions {
+        limits: CompileLimits { max_diagnostics: 2u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let d_page = compile_markdown(
+        "d.md",
+        "[a](javascript:1) [b](javascript:2) [c](javascript:3) [d](javascript:4)\n",
+        d_opts,
+    )
+    assert d_page.diagnostics.len() == 2u64
+
+    let zero_diag_opts = CompileOptions {
+        limits: CompileLimits { max_diagnostics: 0u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let zero_diag_page = compile_markdown("z.md", "[a](javascript:1)\n", zero_diag_opts)
+    assert zero_diag_page.diagnostics.is_empty()
+
+    // 6. Frontmatter errors: unterminated YAML, YAML syntax, TOML syntax
+    let fm_unterm = compile_markdown("u.md", "---\ntitle: \"Oops\"\n# Body\n", CompileOptions.default())
+    assert fm_unterm.html == ""
+    assert count_diag_code(fm_unterm.diagnostics.view_of(), "BD_FM_ERROR") == 1u64
+    assert fm_unterm.diagnostics[0u64].line == 1u64
+
+    let fm_yaml_bad = compile_markdown("y.md", "---\ndraft: \"not-a-bool\"\n---\n# Hi\n", CompileOptions.default())
+    assert fm_yaml_bad.html == ""
+    assert count_diag_code(fm_yaml_bad.diagnostics.view_of(), "BD_FM_ERROR") == 1u64
+
+    let fm_toml_bad = compile_markdown("t.md", "+++\ntitle = \n+++\n# Hi\n", CompileOptions.default())
+    assert fm_toml_bad.html == ""
+    assert count_diag_code(fm_toml_bad.diagnostics.view_of(), "BD_FM_ERROR") == 1u64
+    assert fm_toml_bad.diagnostics[0u64].line == 2u64
+}
+
+test "property: arbitrary Markdown compiled with default CompileOptions always satisfies is_strict_zero_js_html" {
+    let snippets: Vec<str> = [
+        "# Heading ",
+        "## Sub *em* `code` ",
+        "<script>alert(1)</script>\n",
+        "<ScRiPt/src=x></script>\n",
+        "<img src=x onerror=alert(1)>\n",
+        "<link rel=\"modulepreload\" href=\"/a.js\">\n",
+        "<iframe srcdoc=\"<script>1</script>\"></iframe>\n",
+        "[click](javascript:alert(1)) ",
+        "[enc](java&#x09;script:alert(1)) ",
+        "[vbs](vbscript:msgbox(1)) ",
+        "[data](data:text/html,<script>alert(1)</script>) ",
+        "[ok](/docs/guide?a=1&b=2#sec) ",
+        "![alt *b*](javascript:alert(1)) ",
+        "![ok ![in](/a.png)](/b.png \"t\") ",
+        "<javascript:alert(1)> ",
+        "www.example.com ",
+        "user@example.com ",
+        "> quote\n",
+        "- [x] task\n- [ ] todo\n",
+        "3. ordered\n",
+        "```js\" onclick=\"alert(1)\n<script>x</script>\n```\n",
+        "| A | B |\n| :--- | ---: |\n| `<script>` | [x](javascript:1) |\n",
+        "[ref][r]\n\n[r]: javascript:alert(1)\n",
+        "---\n",
+    ]
+
+    let reused = MarkdownCompiler.new()
+    let opts = CompileOptions.default()
+
+    verify.property(seed: 2026u64, trials: 64u64, name: "default_markdown_strict_zero_js") { mut t =>
+        let buf = std.text.Builder.new()
+        let parts = t.uint_span(1u64, 8u64)
+        for _ in 0u64..parts {
+            if t.pick(3u64) == 0u64 {
+                buf.push_str(t.utf8(24u64))
+                buf.push_str("\n\n")
+            } else {
+                buf.push_str(snippets[t.pick(snippets.len())])
+                buf.push_str("\n")
+            }
+        }
+        let doc = buf.finish()
+        let page = reused.compile_page("prop.md", doc, opts)
+
+        t.show("doc", doc)
+        t.show("html", page.html)
+
+        let zero_js = is_strict_zero_js_html(page.html)
+        let bounded = page.html.len() <= opts.limits.max_output_bytes
+            && page.headings.len() <= opts.limits.max_headings
+            && page.diagnostics.len() <= opts.limits.max_diagnostics
+
+        let spans_ok = true
+        for h in page.headings {
+            if h.span.slice_of(doc).is_none() {
+                spans_ok = false
+                break
+            }
+        }
+
+        zero_js && bounded && spans_ok
+    }
+}
+
+test "property: reused MarkdownCompiler produces output identical to fresh compile_markdown" {
+    let snippets: Vec<str> = [
+        "# Heading\n",
+        "## Sub *em* `code`\n",
+        "See [ref].\n\n[ref]: https://a.test\n",
+        "See [ref].\n",
+        "- [x] done\n- [ ] todo\n",
+        "3. three\n4. four\n",
+        "> quoted **text**\n",
+        "| A | B |\n| :--- | ---: |\n| `a|b` | [x](javascript:1) |\n",
+        "```rust\nlet x = 1 < 2;\n```\n",
+        "![alt *b*](/img.png \"t\")\n",
+    ]
+
+    let reused = MarkdownCompiler.new()
+    let opts = CompileOptions.default()
+
+    verify.property(seed: 2027u64, trials: 32u64, name: "markdown_compiler_reuse_equivalence") { mut t =>
+        let buf = std.text.Builder.new()
+        let parts = t.uint_span(1u64, 6u64)
+        for _ in 0u64..parts {
+            if t.pick(4u64) == 0u64 {
+                buf.push_str(t.utf8(16u64))
+                buf.push_str("\n\n")
+            } else {
+                buf.push_str(snippets[t.pick(snippets.len())])
+                buf.push_str("\n")
+            }
+        }
+        let doc = buf.finish()
+        let from_reused = reused.compile_page("reuse.md", doc, opts)
+        let from_fresh = compile_markdown("reuse.md", doc, opts)
+
+        t.show("doc", doc)
+        from_reused == from_fresh && is_strict_zero_js_html(from_reused.html)
+    }
+}
+
+test "compile_markdown never lets warnings suppress errors when max_diagnostics is reached" {
+    // 1. 260 raw-HTML warnings followed by BD_CMP_DEFERRED_LIMIT (default max_diagnostics: 256)
+    let def_buf = std.text.Builder.new()
+    for _ in 0u64..260u64 {
+        def_buf.push_str("<span>w</span> ")
+    }
+    def_buf.push_str("\n\nSee [later-ref].\n\n")
+    for _ in 0u64..40u64 {
+        def_buf.push_str("Deferred paragraph payload waiting until EOF for reference resolution.\n\n")
+    }
+    let def_opts = CompileOptions {
+        limits: CompileLimits { max_deferred_md_bytes: 512u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let def_page = compile_markdown("warn-def.md", def_buf.finish(), def_opts)
+    assert def_page.diagnostics.len() == 256u64
+    assert count_diag_code(def_page.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+
+    // 2. 260 warnings followed by BD_CMP_OUTPUT_TOO_LARGE
+    let out_buf = std.text.Builder.new()
+    for _ in 0u64..260u64 {
+        out_buf.push_str("<b>x</b> ")
+    }
+    out_buf.push_str("\n\nExtra paragraph triggering output limit.\n")
+    let out_opts = CompileOptions {
+        limits: CompileLimits { max_output_bytes: 4096u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let out_page = compile_markdown("warn-out.md", out_buf.finish(), out_opts)
+    assert out_page.diagnostics.len() == 256u64
+    assert count_diag_code(out_page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+
+    // 3. allow_raw_html: true + max_diagnostics: 1 -> BD_SAFE_SCRIPT_FORBIDDEN evicts warning
+    let safety_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_diagnostics: 1u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let safety_page = compile_markdown(
+        "warn-safe.md",
+        "[bad](javascript:1)\n\n<script>alert(1)</script>\n",
+        safety_opts,
+    )
+    assert safety_page.diagnostics.len() == 1u64
+    assert safety_page.diagnostics[0u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+    assert safety_page.diagnostics[0u64].severity == .Error
+
+    // 4. max_diagnostics: 0 still retains the first error so an errored page is never error-free
+    let zero_err_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_diagnostics: 0u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let zero_err_page = compile_markdown("zero-err.md", "<script>alert(1)</script>\n", zero_err_opts)
+    assert zero_err_page.diagnostics.len() == 1u64
+    assert zero_err_page.diagnostics[0u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+}
+
+test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_bytes truncation" {
+    let raw_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 17u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let single = compile_markdown("raw-trunc.md", "a <b>test</b>", raw_opts)
+    assert single.html.len() <= 17u64
+    assert count_diag_code(single.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert !single.html.contains("<b>")
+    assert single.html == ""
+
+    // Balanced raw-HTML paragraph completes cleanly and is preserved when paragraph 2 overflows
+    let multi_balanced = "First <b>ok</b>.\n\nSecond <i>truncated</i>.\n"
+    for cap in [40u64, 46u64] {
+        let multi_opts = CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        }
+        let multi = compile_markdown("raw-multi.md", multi_balanced, multi_opts)
+        assert multi.html.len() <= cap
+        assert count_diag_code(multi.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+        assert multi.html == "<p>First <b>ok</b>.</p>\n"
+        assert !multi.html.contains("<i>")
+    }
+
+    // Cross-block raw HTML: <div>\n\n# A\n\n</div> truncating before </div> rolls back completely
+    let cross_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 24u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let cross_page = compile_markdown("cross-raw.md", "<div>\n\n# A\n\n</div>\n", cross_opts)
+    assert cross_page.html.len() <= 24u64
+    assert count_diag_code(cross_page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert cross_page.html == ""
+    assert cross_page.headings.is_empty()
+
+    // Clean intro before cross-block raw HTML preserves intro and drops unclosed <div> and # A
+    let cross_intro_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 34u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let cross_intro = compile_markdown(
+        "cross-intro.md",
+        "Intro\n\n<div>\n\n# A\n\n</div>\n",
+        cross_intro_opts,
+    )
+    assert cross_intro.html.len() <= 34u64
+    assert count_diag_code(cross_intro.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert cross_intro.html == "<p>Intro</p>\n"
+    assert cross_intro.headings.is_empty()
+
+    // Deferred-limit termination inside unclosed cross-block raw HTML rolls back to clean boundary
+    let def_raw_buf = std.text.Builder.new()
+    def_raw_buf.push_str("Intro\n\n<div>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        def_raw_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    def_raw_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let def_raw_doc = def_raw_buf.finish()
+
+    let def_raw_limited = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_deferred_md_bytes: 512u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let def_raw_page = compile_markdown("def-raw.md", def_raw_doc, def_raw_limited)
+    assert count_diag_code(def_raw_page.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert def_raw_page.html == "<p>Intro</p>\n"
+    assert def_raw_page.headings.is_empty()
+
+    // Unlimited compilation of the same document succeeds with balanced <div>, # A, and </div>
+    let def_raw_full = compile_markdown(
+        "def-raw.md",
+        def_raw_doc,
+        CompileOptions { allow_raw_html: true, ..CompileOptions.default() },
+    )
+    assert def_raw_full.diagnostics.is_empty()
+    assert def_raw_full.html.contains("<div>\n")
+    assert def_raw_full.html.contains("<h1 id=\"a\">A</h1>\n")
+    assert def_raw_full.html.contains("</div>\n")
+    assert def_raw_full.headings.len() == 1u64
+
+    // HTML5 non-void <div/> is an opening tag, not self-closing: rollback on output and deferred limits
+    let div_slash_out_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 38u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let div_slash_out = compile_markdown(
+        "div-slash.md",
+        "Intro\n\n<div/>\n\n# A\n\n</div>\n",
+        div_slash_out_opts,
+    )
+    assert div_slash_out.html.len() <= 38u64
+    assert count_diag_code(div_slash_out.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert div_slash_out.html == "<p>Intro</p>\n"
+    assert div_slash_out.headings.is_empty()
+
+    let div_slash_def_buf = std.text.Builder.new()
+    div_slash_def_buf.push_str("Intro\n\n<div/>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        div_slash_def_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    div_slash_def_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let div_slash_def = compile_markdown("div-slash-def.md", div_slash_def_buf.finish(), def_raw_limited)
+    assert count_diag_code(div_slash_def.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert div_slash_def.html == "<p>Intro</p>\n"
+    assert div_slash_def.headings.is_empty()
+
+    // Positive control: foreign self-closing <svg><path d="M0 0"/></svg> and <svg/> stay balanced
+    let svg_path_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 50u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let svg_path = compile_markdown(
+        "svg-self.md",
+        "A <svg><path d=\"M0 0\"/></svg>\n\nSecond <i>truncated paragraph</i>.\n",
+        svg_path_opts,
+    )
+    assert count_diag_code(svg_path.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_path.html == "<p>A <svg><path d=\"M0 0\"/></svg></p>\n"
+
+    let svg_root_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 25u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let svg_root = compile_markdown(
+        "svg-root.md",
+        "A <svg/>\n\nSecond <i>truncated</i>.\n",
+        svg_root_opts,
+    )
+    assert count_diag_code(svg_root.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_root.html == "<p>A <svg/></p>\n"
+
+    // Inline raw-text/RCDATA <textarea>ok</textarea> across separate Inline.Html events stays balanced
+    let ta_balanced = "First <textarea>ok</textarea>.\n\nSecond <i>truncated</i>.\n"
+    for cap in [40u64, 46u64] {
+        let ta_opts = CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        }
+        let ta_page = compile_markdown("ta-balanced.md", ta_balanced, ta_opts)
+        assert ta_page.html.len() <= cap
+        assert count_diag_code(ta_page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+        assert ta_page.html == "<p>First <textarea>ok</textarea>.</p>\n"
+        assert !ta_page.html.contains("<i>")
+    }
+
+    // Negative control: unclosed <textarea> before overflow rolls back cleanly with headings cleared
+    let ta_unclosed_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 70u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let ta_unclosed = compile_markdown(
+        "ta-unclosed.md",
+        "Intro\n\nStart <textarea>unclosed\n\n# A\n\nOverflowing tail paragraph text.\n",
+        ta_unclosed_opts,
+    )
+    assert ta_unclosed.html.len() <= 70u64
+    assert count_diag_code(ta_unclosed.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert ta_unclosed.html == "<p>Intro</p>\n"
+    assert ta_unclosed.headings.is_empty()
+
+    // WHATWG foreign-content breakout: <div/> inside <svg>/<math> breaks out into HTML and opens <div>
+    let svg_break_out = compile_markdown(
+        "svg-break.md",
+        "Intro\n\n<svg>\n<div/>\n</svg>\n\n# A\n\n</div>\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 51u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert svg_break_out.html.len() <= 51u64
+    assert count_diag_code(svg_break_out.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_break_out.html == "<p>Intro</p>\n"
+    assert svg_break_out.headings.is_empty()
+
+    let math_break_out = compile_markdown(
+        "math-break.md",
+        "Intro\n\n<math>\n<div/>\n</math>\n\n# A\n\n</div>\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 53u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert math_break_out.html.len() <= 53u64
+    assert count_diag_code(math_break_out.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert math_break_out.html == "<p>Intro</p>\n"
+    assert math_break_out.headings.is_empty()
+
+    let svg_break_def_buf = std.text.Builder.new()
+    svg_break_def_buf.push_str("Intro\n\n<svg>\n<div/>\n</svg>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        svg_break_def_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    svg_break_def_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let svg_break_def = compile_markdown("svg-break-def.md", svg_break_def_buf.finish(), def_raw_limited)
+    assert count_diag_code(svg_break_def.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert svg_break_def.html == "<p>Intro</p>\n"
+    assert svg_break_def.headings.is_empty()
+
+    let math_break_def_buf = std.text.Builder.new()
+    math_break_def_buf.push_str("Intro\n\n<math>\n<div/>\n</math>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        math_break_def_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    math_break_def_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let math_break_def = compile_markdown("math-break-def.md", math_break_def_buf.finish(), def_raw_limited)
+    assert count_diag_code(math_break_def.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert math_break_def.html == "<p>Intro</p>\n"
+    assert math_break_def.headings.is_empty()
+
+    // <font color="red"> breaks out of <svg> and opens HTML <font>
+    let svg_font_break = compile_markdown(
+        "svg-font.md",
+        "Intro\n\n<svg>\n<font color=\"red\"/>\n</svg>\n\n# A\n\n</font>\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 64u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert svg_font_break.html.len() <= 64u64
+    assert count_diag_code(svg_font_break.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert svg_font_break.html == "<p>Intro</p>\n"
+    assert svg_font_break.headings.is_empty()
+
+    // WHATWG MathML text integration point exceptions (<mglyph/>, <malignmark/>) stay foreign self-closing
+    let math_mglyph = compile_markdown(
+        "math-mglyph.md",
+        "A <math><mi><mglyph src=\"x\" alt=\"x\"/></mi></math>\n\nSecond <i>truncated paragraph</i>.\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 64u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert math_mglyph.html.len() <= 64u64
+    assert count_diag_code(math_mglyph.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert math_mglyph.html == "<p>A <math><mi><mglyph src=\"x\" alt=\"x\"/></mi></math></p>\n"
+
+    let math_malignmark = compile_markdown(
+        "math-malignmark.md",
+        "A <math><mtext><malignmark/></mtext></math>\n\nSecond <i>truncated paragraph</i>.\n",
+        CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: 58u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert math_malignmark.html.len() <= 58u64
+    assert count_diag_code(math_malignmark.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert math_malignmark.html == "<p>A <math><mtext><malignmark/></mtext></math></p>\n"
+
+    // MathML <annotation-xml> -> <svg> transition agrees between markdown.blood and safety.blood
+    let raw_opts = CompileOptions { allow_raw_html: true, ..CompileOptions.default() }
+    let ann_svg_encoded = compile_markdown(
+        "ann-svg-enc.md",
+        "<math><annotation-xml encoding=\"image/svg+xml\"><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>\n",
+        raw_opts,
+    )
+    assert ann_svg_encoded.diagnostics.is_empty()
+    assert is_strict_zero_js_html(ann_svg_encoded.html)
+
+    let ann_svg_plain = compile_markdown(
+        "ann-svg-plain.md",
+        "<math><annotation-xml><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>\n",
+        raw_opts,
+    )
+    assert ann_svg_plain.diagnostics.is_empty()
+    assert is_strict_zero_js_html(ann_svg_plain.html)
+
+    let ann_svg_bad_style = compile_markdown(
+        "ann-svg-bad-style.md",
+        "<math><annotation-xml encoding=\"image/svg+xml\"><svg><style><img src=x onerror=alert(1)></style></svg></annotation-xml></math>\n",
+        raw_opts,
+    )
+    assert count_diag_code(ann_svg_bad_style.diagnostics.view_of(), "BD_SAFE_EVENT_HANDLER") == 1u64
+
+    let math_direct_svg_bad = compile_markdown(
+        "math-direct-svg-bad.md",
+        "<math><svg><foreignObject><textarea><img src=x onerror=alert(1)></textarea></foreignObject></svg></math>\n",
+        raw_opts,
+    )
+    assert count_diag_code(math_direct_svg_bad.diagnostics.view_of(), "BD_SAFE_EVENT_HANDLER") == 1u64
+}
+
+test "compile_markdown reports honest generated-HTML coordinates on post-render ScriptPolicy diagnostics" {
+    let doc = "---\ntitle: \"Frontmatter\"\n---\n<script>alert(1)</script>\n"
+    let raw_opts = CompileOptions { allow_raw_html: true, ..CompileOptions.default() }
+    let page = compile_markdown("docs/fm-script.md", doc, raw_opts)
+
+    assert count_diag_code(page.diagnostics.view_of(), "BD_SAFE_SCRIPT_FORBIDDEN") == 1u64
+    let diag = page.diagnostics[0u64]
+    assert diag.file == "docs/fm-script.md"
+    // Must not falsely claim Markdown line 1 when content started on Markdown line 4
+    assert diag.line == 0u64
+    assert diag.col == 0u64
+    assert diag.hint == .Some("detected in generated HTML at line 1, column 1")
+    let formatted = bdocs.core.format_diagnostic(diag)
+    assert !formatted.contains("docs/fm-script.md:1:1")
+    assert formatted.contains("generated HTML at line 1, column 1")
+}
+
+test "compile_markdown budgets trimmed image destinations tightly at exact max_output_bytes" {
+    let md_doc = "![preview](<  /image.png  >)\n"
+    let expected = "<p><img src=\"/image.png\" alt=\"preview\"></p>\n"
+    assert expected.len() == 44u64
+
+    for cap in 44u64..48u64 {
+        let page = compile_markdown(
+            "img-exact.md",
+            md_doc,
+            CompileOptions {
+                limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
+                ..CompileOptions.default()
+            },
+        )
+        assert page.html == expected
+        assert page.diagnostics.is_empty()
+    }
+
+    let too_tight = compile_markdown(
+        "img-tight.md",
+        md_doc,
+        CompileOptions {
+            limits: CompileLimits { max_output_bytes: 43u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert too_tight.html.len() <= 43u64
+    assert count_diag_code(too_tight.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+}
