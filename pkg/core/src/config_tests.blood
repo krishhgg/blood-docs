@@ -736,6 +736,124 @@ test "parse_json_config rejects unsupported Mintlify navigation constructs, inva
     assert has_diag_code(validate_config(bad_prog), "BD_CFG_PLUGIN_OPTIONS_JSON")
 }
 
+test "parse_json_config resolves Mintlify sidebar deterministically across overrides, key order, and scoped links" {
+    // (a) Native versions.default_version override selects that version's sidebar
+    let ver_override = r##"{
+        "name": "Override Version",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "default": true,
+                    "groups": [{ "group": "V1 Docs", "pages": ["v1/intro"] }]
+                },
+                {
+                    "version": "v2",
+                    "groups": [{ "group": "V2 Docs", "pages": ["v2/intro"] }]
+                }
+            ]
+        },
+        "versions": {
+            "default_version": "v2"
+        }
+    }"##
+    let cfg_ver = parse_json_config(ver_override)?
+    assert cfg_ver.versions.default_version == "v2"
+    assert !cfg_ver.nav.auto_sidebar
+    assert cfg_ver.nav.sidebar.len() == 1u64
+    assert cfg_ver.nav.sidebar[0u64].title == "V2 Docs"
+
+    // (b) Native i18n.default_locale override selects that locale's sidebar
+    let loc_override = r##"{
+        "name": "Override Locale",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "default": true,
+                    "groups": [{ "group": "English Docs", "pages": ["en/intro"] }]
+                },
+                {
+                    "language": "fr",
+                    "groups": [{ "group": "French Docs", "pages": ["fr/intro"] }]
+                }
+            ]
+        },
+        "i18n": {
+            "default_locale": "fr"
+        }
+    }"##
+    let cfg_loc = parse_json_config(loc_override)?
+    assert cfg_loc.i18n.default_locale == "fr"
+    assert !cfg_loc.nav.auto_sidebar
+    assert cfg_loc.nav.sidebar.len() == 1u64
+    assert cfg_loc.nav.sidebar[0u64].title == "French Docs"
+
+    // (c) Key-order invariance: navigation.groups before navigation.versions == versions before groups
+    let order_a = r##"{
+        "name": "Order Test",
+        "navigation": {
+            "groups": [{ "group": "Top Group", "pages": ["top/intro"] }],
+            "versions": [
+                {
+                    "version": "v1",
+                    "groups": [{ "group": "V1 Group", "pages": ["v1/intro"] }]
+                }
+            ]
+        }
+    }"##
+    let order_b = r##"{
+        "name": "Order Test",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "groups": [{ "group": "V1 Group", "pages": ["v1/intro"] }]
+                }
+            ],
+            "groups": [{ "group": "Top Group", "pages": ["top/intro"] }]
+        }
+    }"##
+    let cfg_a = parse_json_config(order_a)?
+    let cfg_b = parse_json_config(order_b)?
+    assert cfg_a == cfg_b
+    assert cfg_a.nav.sidebar.len() == 1u64
+    assert cfg_a.nav.sidebar[0u64].title == "Top Group"
+    assert cfg_a.versions.versions[0u64].sidebar.len() == 1u64
+    assert cfg_a.versions.versions[0u64].sidebar[0u64].title == "V1 Group"
+
+    // (d) Version-scoped and locale-scoped tab links stay scoped and do not leak into global header_links
+    let scoped_links = r##"{
+        "name": "Scoped Links",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "tabs": [
+                        { "tab": "V1 Guide", "pages": ["v1/start"] },
+                        { "tab": "V1 Changelog", "href": "https://example.com/v1/changelog" }
+                    ]
+                },
+                {
+                    "version": "v2",
+                    "default": true,
+                    "tabs": [
+                        { "tab": "V2 Guide", "pages": ["v2/start"] },
+                        { "tab": "V2 Changelog", "href": "https://example.com/v2/changelog" }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let cfg_scoped = parse_json_config(scoped_links)?
+    assert cfg_scoped.nav.header_links.is_empty()
+    assert cfg_scoped.versions.versions[0u64].header_links.len() == 1u64
+    assert cfg_scoped.versions.versions[0u64].header_links[0u64].label == "V1 Changelog"
+    assert cfg_scoped.versions.versions[1u64].header_links.len() == 1u64
+    assert cfg_scoped.versions.versions[1u64].header_links[0u64].label == "V2 Changelog"
+    assert cfg_scoped.nav.sidebar == cfg_scoped.versions.versions[1u64].sidebar
+}
+
 test "validate_config catches invalid config invariants" {
     let bad = SiteConfig {
         base_url: "ftp://invalid.example.com",

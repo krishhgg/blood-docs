@@ -261,11 +261,12 @@ test "split_and_parse_frontmatter handles +++ inside TOML multiline basic and li
 }
 
 test "split_and_parse_frontmatter catches cyclic YAML aliases and bounds alias fanout" {
-    // Non-cyclic shared alias DAG must still succeed
+    // Non-cyclic shared alias DAG must still succeed and emit clean JSON
     let valid_dag = "---\nbase: &b\n  env: prod\nuse1: *b\nuse2: *b\npair:\n  - *b\n  - *b\n---\nBody"
     let ok_doc = split_and_parse_frontmatter(valid_dag)?
     assert ok_doc.frontmatter.custom.get_cloned("use1") == .Some("{\"env\":\"prod\"}")
     assert ok_doc.frontmatter.custom.get_cloned("use2") == .Some("{\"env\":\"prod\"}")
+    assert ok_doc.frontmatter.custom.get_cloned("pair") == .Some("[{\"env\":\"prod\"},{\"env\":\"prod\"}]")
 
     // Direct cyclic sequence alias
     let cyc_seq = "---\nloop: &self\n  - *self\n---\nBody"
@@ -299,6 +300,107 @@ test "split_and_parse_frontmatter catches cyclic YAML aliases and bounds alias f
     if res_fanout is .Err(err) {
         assert err.kind == .AliasLimit
         assert err.to_diagnostic("doc.md").code == "BD_FM_ALIAS_LIMIT"
+    }
+}
+
+test "split_and_parse_frontmatter serializes deeply nested YAML maps linearly" {
+    // Build a 20-level nested single-key map: must produce linear-size JSON, NOT exponential escaping
+    let nested_b = std.text.Builder.from_str("---\nnested:\n")
+    for depth in 1u64..=20u64 {
+        nested_b.push_str(std.text.repeat("  ", depth))
+        if depth == 20u64 {
+            nested_b.push_str("a: leaf\n")
+        } else {
+            nested_b.push_str("a:\n")
+        }
+    }
+    nested_b.push_str("---\nBody\n")
+    let nested_doc = split_and_parse_frontmatter(nested_b.finish())?
+    let .Some(encoded) = nested_doc.frontmatter.custom.get_cloned("nested") else {
+        assert false
+        return
+    }
+    // 20 nested `{"a":...}` around `"leaf"` is 20 * 6 + 6 = 126 bytes (strictly linear)
+    assert encoded.len() == 126u64
+    let parsed_json = try std.json.Value.parse(encoded)
+    assert parsed_json.is_ok()
+}
+
+test "split_and_parse_frontmatter enforces per-value custom YAML output byte budget" {
+    // Per-value output byte budget (64 KiB) catches repeated-alias amplification with few aliases
+    let chunk = std.text.repeat("x", 8000u64)
+    let big_arr = "---\nbig: &b $chunk\nexpanded: [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n---\nBody"
+    let res_big = try split_and_parse_frontmatter(big_arr)
+    assert res_big.is_err()
+    if res_big is .Err(err) {
+        assert err.kind == .OutputLimit
+        assert err.to_diagnostic("doc.md").code == "BD_FM_OUTPUT_LIMIT"
+    }
+}
+
+test "split_and_parse_frontmatter enforces cumulative custom YAML output byte budget" {
+    // Cumulative total custom byte budget (256 KiB) across multiple custom fields reusing one anchor
+    let chunk = std.text.repeat("y", 8000u64)
+    let total_over = "---\nc: &c $chunk\na: &a [*c, *c, *c, *c, *c, *c, *c]\nf1: *a\nf2: *a\nf3: *a\nf4: *a\nf5: *a\n---\nBody"
+    let res_total = try split_and_parse_frontmatter(total_over)
+    assert res_total.is_err()
+    if res_total is .Err(err) {
+        assert err.kind == .OutputLimit
+        assert err.to_diagnostic("doc.md").code == "BD_FM_OUTPUT_LIMIT"
+    }
+}
+
+test "YAML fast-path agrees with pkg/yaml on U+FFFE/U+FFFF, comment controls, and bare CR" {
+    // Non-characters U+FFFE and U+FFFF must delegate to pkg/yaml and agree 100%
+    let ufffe = "title: bad\u{FFFE}char\n"
+    assert try_parse_yaml_fast(ufffe).is_none()
+    let f1 = try split_and_parse_frontmatter("---\n${ufffe}---\nBody")
+    let p1 = try parse_yaml_frontmatter_full(ufffe, 2u64)
+    assert f1.is_ok() == p1.is_ok()
+
+    let uffff = "title: bad\u{FFFF}char\n"
+    assert try_parse_yaml_fast(uffff).is_none()
+    let f2 = try split_and_parse_frontmatter("---\n${uffff}---\nBody")
+    let p2 = try parse_yaml_frontmatter_full(uffff, 2u64)
+    assert f2.is_ok() == p2.is_ok()
+
+    // Control characters inside comments must delegate to pkg/yaml and agree 100%
+    let ctrl_comment = "title: ok\n# comment with \x01 control\n"
+    assert try_parse_yaml_fast(ctrl_comment).is_none()
+    let f3 = try split_and_parse_frontmatter("---\n${ctrl_comment}---\nBody")
+    let p3 = try parse_yaml_frontmatter_full(ctrl_comment, 2u64)
+    assert f3.is_ok() == p3.is_ok()
+
+    // Bare CR without LF must delegate to pkg/yaml and agree 100%
+    let bare_cr = "title: hello\rworld\n"
+    assert try_parse_yaml_fast(bare_cr).is_none()
+    let f4 = try split_and_parse_frontmatter("---\n${bare_cr}---\nBody")
+    let p4 = try parse_yaml_frontmatter_full(bare_cr, 2u64)
+    assert f4.is_ok() == p4.is_ok()
+}
+
+test "YAML frontmatter with >64 lines and >4096 fields delegates past fast-path and hits consistent node limit" {
+    // 65 unique flat lines exceed fast-path's 64-line cap and must parse identically via pkg/yaml
+    let b65 = std.text.Builder.new()
+    for i in 0u64..65u64 {
+        b65.push_str("k")
+        b65.push_u64(i)
+        b65.push_str(": v\n")
+    }
+    let block65 = b65.finish()
+    assert try_parse_yaml_fast(block65).is_none()
+    let doc65 = split_and_parse_frontmatter("---\n${block65}---\nBody")?
+    let full65 = parse_yaml_frontmatter_full(block65, 2u64)?
+    assert doc65.frontmatter == full65
+    assert doc65.frontmatter.custom.len() == 65u64
+
+    // >4,096 fields built via O(log n) std.text.repeat delegates past fast-path and hits node limit
+    let many_block = std.text.repeat("k: v\n", 4100u64)
+    assert try_parse_yaml_fast(many_block).is_none()
+    let res = try split_and_parse_frontmatter("---\n${many_block}---\nBody")
+    assert res.is_err()
+    if res is .Err(err) {
+        assert err.kind == .AliasLimit
     }
 }
 

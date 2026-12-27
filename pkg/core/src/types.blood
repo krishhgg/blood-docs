@@ -53,10 +53,10 @@ priv fn is_hex_pair(bytes: [u8], at: u64, hi_lo: u8, hi_up: u8, lo_lo: u8, lo_up
         && (bytes[at + 2u64] == lo_lo || bytes[at + 2u64] == lo_up)
 }
 
-/// Strips query/fragment suffixes (`?`, `#`), drops ASCII control bytes, converts tabs/newlines
-/// to spaces, normalizes `\` to `/`, and decodes percent-encoded `.` (`%2e`), `/` (`%2f`), and
-/// `\` (`%5c`) so traversal or separator bypasses cannot survive route normalization.
-priv fn preprocess_route_bytes(raw: str) -> std.bytes.Bytes {
+/// Stage 1: Strip query/fragment suffixes (`?`, `#`), drop all ASCII control bytes
+/// (`< 0x20` except `\t`/`\r`/`\n`, plus `0x7F`), convert `\t`/`\r`/`\n` to `' '`, and
+/// normalize `\` to `/`.
+priv fn strip_control_and_query(raw: str) -> std.bytes.Bytes {
     let bytes: [u8] = raw
     let limit = bytes.len()
     for i in 0u64..limit {
@@ -67,18 +67,31 @@ priv fn preprocess_route_bytes(raw: str) -> std.bytes.Bytes {
         }
     }
     let out = std.bytes.Bytes.with_capacity(limit)
-    let i: u64 = 0u64
-    while i < limit {
+    for i in 0u64..limit {
         let b = bytes[i]
         if b == '\\' {
             out.push_byte('/')
-            i += 1u64
         } else if b == '\t' || b == '\r' || b == '\n' {
             out.push_byte(' ')
-            i += 1u64
         } else if b < 0x20u8 || b == 0x7Fu8 {
-            i += 1u64
-        } else if b == '%' && i + 2u64 < limit {
+            // Drop control bytes completely before percent-decoding so split percent
+            // sequences like `%\x012e%2e` cannot form new decodable escapes on pass 2.
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Stage 2: Decode percent-encoded `.` (`%2e`), `/` (`%2f`), and `\` (`%5c`) on the already
+/// control-stripped buffer so no traversal or separator bypasses survive into segment splitting.
+priv fn decode_reserved_percent_bytes(bytes: [u8]) -> std.bytes.Bytes {
+    let limit = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < limit {
+        let b = bytes[i]
+        if b == '%' && i + 2u64 < limit {
             if is_hex_pair(bytes, i, '2', '2', 'e', 'E') {
                 out.push_byte('.')
                 i += 3u64
@@ -97,6 +110,11 @@ priv fn preprocess_route_bytes(raw: str) -> std.bytes.Bytes {
         }
     }
     out
+}
+
+priv fn preprocess_route_bytes(raw: str) -> std.bytes.Bytes {
+    let stage1 = strip_control_and_query(raw)
+    decode_reserved_percent_bytes(stage1.view_of())
 }
 
 priv fn trim_ascii_range(bytes: [u8], from: u64, to: u64) -> (u64, u64) {

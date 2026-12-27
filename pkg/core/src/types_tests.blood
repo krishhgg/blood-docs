@@ -14,12 +14,30 @@ test "normalize_route_path handles root, slashes, traversal, and whitespace" {
     assert normalize_route_path(" / docs / api / ") == "/docs/api"
     assert normalize_route_path("/guide/v1..v2") == "/guide/v1..v2"
     assert normalize_route_path("/...") == "/..."
-    // Percent-encoded traversal/separator normalization, query/fragment stripping, and space encoding
+    // Percent-encoded traversal/separator normalization, split control+percent sequences,
+    // query/fragment stripping, and space encoding
     assert normalize_route_path("/docs/%2e%2e/secret") == "/secret"
     assert normalize_route_path("/docs/%2E%2E/%2f/api%5cguide") == "/api/guide"
+    assert normalize_route_path("/a/%\x012e%2e/b") == "/b"
+    assert normalize_route_path(normalize_route_path("/a/%\x012e%2e/b")) == "/b"
+    assert normalize_route_path("/a/%2\x7fe%2\x00e/b") == "/b"
+    assert normalize_route_path("/a/%\x012f../b") == "/b"
+    assert normalize_route_path("/a/%\x015c%2e%2e/b") == "/b"
     assert normalize_route_path("/docs/page?tab=1#install") == "/docs/page"
     assert normalize_route_path("/guides/my page/") == "/guides/my%20page"
     assert normalize_route_path(normalize_route_path("/guides/my page/")) == "/guides/my%20page"
+}
+
+test "source_path_to_route is idempotent on control-split percent traversal with doc extensions" {
+    let r1 = source_path_to_route("a/%\x012e%2e.md", base_path: "/docs")
+    assert r1.path == "/docs"
+    assert normalize_route_path(r1.path) == r1.path
+    assert r1.to_output_rel_path(true) == "docs/index.html"
+
+    let r2 = source_path_to_route("a/%\x012e%2e.md", base_path: "/docs", clean_urls: false)
+    assert r2.path == "/docs/index.html"
+    assert normalize_route_path(r2.path) == r2.path
+    assert r2.to_output_rel_path(false) == "docs/index.html"
 }
 
 test "source_path_to_route preserves normalization invariants when extension removal yields dot stems" {
@@ -199,6 +217,65 @@ test "property: normalize_route_path invariants hold on arbitrary UTF-8 strings"
             && !has_dot_or_dotdot_segment(norm)
             && no_trailing
             && twice == norm
+    }
+}
+
+test "property: normalize_route_path and source_path_to_route are idempotent with control bytes and percent sequences" {
+    let frags: Vec<str> = [
+        "/", "\\", ".", "..", "%", "2", "5", "e", "E", "f", "F", "c", "C",
+        "a", "b", " ", "?", "#", ".md", ".mdx", ".markdown",
+        "\x00", "\x01", "\x07", "\x09", "\x0a", "\x0d", "\x1f", "\x7f",
+    ]
+    verify.property(seed: 606u64, trials: 500u64, name: "route_control_percent_idempotence") { mut t =>
+        let count = t.uint_span(0u64, 18u64)
+        let raw = std.text.Builder.new()
+        for _ in 0u64..count {
+            raw.push_str(frags[t.pick(frags.len())])
+        }
+        let input = raw.finish()
+        let norm1 = normalize_route_path(input)
+        let norm2 = normalize_route_path(norm1)
+        let clean = t.bool()
+        let trailing = t.bool()
+        let route = source_path_to_route(
+            input,
+            base_path: if t.bool() { "/docs" } else { "/" },
+            clean_urls: clean,
+            trailing_slash: trailing,
+        )
+        let rn = normalize_route_path(route.path)
+        let route_idempotent = if clean && trailing && route.path != "/" {
+            route.path == "$rn/"
+        } else {
+            route.path == rn
+        }
+        let out_rel = route.to_output_rel_path(clean)
+        let out_matches = if !clean {
+            out_rel == route.path[1u64..route.path.len()]
+        } else if rn == "/" {
+            out_rel == "index.html"
+        } else if std.text.ascii_lower_str(rn).ends_with(".html") {
+            out_rel == rn[1u64..rn.len()]
+        } else {
+            out_rel == "${rn[1u64..rn.len()]}/index.html"
+        }
+        t.show("norm1", norm1)
+        t.show("norm2", norm2)
+        t.show("route", route.path)
+        t.show("out_rel", out_rel)
+        norm1.starts_with("/")
+            && !norm1.contains("//")
+            && !norm1.contains("\\")
+            && !has_dot_or_dotdot_segment(norm1)
+            && norm2 == norm1
+            && route.path.starts_with("/")
+            && !route.path.contains("//")
+            && !route.path.contains("\\")
+            && !has_dot_or_dotdot_segment(route.path)
+            && route_idempotent
+            && !out_rel.starts_with("/")
+            && !has_dot_or_dotdot_segment(out_rel)
+            && out_matches
     }
 }
 

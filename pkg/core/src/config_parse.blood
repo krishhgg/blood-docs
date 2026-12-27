@@ -540,6 +540,7 @@ priv fn toml_parse_version_entry(val: toml.Value, path: str) -> VersionEntry fai
             let banner: Option<str> = .None
             let deprecated = false
             let sidebar: Vec<NavGroup> = []
+            let header_links: Vec<NavLink> = []
             for entry in entries {
                 let p = join_path(path, entry.key)
                 if entry.key == "id" {
@@ -567,6 +568,21 @@ priv fn toml_parse_version_entry(val: toml.Value, path: str) -> VersionEntry fai
                             message: "expected array of navigation groups",
                         },
                     }
+                } else if entry.key == "header_links" {
+                    match entry.value {
+                        .Array { items } => {
+                            let links: Vec<NavLink> = []
+                            for i in 0u64..items.len() {
+                                links.push(toml_parse_nav_link(items[i], join_index(p, i))?)
+                            }
+                            header_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
                 }
             }
             let .Some(vid) = id else {
@@ -580,7 +596,7 @@ priv fn toml_parse_version_entry(val: toml.Value, path: str) -> VersionEntry fai
                 .Some(s) => s,
                 .None => vid.clone(),
             }
-            VersionEntry { id: vid, label: lbl, path: ver_path, banner, deprecated, sidebar }
+            VersionEntry { id: vid, label: lbl, path: ver_path, banner, deprecated, sidebar, header_links }
         },
         _ => fail ConfigError {
             kind: .InvalidType,
@@ -635,6 +651,7 @@ priv fn toml_parse_locale_entry(val: toml.Value, path: str) -> LocaleEntry fails
             let dir: TextDir = .Ltr
             let fallback: Option<str> = .None
             let sidebar: Vec<NavGroup> = []
+            let header_links: Vec<NavLink> = []
             for entry in entries {
                 let p = join_path(path, entry.key)
                 if entry.key == "code" {
@@ -661,6 +678,21 @@ priv fn toml_parse_locale_entry(val: toml.Value, path: str) -> LocaleEntry fails
                             message: "expected array of navigation groups",
                         },
                     }
+                } else if entry.key == "header_links" {
+                    match entry.value {
+                        .Array { items } => {
+                            let links: Vec<NavLink> = []
+                            for i in 0u64..items.len() {
+                                links.push(toml_parse_nav_link(items[i], join_index(p, i))?)
+                            }
+                            header_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
                 }
             }
             let .Some(lc) = code else {
@@ -674,7 +706,7 @@ priv fn toml_parse_locale_entry(val: toml.Value, path: str) -> LocaleEntry fails
                 .Some(s) => s,
                 .None => lc.clone(),
             }
-            LocaleEntry { code: lc, label: lbl, dir, fallback, sidebar }
+            LocaleEntry { code: lc, label: lbl, dir, fallback, sidebar, header_links }
         },
         _ => fail ConfigError {
             kind: .InvalidType,
@@ -1552,19 +1584,73 @@ priv fn json_collect_mintlify_anchors(
     }
 }
 
+priv struct MintlifyNavParsed {
+    groups_sidebar: Vec<NavGroup> = [],
+    tabs_sidebar: Vec<NavGroup> = [],
+    pages_sidebar: Vec<NavGroup> = [],
+    anchors_sidebar: Vec<NavGroup> = [],
+    tabs_header_links: Vec<NavLink> = [],
+    anchors_header_links: Vec<NavLink> = [],
+}
+
+priv fn MintlifyNavParsed.into_canonical_sidebar(move parsed: MintlifyNavParsed) -> Vec<NavGroup> {
+    let out: Vec<NavGroup> = []
+    for g in move parsed.groups_sidebar {
+        out.push(g)
+    }
+    for g in move parsed.tabs_sidebar {
+        out.push(g)
+    }
+    for g in move parsed.pages_sidebar {
+        out.push(g)
+    }
+    for g in move parsed.anchors_sidebar {
+        out.push(g)
+    }
+    out
+}
+
+priv fn find_version_sidebar(versions: Vec<VersionEntry>, default_version: str) -> Vec<NavGroup> {
+    if versions.is_empty() {
+        return []
+    }
+    if default_version.is_empty() {
+        return versions[0u64].sidebar.clone()
+    }
+    for entry in versions {
+        if entry.id == default_version {
+            return entry.sidebar.clone()
+        }
+    }
+    []
+}
+
+priv fn find_locale_sidebar(locales: Vec<LocaleEntry>, default_locale: str) -> Vec<NavGroup> {
+    if locales.is_empty() {
+        return []
+    }
+    if default_locale.is_empty() {
+        return locales[0u64].sidebar.clone()
+    }
+    for entry in locales {
+        if entry.code == default_locale {
+            return entry.sidebar.clone()
+        }
+    }
+    []
+}
+
 priv fn json_parse_mintlify_navigation(
     val: std.json.Value,
     path: str,
     mut config: SiteConfig,
+    mut parsed: MintlifyNavParsed,
 ) fails { ConfigError } {
     match val {
         .List { .. } => {
             let groups = json_parse_nav_groups(val, path, true)?
             for g in move groups {
-                config.nav.sidebar.push(g)
-            }
-            if !config.nav.sidebar.is_empty() {
-                config.nav.auto_sidebar = false
+                parsed.groups_sidebar.push(g)
             }
         },
         .Object { keys, values } => {
@@ -1576,38 +1662,28 @@ priv fn json_parse_mintlify_navigation(
                 if k == "groups" {
                     let groups = json_parse_nav_groups(v, p, true)?
                     for g in move groups {
-                        config.nav.sidebar.push(g)
-                    }
-                    if !config.nav.sidebar.is_empty() {
-                        config.nav.auto_sidebar = false
+                        parsed.groups_sidebar.push(g)
                     }
                 } else if k == "tabs" {
                     json_collect_mintlify_tabs(
                         v,
                         p,
-                        mut config.nav.sidebar,
-                        mut config.nav.header_links,
+                        mut parsed.tabs_sidebar,
+                        mut parsed.tabs_header_links,
                         mut config.openapi.specs,
                     )?
-                    if !config.nav.sidebar.is_empty() {
-                        config.nav.auto_sidebar = false
-                    }
                 } else if k == "pages" {
                     if json_parse_mintlify_pages_group(v, p, "Documentation")? is .Some(grp) {
-                        config.nav.sidebar.push(grp)
-                        config.nav.auto_sidebar = false
+                        parsed.pages_sidebar.push(grp)
                     }
                 } else if k == "anchors" {
                     json_collect_mintlify_anchors(
                         v,
                         p,
-                        mut config.nav.sidebar,
-                        mut config.nav.header_links,
+                        mut parsed.anchors_sidebar,
+                        mut parsed.anchors_header_links,
                         mut config.openapi.specs,
                     )?
-                    if !config.nav.sidebar.is_empty() {
-                        config.nav.auto_sidebar = false
-                    }
                 } else if k == "openapi" {
                     let specs = json_expect_str_or_vec(v, p)?
                     append_unique_specs(mut config.openapi.specs, specs)
@@ -1627,7 +1703,8 @@ priv fn json_parse_mintlify_navigation(
                                         let ver_banner: Option<str> = .None
                                         let ver_deprecated = false
                                         let is_default = false
-                                        let ver_sidebar: Vec<NavGroup> = []
+                                        let ver_nav = MintlifyNavParsed {}
+                                        let ver_header_links: Vec<NavLink> = []
                                         let vn = std.num.min<u64>(vkeys.len(), vvals.len())
                                         for j in 0u64..vn {
                                             let vk = vkeys.get(j)
@@ -1648,26 +1725,26 @@ priv fn json_parse_mintlify_navigation(
                                             } else if vk == "groups" {
                                                 let groups = json_parse_nav_groups(vval, fp, true)?
                                                 for g in move groups {
-                                                    ver_sidebar.push(g)
+                                                    ver_nav.groups_sidebar.push(g)
                                                 }
                                             } else if vk == "tabs" {
                                                 json_collect_mintlify_tabs(
                                                     vval,
                                                     fp,
-                                                    mut ver_sidebar,
-                                                    mut config.nav.header_links,
+                                                    mut ver_nav.tabs_sidebar,
+                                                    mut ver_header_links,
                                                     mut config.openapi.specs,
                                                 )?
                                             } else if vk == "pages" {
                                                 if json_parse_mintlify_pages_group(vval, fp, "Documentation")? is .Some(grp) {
-                                                    ver_sidebar.push(grp)
+                                                    ver_nav.pages_sidebar.push(grp)
                                                 }
                                             } else if vk == "anchors" {
                                                 json_collect_mintlify_anchors(
                                                     vval,
                                                     fp,
-                                                    mut ver_sidebar,
-                                                    mut config.nav.header_links,
+                                                    mut ver_nav.anchors_sidebar,
+                                                    mut ver_header_links,
                                                     mut config.openapi.specs,
                                                 )?
                                             } else if vk == "openapi" {
@@ -1712,7 +1789,8 @@ priv fn json_parse_mintlify_navigation(
                                             path: resolved_path,
                                             banner: ver_banner,
                                             deprecated: ver_deprecated,
-                                            sidebar: move ver_sidebar,
+                                            sidebar: ver_nav.into_canonical_sidebar(),
+                                            header_links: move ver_header_links,
                                         })
                                     },
                                     _ => fail ConfigError {
@@ -1729,10 +1807,6 @@ priv fn json_parse_mintlify_navigation(
                                 }
                                 config.versions.enabled = true
                                 config.versions.default_version = entries[chosen].id.clone()
-                                if config.nav.sidebar.is_empty() && !entries[chosen].sidebar.is_empty() {
-                                    config.nav.sidebar = entries[chosen].sidebar.clone()
-                                    config.nav.auto_sidebar = false
-                                }
                                 config.versions.versions = move entries
                             }
                         },
@@ -1757,7 +1831,8 @@ priv fn json_parse_mintlify_navigation(
                                         let dir: TextDir = .Ltr
                                         let fallback: Option<str> = .None
                                         let is_default = false
-                                        let loc_sidebar: Vec<NavGroup> = []
+                                        let loc_nav = MintlifyNavParsed {}
+                                        let loc_header_links: Vec<NavLink> = []
                                         let ln = std.num.min<u64>(lkeys.len(), lvals.len())
                                         for j in 0u64..ln {
                                             let lk = lkeys.get(j)
@@ -1777,26 +1852,26 @@ priv fn json_parse_mintlify_navigation(
                                             } else if lk == "groups" {
                                                 let groups = json_parse_nav_groups(lval, fp, true)?
                                                 for g in move groups {
-                                                    loc_sidebar.push(g)
+                                                    loc_nav.groups_sidebar.push(g)
                                                 }
                                             } else if lk == "tabs" {
                                                 json_collect_mintlify_tabs(
                                                     lval,
                                                     fp,
-                                                    mut loc_sidebar,
-                                                    mut config.nav.header_links,
+                                                    mut loc_nav.tabs_sidebar,
+                                                    mut loc_header_links,
                                                     mut config.openapi.specs,
                                                 )?
                                             } else if lk == "pages" {
                                                 if json_parse_mintlify_pages_group(lval, fp, "Documentation")? is .Some(grp) {
-                                                    loc_sidebar.push(grp)
+                                                    loc_nav.pages_sidebar.push(grp)
                                                 }
                                             } else if lk == "anchors" {
                                                 json_collect_mintlify_anchors(
                                                     lval,
                                                     fp,
-                                                    mut loc_sidebar,
-                                                    mut config.nav.header_links,
+                                                    mut loc_nav.anchors_sidebar,
+                                                    mut loc_header_links,
                                                     mut config.openapi.specs,
                                                 )?
                                             } else if lk == "openapi" {
@@ -1836,7 +1911,8 @@ priv fn json_parse_mintlify_navigation(
                                             label: resolved_label,
                                             dir,
                                             fallback,
-                                            sidebar: move loc_sidebar,
+                                            sidebar: loc_nav.into_canonical_sidebar(),
+                                            header_links: move loc_header_links,
                                         })
                                     },
                                     _ => fail ConfigError {
@@ -1852,10 +1928,6 @@ priv fn json_parse_mintlify_navigation(
                                     .None => 0u64,
                                 }
                                 config.i18n.default_locale = locales[chosen].code.clone()
-                                if config.nav.sidebar.is_empty() && !locales[chosen].sidebar.is_empty() {
-                                    config.nav.sidebar = locales[chosen].sidebar.clone()
-                                    config.nav.auto_sidebar = false
-                                }
                                 config.i18n.locales = move locales
                             }
                         },
@@ -1886,6 +1958,7 @@ priv fn json_apply_mintlify_compat(
     keys: [str],
     values: [std.json.Value],
     mut config: SiteConfig,
+    mut mintlify_nav: MintlifyNavParsed,
 ) fails { ConfigError } {
     let n = std.num.min<u64>(keys.len(), values.len())
     for i in 0u64..n {
@@ -2041,7 +2114,7 @@ priv fn json_apply_mintlify_compat(
                 }
             }
         } else if k == "navigation" {
-            json_parse_mintlify_navigation(v, "navigation", mut config)?
+            json_parse_mintlify_navigation(v, "navigation", mut config, mut mintlify_nav)?
         } else if k == "openapi" {
             if v.is_str() || v.is_array() {
                 let specs = json_expect_str_or_vec(v, "openapi")?
@@ -2135,10 +2208,11 @@ priv fn json_parse_theme(val: std.json.Value, mut theme: ThemeConfig) fails { Co
     }
 }
 
-priv fn json_parse_nav(val: std.json.Value, mut nav: NavConfig) fails { ConfigError } {
+priv fn json_parse_nav(val: std.json.Value, mut nav: NavConfig) -> (bool, bool) fails { ConfigError } {
     match val {
         .Object { keys, values } => {
             let explicit_auto = false
+            let has_sidebar = false
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
                 let k = keys.get(i)
@@ -2149,6 +2223,7 @@ priv fn json_parse_nav(val: std.json.Value, mut nav: NavConfig) fails { ConfigEr
                     explicit_auto = true
                 } else if k == "sidebar" {
                     nav.sidebar = json_parse_nav_groups(v, p, false)?
+                    has_sidebar = true
                 } else if k == "header_links" {
                     match v {
                         .List { items } => {
@@ -2185,9 +2260,7 @@ priv fn json_parse_nav(val: std.json.Value, mut nav: NavConfig) fails { ConfigEr
                     nav.edit_link_base = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
                 }
             }
-            if !explicit_auto && !nav.sidebar.is_empty() {
-                nav.auto_sidebar = false
-            }
+            (has_sidebar, explicit_auto)
         },
         _ => fail ConfigError {
             kind: .InvalidType,
@@ -2239,6 +2312,7 @@ priv fn json_parse_version_entry(val: std.json.Value, path: str) -> VersionEntry
             let banner: Option<str> = .None
             let deprecated = false
             let sidebar: Vec<NavGroup> = []
+            let header_links: Vec<NavLink> = []
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
                 let k = keys.get(i)
@@ -2256,6 +2330,21 @@ priv fn json_parse_version_entry(val: std.json.Value, path: str) -> VersionEntry
                     deprecated = json_expect_bool(v, p)?
                 } else if k == "sidebar" {
                     sidebar = json_parse_nav_groups(v, p, false)?
+                } else if k == "header_links" {
+                    match v {
+                        .List { items } => {
+                            let links: Vec<NavLink> = []
+                            for li in 0u64..items.len() {
+                                links.push(json_parse_nav_link(items.get(li), join_index(p, li))?)
+                            }
+                            header_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
                 }
             }
             let .Some(vid) = id else {
@@ -2269,7 +2358,7 @@ priv fn json_parse_version_entry(val: std.json.Value, path: str) -> VersionEntry
                 .Some(s) => s,
                 .None => vid.clone(),
             }
-            VersionEntry { id: vid, label: lbl, path: ver_path, banner, deprecated, sidebar }
+            VersionEntry { id: vid, label: lbl, path: ver_path, banner, deprecated, sidebar, header_links }
         },
         _ => fail ConfigError {
             kind: .InvalidType,
@@ -2327,6 +2416,7 @@ priv fn json_parse_locale_entry(val: std.json.Value, path: str) -> LocaleEntry f
             let dir: TextDir = .Ltr
             let fallback: Option<str> = .None
             let sidebar: Vec<NavGroup> = []
+            let header_links: Vec<NavLink> = []
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
                 let k = keys.get(i)
@@ -2343,6 +2433,21 @@ priv fn json_parse_locale_entry(val: std.json.Value, path: str) -> LocaleEntry f
                     fallback = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
                 } else if k == "sidebar" {
                     sidebar = json_parse_nav_groups(v, p, false)?
+                } else if k == "header_links" {
+                    match v {
+                        .List { items } => {
+                            let links: Vec<NavLink> = []
+                            for li in 0u64..items.len() {
+                                links.push(json_parse_nav_link(items.get(li), join_index(p, li))?)
+                            }
+                            header_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
                 }
             }
             let .Some(lc) = code else {
@@ -2356,7 +2461,7 @@ priv fn json_parse_locale_entry(val: std.json.Value, path: str) -> LocaleEntry f
                 .Some(s) => s,
                 .None => lc.clone(),
             }
-            LocaleEntry { code: lc, label: lbl, dir, fallback, sidebar }
+            LocaleEntry { code: lc, label: lbl, dir, fallback, sidebar, header_links }
         },
         _ => fail ConfigError {
             kind: .InvalidType,
@@ -2636,8 +2741,33 @@ pub fn parse_json_config(src: str) -> SiteConfig fails { ConfigError } {
     let config = SiteConfig.default()
     match doc {
         .Object { keys, values } => {
+            let mintlify_nav = MintlifyNavParsed {}
+            let has_native_sidebar = false
+            let has_explicit_auto = false
             // Pass 1: Mintlify docs.json compatibility fields.
-            json_apply_mintlify_compat(keys.view_of(), values.view_of(), mut config)?
+            json_apply_mintlify_compat(keys.view_of(), values.view_of(), mut config, mut mintlify_nav)?
+            let MintlifyNavParsed {
+                groups_sidebar,
+                tabs_sidebar,
+                pages_sidebar,
+                anchors_sidebar,
+                tabs_header_links,
+                anchors_header_links,
+            } = move mintlify_nav
+            for link in move tabs_header_links {
+                push_unique_link(mut config.nav.header_links, move link)
+            }
+            for link in move anchors_header_links {
+                push_unique_link(mut config.nav.header_links, move link)
+            }
+            let mintlify_top_sidebar = MintlifyNavParsed {
+                groups_sidebar,
+                tabs_sidebar,
+                pages_sidebar,
+                anchors_sidebar,
+                tabs_header_links: [],
+                anchors_header_links: [],
+            }.into_canonical_sidebar()
             // Pass 2: Native Blood Docs fields (take precedence over Mintlify aliases).
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
@@ -2662,7 +2792,13 @@ pub fn parse_json_config(src: str) -> SiteConfig fails { ConfigError } {
                 } else if k == "theme" {
                     json_parse_theme(v, mut config.theme)?
                 } else if k == "nav" {
-                    json_parse_nav(v, mut config.nav)?
+                    let (ns, ea) = json_parse_nav(v, mut config.nav)?
+                    if ns {
+                        has_native_sidebar = true
+                    }
+                    if ea {
+                        has_explicit_auto = true
+                    }
                 } else if k == "search" {
                     json_parse_search(v, mut config.search)?
                 } else if k == "versions" {
@@ -2705,6 +2841,39 @@ pub fn parse_json_config(src: str) -> SiteConfig fails { ConfigError } {
                         },
                     }
                 }
+            }
+            // Pass 3: Deterministic post-parse sidebar selection independent of JSON key order.
+            // Precedence:
+            //   1. Explicit native `nav.sidebar`
+            //   2. Top-level Mintlify `navigation` (`groups`, `tabs`, `pages`, `anchors` in canonical order)
+            //   3. Sidebar of finalized `versions.default_version`
+            //   4. Sidebar of finalized `i18n.default_locale`
+            if !has_native_sidebar {
+                if !mintlify_top_sidebar.is_empty() {
+                    config.nav.sidebar = move mintlify_top_sidebar
+                } else {
+                    if config.versions.enabled && !config.versions.versions.is_empty() {
+                        let ver_sidebar = find_version_sidebar(
+                            config.versions.versions,
+                            config.versions.default_version,
+                        )
+                        if !ver_sidebar.is_empty() {
+                            config.nav.sidebar = move ver_sidebar
+                        }
+                    }
+                    if config.nav.sidebar.is_empty() && !config.i18n.locales.is_empty() {
+                        let loc_sidebar = find_locale_sidebar(
+                            config.i18n.locales,
+                            config.i18n.default_locale,
+                        )
+                        if !loc_sidebar.is_empty() {
+                            config.nav.sidebar = move loc_sidebar
+                        }
+                    }
+                }
+            }
+            if !has_explicit_auto && !config.nav.sidebar.is_empty() {
+                config.nav.auto_sidebar = false
             }
         },
         _ => fail ConfigError {
