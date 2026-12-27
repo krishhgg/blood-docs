@@ -1,0 +1,178 @@
+namespace bdocs.compiler
+
+priv fn has_diag_code(diags: [bdocs.core.Diagnostic], code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "verify_html_script_policy accepts safe semantic HTML and avoids false positives" {
+    let safe_html = """
+<!DOCTYPE html>
+<article data-note="onclick=1 <script>">
+  <h1 id="intro" title="onclick &lt;script&gt;">Intro to onclick and javascript: URLs</h1>
+  <p>Escaped code: <code>&lt;script&gt;alert(1)&lt;/script&gt;</code></p>
+  <pre><code class="language-html">&lt;img src="x" onerror="alert(1)"&gt;</code></pre>
+  <!-- <script>alert(1)</script> <img src=x onerror=alert(1)> -->
+  <style>a::before { content: "<script onclick=1>"; }</style>
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="preload" as="style" href="/assets/print.css">
+  <a href="/docs/guide#top">Guide</a>
+  <a href="https://example.com/?a=1&amp;tab=2">External</a>
+  <a href="mailto:docs@example.com">Mail</a>
+  <a href="javascript&amp;colon;alert(1)">Double-escaped literal</a>
+  <img src="data:image/png;base64,iVBORw0KGgo=" alt="pixel">
+  <span on="two-letter-ok">ok</span>
+</article>
+"""
+
+    assert is_strict_zero_js_html(safe_html)
+    assert verify_html_script_policy(safe_html, .NoScripts).is_empty()
+    assert verify_html_script_policy(safe_html, .DataOnly).is_empty()
+    assert verify_html_script_policy(safe_html, .Interactive).is_empty()
+}
+
+test "verify_html_script_policy enforces script rules across NoScripts, DataOnly, and Interactive" {
+    let raw_script = "<p>ok</p><script>alert(1)</script>"
+    assert !is_strict_zero_js_html(raw_script)
+    assert has_diag_code(verify_html_script_policy(raw_script, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(raw_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(raw_script, .Interactive).is_empty()
+
+    let mixed_case = "<ScRiPt>console.log(1)</ScRiPt>"
+    assert has_diag_code(verify_html_script_policy(mixed_case, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(mixed_case, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(mixed_case, .Interactive).is_empty()
+
+    let slash_sep = "<script/src=https://evil.test/x.js></script>"
+    assert has_diag_code(verify_html_script_policy(slash_sep, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(slash_sep, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(slash_sep, .Interactive).is_empty()
+
+    let unclosed_script = "<p>before</p><script"
+    assert has_diag_code(verify_html_script_policy(unclosed_script, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(unclosed_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    // JSON-LD and application/json data scripts: forbidden in NoScripts, allowed in DataOnly without src
+    let json_ld = "<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"html\":\"<img onerror=1>\"}</script>"
+    assert has_diag_code(verify_html_script_policy(json_ld, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(json_ld, .DataOnly).is_empty()
+    assert verify_html_script_policy(json_ld, .Interactive).is_empty()
+
+    let json_charset = "<script type=\"APPLICATION/JSON; charset=utf-8\">{\"ok\":true}</script>"
+    assert has_diag_code(verify_html_script_policy(json_charset, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(json_charset, .DataOnly).is_empty()
+
+    // DataOnly MUST reject JSON-LD if src/href/xlink:href is present or tag is unclosed
+    let json_ld_with_src = "<script type=\"application/ld+json\" src=\"/data.json\"></script>"
+    assert has_diag_code(verify_html_script_policy(json_ld_with_src, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let json_ld_unclosed = "<script type=\"application/ld+json\""
+    assert has_diag_code(verify_html_script_policy(json_ld_unclosed, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let module_script = "<script type=\"module\">import './a.js'</script>"
+    assert has_diag_code(verify_html_script_policy(module_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert verify_html_script_policy(module_script, .Interactive).is_empty()
+
+    let importmap_script = "<script type=\"importmap\">{}</script>"
+    assert has_diag_code(verify_html_script_policy(importmap_script, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    // Raw-text closing recovery: catches malicious tag immediately after </script> or </style>
+    let after_json_ld = "<script type=\"application/ld+json\">{\"x\":\"</scripture>\"}</script><img src=\"a\" onerror=\"alert(1)\">"
+    let after_diags = verify_html_script_policy(after_json_ld, .DataOnly)
+    assert after_diags.len() == 1u64
+    assert after_diags[0u64].code == "BD_SAFE_EVENT_HANDLER"
+
+    let after_style = "<style>/* <script> */</style><script>alert(1)</script>"
+    let style_diags = verify_html_script_policy(after_style, .NoScripts)
+    assert style_diags.len() == 1u64
+    assert style_diags[0u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+}
+
+test "verify_html_script_policy catches comment breakouts and link script preloads" {
+    let abrupt1 = "<!--><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(abrupt1, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let abrupt2 = "<!---><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(abrupt2, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let bang_close = "<!-- safe --!><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(bang_close, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let link_cases: Vec<str> = [
+        "<link rel=\"modulepreload\" href=\"/app.js\">",
+        "<link rel=\"preload ModulePreload\" href=\"/app.js\">",
+        "<link rel=\"preload\" as=\"script\" href=\"/app.js\">",
+        "<link rel=\"preload\" as=\"worker\" href=\"/w.js\">",
+        "<link rel=\"preload\" as=\"sharedworker\" href=\"/sw.js\">",
+        "<link rel=\"preload\" as=\"serviceworker\" href=\"/svc.js\">",
+    ]
+
+    for tag in link_cases {
+        assert has_diag_code(verify_html_script_policy(tag, .NoScripts).view_of(), "BD_SAFE_JS_RESOURCE")
+        assert has_diag_code(verify_html_script_policy(tag, .DataOnly).view_of(), "BD_SAFE_JS_RESOURCE")
+        assert verify_html_script_policy(tag, .Interactive).is_empty()
+    }
+}
+
+test "verify_html_script_policy blocks event handlers, srcdoc, and obfuscated executable URLs in all policies" {
+    let event_cases: Vec<str> = [
+        "<button onclick=\"alert(1)\">click</button>",
+        "<img src=\"x\" ONERROR=alert(1)>",
+        "<body onload='run()'>",
+        "<input onfocus=x>",
+        "<img/onerror=alert(1)>",
+        "<img src=\"x\"/onmouseover=\"x\">",
+        "<script onload=\"alert(1)\" src=\"/ok.js\"></script>",
+    ]
+
+    for html_case in event_cases {
+        assert has_diag_code(verify_html_script_policy(html_case, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+        assert has_diag_code(verify_html_script_policy(html_case, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+        assert has_diag_code(verify_html_script_policy(html_case, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+    }
+
+    let url_cases: Vec<str> = [
+        "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>",
+        "<iframe SRCDOC=\"hello\"></iframe>",
+        "<a href=\"javascript:alert(1)\">x</a>",
+        "<a href=\"&#106;avascript:alert(1)\">x</a>",
+        "<a href=\"&#106avascript:alert(1)\">x</a>",
+        "<a href=\"&#x6A;avascript:alert(1)\">x</a>",
+        "<a href=\"java&#x09;script:alert(1)\">x</a>",
+        "<a href=\"java&tab;script:alert(1)\">x</a>",
+        "<a href=\"java&Tab;script:alert(1)\">x</a>",
+        "<a href=\"java&newline;script:alert(1)\">x</a>",
+        "<a href=\"java&NewLine;script:alert(1)\">x</a>",
+        "<a href=\"javascript&colon;alert(1)\">x</a>",
+        "<a href=\"  \t\n JaVaScRiPt:alert(1)\">x</a>",
+        "<a href=\"vbscript:msgbox(1)\">x</a>",
+        "<a href=\"data:text/html,<script>alert(1)</script>\">x</a>",
+        "<object data=\"data:text/html;base64,PHNjcmlwdD4=\"></object>",
+        "<svg><use xlink:href=\"data:image/svg+xml,<svg/>\"></use></svg>",
+        "<a href=\"data:application/xhtml+xml,<html/>\">x</a>",
+        "<form action=\"javascript:x\"></form>",
+        "<button formaction=\"vbscript:y\">go</button>",
+        "<video poster=\"javascript:z\"></video>",
+        "<a href=\"/ok\" ping=\"https://ok.test javascript:alert(1)\">ping</a>",
+        "<script src=\"javascript:alert(1)\"></script>",
+    ]
+
+    for html_case in url_cases {
+        assert has_diag_code(verify_html_script_policy(html_case, .NoScripts).view_of(), "BD_SAFE_EXECUTABLE_URL")
+        assert has_diag_code(verify_html_script_policy(html_case, .DataOnly).view_of(), "BD_SAFE_EXECUTABLE_URL")
+        assert has_diag_code(verify_html_script_policy(html_case, .Interactive).view_of(), "BD_SAFE_EXECUTABLE_URL")
+    }
+}
+
+test "verify_html_script_policy reports accurate 1-based line and column locations" {
+    let html_doc = "<p>ok</p>\n<div>\n  <a href=\"javascript:alert(1)\">bad</a>\n</div>\n"
+    let diags = verify_html_script_policy(html_doc, .NoScripts)
+    assert diags.len() == 1u64
+    assert diags[0u64].code == "BD_SAFE_EXECUTABLE_URL"
+    assert diags[0u64].line == 3u64
+    assert diags[0u64].col == 6u64
+}
