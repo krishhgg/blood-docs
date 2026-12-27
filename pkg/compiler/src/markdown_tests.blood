@@ -436,3 +436,107 @@ test "property: reused MarkdownCompiler produces output identical to fresh compi
         from_reused == from_fresh && is_strict_zero_js_html(from_reused.html)
     }
 }
+
+test "compile_markdown never lets warnings suppress errors when max_diagnostics is reached" {
+    // 1. 260 raw-HTML warnings followed by BD_CMP_DEFERRED_LIMIT (default max_diagnostics: 256)
+    let def_buf = std.text.Builder.new()
+    for _ in 0u64..260u64 {
+        def_buf.push_str("<span>w</span> ")
+    }
+    def_buf.push_str("\n\nSee [later-ref].\n\n")
+    for _ in 0u64..40u64 {
+        def_buf.push_str("Deferred paragraph payload waiting until EOF for reference resolution.\n\n")
+    }
+    let def_opts = CompileOptions {
+        limits: CompileLimits { max_deferred_md_bytes: 512u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let def_page = compile_markdown("warn-def.md", def_buf.finish(), def_opts)
+    assert def_page.diagnostics.len() == 256u64
+    assert count_diag_code(def_page.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+
+    // 2. 260 warnings followed by BD_CMP_OUTPUT_TOO_LARGE
+    let out_buf = std.text.Builder.new()
+    for _ in 0u64..260u64 {
+        out_buf.push_str("<b>x</b> ")
+    }
+    out_buf.push_str("\n\nExtra paragraph triggering output limit.\n")
+    let out_opts = CompileOptions {
+        limits: CompileLimits { max_output_bytes: 4096u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let out_page = compile_markdown("warn-out.md", out_buf.finish(), out_opts)
+    assert out_page.diagnostics.len() == 256u64
+    assert count_diag_code(out_page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+
+    // 3. allow_raw_html: true + max_diagnostics: 1 -> BD_SAFE_SCRIPT_FORBIDDEN evicts warning
+    let safety_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_diagnostics: 1u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let safety_page = compile_markdown(
+        "warn-safe.md",
+        "[bad](javascript:1)\n\n<script>alert(1)</script>\n",
+        safety_opts,
+    )
+    assert safety_page.diagnostics.len() == 1u64
+    assert safety_page.diagnostics[0u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+    assert safety_page.diagnostics[0u64].severity == .Error
+
+    // 4. max_diagnostics: 0 still retains the first error so an errored page is never error-free
+    let zero_err_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_diagnostics: 0u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let zero_err_page = compile_markdown("zero-err.md", "<script>alert(1)</script>\n", zero_err_opts)
+    assert zero_err_page.diagnostics.len() == 1u64
+    assert zero_err_page.diagnostics[0u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+}
+
+test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_bytes truncation" {
+    let raw_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 17u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let single = compile_markdown("raw-trunc.md", "a <b>test</b>", raw_opts)
+    assert single.html.len() <= 17u64
+    assert count_diag_code(single.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert !single.html.contains("<b>")
+    assert single.html == ""
+
+    // Multi-paragraph: first raw-HTML paragraph completes cleanly, second truncates (both before
+    // and after emitting <i>) and rolls back cleanly to the completed first paragraph
+    let multi_src = "First <b>ok</b>.\n\nSecond <i>truncated</i>.\n"
+    for cap in [40u64, 46u64] {
+        let multi_opts = CompileOptions {
+            allow_raw_html: true,
+            limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        }
+        let multi = compile_markdown("raw-multi.md", multi_src, multi_opts)
+        assert multi.html.len() <= cap
+        assert count_diag_code(multi.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+        assert multi.html == "<p>First <b>ok</b>.</p>\n"
+        assert !multi.html.contains("<i>")
+    }
+}
+
+test "compile_markdown reports honest generated-HTML coordinates on post-render ScriptPolicy diagnostics" {
+    let doc = "---\ntitle: \"Frontmatter\"\n---\n<script>alert(1)</script>\n"
+    let raw_opts = CompileOptions { allow_raw_html: true, ..CompileOptions.default() }
+    let page = compile_markdown("docs/fm-script.md", doc, raw_opts)
+
+    assert count_diag_code(page.diagnostics.view_of(), "BD_SAFE_SCRIPT_FORBIDDEN") == 1u64
+    let diag = page.diagnostics[0u64]
+    assert diag.file == "docs/fm-script.md"
+    // Must not falsely claim Markdown line 1 when content started on Markdown line 4
+    assert diag.line == 0u64
+    assert diag.col == 0u64
+    assert diag.hint == .Some("detected in generated HTML at line 1, column 1")
+    let formatted = bdocs.core.format_diagnostic(diag)
+    assert !formatted.contains("docs/fm-script.md:1:1")
+    assert formatted.contains("generated HTML at line 1, column 1")
+}

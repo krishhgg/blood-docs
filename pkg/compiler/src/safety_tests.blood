@@ -176,3 +176,61 @@ test "verify_html_script_policy reports accurate 1-based line and column locatio
     assert diags[0u64].line == 3u64
     assert diags[0u64].col == 6u64
 }
+
+test "verify_html_script_policy handles HTML5 end-tag attribute states without quote desync" {
+    let dq_name = "</div \" ><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(dq_name, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(dq_name, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(dq_name, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let sq_name = "</div ' ><script>alert(1)</script>"
+    assert has_diag_code(verify_html_script_policy(sq_name, .NoScripts).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+    assert has_diag_code(verify_html_script_policy(sq_name, .DataOnly).view_of(), "BD_SAFE_SCRIPT_FORBIDDEN")
+
+    let quoted_gt = "</div a=\">\"><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(quoted_gt, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(quoted_gt, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let eq_in_name = "</a=\"><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(eq_in_name, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let bare_eq = "</div =\"><img src=x onerror=alert(1)>"
+    assert has_diag_code(verify_html_script_policy(bare_eq, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+}
+
+test "verify_html_script_policy enforces foreign-content scanning and HTML RCDATA elements" {
+    // Foreign content (<svg> / <math>): <style> and <title> do NOT skip nested tags
+    let svg_style = "<svg><style><img src=x onerror=alert(1)></style></svg>"
+    assert has_diag_code(verify_html_script_policy(svg_style, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_style, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_style, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let math_style = "<math><style><img src=x onerror=alert(1)></style></math>"
+    assert has_diag_code(verify_html_script_policy(math_style, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(math_style, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(math_style, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    let svg_title = "<svg><title><img src=x onerror=alert(1)></title></svg>"
+    assert has_diag_code(verify_html_script_policy(svg_title, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_title, .DataOnly).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(svg_title, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    // Normal HTML namespace: <style>, <title>, and <textarea> treat bodies as raw text / RCDATA
+    let html_style = "<style>body::after { content: \"<script>\"; }</style>"
+    assert is_strict_zero_js_html(html_style)
+
+    let html_title = "<title>Using the <script> tag</title>"
+    assert is_strict_zero_js_html(html_title)
+
+    let html_textarea = "<textarea>Example of a <script> element</textarea>"
+    assert is_strict_zero_js_html(html_textarea)
+
+    // Opening-tag attributes on <title> and <textarea> are still enforced
+    let bad_textarea = "<textarea onfocus=\"alert(1)\">ok</textarea>"
+    assert has_diag_code(verify_html_script_policy(bad_textarea, .NoScripts).view_of(), "BD_SAFE_EVENT_HANDLER")
+    assert has_diag_code(verify_html_script_policy(bad_textarea, .Interactive).view_of(), "BD_SAFE_EVENT_HANDLER")
+
+    // Exiting </svg> restores normal HTML RCDATA handling for subsequent <title>
+    let after_svg = "<svg><circle r=\"5\" /></svg><title>Using <script></title>"
+    assert is_strict_zero_js_html(after_svg)
+}

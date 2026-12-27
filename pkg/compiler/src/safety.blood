@@ -380,20 +380,90 @@ priv fn skip_html_comment(bytes: [u8], open_pos: u64) -> u64 {
     len
 }
 
-priv fn skip_tag_to_gt(bytes: [u8], start_pos: u64) -> u64 {
+@derive(Copy, Eq)
+priv enum TagSkipState {
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrVal,
+    DoubleQuoted,
+    SingleQuoted,
+    Unquoted,
+}
+
+/// Skips tag attributes and tail starting after the tag name until the closing `>`, following
+/// WHATWG HTML5 attribute states so `"`/`'` inside an attribute name never swallow the `>`.
+priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
     let len = bytes.len()
     let pos = start_pos
+    let state: TagSkipState = .BeforeAttrName
     while pos < len {
         let b = bytes[pos]
-        if b == '>' {
-            return pos + 1u64
+        match state {
+            .BeforeAttrName => {
+                if b == '>' {
+                    return pos + 1u64
+                }
+                if !is_html_space(b) && b != '/' {
+                    state = .AttrName
+                }
+            },
+            .AttrName => {
+                if b == '>' {
+                    return pos + 1u64
+                }
+                if is_html_space(b) {
+                    state = .AfterAttrName
+                } else if b == '/' {
+                    state = .BeforeAttrName
+                } else if b == '=' {
+                    state = .BeforeAttrVal
+                }
+            },
+            .AfterAttrName => {
+                if b == '>' {
+                    return pos + 1u64
+                }
+                if b == '/' {
+                    state = .BeforeAttrName
+                } else if b == '=' {
+                    state = .BeforeAttrVal
+                } else if !is_html_space(b) {
+                    state = .AttrName
+                }
+            },
+            .BeforeAttrVal => {
+                if b == '>' {
+                    return pos + 1u64
+                }
+                if b == '"' {
+                    state = .DoubleQuoted
+                } else if b == '\'' {
+                    state = .SingleQuoted
+                } else if !is_html_space(b) {
+                    state = .Unquoted
+                }
+            },
+            .DoubleQuoted => {
+                if b == '"' {
+                    state = .BeforeAttrName
+                }
+            },
+            .SingleQuoted => {
+                if b == '\'' {
+                    state = .BeforeAttrName
+                }
+            },
+            .Unquoted => {
+                if b == '>' {
+                    return pos + 1u64
+                }
+                if is_html_space(b) {
+                    state = .BeforeAttrName
+                }
+            },
         }
-        if b == '"' || b == '\'' {
-            let close = std.bytes.find_byte(bytes, pos + 1u64, len, b)
-            pos = if close < len { close + 1u64 } else { len }
-        } else {
-            pos += 1u64
-        }
+        pos += 1u64
     }
     len
 }
@@ -415,7 +485,7 @@ priv fn skip_raw_text_element(bytes: [u8], start_pos: u64, tag_name: str) -> u64
                     return len
                 }
                 if is_tag_name_delim(bytes[name_end]) {
-                    return skip_tag_to_gt(bytes, name_end)
+                    return skip_tag_attrs_to_gt(bytes, name_end)
                 }
             }
         }
@@ -444,6 +514,8 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
     let bytes: [u8] = html_str
     let len = bytes.len()
     let dec_buf = std.bytes.Bytes.new()
+    let svg_depth: u64 = 0u64
+    let math_depth: u64 = 0u64
     let pos: u64 = 0u64
 
     while pos < len {
@@ -469,7 +541,21 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
         }
         if b1 == '/' {
             if lt + 2u64 < len && std.text.is_ascii_alpha(bytes[lt + 2u64]) {
-                pos = skip_tag_to_gt(bytes, lt + 3u64)
+                let end_name_start = lt + 2u64
+                let end_name_end = end_name_start + 1u64
+                while end_name_end < len && !is_tag_name_delim(bytes[end_name_end]) {
+                    end_name_end += 1u64
+                }
+                if std.bytes.eq_ignore_ascii_case(bytes, end_name_start, end_name_end, "svg") {
+                    if svg_depth > 0u64 {
+                        svg_depth -= 1u64
+                    }
+                } else if std.bytes.eq_ignore_ascii_case(bytes, end_name_start, end_name_end, "math") {
+                    if math_depth > 0u64 {
+                        math_depth -= 1u64
+                    }
+                }
+                pos = skip_tag_attrs_to_gt(bytes, end_name_end)
             } else {
                 let gt = std.bytes.find_byte(bytes, lt + 2u64, len, '>')
                 pos = if gt < len { gt + 1u64 } else { len }
@@ -492,9 +578,31 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
         let is_script_tag = std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "script")
         let is_style_tag = !is_script_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "style")
+        let is_title_tag = !is_script_tag
+            && !is_style_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "title")
+        let is_textarea_tag = !is_script_tag
+            && !is_style_tag
+            && !is_title_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "textarea")
         let is_link_tag = !is_script_tag
             && !is_style_tag
+            && !is_title_tag
+            && !is_textarea_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "link")
+        let is_svg_tag = !is_script_tag
+            && !is_style_tag
+            && !is_title_tag
+            && !is_textarea_tag
+            && !is_link_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "svg")
+        let is_math_tag = !is_script_tag
+            && !is_style_tag
+            && !is_title_tag
+            && !is_textarea_tag
+            && !is_link_tag
+            && !is_svg_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "math")
 
         let script_has_src = false
         let script_type_seen = false
@@ -625,7 +733,14 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
             }
         }
 
-        if is_script_tag {
+        let in_foreign = svg_depth > 0u64 || math_depth > 0u64
+        if is_svg_tag && tag_closed && !self_closing {
+            svg_depth += 1u64
+            pos = p
+        } else if is_math_tag && tag_closed && !self_closing {
+            math_depth += 1u64
+            pos = p
+        } else if is_script_tag {
             match policy {
                 .NoScripts => diags.push(make_safety_diag(
                     html_str,
@@ -645,9 +760,37 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
                 },
                 .Interactive => {},
             }
-            pos = if !tag_closed { len } else if self_closing { p } else { skip_raw_text_element(bytes, p, "script") }
+            pos = if !tag_closed {
+                len
+            } else if self_closing || in_foreign {
+                p
+            } else {
+                skip_raw_text_element(bytes, p, "script")
+            }
         } else if is_style_tag {
-            pos = if !tag_closed { len } else if self_closing { p } else { skip_raw_text_element(bytes, p, "style") }
+            pos = if !tag_closed {
+                len
+            } else if self_closing || in_foreign {
+                p
+            } else {
+                skip_raw_text_element(bytes, p, "style")
+            }
+        } else if is_title_tag {
+            pos = if !tag_closed {
+                len
+            } else if self_closing || in_foreign {
+                p
+            } else {
+                skip_raw_text_element(bytes, p, "title")
+            }
+        } else if is_textarea_tag {
+            pos = if !tag_closed {
+                len
+            } else if self_closing || in_foreign {
+                p
+            } else {
+                skip_raw_text_element(bytes, p, "textarea")
+            }
         } else {
             if is_link_tag && link_is_js_resource {
                 match policy {

@@ -85,13 +85,19 @@ priv struct RenderScratch {
     priv link_stack: Vec<bool>,
     priv pending_close_bytes: u64,
     priv output_truncated: bool,
+    priv clean_block_mark: html.Buffer.Mark,
+    priv clean_headings_len: u64,
+    priv rollback_on_limit: bool,
+    priv rolled_back_block: bool,
     priv cur_span: SourceSpan,
     priv truncated_span: SourceSpan,
 }
 
 priv fn RenderScratch.new() -> RenderScratch {
+    let html_buf = html.Buffer.new()
+    let clean_block_mark = html_buf.mark()
     RenderScratch {
-        html_buf: html.Buffer.new(),
+        html_buf,
         plain_buf: std.bytes.Bytes.new(),
         alt_buf: std.bytes.Bytes.new(),
         tmp_buf: std.bytes.Bytes.new(),
@@ -101,6 +107,10 @@ priv fn RenderScratch.new() -> RenderScratch {
         link_stack: [],
         pending_close_bytes: 0u64,
         output_truncated: false,
+        clean_block_mark,
+        clean_headings_len: 0u64,
+        rollback_on_limit: false,
+        rolled_back_block: false,
         cur_span: SourceSpan.empty(0u64),
         truncated_span: SourceSpan.empty(0u64),
     }
@@ -108,6 +118,7 @@ priv fn RenderScratch.new() -> RenderScratch {
 
 priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.html_buf.clear()
+    s.clean_block_mark = s.html_buf.mark()
     s.plain_buf.clear()
     s.alt_buf.clear()
     s.tmp_buf.clear()
@@ -117,6 +128,9 @@ priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.link_stack.clear()
     s.pending_close_bytes = 0u64
     s.output_truncated = false
+    s.clean_headings_len = 0u64
+    s.rollback_on_limit = false
+    s.rolled_back_block = false
     s.cur_span = SourceSpan.empty(0u64)
     s.truncated_span = SourceSpan.empty(0u64)
 }
@@ -138,13 +152,68 @@ pub fn MarkdownCompiler.new() -> MarkdownCompiler {
     }
 }
 
+priv fn find_last_non_error_index(diags: [bdocs.core.Diagnostic]) -> Option<u64> {
+    let i = diags.len()
+    while i > 0u64 {
+        i -= 1u64
+        if diags[i].severity != .Error {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Checks in O(1) for non-errors (and O(max_diagnostics) for errors) whether a diagnostic with
+/// `severity` will be retained, avoiding quadratic `line_col_at` scans for dropped warnings while
+/// guaranteeing warnings never suppress errors (and the first error is kept even when
+/// `max_diagnostics == 0`).
+priv fn can_accept_diagnostic(
+    diags: [bdocs.core.Diagnostic],
+    severity: bdocs.core.Severity,
+    max_diagnostics: u64,
+) -> bool {
+    if severity != .Error {
+        return diags.len() < max_diagnostics
+    }
+    if diags.len() < max_diagnostics {
+        return true
+    }
+    if max_diagnostics == 0u64 {
+        return diags.is_empty()
+    }
+    find_last_non_error_index(diags).is_some()
+}
+
 priv fn push_diagnostic(
     mut diags: Vec<bdocs.core.Diagnostic>,
     move diag: bdocs.core.Diagnostic,
     max_diagnostics: u64,
 ) {
+    if diag.severity != .Error {
+        if diags.len() < max_diagnostics {
+            diags.push(move diag)
+        }
+        return
+    }
     if diags.len() < max_diagnostics {
         diags.push(move diag)
+        return
+    }
+    if max_diagnostics == 0u64 {
+        if diags.is_empty() {
+            diags.push(move diag)
+        }
+        return
+    }
+    if find_last_non_error_index(diags.view_of()) is .Some(evict_idx) {
+        let n = diags.len()
+        let k = evict_idx
+        while k + 1u64 < n {
+            let shifted = diags[k + 1u64].clone()
+            diags[k] = move shifted
+            k += 1u64
+        }
+        diags[n - 1u64] = move diag
     }
 }
 
@@ -342,7 +411,28 @@ priv fn trigger_output_limit(mut s: RenderScratch) {
     }
     s.output_truncated = true
     s.truncated_span = s.cur_span
-    unwind_open_tags(mut s)
+    if s.rollback_on_limit {
+        let rolled = s.html_buf.rollback(s.clean_block_mark)
+        assert rolled
+        s.rolled_back_block = true
+        s.open_tags.clear()
+        s.link_stack.clear()
+        s.pending_close_bytes = 0u64
+    } else {
+        unwind_open_tags(mut s)
+    }
+}
+
+priv fn rollback_on_overflow(mut s: RenderScratch, local_mark: html.Buffer.Mark) {
+    if s.output_truncated {
+        return
+    }
+    if s.rollback_on_limit {
+        trigger_output_limit(mut s)
+    } else {
+        let _ = s.html_buf.rollback(local_mark)
+        trigger_output_limit(mut s)
+    }
 }
 
 priv fn open_tag(mut s: RenderScratch, open_str: str, close: CloseTag, max_out: u64) -> bool {
@@ -401,8 +491,7 @@ priv fn write_escaped(mut s: RenderScratch, raw: [u8], max_out: u64) -> bool {
     let mark = s.html_buf.mark()
     push_escaped_to_html_buf(mut s.html_buf, raw)
     if s.html_buf.len() + s.pending_close_bytes > max_out {
-        let _ = s.html_buf.rollback(mark)
-        trigger_output_limit(mut s)
+        rollback_on_overflow(mut s, mark)
         return false
     }
     true
@@ -422,8 +511,7 @@ priv fn write_raw(mut s: RenderScratch, raw: [u8], max_out: u64) -> bool {
     let mark = s.html_buf.mark()
     push_raw_to_html_buf(mut s.html_buf, raw)
     if s.html_buf.len() + s.pending_close_bytes > max_out {
-        let _ = s.html_buf.rollback(mark)
-        trigger_output_limit(mut s)
+        rollback_on_overflow(mut s, mark)
         return false
     }
     true
@@ -442,8 +530,7 @@ priv fn open_ol_tag(mut s: RenderScratch, start_num: u64, max_out: u64) -> bool 
     s.html_buf.u64(start_num)
     s.html_buf.raw_trusted("\">\n")
     if s.html_buf.len() + s.pending_close_bytes + close_len > max_out {
-        let _ = s.html_buf.rollback(mark)
-        trigger_output_limit(mut s)
+        rollback_on_overflow(mut s, mark)
         return false
     }
     s.open_tags.push(.Ol)
@@ -466,8 +553,7 @@ priv fn open_heading_tag(mut s: RenderScratch, level: u64, heading_id: str, max_
     s.html_buf.text(heading_id)
     s.html_buf.raw_trusted("\">")
     if s.html_buf.len() + s.pending_close_bytes + close_len > max_out {
-        let _ = s.html_buf.rollback(mark)
-        trigger_output_limit(mut s)
+        rollback_on_overflow(mut s, mark)
         return false
     }
     s.open_tags.push(close)
@@ -497,8 +583,7 @@ priv fn open_anchor_tag(mut s: RenderScratch, dest: [u8], title: Option<[u8]>, m
     }
     s.html_buf.raw_trusted(">")
     if s.html_buf.len() + s.pending_close_bytes + close_len > max_out {
-        let _ = s.html_buf.rollback(mark)
-        trigger_output_limit(mut s)
+        rollback_on_overflow(mut s, mark)
         return false
     }
     s.open_tags.push(.A)
@@ -530,8 +615,7 @@ priv fn write_image_tag(mut s: RenderScratch, dest: str, alt: [u8], title: Optio
     }
     s.html_buf.raw_trusted(">")
     if s.html_buf.len() + s.pending_close_bytes > max_out {
-        let _ = s.html_buf.rollback(mark)
-        trigger_output_limit(mut s)
+        rollback_on_overflow(mut s, mark)
         return false
     }
     true
@@ -555,8 +639,7 @@ priv fn write_autolink(mut s: RenderScratch, href_prefix: str, text: [u8], max_o
     push_escaped_to_html_buf(mut s.html_buf, text)
     s.html_buf.raw_trusted("</a>")
     if s.html_buf.len() + s.pending_close_bytes > max_out {
-        let _ = s.html_buf.rollback(mark)
-        trigger_output_limit(mut s)
+        rollback_on_overflow(mut s, mark)
         return false
     }
     true
@@ -579,6 +662,9 @@ priv fn emit_located_diag(
     span: SourceSpan,
     max_diagnostics: u64,
 ) {
+    if !can_accept_diagnostic(diags.view_of(), diag.severity, max_diagnostics) {
+        return
+    }
     let located = diag_with_span(diag, src, source_path, span)
     push_diagnostic(mut diags, move located, max_diagnostics)
 }
@@ -908,6 +994,10 @@ priv fn render_batch(
         if s.output_truncated {
             return
         }
+        if s.open_tags.is_empty() {
+            s.clean_block_mark = s.html_buf.mark()
+            s.clean_headings_len = headings.len()
+        }
         match events[i] {
             .Quote { count } => {
                 s.cur_span = physical_event_span(batch, i, body_offset)
@@ -1100,6 +1190,7 @@ pub fn MarkdownCompiler.compile_page(
     let id_reg = IdRegistry.new()
     let headings: Vec<Heading> = []
     let scratch = std.mem.replace(mut comp.scratch, RenderScratch.new())
+    scratch.rollback_on_limit = options.allow_raw_html
 
     let chunk_size = std.num.clamp<u64>(
         options.limits.max_deferred_md_bytes,
@@ -1139,6 +1230,9 @@ pub fn MarkdownCompiler.compile_page(
     }
 
     if scratch.output_truncated {
+        if scratch.rolled_back_block {
+            headings.truncate(scratch.clean_headings_len)
+        }
         emit_located_diag(
             mut diags,
             move bdocs.core.Diagnostic.error(
@@ -1159,7 +1253,15 @@ pub fn MarkdownCompiler.compile_page(
 
     let script_policy: ScriptPolicy = .NoScripts
     for sd in verify_html_script_policy(html_out, script_policy) {
-        let attached = bdocs.core.Diagnostic { file: source_path.clone(), ..sd.clone() }
+        let attached = bdocs.core.Diagnostic {
+            severity: sd.severity,
+            code: sd.code.clone(),
+            file: source_path.clone(),
+            line: 0u64,
+            col: 0u64,
+            message: sd.message.clone(),
+            hint: .Some("detected in generated HTML at line ${sd.line}, column ${sd.col}"),
+        }
         push_diagnostic(mut diags, move attached, options.limits.max_diagnostics)
     }
 
