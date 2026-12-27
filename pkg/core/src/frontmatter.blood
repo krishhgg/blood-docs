@@ -140,17 +140,16 @@ priv fn is_yaml_closing_line(line: [u8]) -> bool {
     is_delimiter_line(line, '-') || is_delimiter_line(line, '.')
 }
 
-priv fn is_only_space_or_comment(bytes: [u8], comment_char: u8) -> bool {
-    let at: u64 = 0u64
+priv fn is_only_whitespace(bytes: [u8]) -> bool {
     let len = bytes.len()
-    while at < len {
-        let start = at
-        let end = std.bytes.next_line(bytes, mut at)
-        let i = start
-        while i < end && is_horiz_space(bytes[i]) {
+    let i: u64 = 0u64
+    while i < len {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' {
             i += 1u64
-        }
-        if i < end && bytes[i] != comment_char {
+        } else if b == '\r' && i + 1u64 < len && bytes[i + 1u64] == '\n' {
+            i += 2u64
+        } else {
             return false
         }
     }
@@ -1342,7 +1341,7 @@ pub fn split_and_parse_frontmatter(src: str) -> SplitDocument fails { Frontmatte
 
     let raw_block: view str = src[block_start..block_end]
     let raw_bytes: [u8] = bytes[block_start..block_end]
-    if raw_bytes.is_empty() || is_only_space_or_comment(raw_bytes, '#') {
+    if raw_bytes.is_empty() || is_only_whitespace(raw_bytes) {
         return SplitDocument {
             frontmatter: Frontmatter.default(),
             body_offset,

@@ -144,6 +144,13 @@ test "split_and_parse_frontmatter handles CRLF, UTF-8 BOM, and empty frontmatter
     assert d3.body_line == 4u64
     assert d3.body_view(empty_yaml) == "# After\n"
 
+    let empty_toml = "+++\n# only a toml comment\n+++\n# After TOML\n"
+    let d3_toml = split_and_parse_frontmatter(empty_toml)?
+    assert d3_toml.frontmatter.title == .None
+    assert d3_toml.frontmatter.toc
+    assert d3_toml.body_line == 4u64
+    assert d3_toml.body_view(empty_toml) == "# After TOML\n"
+
     let eof_close = "---\n---"
     let d4 = split_and_parse_frontmatter(eof_close)?
     assert d4.body_offset == eof_close.len()
@@ -372,11 +379,31 @@ test "YAML fast-path agrees with pkg/yaml on U+FFFE/U+FFFF, comment controls, an
     assert f3.is_ok() == p3.is_ok()
 
     // Bare CR without LF must delegate to pkg/yaml and agree 100%
+    // Bare CR without LF must delegate to pkg/yaml and agree 100%
     let bare_cr = "title: hello\rworld\n"
     assert try_parse_yaml_fast(bare_cr).is_none()
     let f4 = try split_and_parse_frontmatter("---\n${bare_cr}---\nBody")
     let p4 = try parse_yaml_frontmatter_full(bare_cr, 2u64)
     assert f4.is_ok() == p4.is_ok()
+
+    // Comment-only headers must go through pkg/yaml and pkg/toml so invalid comment chars fail
+    let yaml_bad_ctrl = try split_and_parse_frontmatter("---\n# bad\x01\n---\nBody")
+    assert yaml_bad_ctrl.is_err()
+    if yaml_bad_ctrl is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    let yaml_bad_ffff = try split_and_parse_frontmatter("---\n# bad\u{FFFF}\n---\nBody")
+    assert yaml_bad_ffff.is_err()
+    if yaml_bad_ffff is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    let toml_bad_ctrl = try split_and_parse_frontmatter("+++\n# bad\x01\n+++\nBody")
+    assert toml_bad_ctrl.is_err()
+    if toml_bad_ctrl is .Err(err) {
+        assert err.kind == .TomlSyntax
+    }
 }
 
 test "YAML frontmatter with >64 lines and >4096 fields delegates past fast-path and hits consistent node limit" {

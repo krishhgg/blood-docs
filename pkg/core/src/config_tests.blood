@@ -854,6 +854,228 @@ test "parse_json_config resolves Mintlify sidebar deterministically across overr
     assert cfg_scoped.nav.sidebar == cfg_scoped.versions.versions[1u64].sidebar
 }
 
+test "parse_toml_config and parse_json_config produce identical SiteConfig for equivalent versioned and localized sidebars" {
+    let toml_ver = r##"
+title = "Parity Docs"
+
+[versions]
+enabled = true
+default_version = "v1"
+
+[[versions.versions]]
+id = "v1"
+label = "1.0"
+path = "v1"
+sidebar = [{ title = "V1 Guide", items = ["v1/intro", "v1/api"] }]
+header_links = [{ label = "V1 Notes", href = "https://example.com/v1", external = true }]
+"##
+    let json_ver = r##"{
+        "title": "Parity Docs",
+        "versions": {
+            "enabled": true,
+            "default_version": "v1",
+            "versions": [
+                {
+                    "id": "v1",
+                    "label": "1.0",
+                    "path": "v1",
+                    "sidebar": [{ "title": "V1 Guide", "items": ["v1/intro", "v1/api"] }],
+                    "header_links": [{ "label": "V1 Notes", "href": "https://example.com/v1", "external": true }]
+                }
+            ]
+        }
+    }"##
+    let tv = parse_toml_config(toml_ver)?
+    let jv = parse_json_config(json_ver)?
+    assert tv == jv
+    assert !tv.nav.auto_sidebar
+    assert tv.nav.sidebar.len() == 1u64
+    assert tv.nav.sidebar[0u64].title == "V1 Guide"
+    assert validate_config(tv).is_empty()
+
+    let toml_loc = r##"
+title = "Locale Parity"
+
+[i18n]
+default_locale = "fr"
+
+[[i18n.locales]]
+code = "en"
+label = "English"
+sidebar = [{ title = "English", items = ["en/intro"] }]
+
+[[i18n.locales]]
+code = "fr"
+label = "Francais"
+sidebar = [{ title = "Francais", items = ["fr/debut"] }]
+"##
+    let json_loc = r##"{
+        "title": "Locale Parity",
+        "i18n": {
+            "default_locale": "fr",
+            "locales": [
+                { "code": "en", "label": "English", "sidebar": [{ "title": "English", "items": ["en/intro"] }] },
+                { "code": "fr", "label": "Francais", "sidebar": [{ "title": "Francais", "items": ["fr/debut"] }] }
+            ]
+        }
+    }"##
+    let tl = parse_toml_config(toml_loc)?
+    let jl = parse_json_config(json_loc)?
+    assert tl == jl
+    assert !tl.nav.auto_sidebar
+    assert tl.nav.sidebar.len() == 1u64
+    assert tl.nav.sidebar[0u64].title == "Francais"
+    assert validate_config(tl).is_empty()
+}
+
+test "parse_json_config preserves key-order invariance inside nested Mintlify tabs, versions, and languages" {
+    // Reordering `groups` and `pages` inside a Mintlify tab yields identical sidebar items
+    let tab_a = r##"{
+        "name": "Tab Order",
+        "navigation": {
+            "tabs": [
+                {
+                    "tab": "Docs",
+                    "groups": [{ "group": "Sub", "pages": ["sub/a"] }],
+                    "pages": ["root/b"]
+                }
+            ]
+        }
+    }"##
+    let tab_b = r##"{
+        "name": "Tab Order",
+        "navigation": {
+            "tabs": [
+                {
+                    "tab": "Docs",
+                    "pages": ["root/b"],
+                    "groups": [{ "group": "Sub", "pages": ["sub/a"] }]
+                }
+            ]
+        }
+    }"##
+    let ta = parse_json_config(tab_a)?
+    let tb = parse_json_config(tab_b)?
+    assert ta == tb
+    assert ta.nav.sidebar[0u64].items.len() == 2u64
+
+    // Reordering `tabs` and `anchors` inside a Mintlify version yields identical sidebar and header_links
+    let ver_a = r##"{
+        "name": "Ver Link Order",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "tabs": [
+                        { "tab": "TabLink", "href": "https://example.com/t" },
+                        { "tab": "Guides", "pages": ["v1/g"] }
+                    ],
+                    "anchors": [
+                        { "anchor": "AnchorLink", "href": "https://example.com/a" }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let ver_b = r##"{
+        "name": "Ver Link Order",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "anchors": [
+                        { "anchor": "AnchorLink", "href": "https://example.com/a" }
+                    ],
+                    "tabs": [
+                        { "tab": "TabLink", "href": "https://example.com/t" },
+                        { "tab": "Guides", "pages": ["v1/g"] }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let va = parse_json_config(ver_a)?
+    let vb = parse_json_config(ver_b)?
+    assert va == vb
+    assert va.versions.versions[0u64].header_links.len() == 2u64
+    assert va.versions.versions[0u64].header_links[0u64].label == "TabLink"
+    assert va.versions.versions[0u64].header_links[1u64].label == "AnchorLink"
+
+    // Reordering `tabs` and `anchors` inside a Mintlify language yields identical sidebar and header_links
+    let lang_a = r##"{
+        "name": "Lang Link Order",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "tabs": [{ "tab": "TabL", "href": "https://example.com/lt" }],
+                    "anchors": [{ "anchor": "AnchL", "href": "https://example.com/la" }]
+                }
+            ]
+        }
+    }"##
+    let lang_b = r##"{
+        "name": "Lang Link Order",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "anchors": [{ "anchor": "AnchL", "href": "https://example.com/la" }],
+                    "tabs": [{ "tab": "TabL", "href": "https://example.com/lt" }]
+                }
+            ]
+        }
+    }"##
+    let la = parse_json_config(lang_a)?
+    let lb = parse_json_config(lang_b)?
+    assert la == lb
+    assert la.i18n.locales[0u64].header_links.len() == 2u64
+    assert la.i18n.locales[0u64].header_links[0u64].label == "TabL"
+    assert la.i18n.locales[0u64].header_links[1u64].label == "AnchL"
+}
+
+test "validate_config rejects surrounding whitespace on version and locale identifiers" {
+    let padded_locale = parse_json_config(r##"{
+        "i18n": {
+            "default_locale": " fr ",
+            "locales": [
+                { "code": "fr", "label": "French", "sidebar": [{ "title": "FR", "items": ["fr/a"] }] }
+            ]
+        }
+    }"##)?
+    assert padded_locale.nav.sidebar.is_empty()
+    let loc_diags = validate_config(padded_locale)
+    assert has_diag_code(loc_diags, "BD_CFG_INVALID_DEFAULT_LOCALE")
+
+    let padded_version = parse_json_config(r##"{
+        "versions": {
+            "enabled": true,
+            "default_version": " v2 ",
+            "versions": [
+                { "id": "v2", "label": "2.0", "sidebar": [{ "title": "V2", "items": ["v2/a"] }] }
+            ]
+        }
+    }"##)?
+    assert padded_version.nav.sidebar.is_empty()
+    let ver_diags = validate_config(padded_version)
+    assert has_diag_code(ver_diags, "BD_CFG_INVALID_DEFAULT_VERSION")
+
+    let padded_entries = SiteConfig {
+        versions: VersionsConfig {
+            enabled: true,
+            default_version: "v1",
+            versions: [VersionEntry { id: " v1 ", label: "1.0" }],
+        },
+        i18n: I18nConfig {
+            default_locale: "en",
+            locales: [LocaleEntry { code: " en ", label: "English" }],
+        },
+    }
+    let entry_diags = validate_config(padded_entries)
+    assert has_diag_code(entry_diags, "BD_CFG_INVALID_VERSION_ID")
+    assert has_diag_code(entry_diags, "BD_CFG_INVALID_LOCALE_CODE")
+}
+
 test "validate_config catches invalid config invariants" {
     let bad = SiteConfig {
         base_url: "ftp://invalid.example.com",
