@@ -147,6 +147,15 @@ jobs:
           restore-keys: |
             blood-cache-${{ runner.os }}-v${{ env.BLOOD_VERSION }}-
 
+      - name: Fetch Blood packages
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.cache/blood"
+          chmod 700 "${HOME}/.cache/blood"
+          if [ -f package.lock ]; then
+            blood pkg fetch
+          fi
+
       - name: Blood check
         run: blood check
 
