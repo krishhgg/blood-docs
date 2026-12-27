@@ -46,6 +46,59 @@ priv fn is_ascii_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
+priv fn is_hex_pair(bytes: [u8], at: u64, hi_lo: u8, hi_up: u8, lo_lo: u8, lo_up: u8) -> bool {
+    at + 2u64 < bytes.len()
+        && bytes[at] == '%'
+        && (bytes[at + 1u64] == hi_lo || bytes[at + 1u64] == hi_up)
+        && (bytes[at + 2u64] == lo_lo || bytes[at + 2u64] == lo_up)
+}
+
+/// Strips query/fragment suffixes (`?`, `#`), drops ASCII control bytes, converts tabs/newlines
+/// to spaces, normalizes `\` to `/`, and decodes percent-encoded `.` (`%2e`), `/` (`%2f`), and
+/// `\` (`%5c`) so traversal or separator bypasses cannot survive route normalization.
+priv fn preprocess_route_bytes(raw: str) -> std.bytes.Bytes {
+    let bytes: [u8] = raw
+    let limit = bytes.len()
+    for i in 0u64..limit {
+        let b = bytes[i]
+        if b == '?' || b == '#' {
+            limit = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < limit {
+        let b = bytes[i]
+        if b == '\\' {
+            out.push_byte('/')
+            i += 1u64
+        } else if b == '\t' || b == '\r' || b == '\n' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            i += 1u64
+        } else if b == '%' && i + 2u64 < limit {
+            if is_hex_pair(bytes, i, '2', '2', 'e', 'E') {
+                out.push_byte('.')
+                i += 3u64
+            } else if is_hex_pair(bytes, i, '2', '2', 'f', 'F')
+                || is_hex_pair(bytes, i, '5', '5', 'c', 'C')
+            {
+                out.push_byte('/')
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out
+}
+
 priv fn trim_ascii_range(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
     let start = from
     while start < to && is_ascii_space(bytes[start]) {
@@ -58,14 +111,27 @@ priv fn trim_ascii_range(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
     (start, end)
 }
 
-priv fn split_normalized_segments(raw: str) -> Vec<str> {
-    let bytes: [u8] = raw
+priv fn encode_segment_spaces(bytes: [u8], from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        let b = bytes[i]
+        if b == ' ' {
+            out.push_str("%20")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_normalized_segments(mut segments: Vec<str>, raw: str) {
+    let pre = preprocess_route_bytes(raw)
+    let bytes = pre.view_of()
     let len = bytes.len()
-    let segments: Vec<str> = []
     let pos: u64 = 0u64
     while pos < len {
         let seg_start = pos
-        while pos < len && bytes[pos] != '/' && bytes[pos] != '\\' {
+        while pos < len && bytes[pos] != '/' {
             pos += 1u64
         }
         let seg_end = pos
@@ -76,18 +142,23 @@ priv fn split_normalized_segments(raw: str) -> Vec<str> {
         if t_start == t_end {
             continue
         }
-        let seg: view str = raw[t_start..t_end]
-        if seg == "." {
+        let seg_len = t_end - t_start
+        if seg_len == 1u64 && bytes[t_start] == '.' {
             continue
         }
-        if seg == ".." {
+        if seg_len == 2u64 && bytes[t_start] == '.' && bytes[t_start + 1u64] == '.' {
             if !segments.is_empty() {
                 segments.truncate(segments.len() - 1u64)
             }
             continue
         }
-        segments.push(seg.to_owned())
+        segments.push(encode_segment_spaces(bytes, t_start, t_end))
     }
+}
+
+priv fn split_normalized_segments(raw: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    push_normalized_segments(mut segments, raw)
     segments
 }
 
@@ -185,8 +256,8 @@ priv fn format_route_with_options(
 }
 
 /// Converts a content-relative Markdown/MDX source path into a normalized [[RoutePath]],
-/// handling `index.md`, `index.mdx`, `README.md`, locale/version/base prefixes, clean URLs,
-/// and trailing slash preferences.
+/// handling `index.md`, `index.mdx`, `README.md`, dot-stems (e.g. `.md`, `..md`, `...md`),
+/// locale/version/base prefixes, clean URLs, and trailing slash preferences.
 pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePath {
     let segments = split_normalized_segments(source_path)
     let is_index = false
@@ -197,10 +268,13 @@ pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePat
             segments.truncate(last_idx)
             is_index = true
         } else if had_ext {
-            if stem.is_empty() {
-                segments.truncate(last_idx)
-            } else {
-                segments[last_idx] = move stem
+            segments.truncate(last_idx)
+            let before_len = segments.len()
+            push_normalized_segments(mut segments, stem)
+            // If stripping the extension produced an empty, `.`, or `..` stem, the resulting
+            // route points to a directory rather than a leaf file.
+            if segments.len() <= before_len {
+                is_index = true
             }
         }
     }

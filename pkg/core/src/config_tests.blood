@@ -574,6 +574,168 @@ test "parse_json_config supports legacy Mintlify navigation array, anchors, and 
     assert cfg2.nav.header_links[0u64].external
 }
 
+test "parse_json_config preserves Mintlify per-version default sidebar, pages, basePath, and per-locale nav" {
+    let versioned = r##"{
+        "name": "Versioned Mintlify",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "basePath": "/legacy-v1",
+                    "groups": [
+                        { "group": "Legacy Guide", "pages": ["v1/intro"] }
+                    ]
+                },
+                {
+                    "version": "v2",
+                    "default": true,
+                    "basePath": "/v2-current",
+                    "pages": ["v2/welcome", "v2/quickstart"]
+                }
+            ]
+        }
+    }"##
+
+    let cfg = parse_json_config(versioned)?
+    assert cfg.versions.enabled
+    assert cfg.versions.default_version == "v2"
+    assert cfg.versions.versions.len() == 2u64
+    assert cfg.versions.versions[0u64].id == "v1"
+    assert cfg.versions.versions[0u64].path == "/legacy-v1"
+    assert cfg.versions.versions[0u64].sidebar.len() == 1u64
+    assert cfg.versions.versions[0u64].sidebar[0u64].title == "Legacy Guide"
+    assert cfg.versions.versions[1u64].id == "v2"
+    assert cfg.versions.versions[1u64].path == "/v2-current"
+    assert cfg.versions.versions[1u64].sidebar.len() == 1u64
+    assert cfg.versions.versions[1u64].sidebar[0u64].title == "Documentation"
+    assert cfg.versions.versions[1u64].sidebar[0u64].items.len() == 2u64
+    // Top-level sidebar must come from the default version (v2), not v1
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar == cfg.versions.versions[1u64].sidebar
+    assert validate_config(cfg).is_empty()
+
+    let localized = r##"{
+        "name": "Localized Mintlify",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "groups": [
+                        { "group": "English Start", "pages": ["en/intro"] }
+                    ]
+                },
+                {
+                    "language": "fr",
+                    "default": true,
+                    "tabs": [
+                        {
+                            "tab": "Guides FR",
+                            "pages": ["fr/debut"]
+                        }
+                    ]
+                },
+                {
+                    "language": "ar",
+                    "dir": "rtl",
+                    "pages": ["ar/index"]
+                }
+            ]
+        }
+    }"##
+
+    let lcfg = parse_json_config(localized)?
+    assert lcfg.i18n.default_locale == "fr"
+    assert lcfg.i18n.locales.len() == 3u64
+    assert lcfg.i18n.locales[0u64].sidebar.len() == 1u64
+    assert lcfg.i18n.locales[0u64].sidebar[0u64].title == "English Start"
+    assert lcfg.i18n.locales[1u64].sidebar.len() == 1u64
+    assert lcfg.i18n.locales[1u64].sidebar[0u64].title == "Guides FR"
+    assert lcfg.i18n.locales[2u64].dir == .Rtl
+    assert lcfg.i18n.locales[2u64].sidebar.len() == 1u64
+    assert lcfg.i18n.locales[2u64].sidebar[0u64].items.len() == 1u64
+    // Default locale (fr) sidebar populates top-level sidebar
+    assert !lcfg.nav.auto_sidebar
+    assert lcfg.nav.sidebar == lcfg.i18n.locales[1u64].sidebar
+    assert validate_config(lcfg).is_empty()
+}
+
+test "parse_json_config rejects unsupported Mintlify navigation constructs, invalid icons, and malformed options_json" {
+    let unsupported_root = try parse_json_config(r##"{
+        "name": "Dropdown Site",
+        "navigation": {
+            "dropdowns": [{ "dropdown": "SDKs", "pages": ["sdk/intro"] }]
+        }
+    }"##)
+    assert unsupported_root.is_err()
+    if unsupported_root is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.dropdowns"
+    }
+
+    let unsupported_lang_ver = try parse_json_config(r##"{
+        "name": "Nested Lang Versions",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "versions": [{ "version": "v1", "pages": ["intro"] }]
+                }
+            ]
+        }
+    }"##)
+    assert unsupported_lang_ver.is_err()
+    if unsupported_lang_ver is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.languages[0].versions"
+    }
+
+    let bad_native_icon = try parse_json_config(r##"{
+        "nav": {
+            "sidebar": [
+                { "title": "Start", "icon": 42, "items": ["index"] }
+            ]
+        }
+    }"##)
+    assert bad_native_icon.is_err()
+    if bad_native_icon is .Err(err) {
+        assert err.kind == .InvalidType
+        assert err.path == "nav.sidebar[0].icon"
+    }
+
+    // Mintlify object icon `{ "name": "book" }` is accepted, while numeric icon fails
+    let ok_mint_icon = parse_json_config(r##"{
+        "name": "Icons",
+        "navigation": {
+            "groups": [
+                { "group": "Start", "icon": { "name": "book", "type": "solid" }, "pages": ["intro"] }
+            ]
+        }
+    }"##)?
+    assert ok_mint_icon.nav.sidebar[0u64].icon == .Some("book")
+
+    let bad_toml_opts = try parse_toml_config("[[plugins]]\nname = \"p\"\noptions_json = \"{not json\"\n")
+    assert bad_toml_opts.is_err()
+    if bad_toml_opts is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "plugins[0].options_json"
+    }
+
+    let bad_json_opts = try parse_json_config(r##"{
+        "plugins": [{ "name": "p", "options_json": "[unterminated" }]
+    }"##)
+    assert bad_json_opts.is_err()
+    if bad_json_opts is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "plugins[0].options_json"
+    }
+
+    // validate_config also catches malformed options_json on programmatically built SiteConfig
+    let bad_prog = SiteConfig {
+        plugins: [PluginConfig { name: "p", options_json: "{bad" }],
+    }
+    assert has_diag_code(validate_config(bad_prog), "BD_CFG_PLUGIN_OPTIONS_JSON")
+}
+
 test "validate_config catches invalid config invariants" {
     let bad = SiteConfig {
         base_url: "ftp://invalid.example.com",

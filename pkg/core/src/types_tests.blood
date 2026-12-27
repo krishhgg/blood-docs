@@ -14,6 +14,44 @@ test "normalize_route_path handles root, slashes, traversal, and whitespace" {
     assert normalize_route_path(" / docs / api / ") == "/docs/api"
     assert normalize_route_path("/guide/v1..v2") == "/guide/v1..v2"
     assert normalize_route_path("/...") == "/..."
+    // Percent-encoded traversal/separator normalization, query/fragment stripping, and space encoding
+    assert normalize_route_path("/docs/%2e%2e/secret") == "/secret"
+    assert normalize_route_path("/docs/%2E%2E/%2f/api%5cguide") == "/api/guide"
+    assert normalize_route_path("/docs/page?tab=1#install") == "/docs/page"
+    assert normalize_route_path("/guides/my page/") == "/guides/my%20page"
+    assert normalize_route_path(normalize_route_path("/guides/my page/")) == "/guides/my%20page"
+}
+
+test "source_path_to_route preserves normalization invariants when extension removal yields dot stems" {
+    assert source_path_to_route("./.md", .{}).path == "/"
+    assert source_path_to_route("foo/.md", .{}).path == "/foo"
+    assert source_path_to_route("foo/..md", .{}).path == "/foo"
+    assert source_path_to_route("foo/...md", .{}).path == "/"
+    assert source_path_to_route("foo/bar/...mdx", .{}).path == "/foo"
+    assert source_path_to_route("foo/..markdown", .{}).path == "/foo"
+    assert source_path_to_route("foo/%2e%2e.md", .{}).path == "/"
+
+    // Dot-stem traversal must never escape base_path, locale, or version prefixes
+    let pref = source_path_to_route(
+        "foo/...md",
+        base_path: "/docs",
+        locale_prefix: .Some("fr"),
+        version_prefix: .Some("v2"),
+    )
+    assert pref.path == "/docs/fr/v2"
+    assert normalize_route_path(pref.path) == pref.path
+    assert pref.to_output_rel_path(true) == "docs/fr/v2/index.html"
+
+    // Non-clean URLs keep route and output relative path aligned even on dot stems
+    let dot_html = source_path_to_route("foo/..md", clean_urls: false)
+    assert dot_html.path == "/foo/index.html"
+    assert normalize_route_path(dot_html.path) == dot_html.path
+    assert dot_html.to_output_rel_path(false) == "foo/index.html"
+
+    let root_html = source_path_to_route("foo/...md", clean_urls: false)
+    assert root_html.path == "/index.html"
+    assert normalize_route_path(root_html.path) == root_html.path
+    assert root_html.to_output_rel_path(false) == "index.html"
 }
 
 test "source_path_to_route maps index, README, extensions, prefixes, and clean URLs" {
@@ -164,11 +202,29 @@ test "property: normalize_route_path invariants hold on arbitrary UTF-8 strings"
     }
 }
 
-test "property: source_path_to_route always produces normalized root-anchored URLs" {
+test "property: source_path_to_route always produces normalized root-anchored URLs and consistent output paths" {
     let parts: Vec<str> = [
-        "guides", "api", "..", ".", "index.md", "index.mdx", "README.md", "setup.md", "page.mdx", "",
+        "guides",
+        "api",
+        "..",
+        ".",
+        ".md",
+        "..md",
+        "...md",
+        "..mdx",
+        "...mdx",
+        "..markdown",
+        "%2e%2e.md",
+        "%2e%2e",
+        "index.md",
+        "index.mdx",
+        "README.md",
+        "setup.md",
+        "my page.mdx",
+        "foo?q=1#h",
+        "",
     ]
-    verify.property(seed: 303u64, trials: 250u64, name: "source_path_to_route") { mut t =>
+    verify.property(seed: 303u64, trials: 400u64, name: "source_path_to_route") { mut t =>
         let count = t.uint_span(1u64, 6u64)
         let raw = std.text.Builder.new()
         for i in 0u64..count {
@@ -181,17 +237,46 @@ test "property: source_path_to_route always produces normalized root-anchored UR
         let trailing = t.bool()
         let use_locale = t.bool()
         let use_ver = t.bool()
+        let src_path = raw.finish()
         let route = source_path_to_route(
-            raw.finish(),
+            src_path,
             base_path: if t.bool() { "/docs" } else { "/" },
             locale_prefix: if use_locale { .Some("fr") } else { .None },
             version_prefix: if use_ver { .Some("v2") } else { .None },
             clean_urls: clean,
             trailing_slash: trailing,
         )
+        let norm = normalize_route_path(route.path)
+        let norm_ok = if clean && trailing && route.path != "/" {
+            route.path == "$norm/"
+        } else {
+            route.path == norm
+        }
+        let out_rel = route.to_output_rel_path(clean)
+        let out_matches = if !clean {
+            out_rel == route.path[1u64..route.path.len()]
+        } else if norm == "/" {
+            out_rel == "index.html"
+        } else if std.text.ascii_lower_str(norm).ends_with(".html") {
+            out_rel == norm[1u64..norm.len()]
+        } else {
+            out_rel == "${norm[1u64..norm.len()]}/index.html"
+        }
+        t.show("src_path", src_path)
+        t.show("route", route.path)
+        t.show("out_rel", out_rel)
         route.path.starts_with("/")
             && !route.path.contains("//")
             && !route.path.contains("\\")
+            && !route.path.contains("?")
+            && !route.path.contains("#")
             && !has_dot_or_dotdot_segment(route.path)
+            && norm_ok
+            && !out_rel.starts_with("/")
+            && !out_rel.contains("//")
+            && !out_rel.contains("\\")
+            && !has_dot_or_dotdot_segment(out_rel)
+            && std.text.ascii_lower_str(out_rel).ends_with(".html")
+            && out_matches
     }
 }

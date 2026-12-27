@@ -12,6 +12,12 @@ priv fn check_no_frontmatter_zero_alloc(src: str) -> u64 {
 test "split_and_parse_frontmatter no-frontmatter fast path performs zero heap allocations" {
     let plain = "# Zero Allocation Check\n\nThis body is never copied or heap-allocated.\n"
     assert check_no_frontmatter_zero_alloc(plain) == 1u64
+
+    // Plain markdown starting with a single '-' or '+' bullet list also exits O(1) zero-alloc
+    let bullet = "- First bullet item with a long line that should never be scanned for frontmatter\n"
+    assert check_no_frontmatter_zero_alloc(bullet) == 1u64
+    let plus_bullet = "+ Plus bullet item\n"
+    assert check_no_frontmatter_zero_alloc(plus_bullet) == 1u64
 }
 
 test "split_and_parse_frontmatter handles no-frontmatter documents in O(1) path" {
@@ -216,22 +222,170 @@ test "split_and_parse_frontmatter reports accurate errors for malformed or unter
         assert err.kind == .InvalidRoot
     }
 
-    let bad_bool = try split_and_parse_frontmatter("---\ndraft: maybe\n---\nBody")
+    let bad_bool = try split_and_parse_frontmatter("---\ntitle: Good\nauthor: Ada\ndraft: maybe\n---\nBody")
     assert bad_bool.is_err()
     if bad_bool is .Err(err) {
         assert err.kind == .InvalidFieldType
+        assert err.line == 4u64
     }
 
-    let bad_tags = try split_and_parse_frontmatter("---\ntags: not-a-list\n---\nBody")
+    let bad_tags = try split_and_parse_frontmatter("---\ntitle: Good\ntags: not-a-list\n---\nBody")
     assert bad_tags.is_err()
     if bad_tags is .Err(err) {
         assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
     }
 
-    let bad_toml_depth = try split_and_parse_frontmatter("+++\ntoc_depth = -1\n+++\nBody")
+    let bad_toml_depth = try split_and_parse_frontmatter("+++\ntitle = \"Good\"\nauthor = \"Ada\"\ntoc_depth = -1\n+++\nBody")
     assert bad_toml_depth.is_err()
     if bad_toml_depth is .Err(err) {
         assert err.kind == .InvalidFieldType
+        assert err.line == 4u64
+    }
+}
+
+test "split_and_parse_frontmatter handles +++ inside TOML multiline basic and literal strings" {
+    let toml_basic = "+++\ntitle = \"Multiline Basic\"\ndescription = \"\"\"\nFirst line\n+++\nStill inside description\n\"\"\"\n+++\n# Real Body\n"
+    let d1 = split_and_parse_frontmatter(toml_basic)?
+    assert d1.frontmatter.title == .Some("Multiline Basic")
+    assert d1.frontmatter.description == .Some("First line\n+++\nStill inside description\n")
+    assert d1.body_line == 9u64
+    assert d1.body_view(toml_basic) == "# Real Body\n"
+
+    let toml_literal = "+++\ntitle = \"Multiline Literal\"\ndescription = '''\nLine one\n+++\nLine two\n'''\n+++\n# Literal Body\n"
+    let d2 = split_and_parse_frontmatter(toml_literal)?
+    assert d2.frontmatter.title == .Some("Multiline Literal")
+    assert d2.frontmatter.description == .Some("Line one\n+++\nLine two\n")
+    assert d2.body_line == 9u64
+    assert d2.body_view(toml_literal) == "# Literal Body\n"
+}
+
+test "split_and_parse_frontmatter catches cyclic YAML aliases and bounds alias fanout" {
+    // Non-cyclic shared alias DAG must still succeed
+    let valid_dag = "---\nbase: &b\n  env: prod\nuse1: *b\nuse2: *b\npair:\n  - *b\n  - *b\n---\nBody"
+    let ok_doc = split_and_parse_frontmatter(valid_dag)?
+    assert ok_doc.frontmatter.custom.get_cloned("use1") == .Some("{\"env\":\"prod\"}")
+    assert ok_doc.frontmatter.custom.get_cloned("use2") == .Some("{\"env\":\"prod\"}")
+
+    // Direct cyclic sequence alias
+    let cyc_seq = "---\nloop: &self\n  - *self\n---\nBody"
+    let res_seq = try split_and_parse_frontmatter(cyc_seq)
+    assert res_seq.is_err()
+    if res_seq is .Err(err) {
+        assert err.kind == .AliasCycle
+        assert err.to_diagnostic("doc.md").code == "BD_FM_ALIAS_CYCLE"
+    }
+
+    // Nested cyclic mapping alias
+    let cyc_map = "---\nroot_map: &m\n  inner:\n    back: *m\n---\nBody"
+    let res_map = try split_and_parse_frontmatter(cyc_map)
+    assert res_map.is_err()
+    if res_map is .Err(err) {
+        assert err.kind == .AliasCycle
+    }
+
+    // Cyclic alias in tags list
+    let cyc_tags = "---\ntags: &t\n  - *t\n---\nBody"
+    let res_tags = try split_and_parse_frontmatter(cyc_tags)
+    assert res_tags.is_err()
+    if res_tags is .Err(err) {
+        assert err.kind == .AliasCycle
+    }
+
+    // Exponential alias fanout ("billion laughs") exceeds shared expansion budget
+    let fanout = "---\na: &a [x, x]\nb: &b [*a, *a]\nc: &c [*b, *b]\nd: &d [*c, *c]\ne: &e [*d, *d]\nf: &f [*e, *e]\ng: &g [*f, *f]\nh: &h [*g, *g]\ni: &i [*h, *h]\nj: &j [*i, *i]\nk: &k [*j, *j]\n---\nBody"
+    let res_fanout = try split_and_parse_frontmatter(fanout)
+    assert res_fanout.is_err()
+    if res_fanout is .Err(err) {
+        assert err.kind == .AliasLimit
+        assert err.to_diagnostic("doc.md").code == "BD_FM_ALIAS_LIMIT"
+    }
+}
+
+test "YAML fast-path agrees with full pkg/yaml parser on indicators, escapes, comments, and long keys" {
+    // Cases that MUST reject identically (fast-path delegates to pkg/yaml and full parser rejects)
+    let invalid_cases: Vec<str> = [
+        "title: ]invalid\n",
+        "title: }invalid\n",
+        "title: [unclosed\n",
+        "title: {unclosed\n",
+        "title: bad: colon\n",
+        "title: \"unclosed quote\n",
+        "title:\tbad\n\t: indent\n",
+    ]
+    for bad in invalid_cases {
+        assert try_parse_yaml_fast(bad).is_none()
+        let full = try parse_yaml_frontmatter_full(bad, 2u64)
+        assert full.is_err()
+    }
+
+    // Key exceeding YAML 1.2.2's 1024-character implicit key limit must be rejected by both paths
+    let long_key = "${std.text.repeat("a", 1030u64)}: value\n"
+    assert try_parse_yaml_fast(long_key).is_none()
+    let long_res = try parse_yaml_frontmatter_full(long_key, 2u64)
+    assert long_res.is_err()
+
+    // Valid tricky cases: punctuation without space before #, escapes, quotes, inline comments
+    let valid_cases: Vec<str> = [
+        "title: foo#bar\n",
+        "title: https://docs.example.com/v1#section\n",
+        "title: value # trailing comment\n",
+        "title: \"escaped\\nquote\\\"ok\"\n",
+        "title: 'single''quote'\n",
+        "title: a]b\n",
+        "title: a}b\n",
+    ]
+    for block in valid_cases {
+        let full = parse_yaml_frontmatter_full(block, 2u64)?
+        if try_parse_yaml_fast(block) is .Some(fast) {
+            assert fast == full
+        }
+    }
+}
+
+test "property: YAML fast-path never disagrees with pkg/yaml on valid or adversarial inputs" {
+    let keys: Vec<str> = ["title", "description", "draft", "toc", "custom_k", "sidebar_position"]
+    let vals: Vec<str> = [
+        "Plain Title",
+        "foo#bar",
+        "foo # comment",
+        "]invalid",
+        "}invalid",
+        "[a, b]",
+        "{k: v}",
+        "bad: colon",
+        "\"quoted: ok\"",
+        "true",
+        "false",
+        "maybe",
+        "42",
+        "-5",
+        "a]b",
+        "a}b",
+        "https://docs.example.com/a",
+        "日本語",
+    ]
+    verify.property(seed: 505u64, trials: 250u64, name: "yaml_fast_adversarial_parity") { mut t =>
+        let lines = t.uint_span(1u64, 4u64)
+        let b = std.text.Builder.new()
+        let eol = if t.bool() { "\r\n" } else { "\n" }
+        for _ in 0u64..lines {
+            let k = keys[t.pick(keys.len())]
+            let v = vals[t.pick(vals.len())]
+            b.push_str(k)
+            b.push_str(if t.pick(8u64) == 0u64 { ":\t" } else { ": " })
+            b.push_str(v)
+            b.push_str(eol)
+        }
+        let block = b.finish()
+        let fast = try_parse_yaml_fast(block)
+        let full = try parse_yaml_frontmatter_full(block, 2u64)
+        t.show("block", block)
+        match (fast, full) {
+            (.Some(fast_fm), .Ok(full_fm)) => fast_fm == full_fm,
+            (.Some(_), .Err(_)) => false,
+            (.None, _) => true,
+        }
     }
 }
 

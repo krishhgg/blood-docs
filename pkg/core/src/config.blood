@@ -137,6 +137,7 @@ pub struct VersionEntry {
     pub path: str = "",
     pub banner: Option<str> = .None,
     pub deprecated: bool = false,
+    pub sidebar: Vec<NavGroup> = [],
 }
 
 /// Multi-version documentation settings.
@@ -166,6 +167,7 @@ pub struct LocaleEntry {
     pub label: str,
     pub dir: TextDir = .Ltr,
     pub fallback: Option<str> = .None,
+    pub sidebar: Vec<NavGroup> = [],
 }
 
 /// Internationalization and locale routing configuration.
