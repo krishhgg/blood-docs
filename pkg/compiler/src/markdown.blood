@@ -2,6 +2,7 @@ namespace bdocs.compiler
 
 priv const MD_FEED_CHUNK_MAX_BYTES: u64 = 16_384u64
 priv const MD_FEED_CHUNK_MIN_BYTES: u64 = 512u64
+priv const MAX_RAW_HTML_OPEN_DEPTH: u64 = 128u64
 
 @derive(Copy, Eq)
 priv enum CloseTag {
@@ -87,9 +88,8 @@ priv struct RenderScratch {
     priv output_truncated: bool,
     priv clean_block_mark: html.Buffer.Mark,
     priv clean_headings_len: u64,
-    priv pre_raw_html_mark: html.Buffer.Mark,
-    priv pre_raw_html_headings_len: u64,
-    priv saw_raw_html: bool,
+    priv raw_open_tags: Vec<str>,
+    priv raw_html_ambiguous: bool,
     priv rollback_on_limit: bool,
     priv rolled_back_headings_len: Option<u64>,
     priv cur_span: SourceSpan,
@@ -112,9 +112,8 @@ priv fn RenderScratch.new() -> RenderScratch {
         output_truncated: false,
         clean_block_mark: init_mark,
         clean_headings_len: 0u64,
-        pre_raw_html_mark: init_mark,
-        pre_raw_html_headings_len: 0u64,
-        saw_raw_html: false,
+        raw_open_tags: [],
+        raw_html_ambiguous: false,
         rollback_on_limit: false,
         rolled_back_headings_len: .None,
         cur_span: SourceSpan.empty(0u64),
@@ -124,9 +123,7 @@ priv fn RenderScratch.new() -> RenderScratch {
 
 priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.html_buf.clear()
-    let init_mark = s.html_buf.mark()
-    s.clean_block_mark = init_mark
-    s.pre_raw_html_mark = init_mark
+    s.clean_block_mark = s.html_buf.mark()
     s.plain_buf.clear()
     s.alt_buf.clear()
     s.tmp_buf.clear()
@@ -137,8 +134,8 @@ priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.pending_close_bytes = 0u64
     s.output_truncated = false
     s.clean_headings_len = 0u64
-    s.pre_raw_html_headings_len = 0u64
-    s.saw_raw_html = false
+    s.raw_open_tags.clear()
+    s.raw_html_ambiguous = false
     s.rollback_on_limit = false
     s.rolled_back_headings_len = .None
     s.cur_span = SourceSpan.empty(0u64)
@@ -415,26 +412,178 @@ priv fn unwind_open_tags(mut s: RenderScratch) {
     s.link_stack.clear()
 }
 
+priv fn is_raw_void_tag(name: str) -> bool {
+    name == "area"
+        || name == "base"
+        || name == "br"
+        || name == "col"
+        || name == "embed"
+        || name == "hr"
+        || name == "img"
+        || name == "input"
+        || name == "link"
+        || name == "meta"
+        || name == "param"
+        || name == "source"
+        || name == "track"
+        || name == "wbr"
+}
+
+priv fn is_raw_text_tag(name: str) -> bool {
+    name == "script"
+        || name == "style"
+        || name == "textarea"
+        || name == "title"
+        || name == "xmp"
+        || name == "iframe"
+        || name == "noscript"
+        || name == "noembed"
+        || name == "noframes"
+        || name == "plaintext"
+}
+
+/// Conservatively tracks balanced raw HTML elements across emitted raw HTML snippets so
+/// `clean_block_mark` advances past demonstrably balanced raw-HTML blocks while staying frozen
+/// across unclosed, mismatched, or ambiguous raw HTML.
+priv fn update_raw_html_balance(
+    raw: [u8],
+    mut raw_open_tags: Vec<str>,
+    mut ambiguous: bool,
+) {
+    if ambiguous {
+        return
+    }
+    let len = raw.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let lt = std.bytes.find_byte(raw, pos, len, '<')
+        if lt >= len {
+            break
+        }
+        if lt + 1u64 >= len {
+            ambiguous = true
+            return
+        }
+        let b1 = raw[lt + 1u64]
+        if b1 == '!' {
+            if lt + 3u64 < len && raw[lt + 2u64] == '-' && raw[lt + 3u64] == '-' {
+                if find_html_comment_end(raw, lt) is .Some(after_comment) {
+                    pos = after_comment
+                    continue
+                }
+                ambiguous = true
+                return
+            }
+            let gt = std.bytes.find_byte(raw, lt + 2u64, len, '>')
+            if gt >= len {
+                ambiguous = true
+                return
+            }
+            pos = gt + 1u64
+            continue
+        }
+        if b1 == '?' {
+            let gt = std.bytes.find_byte(raw, lt + 2u64, len, '>')
+            if gt >= len {
+                ambiguous = true
+                return
+            }
+            pos = gt + 1u64
+            continue
+        }
+        if b1 == '/' {
+            if lt + 2u64 < len && std.text.is_ascii_alpha(raw[lt + 2u64]) {
+                let name_start = lt + 2u64
+                let name_end = name_start + 1u64
+                while name_end < len && !is_tag_name_delim(raw[name_end]) {
+                    name_end += 1u64
+                }
+                let .Some((after_gt, _)) = scan_tag_attrs_end(raw, name_end) else {
+                    ambiguous = true
+                    return
+                }
+                let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
+                let n = raw_open_tags.len()
+                if n > 0u64 && raw_open_tags[n - 1u64] == tag_name {
+                    raw_open_tags.truncate(n - 1u64)
+                } else {
+                    ambiguous = true
+                    return
+                }
+                pos = after_gt
+                continue
+            }
+            let gt = std.bytes.find_byte(raw, lt + 2u64, len, '>')
+            if gt >= len {
+                ambiguous = true
+                return
+            }
+            pos = gt + 1u64
+            continue
+        }
+        if std.text.is_ascii_alpha(b1) {
+            let name_start = lt + 1u64
+            let name_end = name_start + 1u64
+            while name_end < len && !is_tag_name_delim(raw[name_end]) {
+                name_end += 1u64
+            }
+            let .Some((after_gt, self_closing)) = scan_tag_attrs_end(raw, name_end) else {
+                ambiguous = true
+                return
+            }
+            let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
+            if is_raw_void_tag(tag_name) || self_closing {
+                pos = after_gt
+                continue
+            }
+            if is_raw_text_tag(tag_name) {
+                if find_raw_text_close(raw, after_gt, tag_name) is .Some(after_close) {
+                    pos = after_close
+                    continue
+                }
+                ambiguous = true
+                return
+            }
+            if raw_open_tags.len() >= MAX_RAW_HTML_OPEN_DEPTH {
+                ambiguous = true
+                return
+            }
+            raw_open_tags.push(move tag_name)
+            pos = after_gt
+            continue
+        }
+        pos = lt + 1u64
+    }
+}
+
+priv fn checkpoint_if_clean(mut s: RenderScratch, headings_len: u64) {
+    if !s.output_truncated
+        && s.open_tags.is_empty()
+        && s.raw_open_tags.is_empty()
+        && !s.raw_html_ambiguous
+    {
+        s.clean_block_mark = s.html_buf.mark()
+        s.clean_headings_len = headings_len
+    }
+}
+
+priv fn rollback_to_clean_boundary(mut s: RenderScratch) {
+    let rolled = s.html_buf.rollback(s.clean_block_mark)
+    assert rolled
+    s.rolled_back_headings_len = .Some(s.clean_headings_len)
+    s.open_tags.clear()
+    s.link_stack.clear()
+    s.pending_close_bytes = 0u64
+}
+
 priv fn trigger_output_limit(mut s: RenderScratch) {
     if s.output_truncated {
         return
     }
     s.output_truncated = true
     s.truncated_span = s.cur_span
-    if s.saw_raw_html {
-        let rolled = s.html_buf.rollback(s.pre_raw_html_mark)
-        assert rolled
-        s.rolled_back_headings_len = .Some(s.pre_raw_html_headings_len)
-        s.open_tags.clear()
-        s.link_stack.clear()
-        s.pending_close_bytes = 0u64
-    } else if s.rollback_on_limit {
-        let rolled = s.html_buf.rollback(s.clean_block_mark)
-        assert rolled
-        s.rolled_back_headings_len = .Some(s.clean_headings_len)
-        s.open_tags.clear()
-        s.link_stack.clear()
-        s.pending_close_bytes = 0u64
+    if s.rollback_on_limit || !s.raw_open_tags.is_empty() || s.raw_html_ambiguous {
+        rollback_to_clean_boundary(mut s)
     } else {
         unwind_open_tags(mut s)
     }
@@ -444,7 +593,7 @@ priv fn rollback_on_overflow(mut s: RenderScratch, local_mark: html.Buffer.Mark)
     if s.output_truncated {
         return
     }
-    if s.saw_raw_html || s.rollback_on_limit {
+    if s.rollback_on_limit || !s.raw_open_tags.is_empty() || s.raw_html_ambiguous {
         trigger_output_limit(mut s)
     } else {
         let _ = s.html_buf.rollback(local_mark)
@@ -531,11 +680,7 @@ priv fn write_raw(mut s: RenderScratch, raw: [u8], max_out: u64) -> bool {
         rollback_on_overflow(mut s, mark)
         return false
     }
-    if !s.saw_raw_html {
-        s.pre_raw_html_mark = s.clean_block_mark
-        s.pre_raw_html_headings_len = s.clean_headings_len
-        s.saw_raw_html = true
-    }
+    update_raw_html_balance(raw, mut s.raw_open_tags, mut s.raw_html_ambiguous)
     true
 }
 
@@ -1016,10 +1161,7 @@ priv fn render_batch(
         if s.output_truncated {
             return
         }
-        if s.open_tags.is_empty() && !s.saw_raw_html {
-            s.clean_block_mark = s.html_buf.mark()
-            s.clean_headings_len = headings.len()
-        }
+        checkpoint_if_clean(mut s, headings.len())
         match events[i] {
             .Quote { count } => {
                 s.cur_span = physical_event_span(batch, i, body_offset)
@@ -1135,6 +1277,7 @@ priv fn render_batch(
                 render_table_block(text.slice(batch.text), batch.columns, layout, mut inlines, mut s, options, mut diags, src, source_path)
             },
         }
+        checkpoint_if_clean(mut s, headings.len())
     }
 }
 
@@ -1227,8 +1370,12 @@ pub fn MarkdownCompiler.compile_page(
         comp.stream.feed(body_bytes[pos..end]) { batch, mut inlines =>
             render_batch(batch, mut inlines, mut scratch, mut id_reg, mut headings, mut diags, src, source_path, body_offset, options)
         }
+        if scratch.output_truncated {
+            break
+        }
         if comp.stream.deferred_bytes() > options.limits.max_deferred_md_bytes {
             deferred_exceeded = true
+            rollback_to_clean_boundary(mut scratch)
             emit_located_diag(
                 mut diags,
                 move bdocs.core.Diagnostic.error(
@@ -1251,10 +1398,11 @@ pub fn MarkdownCompiler.compile_page(
         }
     }
 
+    if scratch.rolled_back_headings_len is .Some(hlen) {
+        headings.truncate(hlen)
+    }
+
     if scratch.output_truncated {
-        if scratch.rolled_back_headings_len is .Some(hlen) {
-            headings.truncate(hlen)
-        }
         emit_located_diag(
             mut diags,
             move bdocs.core.Diagnostic.error(

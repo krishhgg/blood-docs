@@ -351,33 +351,38 @@ priv fn as_is_script_resource(decoded: [u8]) -> bool {
         || std.bytes.eq_ignore_ascii_case(decoded, st, en, "serviceworker")
 }
 
-/// Skips an HTML comment starting at `open_pos` (`<!--`), handling WHATWG abrupt closings
+/// Finds the byte offset immediately after the end of an HTML comment starting at `open_pos`
+/// (`<!--`), returning `.None` if the comment is unclosed. Handles WHATWG abrupt closings
 /// (`<!-->`, `<!--->`) and both `-->` and `--!>` terminators.
-priv fn skip_html_comment(bytes: [u8], open_pos: u64) -> u64 {
+priv fn find_html_comment_end(bytes: [u8], open_pos: u64) -> Option<u64> {
     let len = bytes.len()
     let p = open_pos + 4u64
     if p < len && bytes[p] == '>' {
-        return p + 1u64
+        return .Some(p + 1u64)
     }
     if p + 1u64 < len && bytes[p] == '-' && bytes[p + 1u64] == '>' {
-        return p + 2u64
+        return .Some(p + 2u64)
     }
     while p < len {
         let hit = std.bytes.find_byte(bytes, p, len, '-')
         if hit >= len {
-            return len
+            return .None
         }
         if hit + 2u64 < len && bytes[hit + 1u64] == '-' {
             if bytes[hit + 2u64] == '>' {
-                return hit + 3u64
+                return .Some(hit + 3u64)
             }
             if bytes[hit + 2u64] == '!' && hit + 3u64 < len && bytes[hit + 3u64] == '>' {
-                return hit + 4u64
+                return .Some(hit + 4u64)
             }
         }
         p = hit + 1u64
     }
-    len
+    .None
+}
+
+priv fn skip_html_comment(bytes: [u8], open_pos: u64) -> u64 {
+    find_html_comment_end(bytes, open_pos) ?? bytes.len()
 }
 
 @derive(Copy, Eq)
@@ -391,9 +396,10 @@ priv enum TagSkipState {
     Unquoted,
 }
 
-/// Skips tag attributes and tail starting after the tag name until the closing `>`, following
-/// WHATWG HTML5 attribute states so `"`/`'` inside an attribute name never swallow the `>`.
-priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
+/// Scans tag attributes starting after the tag name until the closing `>`, following WHATWG
+/// HTML5 attribute states so `"`/`'` inside an attribute name never swallow `>`. Returns
+/// `.Some((after_gt, self_closing))` when closed or `.None` if EOF is reached before `>`.
+priv fn scan_tag_attrs_end(bytes: [u8], start_pos: u64) -> Option<(u64, bool)> {
     let len = bytes.len()
     let pos = start_pos
     let state: TagSkipState = .BeforeAttrName
@@ -402,19 +408,26 @@ priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
         match state {
             .BeforeAttrName => {
                 if b == '>' {
-                    return pos + 1u64
+                    return .Some((pos + 1u64, false))
                 }
-                if !is_html_space(b) && b != '/' {
+                if b == '/' {
+                    if pos + 1u64 < len && bytes[pos + 1u64] == '>' {
+                        return .Some((pos + 2u64, true))
+                    }
+                } else if !is_html_space(b) {
                     state = .AttrName
                 }
             },
             .AttrName => {
                 if b == '>' {
-                    return pos + 1u64
+                    return .Some((pos + 1u64, false))
                 }
                 if is_html_space(b) {
                     state = .AfterAttrName
                 } else if b == '/' {
+                    if pos + 1u64 < len && bytes[pos + 1u64] == '>' {
+                        return .Some((pos + 2u64, true))
+                    }
                     state = .BeforeAttrName
                 } else if b == '=' {
                     state = .BeforeAttrVal
@@ -422,9 +435,12 @@ priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
             },
             .AfterAttrName => {
                 if b == '>' {
-                    return pos + 1u64
+                    return .Some((pos + 1u64, false))
                 }
                 if b == '/' {
+                    if pos + 1u64 < len && bytes[pos + 1u64] == '>' {
+                        return .Some((pos + 2u64, true))
+                    }
                     state = .BeforeAttrName
                 } else if b == '=' {
                     state = .BeforeAttrVal
@@ -434,7 +450,7 @@ priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
             },
             .BeforeAttrVal => {
                 if b == '>' {
-                    return pos + 1u64
+                    return .Some((pos + 1u64, false))
                 }
                 if b == '"' {
                     state = .DoubleQuoted
@@ -456,7 +472,7 @@ priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
             },
             .Unquoted => {
                 if b == '>' {
-                    return pos + 1u64
+                    return .Some((pos + 1u64, false))
                 }
                 if is_html_space(b) {
                     state = .BeforeAttrName
@@ -465,33 +481,44 @@ priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
         }
         pos += 1u64
     }
-    len
+    .None
 }
 
-priv fn skip_raw_text_element(bytes: [u8], start_pos: u64, tag_name: str) -> u64 {
+priv fn skip_tag_attrs_to_gt(bytes: [u8], start_pos: u64) -> u64 {
+    match scan_tag_attrs_end(bytes, start_pos) {
+        .Some((after_gt, _)) => after_gt,
+        .None => bytes.len(),
+    }
+}
+
+priv fn find_raw_text_close(bytes: [u8], start_pos: u64, tag_name: str) -> Option<u64> {
     let len = bytes.len()
     let tlen = tag_name.len()
     let pos = start_pos
     while pos < len {
         let lt = std.bytes.find_byte(bytes, pos, len, '<')
         if lt + 2u64 + tlen > len {
-            return len
+            return .None
         }
         if bytes[lt + 1u64] == '/' {
             let name_start = lt + 2u64
             let name_end = name_start + tlen
             if std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, tag_name) {
-                if name_end == len {
-                    return len
-                }
-                if is_tag_name_delim(bytes[name_end]) {
-                    return skip_tag_attrs_to_gt(bytes, name_end)
+                if name_end < len && is_tag_name_delim(bytes[name_end]) {
+                    if scan_tag_attrs_end(bytes, name_end) is .Some((after_gt, _)) {
+                        return .Some(after_gt)
+                    }
+                    return .None
                 }
             }
         }
         pos = lt + 1u64
     }
-    len
+    .None
+}
+
+priv fn skip_raw_text_element(bytes: [u8], start_pos: u64, tag_name: str) -> u64 {
+    find_raw_text_close(bytes, start_pos, tag_name) ?? bytes.len()
 }
 
 @derive(Copy, Eq)

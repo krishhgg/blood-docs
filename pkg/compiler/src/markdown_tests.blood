@@ -507,18 +507,18 @@ test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_
     assert !single.html.contains("<b>")
     assert single.html == ""
 
-    // Clean paragraph followed by truncated raw-HTML paragraph preserves the clean prefix
-    let multi_clean = "First paragraph.\n\nSecond <i>truncated</i>.\n"
+    // Balanced raw-HTML paragraph completes cleanly and is preserved when paragraph 2 overflows
+    let multi_balanced = "First <b>ok</b>.\n\nSecond <i>truncated</i>.\n"
     for cap in [40u64, 46u64] {
         let multi_opts = CompileOptions {
             allow_raw_html: true,
             limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
             ..CompileOptions.default()
         }
-        let multi = compile_markdown("raw-multi.md", multi_clean, multi_opts)
+        let multi = compile_markdown("raw-multi.md", multi_balanced, multi_opts)
         assert multi.html.len() <= cap
         assert count_diag_code(multi.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
-        assert multi.html == "<p>First paragraph.</p>\n"
+        assert multi.html == "<p>First <b>ok</b>.</p>\n"
         assert !multi.html.contains("<i>")
     }
 
@@ -549,6 +549,37 @@ test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_
     assert count_diag_code(cross_intro.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
     assert cross_intro.html == "<p>Intro</p>\n"
     assert cross_intro.headings.is_empty()
+
+    // Deferred-limit termination inside unclosed cross-block raw HTML rolls back to clean boundary
+    let def_raw_buf = std.text.Builder.new()
+    def_raw_buf.push_str("Intro\n\n<div>\n\n# A\n\n[ref]\n\n")
+    for _ in 0u64..40u64 {
+        def_raw_buf.push_str("Deferred paragraph payload waiting on reference definition at EOF.\n\n")
+    }
+    def_raw_buf.push_str("</div>\n\n[ref]: https://example.com\n")
+    let def_raw_doc = def_raw_buf.finish()
+
+    let def_raw_limited = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_deferred_md_bytes: 512u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let def_raw_page = compile_markdown("def-raw.md", def_raw_doc, def_raw_limited)
+    assert count_diag_code(def_raw_page.diagnostics.view_of(), "BD_CMP_DEFERRED_LIMIT") == 1u64
+    assert def_raw_page.html == "<p>Intro</p>\n"
+    assert def_raw_page.headings.is_empty()
+
+    // Unlimited compilation of the same document succeeds with balanced <div>, # A, and </div>
+    let def_raw_full = compile_markdown(
+        "def-raw.md",
+        def_raw_doc,
+        CompileOptions { allow_raw_html: true, ..CompileOptions.default() },
+    )
+    assert def_raw_full.diagnostics.is_empty()
+    assert def_raw_full.html.contains("<div>\n")
+    assert def_raw_full.html.contains("<h1 id=\"a\">A</h1>\n")
+    assert def_raw_full.html.contains("</div>\n")
+    assert def_raw_full.headings.len() == 1u64
 }
 
 test "compile_markdown reports honest generated-HTML coordinates on post-render ScriptPolicy diagnostics" {
