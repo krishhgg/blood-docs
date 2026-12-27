@@ -311,14 +311,20 @@ pub fn slug_to_route(slug: str, options: RouteOptions) -> RoutePath {
 
 /// Converts a normalized route into a relative HTML file path under the output directory.
 ///
-/// Trailing-slash routes (such as `"/guide.html/"`) always map to directory index files
-/// (`"guide.html/index.html"`), whereas non-trailing `.html` routes map directly to the file.
+/// Under `clean_urls: true`, root `"/"` maps to `"index.html"` and every non-root route maps
+/// unconditionally to `"<trimmed>/index.html"` (so `RoutePath.from_raw(route.path)` produces the
+/// exact same output path regardless of trailing slashes or `.html` stems).
+/// Under `clean_urls: false`, trailing-slash routes map to `"<trimmed>/index.html"`, `.html`
+/// routes map directly to `"<trimmed>"`, and other routes map to `"<trimmed>.html"`.
 pub fn RoutePath.to_output_rel_path(route: RoutePath, clean_urls: bool) -> str {
     let norm = normalize_route_path(route.path)
     if norm == "/" {
         return "index.html"
     }
     let trimmed = norm[1u64..norm.len()].clone()
+    if clean_urls {
+        return "$trimmed/index.html"
+    }
     let pre = preprocess_route_bytes(route.path)
     let pre_bytes = pre.view_of()
     let (_, pre_end) = trim_ascii_range(pre_bytes, 0u64, pre_bytes.len())
@@ -330,11 +336,56 @@ pub fn RoutePath.to_output_rel_path(route: RoutePath, clean_urls: bool) -> str {
     if lower.ends_with(".html") {
         return trimmed
     }
-    if clean_urls {
-        "$trimmed/index.html"
-    } else {
-        "$trimmed.html"
+    "$trimmed.html"
+}
+
+/// Detects exact output-path collisions and POSIX file-vs-directory-prefix collisions across a
+/// set of routes (for example, `index.md` -> `"index.html"` conflicting with `index.html.md` ->
+/// `"index.html/index.html"` under `clean_urls: true`). Emits `BD_ROUTE_COLLISION` diagnostics.
+pub fn detect_output_path_collisions(routes: [RoutePath], clean_urls: bool) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+    let out_paths: Vec<str> = []
+    let file_owner = Map.new<str, u64>()
+
+    // Pass 1: Compute output paths and detect exact duplicates.
+    for i in 0u64..routes.len() {
+        let out_path = routes[i].to_output_rel_path(clean_urls)
+        if file_owner.get_cloned(out_path) is .Some(first_idx) {
+            diags.push(
+                Diagnostic.error(
+                    "BD_ROUTE_COLLISION",
+                    "routes '${routes[first_idx].path}' and '${routes[i].path}' both map to output path '$out_path'",
+                ).with_hint("assign a distinct frontmatter slug or remove the conflicting source page"),
+            )
+        } else {
+            file_owner.insert(out_path.clone(), i)
+        }
+        out_paths.push(move out_path)
     }
+
+    // Pass 2: Detect POSIX file-vs-directory-prefix collisions where an ancestor directory of
+    // one output file equals another route's output file path.
+    for i in 0u64..out_paths.len() {
+        let out_path = out_paths[i]
+        if file_owner.get_cloned(out_path) is .Some(owner) && owner == i {
+            let bytes: [u8] = out_path
+            for pos in 0u64..bytes.len() {
+                if bytes[pos] == '/' {
+                    let dir_prefix = out_path[0u64..pos].clone()
+                    if file_owner.get_cloned(dir_prefix) is .Some(file_idx) {
+                        diags.push(
+                            Diagnostic.error(
+                                "BD_ROUTE_COLLISION",
+                                "output path '$out_path' (route '${routes[i].path}') requires directory '$dir_prefix', which conflicts with file output '$dir_prefix' (route '${routes[file_idx].path}')",
+                            ).with_hint("rename one of the conflicting pages or assign a distinct frontmatter slug"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    diags
 }
 
 /// Severity level for a compiler or config diagnostic.

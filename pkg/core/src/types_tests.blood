@@ -130,28 +130,40 @@ test "slug_to_route and output relative paths" {
 }
 
 test "source_path_to_route and to_output_rel_path handle .html-suffixed routes consistently" {
-    // Trailing slash routes ALWAYS map to `<dir>/index.html`, even when the stem ends in `.html`
+    // Under `clean_urls: true`, every non-root route maps unconditionally to `<trimmed>/index.html`,
+    // so `RoutePath.from_raw(route.path)` produces the exact same output path as `route`.
     let html_trailing = source_path_to_route("guide.html.md", trailing_slash: true)
     assert html_trailing.path == "/guide.html/"
     assert html_trailing.to_output_rel_path(true) == "guide.html/index.html"
+    assert RoutePath.from_raw(html_trailing.path).to_output_rel_path(true) == "guide.html/index.html"
     assert html_trailing.to_output_rel_path(false) == "guide.html/index.html"
+
+    // Clean URLs without trailing slash also map `/guide.html` to `guide.html/index.html`
+    let html_clean = source_path_to_route("guide.html.md", clean_urls: true, trailing_slash: false)
+    assert html_clean.path == "/guide.html"
+    assert html_clean.to_output_rel_path(true) == "guide.html/index.html"
+    assert RoutePath.from_raw(html_clean.path).to_output_rel_path(true) == "guide.html/index.html"
 
     // Non-clean URLs append `.html` after doc extension removal so `guide.html.md` stays distinct
     // from `guide.md` (`/guide.html`)
     let html_non_clean = source_path_to_route("guide.html.md", clean_urls: false)
     assert html_non_clean.path == "/guide.html.html"
     assert html_non_clean.to_output_rel_path(false) == "guide.html.html"
+    assert RoutePath.from_raw(html_non_clean.path).to_output_rel_path(false) == "guide.html.html"
     assert source_path_to_route("guide.md", clean_urls: false).path == "/guide.html"
 
-    // Clean URLs without trailing slash map `/guide.html` directly to `guide.html`
-    let html_clean = source_path_to_route("guide.html.md", clean_urls: true, trailing_slash: false)
-    assert html_clean.path == "/guide.html"
-    assert html_clean.to_output_rel_path(true) == "guide.html"
+    // `index.html.md` stays distinct from `index.md` under both `clean_urls: true` and `false`
+    let idx_clean = source_path_to_route("index.md", clean_urls: true)
+    let idx_html_clean = source_path_to_route("index.html.md", clean_urls: true)
+    assert idx_clean.to_output_rel_path(true) == "index.html"
+    assert idx_html_clean.path == "/index.html"
+    assert idx_html_clean.to_output_rel_path(true) == "index.html/index.html"
 
-    // `index.html.md` follows the same rules without colliding with `index.md`
     let idx_html_trailing = source_path_to_route("index.html.md", trailing_slash: true)
     assert idx_html_trailing.path == "/index.html/"
     assert idx_html_trailing.to_output_rel_path(true) == "index.html/index.html"
+    assert RoutePath.from_raw(idx_html_trailing.path).to_output_rel_path(true)
+        == "index.html/index.html"
 
     let idx_html_non_clean = source_path_to_route("index.html.md", clean_urls: false)
     assert idx_html_non_clean.path == "/index.html.html"
@@ -164,9 +176,60 @@ test "source_path_to_route and to_output_rel_path handle .html-suffixed routes c
     assert slug_to_route("/guide.html", trailing_slash: true).to_output_rel_path(true)
         == "guide.html/index.html"
 
-    // Trailing slash detection ignores query/fragment suffixes
-    assert RoutePath { path: "/guide.html?next=/" }.to_output_rel_path(true) == "guide.html"
-    assert RoutePath { path: "/guide.html/?tab=1" }.to_output_rel_path(true) == "guide.html/index.html"
+    // Under `clean_urls: false`, trailing slash detection ignores query/fragment suffixes
+    assert RoutePath { path: "/guide.html?next=/" }.to_output_rel_path(false) == "guide.html"
+    assert RoutePath { path: "/guide.html/?tab=1" }.to_output_rel_path(false)
+        == "guide.html/index.html"
+}
+
+test "detect_output_path_collisions flags exact and POSIX file-vs-directory conflicts" {
+    // Under `clean_urls: true`, `index.md` ("index.html") vs `index.html.md` ("index.html/index.html")
+    // is a POSIX file-vs-directory-prefix conflict in either order
+    let r_idx = source_path_to_route("index.md", clean_urls: true)
+    let r_idx_html = source_path_to_route("index.html.md", clean_urls: true)
+    let fwd = detect_output_path_collisions([r_idx.clone(), r_idx_html.clone()], true)
+    assert fwd.len() == 1u64
+    assert fwd[0u64].severity == .Error
+    assert fwd[0u64].code == "BD_ROUTE_COLLISION"
+
+    let rev = detect_output_path_collisions([r_idx_html, r_idx], true)
+    assert rev.len() == 1u64
+    assert rev[0u64].code == "BD_ROUTE_COLLISION"
+
+    // Under `clean_urls: false`, `index.md` ("index.html") and `index.html.md` ("index.html.html")
+    // do not collide
+    let nc_idx = source_path_to_route("index.md", clean_urls: false)
+    let nc_idx_html = source_path_to_route("index.html.md", clean_urls: false)
+    assert detect_output_path_collisions([nc_idx, nc_idx_html], false).is_empty()
+
+    // `guide.md` and `guide.html.md` have zero collisions under both URL modes
+    assert detect_output_path_collisions(
+        [source_path_to_route("guide.md", clean_urls: true), source_path_to_route("guide.html.md", clean_urls: true)],
+        true,
+    ).is_empty()
+    assert detect_output_path_collisions(
+        [source_path_to_route("guide.md", clean_urls: false), source_path_to_route("guide.html.md", clean_urls: false)],
+        false,
+    ).is_empty()
+
+    // Exact output-path collision: `guide.md` and `guide/index.md` both write `guide/index.html`
+    let exact = detect_output_path_collisions(
+        [source_path_to_route("guide.md", clean_urls: true), source_path_to_route("guide/index.md", clean_urls: true)],
+        true,
+    )
+    assert exact.len() == 1u64
+    assert exact[0u64].code == "BD_ROUTE_COLLISION"
+
+    // Deep POSIX file-vs-directory collision under `clean_urls: false`: `guide.html` vs `guide.html/sub.html`
+    let deep = detect_output_path_collisions(
+        [
+            source_path_to_route("guide.md", clean_urls: false),
+            source_path_to_route("guide.html/sub.md", clean_urls: false),
+        ],
+        false,
+    )
+    assert deep.len() == 1u64
+    assert deep[0u64].code == "BD_ROUTE_COLLISION"
 }
 
 test "format_diagnostic renders severity, code, location, message, and hint" {
@@ -290,14 +353,11 @@ test "property: normalize_route_path and source_path_to_route are idempotent wit
             route.path == rn
         }
         let out_rel = route.to_output_rel_path(clean)
+        let roundtrip_out = RoutePath.from_raw(route.path).to_output_rel_path(clean)
         let out_matches = if !clean {
             out_rel == route.path[1u64..route.path.len()]
         } else if rn == "/" {
             out_rel == "index.html"
-        } else if trailing {
-            out_rel == "${rn[1u64..rn.len()]}/index.html"
-        } else if std.text.ascii_lower_str(rn).ends_with(".html") {
-            out_rel == rn[1u64..rn.len()]
         } else {
             out_rel == "${rn[1u64..rn.len()]}/index.html"
         }
@@ -318,6 +378,7 @@ test "property: normalize_route_path and source_path_to_route are idempotent wit
             && !out_rel.starts_with("/")
             && !has_dot_or_dotdot_segment(out_rel)
             && out_matches
+            && roundtrip_out == out_rel
     }
 }
 
@@ -374,14 +435,11 @@ test "property: source_path_to_route always produces normalized root-anchored UR
             route.path == norm
         }
         let out_rel = route.to_output_rel_path(clean)
+        let roundtrip_out = RoutePath.from_raw(route.path).to_output_rel_path(clean)
         let out_matches = if !clean {
             out_rel == route.path[1u64..route.path.len()]
         } else if norm == "/" {
             out_rel == "index.html"
-        } else if trailing {
-            out_rel == "${norm[1u64..norm.len()]}/index.html"
-        } else if std.text.ascii_lower_str(norm).ends_with(".html") {
-            out_rel == norm[1u64..norm.len()]
         } else {
             out_rel == "${norm[1u64..norm.len()]}/index.html"
         }
@@ -401,5 +459,6 @@ test "property: source_path_to_route always produces normalized root-anchored UR
             && !has_dot_or_dotdot_segment(out_rel)
             && std.text.ascii_lower_str(out_rel).ends_with(".html")
             && out_matches
+            && roundtrip_out == out_rel
     }
 }

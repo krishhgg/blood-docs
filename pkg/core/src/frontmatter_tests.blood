@@ -497,6 +497,31 @@ test "TOML frontmatter diagnostics report exact line for table headers and dotte
         assert err.kind == .InvalidFieldType
         assert err.line == 5u64
     }
+
+    // Escaped TOML basic-quoted keys (`\uXXXX`, `\UXXXXXXXX`) in both table headers and assignments
+    let esc_table_src = "+++\ntitle = \"Hello\"\n[\"dr\\u0061ft\"]\nflag = true\n+++\nBody"
+    let r8 = try split_and_parse_frontmatter(esc_table_src)
+    assert r8.is_err()
+    if r8 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let esc_assign_src = "+++\ntitle = \"Hello\"\n\"dr\\u0061ft\" = \"bad\"\n+++\nBody"
+    let r9 = try split_and_parse_frontmatter(esc_assign_src)
+    assert r9.is_err()
+    if r9 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let esc_subtable_src = "+++\ntitle = \"Hello\"\n[[\"dr\\U00000061ft\".sub]]\nflag = true\n+++\nBody"
+    let r10 = try split_and_parse_frontmatter(esc_subtable_src)
+    assert r10.is_err()
+    if r10 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
 }
 
 test "YAML fast-path agrees with full pkg/yaml parser on indicators, escapes, comments, and long keys" {

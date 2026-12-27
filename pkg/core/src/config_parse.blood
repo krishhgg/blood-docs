@@ -1177,6 +1177,12 @@ priv fn json_expect_str_or_vec(val: std.json.Value, path: str) -> Vec<str> fails
     }
 }
 
+priv fn append_specs(mut specs: Vec<str>, incoming: Vec<str>) {
+    for item in incoming {
+        specs.push(item.clone())
+    }
+}
+
 priv fn append_unique_specs(mut specs: Vec<str>, incoming: Vec<str>) {
     for item in incoming {
         if !specs.contains(item) {
@@ -3198,18 +3204,16 @@ pub fn parse_json_config(src: str) -> SiteConfig fails { ConfigError } {
                     }
                 }
             }
-            // Pass 3: Canonical OpenAPI spec merge independent of JSON key order:
+            // Pass 3: Canonical OpenAPI spec order independent of JSON key order
+            // (deduplicated once in Pass 4 via `finalize_config_navigation`):
             //   1. Native `openapi.specs` (already in `config.openapi.specs` from Pass 2)
             //   2. Mintlify top-level `"openapi"`
             //   3. Mintlify `"api.openapi"`
             //   4. Mintlify `"navigation"` specs (`own` -> `groups` -> `tabs` -> `pages` -> `anchors` -> `versions` -> `languages`)
-            let merged_specs: Vec<str> = []
-            append_unique_specs(mut merged_specs, config.openapi.specs)
-            append_unique_specs(mut merged_specs, openapi_slots.top_specs)
-            append_unique_specs(mut merged_specs, openapi_slots.api_specs)
-            append_unique_specs(mut merged_specs, mintlify_nav_specs)
-            config.openapi.specs = move merged_specs
-            // Pass 4: Shared deterministic post-parse sidebar finalization.
+            append_specs(mut config.openapi.specs, openapi_slots.top_specs)
+            append_specs(mut config.openapi.specs, openapi_slots.api_specs)
+            append_specs(mut config.openapi.specs, mintlify_nav_specs)
+            // Pass 4: Shared deterministic post-parse sidebar and OpenAPI spec finalization.
             finalize_config_navigation(
                 mut config,
                 has_native_sidebar,
