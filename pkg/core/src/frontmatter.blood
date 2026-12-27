@@ -101,9 +101,6 @@ priv enum TomlScanState {
     MultiLiteral,
 }
 
-priv const YAML_FAST_MAX_KEY_LEN: u64 = 128u64
-priv const YAML_FAST_MAX_LINES: u64 = 64u64
-priv const YAML_FAST_MAX_BYTES: u64 = 8192u64
 priv const YAML_MAX_ALIAS_EXPANSIONS: u64 = 1024u64
 priv const YAML_MAX_CUSTOM_NODES: u64 = 4096u64
 priv const YAML_MAX_CUSTOM_DEPTH: u64 = 64u64
@@ -260,392 +257,8 @@ priv fn advance_toml_string_state(line: [u8], init_state: TomlScanState) -> Toml
 }
 
 // ---------------------------------------------------------------------------
-// Error-path key line locator (zero overhead on valid documents)
+// Error-path TOML key line locator (zero overhead on valid documents)
 // ---------------------------------------------------------------------------
-
-priv fn decode_yaml_key_token(token: str) -> Option<str> {
-    let bytes: [u8] = token
-    if bytes.is_empty() {
-        return .None
-    }
-    if bytes[0u64] != '"' && bytes[0u64] != '\'' {
-        return .Some(token.clone())
-    }
-    let parsed = try yaml.parse(token)
-    match parsed {
-        .Ok(doc) => {
-            let .Some(root) = doc.root_id() else { return .None }
-            doc.as_str(root)
-        },
-        .Err(_) => .None,
-    }
-}
-
-priv fn skip_yaml_inline_props(bytes: [u8], start: u64, end: u64) -> u64 {
-    let i = start
-    while i < end && (bytes[i] == '&' || bytes[i] == '!') {
-        while i < end && !is_horiz_space(bytes[i]) && bytes[i] != '\n' && bytes[i] != '\r' {
-            i += 1u64
-        }
-        while i < end && is_horiz_space(bytes[i]) {
-            i += 1u64
-        }
-    }
-    i
-}
-
-priv fn extract_yaml_block_key_token(line: [u8]) -> Option<str> {
-    let len = line.len()
-    let i = skip_yaml_inline_props(line, 0u64, len)
-    if i >= len || line[i] == '#' {
-        return .None
-    }
-    if line[i] == '?' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
-        i += 1u64
-        while i < len && is_horiz_space(line[i]) {
-            i += 1u64
-        }
-        i = skip_yaml_inline_props(line, i, len)
-        if i >= len || line[i] == '#' {
-            return .None
-        }
-    }
-    let tok_start = i
-    if line[i] == '"' {
-        i += 1u64
-        while i < len {
-            let b = line[i]
-            if b == '\\' {
-                i = if i + 1u64 < len { i + 2u64 } else { len }
-            } else if b == '"' {
-                i += 1u64
-                break
-            } else {
-                i += 1u64
-            }
-        }
-        if i < tok_start + 2u64 || line[i - 1u64] != '"' {
-            return .None
-        }
-        let tok_end = i
-        while i < len && is_horiz_space(line[i]) {
-            i += 1u64
-        }
-        if i < len && line[i] == ':' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
-            return .Some(std.text.from_utf8_lossy(line[tok_start..tok_end]))
-        }
-        return .None
-    }
-    if line[i] == '\'' {
-        i += 1u64
-        while i < len {
-            if line[i] == '\'' {
-                if i + 1u64 < len && line[i + 1u64] == '\'' {
-                    i += 2u64
-                } else {
-                    i += 1u64
-                    break
-                }
-            } else {
-                i += 1u64
-            }
-        }
-        if i < tok_start + 2u64 || line[i - 1u64] != '\'' {
-            return .None
-        }
-        let tok_end = i
-        while i < len && is_horiz_space(line[i]) {
-            i += 1u64
-        }
-        if i < len && line[i] == ':' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
-            return .Some(std.text.from_utf8_lossy(line[tok_start..tok_end]))
-        }
-        return .None
-    }
-    let colon_pos = len
-    while i < len {
-        let b = line[i]
-        if b == '#' && i > tok_start && is_horiz_space(line[i - 1u64]) {
-            break
-        }
-        if b == ':' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
-            colon_pos = i
-            break
-        }
-        i += 1u64
-    }
-    if colon_pos == len {
-        return .None
-    }
-    let tok_end = colon_pos
-    while tok_end > tok_start && is_horiz_space(line[tok_end - 1u64]) {
-        tok_end -= 1u64
-    }
-    if tok_end == tok_start {
-        return .None
-    }
-    .Some(std.text.from_utf8_lossy(line[tok_start..tok_end]))
-}
-
-priv fn find_yaml_root_indent(bytes: [u8]) -> u64 {
-    let len = bytes.len()
-    let at: u64 = 0u64
-    while at < len {
-        let start = at
-        let end = std.bytes.next_line(bytes, mut at)
-        let i = start
-        while i < end && bytes[i] == ' ' {
-            i += 1u64
-        }
-        if i < end && bytes[i] != '#' {
-            return i - start
-        }
-    }
-    0u64
-}
-
-priv fn is_yaml_flow_sep(b: u8) -> bool {
-    is_horiz_space(b) || b == '\n' || b == '\r' || b == ',' || b == '}' || b == ']'
-}
-
-priv fn find_yaml_flow_key_line(bytes: [u8], key: str, content_start_line: u64) -> u64 {
-    let len = bytes.len()
-    let i: u64 = 0u64
-    let cur_line = content_start_line
-
-    // Advance to the opening `{` of the root flow mapping, skipping comments and properties.
-    while i < len {
-        let b = bytes[i]
-        if b == '{' {
-            break
-        }
-        if b == '#' {
-            while i < len && bytes[i] != '\n' {
-                i += 1u64
-            }
-        } else {
-            if b == '\n' {
-                cur_line += 1u64
-            }
-            i += 1u64
-        }
-    }
-    if i >= len {
-        return content_start_line
-    }
-
-    let depth: u64 = 1u64
-    i += 1u64
-    let expect_key = true
-
-    while i < len && depth > 0u64 {
-        // Skip whitespace and comments while counting newlines.
-        while i < len {
-            let b = bytes[i]
-            if is_horiz_space(b) || b == '\r' {
-                i += 1u64
-            } else if b == '\n' {
-                cur_line += 1u64
-                i += 1u64
-            } else if b == '#' {
-                while i < len && bytes[i] != '\n' {
-                    i += 1u64
-                }
-            } else {
-                break
-            }
-        }
-        if i >= len {
-            break
-        }
-
-        if depth == 1u64 && expect_key {
-            let b = bytes[i]
-            if b == '}' {
-                break
-            }
-            if b == ',' {
-                i += 1u64
-                continue
-            }
-            if b == '?' && (i + 1u64 == len || is_yaml_flow_sep(bytes[i + 1u64])) {
-                i += 1u64
-                continue
-            }
-            if b == '&' || b == '!' {
-                while i < len && !is_yaml_flow_sep(bytes[i]) {
-                    i += 1u64
-                }
-                continue
-            }
-            if b == '{' || b == '[' {
-                depth += 1u64
-                i += 1u64
-                expect_key = false
-                continue
-            }
-
-            let key_line = cur_line
-            let tok_start = i
-            let tok_end = i
-            if b == '"' {
-                i += 1u64
-                while i < len {
-                    let sb = bytes[i]
-                    if sb == '\\' {
-                        if i + 1u64 < len && bytes[i + 1u64] == '\n' {
-                            cur_line += 1u64
-                        }
-                        i = if i + 1u64 < len { i + 2u64 } else { len }
-                    } else if sb == '"' {
-                        i += 1u64
-                        break
-                    } else {
-                        if sb == '\n' {
-                            cur_line += 1u64
-                        }
-                        i += 1u64
-                    }
-                }
-                tok_end = i
-            } else if b == '\'' {
-                i += 1u64
-                while i < len {
-                    let sb = bytes[i]
-                    if sb == '\'' {
-                        if i + 1u64 < len && bytes[i + 1u64] == '\'' {
-                            i += 2u64
-                        } else {
-                            i += 1u64
-                            break
-                        }
-                    } else {
-                        if sb == '\n' {
-                            cur_line += 1u64
-                        }
-                        i += 1u64
-                    }
-                }
-                tok_end = i
-            } else {
-                while i < len {
-                    let sb = bytes[i]
-                    if sb == '\n' || sb == '\r' || sb == ',' || sb == '}' || sb == ']' {
-                        break
-                    }
-                    if sb == ':' && (i + 1u64 == len || is_yaml_flow_sep(bytes[i + 1u64])) {
-                        break
-                    }
-                    if sb == '#' && i > tok_start && is_horiz_space(bytes[i - 1u64]) {
-                        break
-                    }
-                    i += 1u64
-                }
-                tok_end = i
-                while tok_end > tok_start && is_horiz_space(bytes[tok_end - 1u64]) {
-                    tok_end -= 1u64
-                }
-            }
-
-            if tok_end > tok_start {
-                let raw_tok = std.text.from_utf8_lossy(bytes[tok_start..tok_end])
-                if decode_yaml_key_token(raw_tok) is .Some(decoded) && decoded == key {
-                    return key_line
-                }
-            }
-            expect_key = false
-        } else {
-            let b = bytes[i]
-            if b == '"' {
-                i += 1u64
-                while i < len {
-                    let sb = bytes[i]
-                    if sb == '\\' {
-                        if i + 1u64 < len && bytes[i + 1u64] == '\n' {
-                            cur_line += 1u64
-                        }
-                        i = if i + 1u64 < len { i + 2u64 } else { len }
-                    } else if sb == '"' {
-                        i += 1u64
-                        break
-                    } else {
-                        if sb == '\n' {
-                            cur_line += 1u64
-                        }
-                        i += 1u64
-                    }
-                }
-            } else if b == '\'' {
-                i += 1u64
-                while i < len {
-                    let sb = bytes[i]
-                    if sb == '\'' {
-                        if i + 1u64 < len && bytes[i + 1u64] == '\'' {
-                            i += 2u64
-                        } else {
-                            i += 1u64
-                            break
-                        }
-                    } else {
-                        if sb == '\n' {
-                            cur_line += 1u64
-                        }
-                        i += 1u64
-                    }
-                }
-            } else if b == '{' || b == '[' {
-                depth += 1u64
-                i += 1u64
-            } else if b == '}' || b == ']' {
-                depth -= 1u64
-                i += 1u64
-            } else if b == ',' && depth == 1u64 {
-                expect_key = true
-                i += 1u64
-            } else {
-                if b == '\n' {
-                    cur_line += 1u64
-                }
-                i += 1u64
-            }
-        }
-    }
-    content_start_line
-}
-
-priv fn find_yaml_key_line(
-    block: str,
-    key: str,
-    is_flow_root: bool,
-    content_start_line: u64,
-) -> u64 {
-    let bytes: [u8] = block
-    if is_flow_root {
-        return find_yaml_flow_key_line(bytes, key, content_start_line)
-    }
-    let len = bytes.len()
-    let root_indent = find_yaml_root_indent(bytes)
-    let at: u64 = 0u64
-    let cur_line = content_start_line
-    while at < len {
-        let start = at
-        let end = std.bytes.next_line(bytes, mut at)
-        let line = bytes[start..end]
-        let indent: u64 = 0u64
-        while indent < line.len() && line[indent] == ' ' {
-            indent += 1u64
-        }
-        if indent == root_indent && indent < line.len() {
-            if extract_yaml_block_key_token(line[indent..line.len()]) is .Some(raw_tok) {
-                if decode_yaml_key_token(raw_tok) is .Some(decoded) && decoded == key {
-                    return cur_line
-                }
-            }
-        }
-        cur_line += 1u64
-    }
-    content_start_line
-}
 
 priv fn extract_toml_first_key_token(line: [u8], is_table: bool) -> Option<str> {
     let len = line.len()
@@ -781,21 +394,6 @@ priv fn find_toml_key_line(block: str, key: str, content_start_line: u64) -> u64
     content_start_line
 }
 
-priv fn yaml_with_field_line(
-    block: str,
-    key: str,
-    is_flow_root: bool,
-    content_start_line: u64,
-    err: FrontmatterError,
-) -> FrontmatterError {
-    FrontmatterError {
-        line: find_yaml_key_line(block, key, is_flow_root, content_start_line),
-        col: err.col,
-        kind: err.kind,
-        message: err.message.clone(),
-    }
-}
-
 priv fn toml_with_field_line(
     block: str,
     key: str,
@@ -808,241 +406,6 @@ priv fn toml_with_field_line(
         kind: err.kind,
         message: err.message.clone(),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Fast-path flat YAML parser (zero YAML AST allocations for simple headers)
-// ---------------------------------------------------------------------------
-
-priv fn is_simple_yaml_key_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-        || b == '-'
-}
-
-/// Covers all 19 YAML 1.2.2 `c-indicator` characters so any indicator-led scalar
-/// (including `]` and `}`) is delegated to `pkg/yaml`.
-priv fn is_yaml_indicator(b: u8) -> bool {
-    b == '"'
-        || b == '\''
-        || b == '['
-        || b == ']'
-        || b == '{'
-        || b == '}'
-        || b == '|'
-        || b == '>'
-        || b == '&'
-        || b == '*'
-        || b == '!'
-        || b == '%'
-        || b == '@'
-        || b == '`'
-        || b == '-'
-        || b == '?'
-        || b == ','
-        || b == '#'
-        || b == ':'
-}
-
-priv fn is_yaml_flow_bracket(b: u8) -> bool {
-    b == '[' || b == ']' || b == '{' || b == '}'
-}
-
-priv fn is_yaml_null_scalar(s: str) -> bool {
-    s == "null" || s == "Null" || s == "NULL" || s == "~"
-}
-
-priv fn is_ascii_digits(s: str) -> bool {
-    let bytes: [u8] = s
-    if bytes.is_empty() {
-        return false
-    }
-    for i in 0u64..bytes.len() {
-        if bytes[i] < '0' || bytes[i] > '9' {
-            return false
-        }
-    }
-    true
-}
-
-priv fn parse_yaml_bool_scalar(s: str) -> Option<bool> {
-    if s == "true" || s == "True" || s == "TRUE" {
-        return .Some(true)
-    }
-    if s == "false" || s == "False" || s == "FALSE" {
-        return .Some(false)
-    }
-    .None
-}
-
-/// Attempts to parse a strictly safe printable-ASCII subset of flat `key: value` YAML
-/// frontmatter in one allocation-light pass.
-///
-/// Only runs when every byte is printable ASCII (`0x20..=0x7E`) or `\n`/`\r`, there are no `#`
-/// characters anywhere in the block, line count is <= 64, keys are 1..=128 ASCII `[A-Za-z0-9_-]`,
-/// and every value is an unambiguous plain ASCII scalar without quotes, backslashes, brackets,
-/// YAML indicators, or `: ` / trailing `:`. Any document outside this provably-safe subset
-/// delegates directly to `pkg/yaml` (`Doc.parse_view_into`) so both paths agree on all valid
-/// and invalid YAML 1.2.2 inputs.
-priv fn try_parse_yaml_fast(block: str) -> Option<Frontmatter> {
-    let bytes: [u8] = block
-    let len = bytes.len()
-    if len > YAML_FAST_MAX_BYTES {
-        return .None
-    }
-    // Strict ASCII pre-scan: reject any non-ASCII byte, bare CR, control char (including tab), or `#`.
-    for i in 0u64..len {
-        let b = bytes[i]
-        if b == '\n' {
-            continue
-        }
-        if b == '\r' {
-            if i + 1u64 < len && bytes[i + 1u64] == '\n' {
-                continue
-            }
-            return .None
-        }
-        if b < 0x20u8 || b > 0x7Eu8 || b == '#' {
-            return .None
-        }
-    }
-
-    let fm = Frontmatter.default()
-    let seen_keys = Set.new<str>()
-    let line_count: u64 = 0u64
-    let at: u64 = 0u64
-
-    while at < len {
-        line_count += 1u64
-        if line_count > YAML_FAST_MAX_LINES {
-            return .None
-        }
-        let line_start = at
-        let line_end = std.bytes.next_line(bytes, mut at)
-        if line_start == line_end {
-            continue
-        }
-        // Any leading space delegates to pkg/yaml (could be indented block/continuation).
-        if bytes[line_start] == ' ' {
-            return .None
-        }
-
-        // Find ':' separating key and value.
-        let colon = std.bytes.find_byte(bytes, line_start, line_end, ':')
-        if colon == line_end || colon == line_start {
-            return .None
-        }
-        let key_len = colon - line_start
-        if key_len > YAML_FAST_MAX_KEY_LEN {
-            return .None
-        }
-        if bytes[line_start] == '-' {
-            return .None
-        }
-        for ki in line_start..colon {
-            if !is_simple_yaml_key_byte(bytes[ki]) {
-                return .None
-            }
-        }
-        // Require at least one space right after ':'.
-        let val_start = colon + 1u64
-        if val_start >= line_end || bytes[val_start] != ' ' {
-            return .None
-        }
-        while val_start < line_end && bytes[val_start] == ' ' {
-            val_start += 1u64
-        }
-        let val_end = line_end
-        while val_end > val_start && bytes[val_end - 1u64] == ' ' {
-            val_end -= 1u64
-        }
-        if val_start == val_end {
-            return .None
-        }
-        if is_yaml_indicator(bytes[val_start]) {
-            return .None
-        }
-        // Keep values strictly free of flow brackets, quotes, backslashes, and `: ` / trailing `:`.
-        for vi in val_start..val_end {
-            let b = bytes[vi]
-            if is_yaml_flow_bracket(b) || b == '"' || b == '\'' || b == '\\' {
-                return .None
-            }
-            if b == ':' && (vi + 1u64 == val_end || bytes[vi + 1u64] == ' ') {
-                return .None
-            }
-        }
-
-        let key = block[line_start..colon].clone()
-        let val = block[val_start..val_end].clone()
-        if !seen_keys.insert(key.clone()) {
-            return .None
-        }
-        if key == "tags" || is_yaml_null_scalar(key) || is_yaml_null_scalar(val) {
-            return .None
-        }
-
-        if key == "title" {
-            fm.title = .Some(val)
-        } else if key == "description" {
-            fm.description = .Some(val)
-        } else if key == "slug" {
-            fm.slug = .Some(val)
-        } else if key == "layout" {
-            fm.layout = .Some(val)
-        } else if key == "sidebar_label" {
-            fm.sidebar_label = .Some(val)
-        } else if key == "sidebar_position" {
-            if !is_ascii_digits(val) {
-                return .None
-            }
-            let parsed: Option<i64> = try {
-                .Some(std.num.parse_i64(val)?)
-            } catch {
-                std.Malformed { .. } | std.Overflow { .. } => .None
-            }
-            let .Some(n) = parsed else { return .None }
-            fm.sidebar_position = .Some(n)
-        } else if key == "draft" {
-            let .Some(b) = parse_yaml_bool_scalar(val) else { return .None }
-            fm.draft = b
-        } else if key == "hidden" {
-            let .Some(b) = parse_yaml_bool_scalar(val) else { return .None }
-            fm.hidden = b
-        } else if key == "toc" {
-            let .Some(b) = parse_yaml_bool_scalar(val) else { return .None }
-            fm.toc = b
-        } else if key == "toc_depth" {
-            if !is_ascii_digits(val) {
-                return .None
-            }
-            let parsed: Option<u64> = try {
-                .Some(std.num.parse_u64(val)?)
-            } catch {
-                std.Malformed { .. } | std.Overflow { .. } => .None
-            }
-            let .Some(n) = parsed else { return .None }
-            fm.toc_depth = .Some(n)
-        } else if key == "author" {
-            fm.author = .Some(val)
-        } else if key == "date" {
-            fm.date = .Some(val)
-        } else if key == "canonical" {
-            fm.canonical = .Some(val)
-        } else if key == "og_image" {
-            fm.og_image = .Some(val)
-        } else if key == "openapi" {
-            fm.openapi = .Some(val)
-        } else if key == "badge" {
-            fm.badge = .Some(val)
-        } else {
-            fm.custom.insert(move key, move val)
-        }
-    }
-
-    .Some(fm)
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,49 +580,61 @@ priv fn yaml_write_json_value(
                         message: "cyclic YAML alias detected in frontmatter",
                     }
                 }
-                if doc.as_str_with(src, k_resolved) is .Some(k_str) {
-                    if !seen_map_keys.insert(k_str.clone()) {
+                if doc.kind(k_resolved) != .Scalar {
+                    fail FrontmatterError {
+                        kind: .InvalidFieldType,
+                        line,
+                        message: "YAML frontmatter mapping keys must be scalar strings",
+                    }
+                }
+                let .Some(k_str) = doc.as_str_with(src, k_resolved) else {
+                    fail FrontmatterError {
+                        kind: .InvalidFieldType,
+                        line,
+                        message: "YAML frontmatter mapping keys must be scalar strings",
+                    }
+                }
+                if !seen_map_keys.insert(k_str.clone()) {
+                    fail FrontmatterError {
+                        kind: .YamlSyntax,
+                        line,
+                        message: "duplicate YAML mapping key '$k_str' in frontmatter",
+                    }
+                }
+                writer.key(k_str)
+                if k_str.len() >= 64u64 || (node_budget & 15u64) == 0u64 {
+                    yaml_check_writer_budget(writer.len(), value_limit, line)?
+                }
+                if doc.kind(val_node) == .Scalar {
+                    if node_budget == 0u64 {
                         fail FrontmatterError {
-                            kind: .YamlSyntax,
+                            kind: .AliasLimit,
                             line,
-                            message: "duplicate YAML mapping key '$k_str' in frontmatter",
+                            message: "YAML frontmatter expansion node limit exceeded",
                         }
                     }
-                    writer.key(k_str)
-                    if k_str.len() >= 64u64 || (node_budget & 15u64) == 0u64 {
-                        yaml_check_writer_budget(writer.len(), value_limit, line)?
-                    }
-                    if doc.kind(val_node) == .Scalar {
-                        if node_budget == 0u64 {
-                            fail FrontmatterError {
-                                kind: .AliasLimit,
-                                line,
-                                message: "YAML frontmatter expansion node limit exceeded",
-                            }
-                        }
-                        node_budget -= 1u64
-                        if depth + 1u64 > YAML_MAX_CUSTOM_DEPTH {
-                            fail FrontmatterError {
-                                kind: .AliasLimit,
-                                line,
-                                message: "YAML frontmatter nesting depth limit exceeded",
-                            }
-                        }
-                        yaml_write_scalar_json(doc, src, val_node, mut writer, node_budget, value_limit, line)?
-                    } else {
-                        yaml_write_json_value(
-                            doc,
-                            src,
-                            val_node,
-                            mut writer,
-                            mut visiting,
-                            mut alias_budget,
-                            mut node_budget,
-                            value_limit,
-                            depth + 1u64,
+                    node_budget -= 1u64
+                    if depth + 1u64 > YAML_MAX_CUSTOM_DEPTH {
+                        fail FrontmatterError {
+                            kind: .AliasLimit,
                             line,
-                        )?
+                            message: "YAML frontmatter nesting depth limit exceeded",
+                        }
                     }
+                    yaml_write_scalar_json(doc, src, val_node, mut writer, node_budget, value_limit, line)?
+                } else {
+                    yaml_write_json_value(
+                        doc,
+                        src,
+                        val_node,
+                        mut writer,
+                        mut visiting,
+                        mut alias_budget,
+                        mut node_budget,
+                        value_limit,
+                        depth + 1u64,
+                        line,
+                    )?
                 }
                 cur = doc.next_child(resolved, val_node)
             }
@@ -1438,11 +813,10 @@ priv fn yaml_expect_opt_u64(
     }
 }
 
-priv fn parse_yaml_frontmatter_full(
-    block: str,
+priv fn parse_yaml_frontmatter(
+    bytes: [u8],
     content_start_line: u64,
 ) -> Frontmatter fails { FrontmatterError } {
-    let bytes: [u8] = block
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
     let opts = yaml.Options { allow_duplicate_keys: false }
@@ -1487,7 +861,6 @@ priv fn parse_yaml_frontmatter_full(
         }
     }
 
-    let is_flow_root = doc.is_flow(root)
     let fm = Frontmatter.default()
     let seen_root_keys = Set.new<str>()
     let visiting = Set.new<u32>()
@@ -1496,6 +869,20 @@ priv fn parse_yaml_frontmatter_full(
     while cur is .Some(key_node) {
         let .Some(val_node) = doc.next_child(root, key_node) else { break }
         let k_resolved = yaml_resolve_checked(doc, key_node, mut alias_budget, content_start_line)?
+        if visiting.contains(k_resolved.idx) {
+            fail FrontmatterError {
+                kind: .AliasCycle,
+                line: content_start_line,
+                message: "cyclic YAML alias detected in frontmatter",
+            }
+        }
+        if doc.kind(k_resolved) != .Scalar {
+            fail FrontmatterError {
+                kind: .InvalidFieldType,
+                line: content_start_line,
+                message: "YAML frontmatter keys must be scalar strings",
+            }
+        }
         let .Some(key) = doc.as_str_with(bytes, k_resolved) else {
             fail FrontmatterError {
                 kind: .InvalidFieldType,
@@ -1506,104 +893,99 @@ priv fn parse_yaml_frontmatter_full(
         if !seen_root_keys.insert(key.clone()) {
             fail FrontmatterError {
                 kind: .YamlSyntax,
-                line: find_yaml_key_line(block, key, is_flow_root, content_start_line),
+                line: content_start_line,
                 message: "duplicate YAML frontmatter key '$key'",
             }
         }
 
-        let key_res = try {
-            if key == "title" {
-                fm.title = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "title", content_start_line)?
-            } else if key == "description" {
-                fm.description = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "description", content_start_line)?
-            } else if key == "slug" {
-                fm.slug = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "slug", content_start_line)?
-            } else if key == "layout" {
-                fm.layout = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "layout", content_start_line)?
-            } else if key == "sidebar_label" {
-                fm.sidebar_label = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "sidebar_label", content_start_line)?
-            } else if key == "sidebar_position" {
-                fm.sidebar_position = yaml_expect_opt_i64(doc, bytes, val_node, mut alias_budget, "sidebar_position", content_start_line)?
-            } else if key == "draft" {
-                fm.draft = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "draft", content_start_line)?
-            } else if key == "hidden" {
-                fm.hidden = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "hidden", content_start_line)?
-            } else if key == "toc" {
-                fm.toc = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "toc", content_start_line)?
-            } else if key == "toc_depth" {
-                fm.toc_depth = yaml_expect_opt_u64(doc, bytes, val_node, mut alias_budget, "toc_depth", content_start_line)?
-            } else if key == "tags" {
-                let resolved = yaml_resolve_checked(doc, val_node, mut alias_budget, content_start_line)?
-                if visiting.contains(resolved.idx) {
-                    fail FrontmatterError {
-                        kind: .AliasCycle,
-                        line: content_start_line,
-                        message: "cyclic YAML alias detected in frontmatter field 'tags'",
-                    }
-                }
-                if doc.kind(resolved) == .Scalar && doc.is_null_with(bytes, resolved) {
-                    fm.tags = []
-                } else if doc.kind(resolved) == .Seq {
-                    let tags: Vec<str> = []
-                    let elem = doc.first_child(resolved)
-                    while elem is .Some(item_id) {
-                        let item = yaml_resolve_checked(doc, item_id, mut alias_budget, content_start_line)?
-                        if item.idx == resolved.idx || visiting.contains(item.idx) {
-                            fail FrontmatterError {
-                                kind: .AliasCycle,
-                                line: content_start_line,
-                                message: "cyclic YAML alias detected in frontmatter field 'tags'",
-                            }
-                        }
-                        if doc.kind(item) != .Scalar {
-                            fail FrontmatterError {
-                                kind: .InvalidFieldType,
-                                line: content_start_line,
-                                message: "frontmatter 'tags' entries must be string scalars",
-                            }
-                        }
-                        if doc.as_str_with(bytes, item) is .Some(tag_str) {
-                            tags.push(tag_str)
-                        }
-                        elem = doc.next_child(resolved, item_id)
-                    }
-                    fm.tags = move tags
-                } else {
-                    fail FrontmatterError {
-                        kind: .InvalidFieldType,
-                        line: content_start_line,
-                        message: "frontmatter field 'tags' must be a sequence of strings",
-                    }
-                }
-            } else if key == "author" {
-                fm.author = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "author", content_start_line)?
-            } else if key == "date" {
-                fm.date = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "date", content_start_line)?
-            } else if key == "canonical" {
-                fm.canonical = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "canonical", content_start_line)?
-            } else if key == "og_image" {
-                fm.og_image = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "og_image", content_start_line)?
-            } else if key == "openapi" {
-                fm.openapi = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "openapi", content_start_line)?
-            } else if key == "badge" {
-                fm.badge = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "badge", content_start_line)?
-            } else {
-                if yaml_node_to_custom_str(
-                    doc,
-                    bytes,
-                    val_node,
-                    mut visiting,
-                    mut alias_budget,
-                    mut node_budget,
-                    mut total_custom_bytes,
-                    content_start_line,
-                )? is .Some(custom_val) {
-                    fm.custom.insert(key.clone(), move custom_val)
+        if key == "title" {
+            fm.title = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "title", content_start_line)?
+        } else if key == "description" {
+            fm.description = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "description", content_start_line)?
+        } else if key == "slug" {
+            fm.slug = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "slug", content_start_line)?
+        } else if key == "layout" {
+            fm.layout = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "layout", content_start_line)?
+        } else if key == "sidebar_label" {
+            fm.sidebar_label = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "sidebar_label", content_start_line)?
+        } else if key == "sidebar_position" {
+            fm.sidebar_position = yaml_expect_opt_i64(doc, bytes, val_node, mut alias_budget, "sidebar_position", content_start_line)?
+        } else if key == "draft" {
+            fm.draft = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "draft", content_start_line)?
+        } else if key == "hidden" {
+            fm.hidden = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "hidden", content_start_line)?
+        } else if key == "toc" {
+            fm.toc = yaml_expect_bool(doc, bytes, val_node, mut alias_budget, "toc", content_start_line)?
+        } else if key == "toc_depth" {
+            fm.toc_depth = yaml_expect_opt_u64(doc, bytes, val_node, mut alias_budget, "toc_depth", content_start_line)?
+        } else if key == "tags" {
+            let resolved = yaml_resolve_checked(doc, val_node, mut alias_budget, content_start_line)?
+            if visiting.contains(resolved.idx) {
+                fail FrontmatterError {
+                    kind: .AliasCycle,
+                    line: content_start_line,
+                    message: "cyclic YAML alias detected in frontmatter field 'tags'",
                 }
             }
-        }
-        if key_res is .Err(err) {
-            fail yaml_with_field_line(block, key, is_flow_root, content_start_line, err)
+            if doc.kind(resolved) == .Scalar && doc.is_null_with(bytes, resolved) {
+                fm.tags = []
+            } else if doc.kind(resolved) == .Seq {
+                let tags: Vec<str> = []
+                let elem = doc.first_child(resolved)
+                while elem is .Some(item_id) {
+                    let item = yaml_resolve_checked(doc, item_id, mut alias_budget, content_start_line)?
+                    if item.idx == resolved.idx || visiting.contains(item.idx) {
+                        fail FrontmatterError {
+                            kind: .AliasCycle,
+                            line: content_start_line,
+                            message: "cyclic YAML alias detected in frontmatter field 'tags'",
+                        }
+                    }
+                    if doc.kind(item) != .Scalar {
+                        fail FrontmatterError {
+                            kind: .InvalidFieldType,
+                            line: content_start_line,
+                            message: "frontmatter 'tags' entries must be string scalars",
+                        }
+                    }
+                    if doc.as_str_with(bytes, item) is .Some(tag_str) {
+                        tags.push(tag_str)
+                    }
+                    elem = doc.next_child(resolved, item_id)
+                }
+                fm.tags = move tags
+            } else {
+                fail FrontmatterError {
+                    kind: .InvalidFieldType,
+                    line: content_start_line,
+                    message: "frontmatter field 'tags' must be a sequence of strings",
+                }
+            }
+        } else if key == "author" {
+            fm.author = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "author", content_start_line)?
+        } else if key == "date" {
+            fm.date = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "date", content_start_line)?
+        } else if key == "canonical" {
+            fm.canonical = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "canonical", content_start_line)?
+        } else if key == "og_image" {
+            fm.og_image = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "og_image", content_start_line)?
+        } else if key == "openapi" {
+            fm.openapi = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "openapi", content_start_line)?
+        } else if key == "badge" {
+            fm.badge = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "badge", content_start_line)?
+        } else {
+            if yaml_node_to_custom_str(
+                doc,
+                bytes,
+                val_node,
+                mut visiting,
+                mut alias_budget,
+                mut node_budget,
+                mut total_custom_bytes,
+                content_start_line,
+            )? is .Some(custom_val) {
+                fm.custom.insert(key.clone(), move custom_val)
+            }
         }
 
         cur = doc.next_child(root, val_node)
@@ -1898,7 +1280,6 @@ pub fn split_and_parse_frontmatter(src: str) -> SplitDocument fails { Frontmatte
         }
     }
 
-    let raw_block: view str = src[block_start..block_end]
     let raw_bytes: [u8] = bytes[block_start..block_end]
     if raw_bytes.is_empty() || is_only_whitespace(raw_bytes) {
         return SplitDocument {
@@ -1908,15 +1289,12 @@ pub fn split_and_parse_frontmatter(src: str) -> SplitDocument fails { Frontmatte
         }
     }
 
-    let block_str = raw_block.to_owned()
     let fm = match format {
-        .Yaml => {
-            match try_parse_yaml_fast(block_str) {
-                .Some(fast_fm) => fast_fm,
-                .None => parse_yaml_frontmatter_full(block_str, 2u64)?,
-            }
+        .Yaml => parse_yaml_frontmatter(raw_bytes, 2u64)?,
+        .Toml => {
+            let raw_block: view str = src[block_start..block_end]
+            parse_toml_frontmatter(raw_block.to_owned(), 2u64)?
         },
-        .Toml => parse_toml_frontmatter(block_str, 2u64)?,
     }
 
     SplitDocument {

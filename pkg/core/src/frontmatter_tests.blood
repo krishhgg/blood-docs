@@ -233,14 +233,16 @@ test "split_and_parse_frontmatter reports accurate errors for malformed or unter
     assert bad_bool.is_err()
     if bad_bool is .Err(err) {
         assert err.kind == .InvalidFieldType
-        assert err.line == 4u64
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
     }
 
     let bad_tags = try split_and_parse_frontmatter("---\ntitle: Good\ntags: not-a-list\n---\nBody")
     assert bad_tags.is_err()
     if bad_tags is .Err(err) {
         assert err.kind == .InvalidFieldType
-        assert err.line == 3u64
+        assert err.line == 2u64
+        assert err.message.contains("'tags'")
     }
 
     let bad_toml_depth = try split_and_parse_frontmatter("+++\ntitle = \"Good\"\nauthor = \"Ada\"\ntoc_depth = -1\n+++\nBody")
@@ -250,12 +252,14 @@ test "split_and_parse_frontmatter reports accurate errors for malformed or unter
         assert err.line == 4u64
     }
 
-    // Indented root YAML mapping reports exact offending line (skipping comments and deeper keys)
+    // YAML field-type diagnostics report frontmatter start line and the offending field name
+    // consistently across block, indented, escaped, and flow mappings
     let indented_bad = try split_and_parse_frontmatter("---\n# leading comment\n  title: Hello\n  meta:\n    draft: nested\n  draft: wrong\n---\nBody")
     assert indented_bad.is_err()
     if indented_bad is .Err(err) {
         assert err.kind == .InvalidFieldType
-        assert err.line == 6u64
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
     }
 }
 
@@ -365,36 +369,35 @@ test "split_and_parse_frontmatter enforces cumulative custom YAML output byte bu
     }
 }
 
-test "YAML fast-path agrees with pkg/yaml on U+FFFE/U+FFFF, comment controls, and bare CR" {
-    // Non-characters U+FFFE and U+FFFF must delegate to pkg/yaml and agree 100%
+test "frontmatter rejects disallowed Unicode non-characters and comment control chars via pkg/yaml and pkg/toml" {
     let ufffe = "title: bad\u{FFFE}char\n"
-    assert try_parse_yaml_fast(ufffe).is_none()
     let f1 = try split_and_parse_frontmatter("---\n${ufffe}---\nBody")
-    let p1 = try parse_yaml_frontmatter_full(ufffe, 2u64)
-    assert f1.is_ok() == p1.is_ok()
+    assert f1.is_err()
+    if f1 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
 
     let uffff = "title: bad\u{FFFF}char\n"
-    assert try_parse_yaml_fast(uffff).is_none()
     let f2 = try split_and_parse_frontmatter("---\n${uffff}---\nBody")
-    let p2 = try parse_yaml_frontmatter_full(uffff, 2u64)
-    assert f2.is_ok() == p2.is_ok()
+    assert f2.is_err()
+    if f2 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
 
-    // Control characters inside comments must delegate to pkg/yaml and agree 100%
     let ctrl_comment = "title: ok\n# comment with \x01 control\n"
-    assert try_parse_yaml_fast(ctrl_comment).is_none()
     let f3 = try split_and_parse_frontmatter("---\n${ctrl_comment}---\nBody")
-    let p3 = try parse_yaml_frontmatter_full(ctrl_comment, 2u64)
-    assert f3.is_ok() == p3.is_ok()
+    assert f3.is_err()
+    if f3 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
 
-    // Bare CR without LF must delegate to pkg/yaml and agree 100%
-    // Bare CR without LF must delegate to pkg/yaml and agree 100%
+    // Bare CR matches pkg/yaml behavior directly
     let bare_cr = "title: hello\rworld\n"
-    assert try_parse_yaml_fast(bare_cr).is_none()
     let f4 = try split_and_parse_frontmatter("---\n${bare_cr}---\nBody")
-    let p4 = try parse_yaml_frontmatter_full(bare_cr, 2u64)
+    let p4 = try yaml.parse_with(bare_cr, yaml.Options { allow_duplicate_keys: false })
     assert f4.is_ok() == p4.is_ok()
 
-    // Comment-only headers must go through pkg/yaml and pkg/toml so invalid comment chars fail
+    // Comment-only headers go through pkg/yaml and pkg/toml so invalid comment chars fail
     let yaml_bad_ctrl = try split_and_parse_frontmatter("---\n# bad\x01\n---\nBody")
     assert yaml_bad_ctrl.is_err()
     if yaml_bad_ctrl is .Err(err) {
@@ -414,8 +417,7 @@ test "YAML fast-path agrees with pkg/yaml on U+FFFE/U+FFFF, comment controls, an
     }
 }
 
-test "YAML frontmatter with >64 lines delegates past fast-path cleanly" {
-    // 65 unique flat lines exceed fast-path's 64-line cap and must parse identically via pkg/yaml
+test "YAML frontmatter handles >64 flat lines via pkg/yaml" {
     let b65 = std.text.Builder.new()
     for i in 0u64..65u64 {
         b65.push_str("k")
@@ -423,11 +425,10 @@ test "YAML frontmatter with >64 lines delegates past fast-path cleanly" {
         b65.push_str(": v\n")
     }
     let block65 = b65.finish()
-    assert try_parse_yaml_fast(block65).is_none()
     let doc65 = split_and_parse_frontmatter("---\n${block65}---\nBody")?
-    let full65 = parse_yaml_frontmatter_full(block65, 2u64)?
-    assert doc65.frontmatter == full65
     assert doc65.frontmatter.custom.len() == 65u64
+    assert doc65.frontmatter.custom.get_cloned("k0") == .Some("v")
+    assert doc65.frontmatter.custom.get_cloned("k64") == .Some("v")
 }
 
 test "YAML frontmatter exceeding 4096 custom nodes hits consistent node limit" {
@@ -443,7 +444,6 @@ test "YAML frontmatter exceeding 4096 custom nodes hits consistent node limit" {
         many_buf.push_str(": *b\n")
     }
     let many_block = many_buf.finish()
-    assert try_parse_yaml_fast(many_block).is_none()
     let res = try split_and_parse_frontmatter("---\n${many_block}---\nBody")
     assert res.is_err()
     if res is .Err(err) {
@@ -452,65 +452,107 @@ test "YAML frontmatter exceeding 4096 custom nodes hits consistent node limit" {
     }
 }
 
-test "YAML frontmatter rejects duplicate keys at root, custom, escaped, alias, and nested levels" {
-    // Duplicate known field (ASCII fast-path delegates and pkg/yaml rejects)
-    let dup_draft = "draft: true\ndraft: false\n"
-    assert try_parse_yaml_fast(dup_draft).is_none()
-    let r1 = try split_and_parse_frontmatter("---\n${dup_draft}---\nBody")
+test "YAML frontmatter rejects duplicate keys across scalar, canonical, escaped, alias, and nested maps" {
+    // Duplicate known field
+    let r1 = try split_and_parse_frontmatter("---\ndraft: true\ndraft: false\n---\nBody")
     assert r1.is_err()
     if r1 is .Err(err) {
         assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+        assert err.line == 3u64
     }
 
     // Duplicate custom key
-    let dup_custom = "foo: 1\nfoo: 2\n"
-    assert try_parse_yaml_fast(dup_custom).is_none()
-    let r2 = try split_and_parse_frontmatter("---\n${dup_custom}---\nBody")
+    let r2 = try split_and_parse_frontmatter("---\nfoo: 1\nfoo: 2\n---\nBody")
     assert r2.is_err()
     if r2 is .Err(err) {
         assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+        assert err.line == 3u64
+    }
+
+    // Canonical YAML 1.2 Core Schema duplicates (`1` vs `01`, `true` vs `TRUE`)
+    let r_canon_int = try split_and_parse_frontmatter("---\n1: first\n01: second\n---\nBody")
+    assert r_canon_int.is_err()
+    if r_canon_int is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
+    }
+
+    let r_canon_bool = try split_and_parse_frontmatter("---\ntrue: first\nTRUE: second\n---\nBody")
+    assert r_canon_bool.is_err()
+    if r_canon_bool is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
     }
 
     // Escaped duplicate key
-    let dup_esc = "draft: true\n\"dr\\u0061ft\": false\n"
-    let r3 = try split_and_parse_frontmatter("---\n${dup_esc}---\nBody")
+    let r3 = try split_and_parse_frontmatter("---\ndraft: true\n\"dr\\u0061ft\": false\n---\nBody")
     assert r3.is_err()
     if r3 is .Err(err) {
         assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
     }
 
     // Duplicate key in nested YAML mapping
-    let dup_nested = "meta:\n  a: 1\n  a: 2\n"
-    let r4 = try split_and_parse_frontmatter("---\n${dup_nested}---\nBody")
+    let r4 = try split_and_parse_frontmatter("---\nmeta:\n  a: 1\n  a: 2\n---\nBody")
     assert r4.is_err()
     if r4 is .Err(err) {
         assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
     }
 
-    // Duplicate key created via YAML alias key
-    let dup_alias = "seed: &k draft\n*k: true\ndraft: false\n"
-    let r5 = try split_and_parse_frontmatter("---\n${dup_alias}---\nBody")
+    // Positive control: valid non-duplicate YAML alias key (`*k : true`) succeeds
+    let alias_ok = split_and_parse_frontmatter("---\nseed: &k draft\n*k : true\n---\nBody")?
+    assert alias_ok.frontmatter.draft == true
+    assert alias_ok.frontmatter.custom.get_cloned("seed") == .Some("draft")
+
+    // Duplicate key created via valid YAML alias key (`*k : true` followed by `draft: false`)
+    let r5 = try split_and_parse_frontmatter("---\nseed: &k draft\n*k : true\ndraft: false\n---\nBody")
     assert r5.is_err()
     if r5 is .Err(err) {
         assert err.kind == .YamlSyntax
+        assert err.message.contains("duplicate")
     }
 }
 
-test "YAML frontmatter diagnostics report exact line for escaped keys and multiline flow mappings" {
+test "YAML frontmatter rejects non-scalar mapping keys at root and nested levels" {
+    let nested_seq_key = try split_and_parse_frontmatter("---\nmeta: { [a, b]: pair, ok: retained }\n---\nBody")
+    assert nested_seq_key.is_err()
+    if nested_seq_key is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+
+    let nested_map_key = try split_and_parse_frontmatter("---\nmeta:\n  ? { k: v }\n  : val\n---\nBody")
+    assert nested_map_key.is_err()
+    if nested_map_key is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+
+    let root_seq_key = try split_and_parse_frontmatter("---\n[a, b]: pair\n---\nBody")
+    assert root_seq_key.is_err()
+    if root_seq_key is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+}
+
+test "YAML frontmatter field-type errors report offending field name across escaped and flow mappings" {
     let esc_src = "---\ntitle: Hello\n\"dr\\u0061ft\": wrong\n---\nBody"
     let r1 = try split_and_parse_frontmatter(esc_src)
     assert r1.is_err()
     if r1 is .Err(err) {
         assert err.kind == .InvalidFieldType
-        assert err.line == 3u64
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
     }
 
-    let flow_src = "---\n{ title: Hello,\n draft: wrong }\n---\nBody"
+    let flow_src = "---\n{ title: What's new,\n draft: wrong }\n---\nBody"
     let r2 = try split_and_parse_frontmatter(flow_src)
     assert r2.is_err()
     if r2 is .Err(err) {
         assert err.kind == .InvalidFieldType
-        assert err.line == 3u64
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
     }
 
     let nested_flow_src = "---\n{\n  nested: { draft: true },\n  \"dr\\u0061ft\": wrong\n}\n---\nBody"
@@ -518,7 +560,8 @@ test "YAML frontmatter diagnostics report exact line for escaped keys and multil
     assert r3.is_err()
     if r3 is .Err(err) {
         assert err.kind == .InvalidFieldType
-        assert err.line == 4u64
+        assert err.line == 2u64
+        assert err.message.contains("'draft'")
     }
 }
 
@@ -624,8 +667,7 @@ test "TOML frontmatter diagnostics report exact line for table headers and dotte
     }
 }
 
-test "YAML fast-path agrees with full pkg/yaml parser on indicators, escapes, comments, and long keys" {
-    // Cases that MUST reject identically (fast-path delegates to pkg/yaml and full parser rejects)
+test "YAML frontmatter rejects invalid syntax, indicators, and >1024-char implicit keys" {
     let invalid_cases: Vec<str> = [
         "title: ]invalid\n",
         "title: }invalid\n",
@@ -636,129 +678,28 @@ test "YAML fast-path agrees with full pkg/yaml parser on indicators, escapes, co
         "title:\tbad\n\t: indent\n",
     ]
     for bad in invalid_cases {
-        assert try_parse_yaml_fast(bad).is_none()
-        let full = try parse_yaml_frontmatter_full(bad, 2u64)
-        assert full.is_err()
+        let res = try split_and_parse_frontmatter("---\n${bad}---\nBody")
+        assert res.is_err()
     }
 
-    // Key exceeding YAML 1.2.2's 1024-character implicit key limit must be rejected by both paths
+    // Key exceeding YAML 1.2.2's 1024-character implicit key limit must be rejected
     let long_key = "${std.text.repeat("a", 1030u64)}: value\n"
-    assert try_parse_yaml_fast(long_key).is_none()
-    let long_res = try parse_yaml_frontmatter_full(long_key, 2u64)
+    let long_res = try split_and_parse_frontmatter("---\n${long_key}---\nBody")
     assert long_res.is_err()
 
-    // Valid tricky cases: punctuation without space before #, escapes, quotes, inline comments
-    let valid_cases: Vec<str> = [
-        "title: foo#bar\n",
-        "title: https://docs.example.com/v1#section\n",
-        "title: value # trailing comment\n",
-        "title: \"escaped\\nquote\\\"ok\"\n",
-        "title: 'single''quote'\n",
-        "title: a]b\n",
-        "title: a}b\n",
-    ]
-    for block in valid_cases {
-        let full = parse_yaml_frontmatter_full(block, 2u64)?
-        if try_parse_yaml_fast(block) is .Some(fast) {
-            assert fast == full
-        }
-    }
-}
-
-test "property: YAML fast-path never disagrees with pkg/yaml on valid or adversarial inputs" {
-    let keys: Vec<str> = ["title", "description", "draft", "toc", "custom_k", "sidebar_position"]
-    let vals: Vec<str> = [
-        "Plain Title",
-        "foo#bar",
-        "foo # comment",
-        "]invalid",
-        "}invalid",
-        "[a, b]",
-        "{k: v}",
-        "bad: colon",
-        "\"quoted: ok\"",
-        "true",
-        "false",
-        "maybe",
-        "42",
-        "-5",
-        "a]b",
-        "a}b",
-        "https://docs.example.com/a",
-        "日本語",
-    ]
-    verify.property(seed: 505u64, trials: 250u64, name: "yaml_fast_adversarial_parity") { mut t =>
-        let lines = t.uint_span(1u64, 4u64)
-        let b = std.text.Builder.new()
-        let eol = if t.bool() { "\r\n" } else { "\n" }
-        for _ in 0u64..lines {
-            let k = keys[t.pick(keys.len())]
-            let v = vals[t.pick(vals.len())]
-            b.push_str(k)
-            b.push_str(if t.pick(8u64) == 0u64 { ":\t" } else { ": " })
-            b.push_str(v)
-            b.push_str(eol)
-        }
-        let block = b.finish()
-        let fast = try_parse_yaml_fast(block)
-        let full = try parse_yaml_frontmatter_full(block, 2u64)
-        t.show("block", block)
-        match (fast, full) {
-            (.Some(fast_fm), .Ok(full_fm)) => fast_fm == full_fm,
-            (.Some(_), .Err(_)) => false,
-            (.None, _) => true,
-        }
-    }
-}
-
-test "property: YAML fast-path agrees with full pkg/yaml parser on flat headers" {
-    let titles: Vec<str> = ["Intro", "Getting Started", "API v2", "Blood 0.0.23"]
-    let urls: Vec<str> = ["https://docs.example.com/a", "/guide/intro", "v1/reference"]
-    let bools: Vec<str> = ["true", "false", "True", "False"]
-    verify.property(seed: 404u64, trials: 150u64, name: "yaml_fast_matches_full") { mut t =>
-        let b = std.text.Builder.new()
-        let eol = if t.bool() { "\r\n" } else { "\n" }
-        b.push_str("title: ")
-        b.push_str(titles[t.pick(titles.len())])
-        b.push_str(eol)
-        if t.bool() {
-            b.push_str("canonical: ")
-            b.push_str(urls[t.pick(urls.len())])
-            b.push_str(eol)
-        }
-        if t.bool() {
-            b.push_str("draft: ")
-            b.push_str(bools[t.pick(bools.len())])
-            b.push_str(eol)
-        }
-        if t.bool() {
-            b.push_str("toc: ")
-            b.push_str(bools[t.pick(bools.len())])
-            b.push_str(eol)
-        }
-        if t.bool() {
-            let pos = t.uint_span(0u64, 100u64)
-            b.push_str("sidebar_position: ")
-            b.push_u64(pos)
-            b.push_str(eol)
-        }
-        if t.bool() {
-            let depth = t.uint_span(1u64, 6u64)
-            b.push_str("toc_depth: ")
-            b.push_u64(depth)
-            b.push_str(eol)
-        }
-        let block = b.finish()
-        let fast = try_parse_yaml_fast(block)
-        match fast {
-            .Some(fast_fm) => {
-                let full_res = try parse_yaml_frontmatter_full(block, 2u64)
-                match full_res {
-                    .Ok(full_fm) => fast_fm == full_fm,
-                    .Err(_) => false,
-                }
-            },
-            .None => false,
-        }
-    }
+    // Valid tricky scalars: punctuation without space before #, escapes, quotes, inline comments
+    assert split_and_parse_frontmatter("---\ntitle: foo#bar\n---\nBody")?.frontmatter.title
+        == .Some("foo#bar")
+    assert split_and_parse_frontmatter("---\ntitle: https://docs.example.com/v1#section\n---\nBody")?.frontmatter.title
+        == .Some("https://docs.example.com/v1#section")
+    assert split_and_parse_frontmatter("---\ntitle: value # trailing comment\n---\nBody")?.frontmatter.title
+        == .Some("value")
+    assert split_and_parse_frontmatter("---\ntitle: \"escaped\\nquote\\\"ok\"\n---\nBody")?.frontmatter.title
+        == .Some("escaped\nquote\"ok")
+    assert split_and_parse_frontmatter("---\ntitle: 'single''quote'\n---\nBody")?.frontmatter.title
+        == .Some("single'quote")
+    assert split_and_parse_frontmatter("---\ntitle: a]b\n---\nBody")?.frontmatter.title
+        == .Some("a]b")
+    assert split_and_parse_frontmatter("---\ntitle: a}b\n---\nBody")?.frontmatter.title
+        == .Some("a}b")
 }
