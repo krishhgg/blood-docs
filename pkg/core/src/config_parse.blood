@@ -1195,7 +1195,8 @@ priv fn json_parse_icon(val: std.json.Value, path: str, allow_object: bool) -> O
 priv fn json_parse_nav_group_with(
     val: std.json.Value,
     path: str,
-    allow_icon_obj: bool,
+    allow_mintlify: bool,
+    mut specs: Vec<str>,
 ) -> NavGroup fails { ConfigError } {
     match val {
         .Object { keys, values } => {
@@ -1203,6 +1204,8 @@ priv fn json_parse_nav_group_with(
             let collapsed = false
             let icon: Option<str> = .None
             let items: Vec<NavItem> = []
+            let own_specs: Vec<str> = []
+            let child_specs: Vec<str> = []
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
                 let k = keys.get(i)
@@ -1213,12 +1216,20 @@ priv fn json_parse_nav_group_with(
                 } else if k == "collapsed" {
                     collapsed = json_expect_bool(v, p)?
                 } else if k == "icon" {
-                    icon = json_parse_icon(v, p, allow_icon_obj)?
+                    icon = json_parse_icon(v, p, allow_mintlify)?
+                } else if allow_mintlify && k == "openapi" {
+                    let gspecs = json_expect_str_or_vec(v, p)?
+                    append_unique_specs(mut own_specs, gspecs)
                 } else if k == "items" || k == "pages" {
                     match v {
                         .List { items: arr } => {
                             for idx in 0u64..arr.len() {
-                                items.push(json_parse_nav_item_with(arr.get(idx), join_index(p, idx), allow_icon_obj)?)
+                                items.push(json_parse_nav_item_with(
+                                    arr.get(idx),
+                                    join_index(p, idx),
+                                    allow_mintlify,
+                                    mut child_specs,
+                                )?)
                             }
                         },
                         _ => fail ConfigError {
@@ -1236,6 +1247,8 @@ priv fn json_parse_nav_group_with(
                     message: "navigation group requires 'title' or 'group'",
                 }
             }
+            append_unique_specs(mut specs, own_specs)
+            append_unique_specs(mut specs, child_specs)
             NavGroup { title: t, collapsed, icon, items }
         },
         _ => fail ConfigError {
@@ -1249,7 +1262,8 @@ priv fn json_parse_nav_group_with(
 priv fn json_parse_nav_item_with(
     val: std.json.Value,
     path: str,
-    allow_icon_obj: bool,
+    allow_mintlify: bool,
+    mut specs: Vec<str>,
 ) -> NavItem fails { ConfigError } {
     match val {
         .Str { value } => .Page { path: value.clone(), label: .None, badge: .None },
@@ -1267,7 +1281,7 @@ priv fn json_parse_nav_item_with(
                 }
             }
             if is_group {
-                let grp = json_parse_nav_group_with(val, path, allow_icon_obj)?
+                let grp = json_parse_nav_group_with(val, path, allow_mintlify, mut specs)?
                 return .Group { group: grp }
             }
             if has_href {
@@ -1337,13 +1351,19 @@ priv fn json_parse_nav_item_with(
 priv fn json_parse_nav_groups(
     val: std.json.Value,
     path: str,
-    allow_icon_obj: bool,
+    allow_mintlify: bool,
+    mut specs: Vec<str>,
 ) -> Vec<NavGroup> fails { ConfigError } {
     match val {
         .List { items } => {
             let groups: Vec<NavGroup> = []
             for i in 0u64..items.len() {
-                groups.push(json_parse_nav_group_with(items.get(i), join_index(path, i), allow_icon_obj)?)
+                groups.push(json_parse_nav_group_with(
+                    items.get(i),
+                    join_index(path, i),
+                    allow_mintlify,
+                    mut specs,
+                )?)
             }
             groups
         },
@@ -1355,16 +1375,27 @@ priv fn json_parse_nav_groups(
     }
 }
 
+priv fn json_parse_native_nav_groups(val: std.json.Value, path: str) -> Vec<NavGroup> fails { ConfigError } {
+    let ignored: Vec<str> = []
+    json_parse_nav_groups(val, path, false, mut ignored)?
+}
+
 priv fn json_parse_mintlify_pages_group(
     val: std.json.Value,
     path: str,
     title: str,
+    mut specs: Vec<str>,
 ) -> Option<NavGroup> fails { ConfigError } {
     match val {
         .List { items } => {
             let nav_items: Vec<NavItem> = []
             for pi in 0u64..items.len() {
-                nav_items.push(json_parse_nav_item_with(items.get(pi), join_index(path, pi), true)?)
+                nav_items.push(json_parse_nav_item_with(
+                    items.get(pi),
+                    join_index(path, pi),
+                    true,
+                    mut specs,
+                )?)
             }
             if nav_items.is_empty() {
                 .None
@@ -1404,6 +1435,9 @@ priv fn json_collect_mintlify_tabs(
                         let tab_href: Option<str> = .None
                         let tab_group_items: Vec<NavItem> = []
                         let tab_page_items: Vec<NavItem> = []
+                        let tab_own_specs: Vec<str> = []
+                        let tab_groups_specs: Vec<str> = []
+                        let tab_pages_specs: Vec<str> = []
                         let n = std.num.min<u64>(keys.len(), values.len())
                         for j in 0u64..n {
                             let k = keys.get(j)
@@ -1416,7 +1450,7 @@ priv fn json_collect_mintlify_tabs(
                             } else if k == "href" || k == "url" {
                                 tab_href = .Some(json_expect_str(v, fp)?)
                             } else if k == "groups" {
-                                let sub_groups = json_parse_nav_groups(v, fp, true)?
+                                let sub_groups = json_parse_nav_groups(v, fp, true, mut tab_groups_specs)?
                                 for g in move sub_groups {
                                     tab_group_items.push(.Group { group: g })
                                 }
@@ -1424,7 +1458,12 @@ priv fn json_collect_mintlify_tabs(
                                 match v {
                                     .List { items: arr } => {
                                         for pi in 0u64..arr.len() {
-                                            tab_page_items.push(json_parse_nav_item_with(arr.get(pi), join_index(fp, pi), true)?)
+                                            tab_page_items.push(json_parse_nav_item_with(
+                                                arr.get(pi),
+                                                join_index(fp, pi),
+                                                true,
+                                                mut tab_pages_specs,
+                                            )?)
                                         }
                                     },
                                     _ => fail ConfigError {
@@ -1434,8 +1473,8 @@ priv fn json_collect_mintlify_tabs(
                                     },
                                 }
                             } else if k == "openapi" {
-                                let tab_specs = json_expect_str_or_vec(v, fp)?
-                                append_unique_specs(mut specs, tab_specs)
+                                let tspecs = json_expect_str_or_vec(v, fp)?
+                                append_unique_specs(mut tab_own_specs, tspecs)
                             } else if k == "anchors" || k == "dropdowns" || k == "products" || k == "versions" || k == "languages" || k == "menu" {
                                 fail ConfigError {
                                     kind: .InvalidValue,
@@ -1452,6 +1491,9 @@ priv fn json_collect_mintlify_tabs(
                                 message: "Mintlify tab entry requires 'tab'",
                             },
                         }
+                        append_unique_specs(mut specs, tab_own_specs)
+                        append_unique_specs(mut specs, tab_groups_specs)
+                        append_unique_specs(mut specs, tab_pages_specs)
                         if tab_href is .Some(href) {
                             let is_ext = href.starts_with("http://") || href.starts_with("https://")
                             push_unique_link(mut header_links, NavLink {
@@ -1513,6 +1555,10 @@ priv fn json_collect_mintlify_anchors(
                         let anchor_tab_items: Vec<NavItem> = []
                         let anchor_page_items: Vec<NavItem> = []
                         let anchor_tab_links: Vec<NavLink> = []
+                        let anchor_own_specs: Vec<str> = []
+                        let anchor_groups_specs: Vec<str> = []
+                        let anchor_tabs_specs: Vec<str> = []
+                        let anchor_pages_specs: Vec<str> = []
                         let n = std.num.min<u64>(keys.len(), values.len())
                         for j in 0u64..n {
                             let k = keys.get(j)
@@ -1525,7 +1571,7 @@ priv fn json_collect_mintlify_anchors(
                             } else if k == "href" || k == "url" {
                                 anchor_href = .Some(json_expect_str(v, fp)?)
                             } else if k == "groups" {
-                                let sub_groups = json_parse_nav_groups(v, fp, true)?
+                                let sub_groups = json_parse_nav_groups(v, fp, true, mut anchor_groups_specs)?
                                 for g in move sub_groups {
                                     anchor_group_items.push(.Group { group: g })
                                 }
@@ -1533,7 +1579,12 @@ priv fn json_collect_mintlify_anchors(
                                 match v {
                                     .List { items: arr } => {
                                         for pi in 0u64..arr.len() {
-                                            anchor_page_items.push(json_parse_nav_item_with(arr.get(pi), join_index(fp, pi), true)?)
+                                            anchor_page_items.push(json_parse_nav_item_with(
+                                                arr.get(pi),
+                                                join_index(fp, pi),
+                                                true,
+                                                mut anchor_pages_specs,
+                                            )?)
                                         }
                                     },
                                     _ => fail ConfigError {
@@ -1544,13 +1595,19 @@ priv fn json_collect_mintlify_anchors(
                                 }
                             } else if k == "tabs" {
                                 let tab_groups: Vec<NavGroup> = []
-                                json_collect_mintlify_tabs(v, fp, mut tab_groups, mut anchor_tab_links, mut specs)?
+                                json_collect_mintlify_tabs(
+                                    v,
+                                    fp,
+                                    mut tab_groups,
+                                    mut anchor_tab_links,
+                                    mut anchor_tabs_specs,
+                                )?
                                 for tg in move tab_groups {
                                     anchor_tab_items.push(.Group { group: tg })
                                 }
                             } else if k == "openapi" {
                                 let a_specs = json_expect_str_or_vec(v, fp)?
-                                append_unique_specs(mut specs, a_specs)
+                                append_unique_specs(mut anchor_own_specs, a_specs)
                             } else if k == "dropdowns" || k == "products" || k == "versions" || k == "languages" {
                                 fail ConfigError {
                                     kind: .InvalidValue,
@@ -1559,6 +1616,10 @@ priv fn json_collect_mintlify_anchors(
                                 }
                             }
                         }
+                        append_unique_specs(mut specs, anchor_own_specs)
+                        append_unique_specs(mut specs, anchor_groups_specs)
+                        append_unique_specs(mut specs, anchor_tabs_specs)
+                        append_unique_specs(mut specs, anchor_pages_specs)
                         if anchor_href is .Some(href) {
                             let label = match anchor_name {
                                 .Some(ref_name) => ref_name.clone(),
@@ -1624,9 +1685,21 @@ priv struct MintlifyNavParsed {
     anchors_sidebar: Vec<NavGroup> = [],
     tabs_header_links: Vec<NavLink> = [],
     anchors_header_links: Vec<NavLink> = [],
+    own_specs: Vec<str> = [],
+    groups_specs: Vec<str> = [],
+    tabs_specs: Vec<str> = [],
+    pages_specs: Vec<str> = [],
+    anchors_specs: Vec<str> = [],
+    versions_specs: Vec<str> = [],
+    languages_specs: Vec<str> = [],
 }
 
-priv fn MintlifyNavParsed.into_canonical_parts(move parsed: MintlifyNavParsed) -> (Vec<NavGroup>, Vec<NavLink>) {
+priv struct MintlifyOpenApiSlots {
+    top_specs: Vec<str> = [],
+    api_specs: Vec<str> = [],
+}
+
+priv fn MintlifyNavParsed.into_canonical_parts(move parsed: MintlifyNavParsed) -> (Vec<NavGroup>, Vec<NavLink>, Vec<str>) {
     let sidebar: Vec<NavGroup> = []
     for g in move parsed.groups_sidebar {
         sidebar.push(g)
@@ -1647,7 +1720,15 @@ priv fn MintlifyNavParsed.into_canonical_parts(move parsed: MintlifyNavParsed) -
     for link in move parsed.anchors_header_links {
         push_unique_link(mut links, move link)
     }
-    (sidebar, links)
+    let specs: Vec<str> = []
+    append_unique_specs(mut specs, parsed.own_specs)
+    append_unique_specs(mut specs, parsed.groups_specs)
+    append_unique_specs(mut specs, parsed.tabs_specs)
+    append_unique_specs(mut specs, parsed.pages_specs)
+    append_unique_specs(mut specs, parsed.anchors_specs)
+    append_unique_specs(mut specs, parsed.versions_specs)
+    append_unique_specs(mut specs, parsed.languages_specs)
+    (sidebar, links, specs)
 }
 
 /// Shared deterministic post-parse sidebar finalization used identically by both TOML and JSON loaders.
@@ -1730,7 +1811,7 @@ priv fn json_parse_mintlify_navigation(
 ) fails { ConfigError } {
     match val {
         .List { .. } => {
-            let groups = json_parse_nav_groups(val, path, true)?
+            let groups = json_parse_nav_groups(val, path, true, mut parsed.groups_specs)?
             for g in move groups {
                 parsed.groups_sidebar.push(g)
             }
@@ -1742,7 +1823,7 @@ priv fn json_parse_mintlify_navigation(
                 let v = values.get(i)
                 let p = join_path(path, k)
                 if k == "groups" {
-                    let groups = json_parse_nav_groups(v, p, true)?
+                    let groups = json_parse_nav_groups(v, p, true, mut parsed.groups_specs)?
                     for g in move groups {
                         parsed.groups_sidebar.push(g)
                     }
@@ -1752,10 +1833,10 @@ priv fn json_parse_mintlify_navigation(
                         p,
                         mut parsed.tabs_sidebar,
                         mut parsed.tabs_header_links,
-                        mut config.openapi.specs,
+                        mut parsed.tabs_specs,
                     )?
                 } else if k == "pages" {
-                    if json_parse_mintlify_pages_group(v, p, "Documentation")? is .Some(grp) {
+                    if json_parse_mintlify_pages_group(v, p, "Documentation", mut parsed.pages_specs)? is .Some(grp) {
                         parsed.pages_sidebar.push(grp)
                     }
                 } else if k == "anchors" {
@@ -1764,11 +1845,11 @@ priv fn json_parse_mintlify_navigation(
                         p,
                         mut parsed.anchors_sidebar,
                         mut parsed.anchors_header_links,
-                        mut config.openapi.specs,
+                        mut parsed.anchors_specs,
                     )?
                 } else if k == "openapi" {
                     let specs = json_expect_str_or_vec(v, p)?
-                    append_unique_specs(mut config.openapi.specs, specs)
+                    append_unique_specs(mut parsed.own_specs, specs)
                 } else if k == "versions" {
                     match v {
                         .List { items } => {
@@ -1804,7 +1885,7 @@ priv fn json_parse_mintlify_navigation(
                                             } else if vk == "default" {
                                                 is_default = json_expect_bool(vval, fp)?
                                             } else if vk == "groups" {
-                                                let groups = json_parse_nav_groups(vval, fp, true)?
+                                                let groups = json_parse_nav_groups(vval, fp, true, mut ver_nav.groups_specs)?
                                                 for g in move groups {
                                                     ver_nav.groups_sidebar.push(g)
                                                 }
@@ -1814,10 +1895,10 @@ priv fn json_parse_mintlify_navigation(
                                                     fp,
                                                     mut ver_nav.tabs_sidebar,
                                                     mut ver_nav.tabs_header_links,
-                                                    mut config.openapi.specs,
+                                                    mut ver_nav.tabs_specs,
                                                 )?
                                             } else if vk == "pages" {
-                                                if json_parse_mintlify_pages_group(vval, fp, "Documentation")? is .Some(grp) {
+                                                if json_parse_mintlify_pages_group(vval, fp, "Documentation", mut ver_nav.pages_specs)? is .Some(grp) {
                                                     ver_nav.pages_sidebar.push(grp)
                                                 }
                                             } else if vk == "anchors" {
@@ -1826,11 +1907,11 @@ priv fn json_parse_mintlify_navigation(
                                                     fp,
                                                     mut ver_nav.anchors_sidebar,
                                                     mut ver_nav.anchors_header_links,
-                                                    mut config.openapi.specs,
+                                                    mut ver_nav.anchors_specs,
                                                 )?
                                             } else if vk == "openapi" {
                                                 let vspecs = json_expect_str_or_vec(vval, fp)?
-                                                append_unique_specs(mut config.openapi.specs, vspecs)
+                                                append_unique_specs(mut ver_nav.own_specs, vspecs)
                                             } else if vk == "dropdowns" || vk == "products" || vk == "languages" || vk == "global" {
                                                 fail ConfigError {
                                                     kind: .InvalidValue,
@@ -1864,7 +1945,8 @@ priv fn json_parse_mintlify_navigation(
                                             .Some(s) => s,
                                             .None => vid.clone(),
                                         }
-                                        let (ver_sidebar, ver_header_links) = ver_nav.into_canonical_parts()
+                                        let (ver_sidebar, ver_header_links, ver_specs) = ver_nav.into_canonical_parts()
+                                        append_unique_specs(mut parsed.versions_specs, ver_specs)
                                         entries.push(VersionEntry {
                                             id: vid,
                                             label: resolved_label,
@@ -1931,7 +2013,7 @@ priv fn json_parse_mintlify_navigation(
                                             } else if lk == "default" {
                                                 is_default = json_expect_bool(lval, fp)?
                                             } else if lk == "groups" {
-                                                let groups = json_parse_nav_groups(lval, fp, true)?
+                                                let groups = json_parse_nav_groups(lval, fp, true, mut loc_nav.groups_specs)?
                                                 for g in move groups {
                                                     loc_nav.groups_sidebar.push(g)
                                                 }
@@ -1941,10 +2023,10 @@ priv fn json_parse_mintlify_navigation(
                                                     fp,
                                                     mut loc_nav.tabs_sidebar,
                                                     mut loc_nav.tabs_header_links,
-                                                    mut config.openapi.specs,
+                                                    mut loc_nav.tabs_specs,
                                                 )?
                                             } else if lk == "pages" {
-                                                if json_parse_mintlify_pages_group(lval, fp, "Documentation")? is .Some(grp) {
+                                                if json_parse_mintlify_pages_group(lval, fp, "Documentation", mut loc_nav.pages_specs)? is .Some(grp) {
                                                     loc_nav.pages_sidebar.push(grp)
                                                 }
                                             } else if lk == "anchors" {
@@ -1953,11 +2035,11 @@ priv fn json_parse_mintlify_navigation(
                                                     fp,
                                                     mut loc_nav.anchors_sidebar,
                                                     mut loc_nav.anchors_header_links,
-                                                    mut config.openapi.specs,
+                                                    mut loc_nav.anchors_specs,
                                                 )?
                                             } else if lk == "openapi" {
                                                 let lspecs = json_expect_str_or_vec(lval, fp)?
-                                                append_unique_specs(mut config.openapi.specs, lspecs)
+                                                append_unique_specs(mut loc_nav.own_specs, lspecs)
                                             } else if lk == "versions" || lk == "dropdowns" || lk == "products" || lk == "global" {
                                                 fail ConfigError {
                                                     kind: .InvalidValue,
@@ -1987,7 +2069,8 @@ priv fn json_parse_mintlify_navigation(
                                             .Some(s) => s,
                                             .None => lc.clone(),
                                         }
-                                        let (loc_sidebar, loc_header_links) = loc_nav.into_canonical_parts()
+                                        let (loc_sidebar, loc_header_links, loc_specs) = loc_nav.into_canonical_parts()
+                                        append_unique_specs(mut parsed.languages_specs, loc_specs)
                                         locales.push(LocaleEntry {
                                             code: lc,
                                             label: resolved_label,
@@ -2041,6 +2124,7 @@ priv fn json_apply_mintlify_compat(
     values: [std.json.Value],
     mut config: SiteConfig,
     mut mintlify_nav: MintlifyNavParsed,
+    mut openapi_slots: MintlifyOpenApiSlots,
 ) fails { ConfigError } {
     let n = std.num.min<u64>(keys.len(), values.len())
     for i in 0u64..n {
@@ -2200,13 +2284,13 @@ priv fn json_apply_mintlify_compat(
         } else if k == "openapi" {
             if v.is_str() || v.is_array() {
                 let specs = json_expect_str_or_vec(v, "openapi")?
-                append_unique_specs(mut config.openapi.specs, specs)
+                append_unique_specs(mut openapi_slots.top_specs, specs)
             }
         } else if k == "api" {
             if v.is_object() {
                 if v.get_view("openapi") is .Some(ov) {
                     let specs = json_expect_str_or_vec(ov, "api.openapi")?
-                    append_unique_specs(mut config.openapi.specs, specs)
+                    append_unique_specs(mut openapi_slots.api_specs, specs)
                 }
                 if v.get_view("playground") is .Some(pv) {
                     if pv.is_object() {
@@ -2304,7 +2388,7 @@ priv fn json_parse_nav(val: std.json.Value, mut nav: NavConfig) -> (bool, bool) 
                     nav.auto_sidebar = json_expect_bool(v, p)?
                     explicit_auto = true
                 } else if k == "sidebar" {
-                    nav.sidebar = json_parse_nav_groups(v, p, false)?
+                    nav.sidebar = json_parse_native_nav_groups(v, p)?
                     has_sidebar = true
                 } else if k == "header_links" {
                     match v {
@@ -2411,7 +2495,7 @@ priv fn json_parse_version_entry(val: std.json.Value, path: str) -> VersionEntry
                 } else if k == "deprecated" {
                     deprecated = json_expect_bool(v, p)?
                 } else if k == "sidebar" {
-                    sidebar = json_parse_nav_groups(v, p, false)?
+                    sidebar = json_parse_native_nav_groups(v, p)?
                 } else if k == "header_links" {
                     match v {
                         .List { items } => {
@@ -2514,7 +2598,7 @@ priv fn json_parse_locale_entry(val: std.json.Value, path: str) -> LocaleEntry f
                 } else if k == "fallback" {
                     fallback = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
                 } else if k == "sidebar" {
-                    sidebar = json_parse_nav_groups(v, p, false)?
+                    sidebar = json_parse_native_nav_groups(v, p)?
                 } else if k == "header_links" {
                     match v {
                         .List { items } => {
@@ -2769,7 +2853,8 @@ priv fn json_parse_plugin(val: std.json.Value, path: str) -> PluginConfig fails 
             let name: Option<str> = .None
             let command: Option<str> = .None
             let enabled = true
-            let options_json = "{}"
+            let opt_json_str: Option<str> = .None
+            let opt_obj_str: Option<str> = .None
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0u64..n {
                 let k = keys.get(i)
@@ -2783,10 +2868,17 @@ priv fn json_parse_plugin(val: std.json.Value, path: str) -> PluginConfig fails 
                     enabled = json_expect_bool(v, p)?
                 } else if k == "options_json" {
                     let raw_json = json_expect_str(v, p)?
-                    options_json = validate_options_json_str(raw_json, p)?
+                    opt_json_str = .Some(validate_options_json_str(raw_json, p)?)
                 } else if k == "options" {
-                    options_json = v.encode()
+                    opt_obj_str = .Some(v.encode())
                 }
+            }
+            let options_json = match opt_json_str {
+                .Some(s) => s,
+                .None => match opt_obj_str {
+                    .Some(s) => s,
+                    .None => "{}",
+                },
             }
             let .Some(pname) = name else {
                 fail ConfigError {
@@ -2824,11 +2916,18 @@ pub fn parse_json_config(src: str) -> SiteConfig fails { ConfigError } {
     match doc {
         .Object { keys, values } => {
             let mintlify_nav = MintlifyNavParsed {}
+            let openapi_slots = MintlifyOpenApiSlots {}
             let has_native_sidebar = false
             let has_explicit_auto = false
             // Pass 1: Mintlify docs.json compatibility fields.
-            json_apply_mintlify_compat(keys.view_of(), values.view_of(), mut config, mut mintlify_nav)?
-            let (mintlify_top_sidebar, mintlify_top_links) = mintlify_nav.into_canonical_parts()
+            json_apply_mintlify_compat(
+                keys.view_of(),
+                values.view_of(),
+                mut config,
+                mut mintlify_nav,
+                mut openapi_slots,
+            )?
+            let (mintlify_top_sidebar, mintlify_top_links, mintlify_nav_specs) = mintlify_nav.into_canonical_parts()
             for link in move mintlify_top_links {
                 push_unique_link(mut config.nav.header_links, move link)
             }
@@ -2906,7 +3005,18 @@ pub fn parse_json_config(src: str) -> SiteConfig fails { ConfigError } {
                     }
                 }
             }
-            // Pass 3: Shared deterministic post-parse sidebar finalization.
+            // Pass 3: Canonical OpenAPI spec merge independent of JSON key order:
+            //   1. Native `openapi.specs` (already in `config.openapi.specs` from Pass 2)
+            //   2. Mintlify top-level `"openapi"`
+            //   3. Mintlify `"api.openapi"`
+            //   4. Mintlify `"navigation"` specs (`own` -> `groups` -> `tabs` -> `pages` -> `anchors` -> `versions` -> `languages`)
+            let merged_specs: Vec<str> = []
+            append_unique_specs(mut merged_specs, config.openapi.specs)
+            append_unique_specs(mut merged_specs, openapi_slots.top_specs)
+            append_unique_specs(mut merged_specs, openapi_slots.api_specs)
+            append_unique_specs(mut merged_specs, mintlify_nav_specs)
+            config.openapi.specs = move merged_specs
+            // Pass 4: Shared deterministic post-parse sidebar finalization.
             finalize_config_navigation(
                 mut config,
                 has_native_sidebar,

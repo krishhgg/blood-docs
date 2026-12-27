@@ -287,9 +287,27 @@ priv fn line_matches_key_assignment(line: [u8], key: str, sep: u8) -> bool {
     true
 }
 
+priv fn find_yaml_root_indent(bytes: [u8]) -> u64 {
+    let len = bytes.len()
+    let at: u64 = 0u64
+    while at < len {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let i = start
+        while i < end && bytes[i] == ' ' {
+            i += 1u64
+        }
+        if i < end && bytes[i] != '#' {
+            return i - start
+        }
+    }
+    0u64
+}
+
 priv fn find_yaml_key_line(block: str, key: str, content_start_line: u64) -> u64 {
     let bytes: [u8] = block
     let len = bytes.len()
+    let root_indent = find_yaml_root_indent(bytes)
     let at: u64 = 0u64
     let cur_line = content_start_line
     let found = content_start_line
@@ -297,8 +315,14 @@ priv fn find_yaml_key_line(block: str, key: str, content_start_line: u64) -> u64
         let start = at
         let end = std.bytes.next_line(bytes, mut at)
         let line = bytes[start..end]
-        if line_matches_key_assignment(line, key, ':') {
-            found = cur_line
+        let indent: u64 = 0u64
+        while indent < line.len() && line[indent] == ' ' {
+            indent += 1u64
+        }
+        if indent == root_indent && indent < line.len() {
+            if line_matches_key_assignment(line[indent..line.len()], key, ':') {
+                found = cur_line
+            }
         }
         cur_line += 1u64
     }

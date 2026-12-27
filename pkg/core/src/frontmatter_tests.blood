@@ -249,6 +249,14 @@ test "split_and_parse_frontmatter reports accurate errors for malformed or unter
         assert err.kind == .InvalidFieldType
         assert err.line == 4u64
     }
+
+    // Indented root YAML mapping reports exact offending line (skipping comments and deeper keys)
+    let indented_bad = try split_and_parse_frontmatter("---\n# leading comment\n  title: Hello\n  meta:\n    draft: nested\n  draft: wrong\n---\nBody")
+    assert indented_bad.is_err()
+    if indented_bad is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 6u64
+    }
 }
 
 test "split_and_parse_frontmatter handles +++ inside TOML multiline basic and literal strings" {

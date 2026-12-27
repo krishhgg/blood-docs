@@ -1076,6 +1076,161 @@ test "validate_config rejects surrounding whitespace on version and locale ident
     assert has_diag_code(entry_diags, "BD_CFG_INVALID_LOCALE_CODE")
 }
 
+test "parse_json_config collects Mintlify group and nested subgroup openapi specs" {
+    let grouped = r##"{
+        "name": "Group OpenAPI",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "Core API",
+                    "openapi": "specs/core.yaml",
+                    "pages": [
+                        "api/overview",
+                        {
+                            "group": "Billing Subgroup",
+                            "openapi": ["specs/billing.yaml", "specs/invoices.yaml"],
+                            "pages": ["api/billing"]
+                        }
+                    ]
+                },
+                {
+                    "group": "Endpoints Only",
+                    "openapi": ["specs/admin.yaml"]
+                }
+            ]
+        }
+    }"##
+    let cfg = parse_json_config(grouped)?
+    assert cfg.openapi.specs == [
+        "specs/core.yaml",
+        "specs/billing.yaml",
+        "specs/invoices.yaml",
+        "specs/admin.yaml",
+    ]
+    assert cfg.nav.sidebar.len() == 2u64
+
+    let bad_group_openapi = try parse_json_config(r##"{
+        "name": "Bad Group OpenAPI",
+        "navigation": {
+            "groups": [
+                { "group": "API", "openapi": 123 }
+            ]
+        }
+    }"##)
+    assert bad_group_openapi.is_err()
+    if bad_group_openapi is .Err(err) {
+        assert err.kind == .InvalidType
+        assert err.path == "navigation.groups[0].openapi"
+    }
+}
+
+test "parse_json_config produces canonical openapi.specs order independent of JSON key order" {
+    // (a) Top-level navigation: tabs vs anchors vs groups
+    let nav_a = r##"{
+        "name": "Nav Spec Order",
+        "navigation": {
+            "groups": [{ "group": "G", "openapi": "g.yaml", "pages": ["g"] }],
+            "tabs": [{ "tab": "T", "openapi": "t.yaml", "pages": ["t"] }],
+            "anchors": [{ "anchor": "A", "openapi": "a.yaml", "pages": ["a"] }]
+        }
+    }"##
+    let nav_b = r##"{
+        "name": "Nav Spec Order",
+        "navigation": {
+            "anchors": [{ "anchor": "A", "pages": ["a"], "openapi": "a.yaml" }],
+            "tabs": [{ "tab": "T", "pages": ["t"], "openapi": "t.yaml" }],
+            "groups": [{ "group": "G", "pages": ["g"], "openapi": "g.yaml" }]
+        }
+    }"##
+    let ca = parse_json_config(nav_a)?
+    let cb = parse_json_config(nav_b)?
+    assert ca == cb
+    assert ca.openapi.specs == ["g.yaml", "t.yaml", "a.yaml"]
+
+    // (b) Inside versions and languages: openapi vs groups vs tabs vs anchors
+    let vl_a = r##"{
+        "name": "VL Spec Order",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1",
+                    "openapi": "v1-own.yaml",
+                    "groups": [{ "group": "VG", "openapi": "v1-g.yaml", "pages": ["v1/g"] }],
+                    "tabs": [{ "tab": "VT", "openapi": "v1-t.yaml", "pages": ["v1/t"] }],
+                    "anchors": [{ "anchor": "VA", "openapi": "v1-a.yaml", "pages": ["v1/a"] }]
+                }
+            ],
+            "languages": [
+                {
+                    "language": "en",
+                    "openapi": "en-own.yaml",
+                    "groups": [{ "group": "LG", "openapi": "en-g.yaml", "pages": ["en/g"] }],
+                    "tabs": [{ "tab": "LT", "openapi": "en-t.yaml", "pages": ["en/t"] }],
+                    "anchors": [{ "anchor": "LA", "openapi": "en-a.yaml", "pages": ["en/a"] }]
+                }
+            ]
+        }
+    }"##
+    let vl_b = r##"{
+        "name": "VL Spec Order",
+        "navigation": {
+            "languages": [
+                {
+                    "language": "en",
+                    "anchors": [{ "anchor": "LA", "pages": ["en/a"], "openapi": "en-a.yaml" }],
+                    "tabs": [{ "tab": "LT", "pages": ["en/t"], "openapi": "en-t.yaml" }],
+                    "groups": [{ "group": "LG", "pages": ["en/g"], "openapi": "en-g.yaml" }],
+                    "openapi": "en-own.yaml"
+                }
+            ],
+            "versions": [
+                {
+                    "version": "v1",
+                    "anchors": [{ "anchor": "VA", "pages": ["v1/a"], "openapi": "v1-a.yaml" }],
+                    "tabs": [{ "tab": "VT", "pages": ["v1/t"], "openapi": "v1-t.yaml" }],
+                    "groups": [{ "group": "VG", "pages": ["v1/g"], "openapi": "v1-g.yaml" }],
+                    "openapi": "v1-own.yaml"
+                }
+            ]
+        }
+    }"##
+    let cva = parse_json_config(vl_a)?
+    let cvb = parse_json_config(vl_b)?
+    assert cva == cvb
+    assert cva.openapi.specs == [
+        "v1-own.yaml",
+        "v1-g.yaml",
+        "v1-t.yaml",
+        "v1-a.yaml",
+        "en-own.yaml",
+        "en-g.yaml",
+        "en-t.yaml",
+        "en-a.yaml",
+    ]
+
+    // (c) Top-level openapi vs api.openapi vs navigation specs
+    let top_a = r##"{
+        "name": "Top Spec Order",
+        "openapi": "top.yaml",
+        "api": { "openapi": "api.yaml" },
+        "navigation": {
+            "groups": [{ "group": "G", "openapi": "nav.yaml", "pages": ["p"] }]
+        }
+    }"##
+    let top_b = r##"{
+        "name": "Top Spec Order",
+        "navigation": {
+            "groups": [{ "group": "G", "pages": ["p"], "openapi": "nav.yaml" }]
+        },
+        "api": { "openapi": "api.yaml" },
+        "openapi": "top.yaml"
+    }"##
+    let cta = parse_json_config(top_a)?
+    let ctb = parse_json_config(top_b)?
+    assert cta == ctb
+    assert cta.openapi.specs == ["top.yaml", "api.yaml", "nav.yaml"]
+}
+
 test "validate_config catches invalid config invariants" {
     let bad = SiteConfig {
         base_url: "ftp://invalid.example.com",
