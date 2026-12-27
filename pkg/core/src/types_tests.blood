@@ -1,0 +1,197 @@
+namespace bdocs.core
+
+test "normalize_route_path handles root, slashes, traversal, and whitespace" {
+    assert normalize_route_path("") == "/"
+    assert normalize_route_path("/") == "/"
+    assert normalize_route_path("///") == "/"
+    assert normalize_route_path("   ") == "/"
+    assert normalize_route_path("guide/getting-started") == "/guide/getting-started"
+    assert normalize_route_path("/guide/getting-started/") == "/guide/getting-started"
+    assert normalize_route_path("/guide//intro/../setup/./") == "/guide/setup"
+    assert normalize_route_path("../../../etc/passwd") == "/etc/passwd"
+    assert normalize_route_path("/a/b/../../..") == "/"
+    assert normalize_route_path("\\windows\\docs\\page\\") == "/windows/docs/page"
+    assert normalize_route_path(" / docs / api / ") == "/docs/api"
+    assert normalize_route_path("/guide/v1..v2") == "/guide/v1..v2"
+    assert normalize_route_path("/...") == "/..."
+}
+
+test "source_path_to_route maps index, README, extensions, prefixes, and clean URLs" {
+    assert source_path_to_route("index.md", .{}).path == "/"
+    assert source_path_to_route("index.mdx", .{}).path == "/"
+    assert source_path_to_route("README.md", .{}).path == "/"
+    assert source_path_to_route("guides/index.mdx", .{}).path == "/guides"
+    assert source_path_to_route("guides/README.md", .{}).path == "/guides"
+    assert source_path_to_route("guides/setup.md", .{}).path == "/guides/setup"
+    assert source_path_to_route("guides/setup.MDX", .{}).path == "/guides/setup"
+    assert source_path_to_route("guides/setup.markdown", .{}).path == "/guides/setup"
+    assert source_path_to_route("guides/index-guide.md", .{}).path == "/guides/index-guide"
+
+    // Prefixes: base_path -> locale -> version -> page
+    let prefixed = source_path_to_route(
+        "guides/quickstart.mdx",
+        base_path: "/docs",
+        locale_prefix: .Some("fr"),
+        version_prefix: .Some("v2"),
+    )
+    assert prefixed.path == "/docs/fr/v2/guides/quickstart"
+
+    let prefixed_idx = source_path_to_route(
+        "README.md",
+        base_path: "/docs/",
+        locale_prefix: .Some("/ja/"),
+        version_prefix: .Some("v1"),
+    )
+    assert prefixed_idx.path == "/docs/ja/v1"
+
+    // Trailing slash mode with clean URLs
+    assert source_path_to_route("index.md", trailing_slash: true).path == "/"
+    assert source_path_to_route("guides/setup.md", trailing_slash: true).path == "/guides/setup/"
+
+    // Non-clean URLs (.html)
+    assert source_path_to_route("index.md", clean_urls: false).path == "/index.html"
+    assert source_path_to_route("guides/index.md", clean_urls: false).path == "/guides/index.html"
+    assert source_path_to_route("guides/README.md", clean_urls: false).path == "/guides/index.html"
+    assert source_path_to_route("guides/setup.md", clean_urls: false).path == "/guides/setup.html"
+    assert source_path_to_route(
+        "guides/index.md",
+        base_path: "/docs",
+        version_prefix: .Some("v2"),
+        clean_urls: false,
+    ).path == "/docs/v2/guides/index.html"
+}
+
+test "slug_to_route and output relative paths" {
+    let route = slug_to_route("/custom/intro/", base_path: "/docs", locale_prefix: .Some("es"))
+    assert route.path == "/docs/es/custom/intro"
+    assert PageId.from_route(route).value == "/docs/es/custom/intro"
+
+    assert RoutePath.root().to_output_rel_path(true) == "index.html"
+    assert RoutePath.root().to_output_rel_path(false) == "index.html"
+    assert RoutePath.from_raw("/guides/intro").to_output_rel_path(true) == "guides/intro/index.html"
+    assert RoutePath.from_raw("/guides/intro").to_output_rel_path(false) == "guides/intro.html"
+    assert RoutePath { path: "/guides/index.html" }.to_output_rel_path(false) == "guides/index.html"
+}
+
+test "format_diagnostic renders severity, code, location, message, and hint" {
+    let full = Diagnostic.error("BD001", "invalid base_path")
+        .with_location("blood-docs.toml", 4u64, 13u64)
+        .with_hint("start base_path with '/'")
+    assert format_diagnostic(full)
+        == "error[BD001] blood-docs.toml:4:13: invalid base_path\n  hint: start base_path with '/'"
+
+    let line_only = Diagnostic.warning("BD002", "trailing slash")
+        .with_location("docs.json", 9u64, 0u64)
+    assert format_diagnostic(line_only) == "warning[BD002] docs.json:9: trailing slash"
+
+    let bare = Diagnostic.info("BD003", "loaded 12 pages")
+    assert format_diagnostic(bare) == "info[BD003]: loaded 12 pages"
+}
+
+test "ContentHash uses deterministic 64-bit FNV-1a and 16-char lowercase hex" {
+    // Standard FNV-1a 64-bit test vectors
+    assert hash_str("") == 0xcbf29ce484222325u64
+    assert format_hash_hex(hash_str("")) == "cbf29ce484222325"
+    assert hash_str("foobar") == 0x85944171f73967e8u64
+    assert ContentHash.from_str("foobar").to_hex() == "85944171f73967e8"
+    assert ContentHash.from_bytes(b"foobar") == ContentHash.from_str("foobar")
+
+    // Ordering sensitivity of combine
+    let a = ContentHash.from_str("page-a")
+    let b = ContentHash.from_str("page-b")
+    assert ContentHash.combine(a, b) == ContentHash.combine(a, b)
+    assert ContentHash.combine(a, b) != ContentHash.combine(b, a)
+    assert ContentHash.combine(a, b).to_hex().len() == 16u64
+}
+
+priv fn has_dot_or_dotdot_segment(path: str) -> bool {
+    let parts = path.split("/")
+    for part in parts {
+        if part == "." || part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+test "property: normalize_route_path is idempotent and traversal-free on path tokens" {
+    let tokens: Vec<str> = [
+        "", "/", "//", "\\", ".", "..", "docs", "api", "guide", "index.md", " foo ", " .. ", " . ", "v2",
+    ]
+    verify.property(seed: 101u64, trials: 300u64, name: "route_path_tokens") { mut t =>
+        let count = t.uint_span(0u64, 12u64)
+        let raw = std.text.Builder.new()
+        for _ in 0u64..count {
+            let tok = tokens[t.pick(tokens.len())]
+            raw.push_str(tok)
+            let sep = t.pick(3u64)
+            if sep == 0u64 {
+                raw.push_byte('/')
+            } else if sep == 1u64 {
+                raw.push_str("//")
+            } else {
+                raw.push_byte('\\')
+            }
+        }
+        let input = raw.finish()
+        let norm = normalize_route_path(input)
+        let twice = normalize_route_path(norm)
+        let no_trailing = norm == "/" || !norm.ends_with("/")
+        t.show("input", input)
+        t.show("norm", norm)
+        norm.starts_with("/")
+            && !norm.contains("//")
+            && !norm.contains("\\")
+            && !norm.contains("..")
+            && !has_dot_or_dotdot_segment(norm)
+            && no_trailing
+            && twice == norm
+    }
+}
+
+test "property: normalize_route_path invariants hold on arbitrary UTF-8 strings" {
+    verify.property(seed: 202u64, trials: 300u64, name: "route_path_utf8") { mut t =>
+        let input = t.utf8(64u64)
+        let norm = normalize_route_path(input)
+        let twice = normalize_route_path(norm)
+        let no_trailing = norm == "/" || !norm.ends_with("/")
+        norm.starts_with("/")
+            && !norm.contains("//")
+            && !norm.contains("\\")
+            && !has_dot_or_dotdot_segment(norm)
+            && no_trailing
+            && twice == norm
+    }
+}
+
+test "property: source_path_to_route always produces normalized root-anchored URLs" {
+    let parts: Vec<str> = [
+        "guides", "api", "..", ".", "index.md", "index.mdx", "README.md", "setup.md", "page.mdx", "",
+    ]
+    verify.property(seed: 303u64, trials: 250u64, name: "source_path_to_route") { mut t =>
+        let count = t.uint_span(1u64, 6u64)
+        let raw = std.text.Builder.new()
+        for i in 0u64..count {
+            if i > 0u64 {
+                raw.push_byte('/')
+            }
+            raw.push_str(parts[t.pick(parts.len())])
+        }
+        let clean = t.bool()
+        let trailing = t.bool()
+        let use_locale = t.bool()
+        let use_ver = t.bool()
+        let route = source_path_to_route(
+            raw.finish(),
+            base_path: if t.bool() { "/docs" } else { "/" },
+            locale_prefix: if use_locale { .Some("fr") } else { .None },
+            version_prefix: if use_ver { .Some("v2") } else { .None },
+            clean_urls: clean,
+            trailing_slash: trailing,
+        )
+        route.path.starts_with("/")
+            && !route.path.contains("//")
+            && !route.path.contains("\\")
+            && !has_dot_or_dotdot_segment(route.path)
+    }
+}

@@ -1,0 +1,2607 @@
+namespace bdocs.core
+
+/// Category of failure returned by configuration parsers.
+@derive(Copy, Eq, Show)
+pub enum ConfigErrorKind {
+    UnsupportedFormat,
+    Syntax,
+    InvalidType,
+    InvalidValue,
+    MissingField,
+}
+
+/// Structured configuration parsing error with optional key path and 1-based source location.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub kind: ConfigErrorKind,
+    pub path: str = "",
+    pub line: u64 = 0u64,
+    pub col: u64 = 0u64,
+    pub message: str,
+}
+
+pub fn ConfigError.to_diagnostic(err: ConfigError, file: str) -> Diagnostic {
+    let code = match err.kind {
+        .UnsupportedFormat => "BD_CFG_FORMAT",
+        .Syntax => "BD_CFG_SYNTAX",
+        .InvalidType => "BD_CFG_TYPE",
+        .InvalidValue => "BD_CFG_VALUE",
+        .MissingField => "BD_CFG_MISSING",
+    }
+    let msg = if err.path.is_empty() {
+        err.message.clone()
+    } else {
+        "${err.path}: ${err.message}"
+    }
+    Diagnostic {
+        severity: .Error,
+        code,
+        file: file.clone(),
+        line: err.line,
+        col: err.col,
+        message: msg,
+        hint: .None,
+    }
+}
+
+priv fn join_path(parent: str, key: str) -> str {
+    if parent.is_empty() {
+        key.clone()
+    } else {
+        "$parent.$key"
+    }
+}
+
+priv fn join_index(parent: str, idx: u64) -> str {
+    "$parent[$idx]"
+}
+
+priv fn parse_search_mode(raw: str, path: str) -> SearchMode fails { ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "lexical") {
+        return .Lexical
+    }
+    if std.text.eq_ignore_ascii_case(raw, "semantic") {
+        return .Semantic
+    }
+    if std.text.eq_ignore_ascii_case(raw, "hybrid") {
+        return .Hybrid
+    }
+    fail ConfigError {
+        kind: .InvalidValue,
+        path: path.clone(),
+        message: "invalid search mode '$raw' (expected 'lexical', 'semantic', or 'hybrid')",
+    }
+}
+
+priv fn parse_search_modal_mode(raw: str, path: str) -> SearchModalMode fails { ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "dedicated") {
+        return .Dedicated
+    }
+    if std.text.eq_ignore_ascii_case(raw, "inline") {
+        return .Inline
+    }
+    fail ConfigError {
+        kind: .InvalidValue,
+        path: path.clone(),
+        message: "invalid search modal mode '$raw' (expected 'dedicated' or 'inline')",
+    }
+}
+
+priv fn parse_text_dir(raw: str, path: str) -> TextDir fails { ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "ltr") {
+        return .Ltr
+    }
+    if std.text.eq_ignore_ascii_case(raw, "rtl") {
+        return .Rtl
+    }
+    fail ConfigError {
+        kind: .InvalidValue,
+        path: path.clone(),
+        message: "invalid text direction '$raw' (expected 'ltr' or 'rtl')",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML config loader
+// ---------------------------------------------------------------------------
+
+priv fn toml_expect_str(val: toml.Value, path: str) -> str fails { ConfigError } {
+    match val {
+        .Str { v } => v.clone(),
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected string",
+        },
+    }
+}
+
+priv fn toml_expect_bool(val: toml.Value, path: str) -> bool fails { ConfigError } {
+    match val {
+        .Bool { v } => v,
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected boolean",
+        },
+    }
+}
+
+priv fn toml_expect_u64(val: toml.Value, path: str) -> u64 fails { ConfigError } {
+    match val {
+        .Int { v } => {
+            if v < 0i64 {
+                fail ConfigError {
+                    kind: .InvalidValue,
+                    path: path.clone(),
+                    message: "expected non-negative integer, got $v",
+                }
+            }
+            v.to_u64()
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected non-negative integer",
+        },
+    }
+}
+
+priv fn toml_expect_str_vec(val: toml.Value, path: str) -> Vec<str> fails { ConfigError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() {
+                out.push(toml_expect_str(items[i], join_index(path, i))?)
+            }
+            out
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected array of strings",
+        },
+    }
+}
+
+priv fn toml_expect_str_or_vec(val: toml.Value, path: str) -> Vec<str> fails { ConfigError } {
+    match val {
+        .Str { v } => [v.clone()],
+        .Array { items } => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() {
+                out.push(toml_expect_str(items[i], join_index(path, i))?)
+            }
+            out
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected string or array of strings",
+        },
+    }
+}
+
+priv fn write_toml_value_json(mut writer: std.json.Writer, val: toml.Value) {
+    match val {
+        .Str { v } => writer.str(v),
+        .Int { v } => writer.i64(v),
+        .Float { v } => writer.f64(v),
+        .Bool { v } => writer.bool(v),
+        .DateTime { raw, .. } => writer.str(raw),
+        .Array { items } => {
+            writer.begin_array()
+            for item in items {
+                write_toml_value_json(mut writer, item)
+            }
+            writer.end_array()
+        },
+        .Table { entries } => {
+            writer.begin_object()
+            for entry in entries {
+                writer.key(entry.key)
+                write_toml_value_json(mut writer, entry.value)
+            }
+            writer.end_object()
+        },
+    }
+}
+
+priv fn toml_value_to_json(val: toml.Value) -> str {
+    let writer = std.json.Writer.new()
+    write_toml_value_json(mut writer, val)
+    writer.finish()
+}
+
+priv fn toml_parse_theme(val: toml.Value, mut theme: ThemeConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("theme", entry.key)
+                if entry.key == "preset" {
+                    theme.preset = toml_expect_str(entry.value, p)?
+                } else if entry.key == "accent_light" {
+                    theme.accent_light = toml_expect_str(entry.value, p)?
+                } else if entry.key == "accent_dark" {
+                    theme.accent_dark = toml_expect_str(entry.value, p)?
+                } else if entry.key == "dark_mode" {
+                    theme.dark_mode = toml_expect_str(entry.value, p)?
+                } else if entry.key == "custom_css" {
+                    theme.custom_css = toml_expect_str_or_vec(entry.value, p)?
+                } else if entry.key == "logo_light" {
+                    theme.logo_light = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "logo_dark" {
+                    theme.logo_dark = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "favicon" {
+                    theme.favicon = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "font_sans" {
+                    theme.font_sans = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "font_mono" {
+                    theme.font_mono = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "zero_js_reading" {
+                    theme.zero_js_reading = toml_expect_bool(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "theme",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_nav_link(val: toml.Value, path: str) -> NavLink fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            let label: Option<str> = .None
+            let href: Option<str> = .None
+            let external = false
+            for entry in entries {
+                let p = join_path(path, entry.key)
+                if entry.key == "label" || entry.key == "title" {
+                    label = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "href" || entry.key == "url" {
+                    href = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "external" {
+                    external = toml_expect_bool(entry.value, p)?
+                }
+            }
+            let .Some(lbl) = label else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "label"),
+                    message: "navigation link requires 'label'",
+                }
+            }
+            let .Some(url) = href else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "href"),
+                    message: "navigation link requires 'href'",
+                }
+            }
+            NavLink { label: lbl, href: url, external }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected navigation link table",
+        },
+    }
+}
+
+priv fn toml_parse_nav_item(val: toml.Value, path: str) -> NavItem fails { ConfigError } {
+    match val {
+        .Str { v } => .Page { path: v.clone(), label: .None, badge: .None },
+        .Table { entries } => {
+            let is_group = false
+            let has_href = false
+            for entry in entries {
+                if entry.key == "items" || entry.key == "pages" || entry.key == "group" {
+                    is_group = true
+                }
+                if entry.key == "href" || entry.key == "url" {
+                    has_href = true
+                }
+            }
+            if is_group {
+                let grp = toml_parse_nav_group(val, path)?
+                return .Group { group: grp }
+            }
+            if has_href {
+                let label: Option<str> = .None
+                let href: Option<str> = .None
+                let external = true
+                for entry in entries {
+                    let p = join_path(path, entry.key)
+                    if entry.key == "label" || entry.key == "title" {
+                        label = .Some(toml_expect_str(entry.value, p)?)
+                    } else if entry.key == "href" || entry.key == "url" {
+                        href = .Some(toml_expect_str(entry.value, p)?)
+                    } else if entry.key == "external" {
+                        external = toml_expect_bool(entry.value, p)?
+                    }
+                }
+                let .Some(lbl) = label else {
+                    fail ConfigError {
+                        kind: .MissingField,
+                        path: join_path(path, "label"),
+                        message: "navigation link item requires 'label'",
+                    }
+                }
+                let .Some(url) = href else {
+                    fail ConfigError {
+                        kind: .MissingField,
+                        path: join_path(path, "href"),
+                        message: "navigation link item requires 'href'",
+                    }
+                }
+                return .Link { label: lbl, href: url, external }
+            }
+            let page_path: Option<str> = .None
+            let label: Option<str> = .None
+            let badge: Option<str> = .None
+            for entry in entries {
+                let p = join_path(path, entry.key)
+                if entry.key == "path" || entry.key == "page" {
+                    page_path = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "label" || entry.key == "title" {
+                    label = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "badge" {
+                    badge = .Some(toml_expect_str(entry.value, p)?)
+                }
+            }
+            let .Some(pp) = page_path else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "path"),
+                    message: "navigation item requires 'path', 'href', or 'items'",
+                }
+            }
+            .Page { path: pp, label, badge }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected string page path or navigation item table",
+        },
+    }
+}
+
+priv fn toml_parse_nav_group(val: toml.Value, path: str) -> NavGroup fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            let title: Option<str> = .None
+            let collapsed = false
+            let icon: Option<str> = .None
+            let items: Vec<NavItem> = []
+            for entry in entries {
+                let p = join_path(path, entry.key)
+                if entry.key == "title" || entry.key == "group" {
+                    title = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "collapsed" {
+                    collapsed = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "icon" {
+                    icon = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "items" || entry.key == "pages" {
+                    match entry.value {
+                        .Array { items: arr } => {
+                            for i in 0u64..arr.len() {
+                                items.push(toml_parse_nav_item(arr[i], join_index(p, i))?)
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation items",
+                        },
+                    }
+                }
+            }
+            let .Some(t) = title else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "title"),
+                    message: "navigation group requires 'title'",
+                }
+            }
+            NavGroup { title: t, collapsed, icon, items }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected navigation group table",
+        },
+    }
+}
+
+priv fn toml_parse_nav(val: toml.Value, mut nav: NavConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            let explicit_auto = false
+            for entry in entries {
+                let p = join_path("nav", entry.key)
+                if entry.key == "auto_sidebar" {
+                    nav.auto_sidebar = toml_expect_bool(entry.value, p)?
+                    explicit_auto = true
+                } else if entry.key == "sidebar" {
+                    match entry.value {
+                        .Array { items } => {
+                            let groups: Vec<NavGroup> = []
+                            for i in 0u64..items.len() {
+                                groups.push(toml_parse_nav_group(items[i], join_index(p, i))?)
+                            }
+                            nav.sidebar = move groups
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation groups",
+                        },
+                    }
+                } else if entry.key == "header_links" {
+                    match entry.value {
+                        .Array { items } => {
+                            let links: Vec<NavLink> = []
+                            for i in 0u64..items.len() {
+                                links.push(toml_parse_nav_link(items[i], join_index(p, i))?)
+                            }
+                            nav.header_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
+                } else if entry.key == "footer_links" {
+                    match entry.value {
+                        .Array { items } => {
+                            let links: Vec<NavLink> = []
+                            for i in 0u64..items.len() {
+                                links.push(toml_parse_nav_link(items[i], join_index(p, i))?)
+                            }
+                            nav.footer_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
+                } else if entry.key == "repo_url" {
+                    nav.repo_url = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "edit_link_base" {
+                    nav.edit_link_base = .Some(toml_expect_str(entry.value, p)?)
+                }
+            }
+            if !explicit_auto && !nav.sidebar.is_empty() {
+                nav.auto_sidebar = false
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "nav",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_search(val: toml.Value, mut search: SearchConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("search", entry.key)
+                if entry.key == "enabled" {
+                    search.enabled = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "mode" {
+                    let s = toml_expect_str(entry.value, p)?
+                    search.mode = parse_search_mode(s, p)?
+                } else if entry.key == "modal" {
+                    let s = toml_expect_str(entry.value, p)?
+                    search.modal = parse_search_modal_mode(s, p)?
+                } else if entry.key == "max_results" {
+                    search.max_results = toml_expect_u64(entry.value, p)?
+                } else if entry.key == "typo_tolerance" {
+                    search.typo_tolerance = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "max_edit_distance" {
+                    search.max_edit_distance = toml_expect_u64(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "search",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_version_entry(val: toml.Value, path: str) -> VersionEntry fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            let id: Option<str> = .None
+            let label: Option<str> = .None
+            let ver_path = ""
+            let banner: Option<str> = .None
+            let deprecated = false
+            for entry in entries {
+                let p = join_path(path, entry.key)
+                if entry.key == "id" {
+                    id = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "label" {
+                    label = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "path" {
+                    ver_path = toml_expect_str(entry.value, p)?
+                } else if entry.key == "banner" {
+                    banner = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "deprecated" {
+                    deprecated = toml_expect_bool(entry.value, p)?
+                }
+            }
+            let .Some(vid) = id else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "id"),
+                    message: "version entry requires 'id'",
+                }
+            }
+            let lbl = match label {
+                .Some(s) => s,
+                .None => vid.clone(),
+            }
+            VersionEntry { id: vid, label: lbl, path: ver_path, banner, deprecated }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected version entry table",
+        },
+    }
+}
+
+priv fn toml_parse_versions(val: toml.Value, mut versions: VersionsConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("versions", entry.key)
+                if entry.key == "enabled" {
+                    versions.enabled = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "current_label" {
+                    versions.current_label = toml_expect_str(entry.value, p)?
+                } else if entry.key == "default_version" {
+                    versions.default_version = toml_expect_str(entry.value, p)?
+                } else if entry.key == "versions" {
+                    match entry.value {
+                        .Array { items } => {
+                            let list: Vec<VersionEntry> = []
+                            for i in 0u64..items.len() {
+                                list.push(toml_parse_version_entry(items[i], join_index(p, i))?)
+                            }
+                            versions.versions = move list
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of version entries",
+                        },
+                    }
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "versions",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_locale_entry(val: toml.Value, path: str) -> LocaleEntry fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            let code: Option<str> = .None
+            let label: Option<str> = .None
+            let dir: TextDir = .Ltr
+            let fallback: Option<str> = .None
+            for entry in entries {
+                let p = join_path(path, entry.key)
+                if entry.key == "code" {
+                    code = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "label" {
+                    label = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "dir" {
+                    let s = toml_expect_str(entry.value, p)?
+                    dir = parse_text_dir(s, p)?
+                } else if entry.key == "fallback" {
+                    fallback = .Some(toml_expect_str(entry.value, p)?)
+                }
+            }
+            let .Some(lc) = code else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "code"),
+                    message: "locale entry requires 'code'",
+                }
+            }
+            let lbl = match label {
+                .Some(s) => s,
+                .None => lc.clone(),
+            }
+            LocaleEntry { code: lc, label: lbl, dir, fallback }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected locale entry table",
+        },
+    }
+}
+
+priv fn toml_parse_i18n(val: toml.Value, mut i18n: I18nConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("i18n", entry.key)
+                if entry.key == "default_locale" {
+                    i18n.default_locale = toml_expect_str(entry.value, p)?
+                } else if entry.key == "locales" {
+                    match entry.value {
+                        .Array { items } => {
+                            let list: Vec<LocaleEntry> = []
+                            for i in 0u64..items.len() {
+                                list.push(toml_parse_locale_entry(items[i], join_index(p, i))?)
+                            }
+                            i18n.locales = move list
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of locale entries",
+                        },
+                    }
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "i18n",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_openapi(val: toml.Value, mut openapi: OpenApiConfig) fails { ConfigError } {
+    match val {
+        .Str { v } => {
+            openapi.specs = [v.clone()]
+        },
+        .Array { .. } => {
+            openapi.specs = toml_expect_str_vec(val, "openapi")?
+        },
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("openapi", entry.key)
+                if entry.key == "specs" {
+                    openapi.specs = toml_expect_str_or_vec(entry.value, p)?
+                } else if entry.key == "route_prefix" {
+                    openapi.route_prefix = toml_expect_str(entry.value, p)?
+                } else if entry.key == "playground" {
+                    openapi.playground = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "proxy_url" {
+                    openapi.proxy_url = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "code_languages" {
+                    openapi.code_languages = toml_expect_str_vec(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "openapi",
+            message: "expected table, string, or array of spec paths",
+        },
+    }
+}
+
+priv fn toml_parse_seo(val: toml.Value, mut seo: SeoConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("seo", entry.key)
+                if entry.key == "sitemap" {
+                    seo.sitemap = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "robots" {
+                    seo.robots = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "og_image" {
+                    seo.og_image = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "auto_og_cards" {
+                    seo.auto_og_cards = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "twitter_handle" {
+                    seo.twitter_handle = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "json_ld" {
+                    seo.json_ld = toml_expect_bool(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "seo",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_rss(val: toml.Value, mut rss: RssConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("rss", entry.key)
+                if entry.key == "enabled" {
+                    rss.enabled = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "changelog_dir" {
+                    rss.changelog_dir = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "feed_path" {
+                    rss.feed_path = toml_expect_str(entry.value, p)?
+                } else if entry.key == "limit" {
+                    rss.limit = toml_expect_u64(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "rss",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_llms(val: toml.Value, mut llms: LlmsConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("llms", entry.key)
+                if entry.key == "enabled" {
+                    llms.enabled = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "full_text" {
+                    llms.full_text = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "raw_markdown" {
+                    llms.raw_markdown = toml_expect_bool(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "llms",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_mcp(val: toml.Value, mut mcp: McpConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("mcp", entry.key)
+                if entry.key == "enabled" {
+                    mcp.enabled = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "transport" {
+                    mcp.transport = toml_expect_str(entry.value, p)?
+                } else if entry.key == "host" {
+                    mcp.host = toml_expect_str(entry.value, p)?
+                } else if entry.key == "port" {
+                    mcp.port = toml_expect_u64(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "mcp",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_markdown(val: toml.Value, mut md: MarkdownConfig) fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            for entry in entries {
+                let p = join_path("markdown", entry.key)
+                if entry.key == "gfm" {
+                    md.gfm = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "math" {
+                    md.math = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "mermaid" {
+                    md.mermaid = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "syntax_highlight" {
+                    md.syntax_highlight = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "line_numbers" {
+                    md.line_numbers = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "strict_links" {
+                    md.strict_links = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "toc_min_depth" {
+                    md.toc_min_depth = toml_expect_u64(entry.value, p)?
+                } else if entry.key == "toc_max_depth" {
+                    md.toc_max_depth = toml_expect_u64(entry.value, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "markdown",
+            message: "expected table",
+        },
+    }
+}
+
+priv fn toml_parse_plugin(val: toml.Value, path: str) -> PluginConfig fails { ConfigError } {
+    match val {
+        .Table { entries } => {
+            let name: Option<str> = .None
+            let command: Option<str> = .None
+            let enabled = true
+            let options_json = "{}"
+            for entry in entries {
+                let p = join_path(path, entry.key)
+                if entry.key == "name" {
+                    name = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "command" {
+                    command = .Some(toml_expect_str(entry.value, p)?)
+                } else if entry.key == "enabled" {
+                    enabled = toml_expect_bool(entry.value, p)?
+                } else if entry.key == "options_json" {
+                    options_json = toml_expect_str(entry.value, p)?
+                } else if entry.key == "options" {
+                    options_json = toml_value_to_json(entry.value)
+                }
+            }
+            let .Some(pname) = name else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "name"),
+                    message: "plugin entry requires 'name'",
+                }
+            }
+            PluginConfig { name: pname, command, enabled, options_json }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected plugin table",
+        },
+    }
+}
+
+/// Parses a Blood Docs configuration from TOML text (`blood-docs.toml`).
+pub fn parse_toml_config(src: str) -> SiteConfig fails { ConfigError } {
+    let doc = try {
+        toml.parse(src)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError {
+            kind: .Syntax,
+            line,
+            col,
+            message: msg.clone(),
+        }
+    }
+    let config = SiteConfig.default()
+    match doc {
+        .Table { entries } => {
+            for entry in entries {
+                if entry.key == "title" {
+                    config.title = toml_expect_str(entry.value, "title")?
+                } else if entry.key == "description" {
+                    config.description = toml_expect_str(entry.value, "description")?
+                } else if entry.key == "base_url" {
+                    config.base_url = toml_expect_str(entry.value, "base_url")?
+                } else if entry.key == "base_path" {
+                    config.base_path = toml_expect_str(entry.value, "base_path")?
+                } else if entry.key == "src_dir" {
+                    config.src_dir = toml_expect_str(entry.value, "src_dir")?
+                } else if entry.key == "out_dir" {
+                    config.out_dir = toml_expect_str(entry.value, "out_dir")?
+                } else if entry.key == "cache_dir" {
+                    config.cache_dir = toml_expect_str(entry.value, "cache_dir")?
+                } else if entry.key == "clean_urls" {
+                    config.clean_urls = toml_expect_bool(entry.value, "clean_urls")?
+                } else if entry.key == "theme" {
+                    toml_parse_theme(entry.value, mut config.theme)?
+                } else if entry.key == "nav" {
+                    toml_parse_nav(entry.value, mut config.nav)?
+                } else if entry.key == "search" {
+                    toml_parse_search(entry.value, mut config.search)?
+                } else if entry.key == "versions" {
+                    toml_parse_versions(entry.value, mut config.versions)?
+                } else if entry.key == "i18n" {
+                    toml_parse_i18n(entry.value, mut config.i18n)?
+                } else if entry.key == "openapi" {
+                    toml_parse_openapi(entry.value, mut config.openapi)?
+                } else if entry.key == "seo" {
+                    toml_parse_seo(entry.value, mut config.seo)?
+                } else if entry.key == "rss" {
+                    toml_parse_rss(entry.value, mut config.rss)?
+                } else if entry.key == "llms" {
+                    toml_parse_llms(entry.value, mut config.llms)?
+                } else if entry.key == "mcp" {
+                    toml_parse_mcp(entry.value, mut config.mcp)?
+                } else if entry.key == "markdown" {
+                    toml_parse_markdown(entry.value, mut config.markdown)?
+                } else if entry.key == "plugins" {
+                    match entry.value {
+                        .Array { items } => {
+                            let list: Vec<PluginConfig> = []
+                            for i in 0u64..items.len() {
+                                list.push(toml_parse_plugin(items[i], join_index("plugins", i))?)
+                            }
+                            config.plugins = move list
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: "plugins",
+                            message: "expected array of plugin tables",
+                        },
+                    }
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            message: "configuration root must be a TOML table",
+        },
+    }
+    config
+}
+
+// ---------------------------------------------------------------------------
+// JSON + Mintlify docs.json config loader
+// ---------------------------------------------------------------------------
+
+priv fn json_expect_str(val: std.json.Value, path: str) -> str fails { ConfigError } {
+    if val.as_str() is .Some(s) {
+        return s
+    }
+    fail ConfigError {
+        kind: .InvalidType,
+        path: path.clone(),
+        message: "expected string",
+    }
+}
+
+priv fn json_expect_bool(val: std.json.Value, path: str) -> bool fails { ConfigError } {
+    if val.as_bool() is .Some(b) {
+        return b
+    }
+    fail ConfigError {
+        kind: .InvalidType,
+        path: path.clone(),
+        message: "expected boolean",
+    }
+}
+
+priv fn json_expect_u64(val: std.json.Value, path: str) -> u64 fails { ConfigError } {
+    if val.as_u64() is .Some(n) {
+        return n
+    }
+    fail ConfigError {
+        kind: .InvalidType,
+        path: path.clone(),
+        message: "expected non-negative integer",
+    }
+}
+
+priv fn json_expect_str_vec(val: std.json.Value, path: str) -> Vec<str> fails { ConfigError } {
+    match val {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() {
+                out.push(json_expect_str(items.get(i), join_index(path, i))?)
+            }
+            out
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected array of strings",
+        },
+    }
+}
+
+priv fn json_expect_str_or_vec(val: std.json.Value, path: str) -> Vec<str> fails { ConfigError } {
+    match val {
+        .Str { value } => [value.clone()],
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() {
+                out.push(json_expect_str(items.get(i), join_index(path, i))?)
+            }
+            out
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected string or array of strings",
+        },
+    }
+}
+
+priv fn append_unique_specs(mut specs: Vec<str>, incoming: Vec<str>) {
+    for item in incoming {
+        if !specs.contains(item) {
+            specs.push(item.clone())
+        }
+    }
+}
+
+priv fn json_parse_nav_link(val: std.json.Value, path: str) -> NavLink fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let label: Option<str> = .None
+            let href: Option<str> = .None
+            let external = false
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path(path, k)
+                if k == "label" || k == "title" || k == "name" {
+                    label = .Some(json_expect_str(v, p)?)
+                } else if k == "href" || k == "url" {
+                    href = .Some(json_expect_str(v, p)?)
+                } else if k == "external" {
+                    external = json_expect_bool(v, p)?
+                }
+            }
+            let .Some(lbl) = label else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "label"),
+                    message: "navigation link requires 'label'",
+                }
+            }
+            let .Some(url) = href else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "href"),
+                    message: "navigation link requires 'href'",
+                }
+            }
+            NavLink { label: lbl, href: url, external }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected navigation link object",
+        },
+    }
+}
+
+priv fn json_parse_nav_item(val: std.json.Value, path: str) -> NavItem fails { ConfigError } {
+    match val {
+        .Str { value } => .Page { path: value.clone(), label: .None, badge: .None },
+        .Object { keys, values } => {
+            let is_group = false
+            let has_href = false
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                if k == "items" || k == "pages" || k == "group" {
+                    is_group = true
+                }
+                if k == "href" || k == "url" {
+                    has_href = true
+                }
+            }
+            if is_group {
+                let grp = json_parse_nav_group(val, path)?
+                return .Group { group: grp }
+            }
+            if has_href {
+                let label: Option<str> = .None
+                let href: Option<str> = .None
+                let external = true
+                for i in 0u64..n {
+                    let k = keys.get(i)
+                    let v = values.get(i)
+                    let p = join_path(path, k)
+                    if k == "label" || k == "title" {
+                        label = .Some(json_expect_str(v, p)?)
+                    } else if k == "href" || k == "url" {
+                        href = .Some(json_expect_str(v, p)?)
+                    } else if k == "external" {
+                        external = json_expect_bool(v, p)?
+                    }
+                }
+                let .Some(lbl) = label else {
+                    fail ConfigError {
+                        kind: .MissingField,
+                        path: join_path(path, "label"),
+                        message: "navigation link item requires 'label'",
+                    }
+                }
+                let .Some(url) = href else {
+                    fail ConfigError {
+                        kind: .MissingField,
+                        path: join_path(path, "href"),
+                        message: "navigation link item requires 'href'",
+                    }
+                }
+                return .Link { label: lbl, href: url, external }
+            }
+            let page_path: Option<str> = .None
+            let label: Option<str> = .None
+            let badge: Option<str> = .None
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path(path, k)
+                if k == "path" || k == "page" {
+                    page_path = .Some(json_expect_str(v, p)?)
+                } else if k == "label" || k == "title" {
+                    label = .Some(json_expect_str(v, p)?)
+                } else if k == "badge" {
+                    badge = .Some(json_expect_str(v, p)?)
+                }
+            }
+            let .Some(pp) = page_path else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "path"),
+                    message: "navigation item requires 'path', 'href', or 'items'",
+                }
+            }
+            .Page { path: pp, label, badge }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected string page path or navigation item object",
+        },
+    }
+}
+
+priv fn json_parse_nav_group(val: std.json.Value, path: str) -> NavGroup fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let title: Option<str> = .None
+            let collapsed = false
+            let icon: Option<str> = .None
+            let items: Vec<NavItem> = []
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path(path, k)
+                if k == "title" || k == "group" {
+                    title = .Some(json_expect_str(v, p)?)
+                } else if k == "collapsed" {
+                    collapsed = json_expect_bool(v, p)?
+                } else if k == "icon" {
+                    if v.as_str() is .Some(ic) {
+                        icon = .Some(ic)
+                    }
+                } else if k == "items" || k == "pages" {
+                    match v {
+                        .List { items: arr } => {
+                            for idx in 0u64..arr.len() {
+                                items.push(json_parse_nav_item(arr.get(idx), join_index(p, idx))?)
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation items",
+                        },
+                    }
+                }
+            }
+            let .Some(t) = title else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "title"),
+                    message: "navigation group requires 'title' or 'group'",
+                }
+            }
+            NavGroup { title: t, collapsed, icon, items }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected navigation group object",
+        },
+    }
+}
+
+priv fn json_parse_mintlify_groups(val: std.json.Value, path: str) -> Vec<NavGroup> fails { ConfigError } {
+    match val {
+        .List { items } => {
+            let groups: Vec<NavGroup> = []
+            for i in 0u64..items.len() {
+                groups.push(json_parse_nav_group(items.get(i), join_index(path, i))?)
+            }
+            groups
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected array of navigation groups",
+        },
+    }
+}
+
+priv fn json_parse_mintlify_tabs(
+    val: std.json.Value,
+    path: str,
+    mut config: SiteConfig,
+) fails { ConfigError } {
+    match val {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let tp = join_index(path, i)
+                let tab_val = items.get(i)
+                match tab_val {
+                    .Object { keys, values } => {
+                        let tab_name: Option<str> = .None
+                        let tab_icon: Option<str> = .None
+                        let tab_href: Option<str> = .None
+                        let tab_items: Vec<NavItem> = []
+                        let n = std.num.min<u64>(keys.len(), values.len())
+                        for j in 0u64..n {
+                            let k = keys.get(j)
+                            let v = values.get(j)
+                            let fp = join_path(tp, k)
+                            if k == "tab" || k == "name" || k == "title" {
+                                tab_name = .Some(json_expect_str(v, fp)?)
+                            } else if k == "icon" {
+                                if v.as_str() is .Some(ic) {
+                                    tab_icon = .Some(ic)
+                                }
+                            } else if k == "href" || k == "url" {
+                                tab_href = .Some(json_expect_str(v, fp)?)
+                            } else if k == "groups" {
+                                let sub_groups = json_parse_mintlify_groups(v, fp)?
+                                for g in move sub_groups {
+                                    tab_items.push(.Group { group: g })
+                                }
+                            } else if k == "pages" || k == "items" {
+                                match v {
+                                    .List { items: arr } => {
+                                        for pi in 0u64..arr.len() {
+                                            tab_items.push(json_parse_nav_item(arr.get(pi), join_index(fp, pi))?)
+                                        }
+                                    },
+                                    _ => fail ConfigError {
+                                        kind: .InvalidType,
+                                        path: fp,
+                                        message: "expected array of pages",
+                                    },
+                                }
+                            } else if k == "openapi" {
+                                let specs = json_expect_str_or_vec(v, fp)?
+                                append_unique_specs(mut config.openapi.specs, specs)
+                            }
+                        }
+                        let title = match tab_name {
+                            .Some(s) => s,
+                            .None => fail ConfigError {
+                                kind: .MissingField,
+                                path: join_path(tp, "tab"),
+                                message: "Mintlify tab entry requires 'tab'",
+                            },
+                        }
+                        if tab_href is .Some(href) && tab_items.is_empty() {
+                            let is_ext = href.starts_with("http://") || href.starts_with("https://")
+                            config.nav.header_links.push(NavLink {
+                                label: title,
+                                href,
+                                external: is_ext,
+                            })
+                        } else if !tab_items.is_empty() {
+                            config.nav.sidebar.push(NavGroup {
+                                title,
+                                collapsed: false,
+                                icon: tab_icon,
+                                items: move tab_items,
+                            })
+                            config.nav.auto_sidebar = false
+                        }
+                    },
+                    _ => fail ConfigError {
+                        kind: .InvalidType,
+                        path: tp,
+                        message: "expected Mintlify tab object",
+                    },
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected array of Mintlify tabs",
+        },
+    }
+}
+
+priv fn json_parse_mintlify_navigation(
+    val: std.json.Value,
+    path: str,
+    mut config: SiteConfig,
+) fails { ConfigError } {
+    match val {
+        .List { .. } => {
+            let groups = json_parse_mintlify_groups(val, path)?
+            for g in move groups {
+                config.nav.sidebar.push(g)
+            }
+            if !config.nav.sidebar.is_empty() {
+                config.nav.auto_sidebar = false
+            }
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path(path, k)
+                if k == "groups" {
+                    let groups = json_parse_mintlify_groups(v, p)?
+                    for g in move groups {
+                        config.nav.sidebar.push(g)
+                    }
+                    if !config.nav.sidebar.is_empty() {
+                        config.nav.auto_sidebar = false
+                    }
+                } else if k == "tabs" {
+                    json_parse_mintlify_tabs(v, p, mut config)?
+                } else if k == "pages" {
+                    match v {
+                        .List { items } => {
+                            let nav_items: Vec<NavItem> = []
+                            for pi in 0u64..items.len() {
+                                nav_items.push(json_parse_nav_item(items.get(pi), join_index(p, pi))?)
+                            }
+                            if !nav_items.is_empty() {
+                                config.nav.sidebar.push(NavGroup {
+                                    title: "Documentation",
+                                    collapsed: false,
+                                    icon: .None,
+                                    items: move nav_items,
+                                })
+                                config.nav.auto_sidebar = false
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of pages",
+                        },
+                    }
+                } else if k == "anchors" {
+                    match v {
+                        .List { items } => {
+                            for ai in 0u64..items.len() {
+                                let ap = join_index(p, ai)
+                                let av = items.get(ai)
+                                if av.get_view("href") is .Some(hv) {
+                                    let href = json_expect_str(hv, join_path(ap, "href"))?
+                                    let label = if av.get_view("anchor") is .Some(lv) {
+                                        json_expect_str(lv, join_path(ap, "anchor"))?
+                                    } else {
+                                        href.clone()
+                                    }
+                                    let is_ext = href.starts_with("http://") || href.starts_with("https://")
+                                    config.nav.header_links.push(NavLink {
+                                        label,
+                                        href,
+                                        external: is_ext,
+                                    })
+                                }
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of anchors",
+                        },
+                    }
+                } else if k == "versions" {
+                    match v {
+                        .List { items } => {
+                            let entries: Vec<VersionEntry> = []
+                            for vi in 0u64..items.len() {
+                                let vp = join_index(p, vi)
+                                let vv = items.get(vi)
+                                let .Some(name_val) = vv.get_view("version") else {
+                                    fail ConfigError {
+                                        kind: .MissingField,
+                                        path: join_path(vp, "version"),
+                                        message: "Mintlify navigation version requires 'version'",
+                                    }
+                                }
+                                let ver_name = json_expect_str(name_val, join_path(vp, "version"))?
+                                let is_default = if vv.get_view("default") is .Some(dv) {
+                                    json_expect_bool(dv, join_path(vp, "default"))?
+                                } else {
+                                    false
+                                }
+                                if is_default || config.versions.default_version.is_empty() {
+                                    config.versions.default_version = ver_name.clone()
+                                }
+                                entries.push(VersionEntry {
+                                    id: ver_name.clone(),
+                                    label: ver_name.clone(),
+                                    path: ver_name.clone(),
+                                    banner: .None,
+                                    deprecated: false,
+                                })
+                                if config.nav.sidebar.is_empty() {
+                                    if vv.get_view("groups") is .Some(gv) {
+                                        let groups = json_parse_mintlify_groups(gv, join_path(vp, "groups"))?
+                                        for g in move groups {
+                                            config.nav.sidebar.push(g)
+                                        }
+                                        if !config.nav.sidebar.is_empty() {
+                                            config.nav.auto_sidebar = false
+                                        }
+                                    } else if vv.get_view("tabs") is .Some(tv) {
+                                        json_parse_mintlify_tabs(tv, join_path(vp, "tabs"), mut config)?
+                                    }
+                                }
+                            }
+                            if !entries.is_empty() {
+                                config.versions.enabled = true
+                                config.versions.versions = move entries
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of versions",
+                        },
+                    }
+                } else if k == "languages" {
+                    match v {
+                        .List { items } => {
+                            let locales: Vec<LocaleEntry> = []
+                            for li in 0u64..items.len() {
+                                let lp = join_index(p, li)
+                                let lv = items.get(li)
+                                let .Some(code_val) = lv.get_view("language") else {
+                                    fail ConfigError {
+                                        kind: .MissingField,
+                                        path: join_path(lp, "language"),
+                                        message: "Mintlify navigation language requires 'language'",
+                                    }
+                                }
+                                let code = json_expect_str(code_val, join_path(lp, "language"))?
+                                let is_default = if lv.get_view("default") is .Some(dv) {
+                                    json_expect_bool(dv, join_path(lp, "default"))?
+                                } else {
+                                    false
+                                }
+                                if is_default || li == 0u64 {
+                                    config.i18n.default_locale = code.clone()
+                                }
+                                locales.push(LocaleEntry {
+                                    code: code.clone(),
+                                    label: code,
+                                    dir: .Ltr,
+                                    fallback: .None,
+                                })
+                            }
+                            if !locales.is_empty() {
+                                config.i18n.locales = move locales
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of languages",
+                        },
+                    }
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected Mintlify navigation object or array",
+        },
+    }
+}
+
+priv fn json_apply_mintlify_compat(
+    keys: [str],
+    values: [std.json.Value],
+    mut config: SiteConfig,
+) fails { ConfigError } {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0u64..n {
+        let k = keys[i]
+        let v = values[i]
+        if k == "name" {
+            config.title = json_expect_str(v, "name")?
+        } else if k == "favicon" {
+            match v {
+                .Str { value } => {
+                    config.theme.favicon = .Some(value.clone())
+                },
+                .Object { .. } => {
+                    if v.get_view("light") is .Some(lv) {
+                        config.theme.favicon = .Some(json_expect_str(lv, "favicon.light")?)
+                    } else if v.get_view("dark") is .Some(dv) {
+                        config.theme.favicon = .Some(json_expect_str(dv, "favicon.dark")?)
+                    }
+                },
+                _ => fail ConfigError {
+                    kind: .InvalidType,
+                    path: "favicon",
+                    message: "expected string or { light, dark } object",
+                },
+            }
+        } else if k == "logo" {
+            match v {
+                .Str { value } => {
+                    config.theme.logo_light = .Some(value.clone())
+                    config.theme.logo_dark = .Some(value.clone())
+                },
+                .Object { .. } => {
+                    if v.get_view("light") is .Some(lv) {
+                        config.theme.logo_light = .Some(json_expect_str(lv, "logo.light")?)
+                    }
+                    if v.get_view("dark") is .Some(dv) {
+                        config.theme.logo_dark = .Some(json_expect_str(dv, "logo.dark")?)
+                    }
+                },
+                _ => fail ConfigError {
+                    kind: .InvalidType,
+                    path: "logo",
+                    message: "expected string or { light, dark } object",
+                },
+            }
+        } else if k == "colors" {
+            match v {
+                .Object { .. } => {
+                    let primary: Option<str> = if v.get_view("primary") is .Some(pv) {
+                        .Some(json_expect_str(pv, "colors.primary")?)
+                    } else {
+                        .None
+                    }
+                    let light: Option<str> = if v.get_view("light") is .Some(lv) {
+                        .Some(json_expect_str(lv, "colors.light")?)
+                    } else {
+                        .None
+                    }
+                    let dark: Option<str> = if v.get_view("dark") is .Some(dv) {
+                        .Some(json_expect_str(dv, "colors.dark")?)
+                    } else {
+                        .None
+                    }
+                    if primary is .Some(p) {
+                        config.theme.accent_light = p.clone()
+                        if light is .None {
+                            config.theme.accent_dark = p
+                        }
+                    } else if dark is .Some(d) {
+                        config.theme.accent_light = d
+                    }
+                    if light is .Some(l) {
+                        config.theme.accent_dark = l
+                    }
+                },
+                _ => fail ConfigError {
+                    kind: .InvalidType,
+                    path: "colors",
+                    message: "expected colors object",
+                },
+            }
+        } else if k == "appearance" {
+            if v.is_object() {
+                if v.get_view("default") is .Some(dv) {
+                    config.theme.dark_mode = json_expect_str(dv, "appearance.default")?
+                }
+            } else {
+                fail ConfigError {
+                    kind: .InvalidType,
+                    path: "appearance",
+                    message: "expected appearance object",
+                }
+            }
+        } else if k == "fonts" {
+            if v.is_object() {
+                if v.get_view("family") is .Some(fv) {
+                    config.theme.font_sans = .Some(json_expect_str(fv, "fonts.family")?)
+                } else if v.get_view("body") is .Some(bv) {
+                    if bv.get_view("family") is .Some(bfv) {
+                        config.theme.font_sans = .Some(json_expect_str(bfv, "fonts.body.family")?)
+                    }
+                }
+            }
+        } else if k == "navbar" {
+            if v.is_object() {
+                if v.get_view("links") is .Some(lv) {
+                    match lv {
+                        .List { items } => {
+                            for li in 0u64..items.len() {
+                                config.nav.header_links.push(json_parse_nav_link(items.get(li), join_index("navbar.links", li))?)
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: "navbar.links",
+                            message: "expected array of links",
+                        },
+                    }
+                }
+            }
+        } else if k == "footer" {
+            if v.is_object() {
+                if v.get_view("links") is .Some(lv) {
+                    match lv {
+                        .List { items } => {
+                            for li in 0u64..items.len() {
+                                let lp = join_index("footer.links", li)
+                                let item = items.get(li)
+                                if item.get_view("items") is .Some(sub) {
+                                    match sub {
+                                        .List { items: sub_items } => {
+                                            for si in 0u64..sub_items.len() {
+                                                config.nav.footer_links.push(json_parse_nav_link(sub_items.get(si), join_index(join_path(lp, "items"), si))?)
+                                            }
+                                        },
+                                        _ => fail ConfigError {
+                                            kind: .InvalidType,
+                                            path: join_path(lp, "items"),
+                                            message: "expected array of footer link items",
+                                        },
+                                    }
+                                } else {
+                                    config.nav.footer_links.push(json_parse_nav_link(item, lp)?)
+                                }
+                            }
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: "footer.links",
+                            message: "expected array of footer links",
+                        },
+                    }
+                }
+            }
+        } else if k == "navigation" {
+            json_parse_mintlify_navigation(v, "navigation", mut config)?
+        } else if k == "openapi" {
+            if v.is_str() || v.is_array() {
+                let specs = json_expect_str_or_vec(v, "openapi")?
+                append_unique_specs(mut config.openapi.specs, specs)
+            }
+        } else if k == "api" {
+            if v.is_object() {
+                if v.get_view("openapi") is .Some(ov) {
+                    let specs = json_expect_str_or_vec(ov, "api.openapi")?
+                    append_unique_specs(mut config.openapi.specs, specs)
+                }
+                if v.get_view("playground") is .Some(pv) {
+                    if pv.is_object() {
+                        if pv.get_view("mode") is .Some(mv) {
+                            let mode = json_expect_str(mv, "api.playground.mode")?
+                            config.openapi.playground = !std.text.eq_ignore_ascii_case(mode, "hide")
+                        }
+                    } else if pv.as_bool() is .Some(b) {
+                        config.openapi.playground = b
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn map_mintlify_theme_preset(name: str) -> str {
+    if std.text.eq_ignore_ascii_case(name, "default")
+        || std.text.eq_ignore_ascii_case(name, "mint")
+        || std.text.eq_ignore_ascii_case(name, "palm")
+        || std.text.eq_ignore_ascii_case(name, "aspen")
+    {
+        return "default"
+    }
+    if std.text.eq_ignore_ascii_case(name, "minimal")
+        || std.text.eq_ignore_ascii_case(name, "maple")
+        || std.text.eq_ignore_ascii_case(name, "willow")
+    {
+        return "minimal"
+    }
+    if std.text.eq_ignore_ascii_case(name, "editorial")
+        || std.text.eq_ignore_ascii_case(name, "linden")
+        || std.text.eq_ignore_ascii_case(name, "almond")
+    {
+        return "editorial"
+    }
+    name.clone()
+}
+
+priv fn json_parse_theme(val: std.json.Value, mut theme: ThemeConfig) fails { ConfigError } {
+    match val {
+        .Str { value } => {
+            theme.preset = map_mintlify_theme_preset(value)
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("theme", k)
+                if k == "preset" {
+                    theme.preset = json_expect_str(v, p)?
+                } else if k == "accent_light" {
+                    theme.accent_light = json_expect_str(v, p)?
+                } else if k == "accent_dark" {
+                    theme.accent_dark = json_expect_str(v, p)?
+                } else if k == "dark_mode" {
+                    theme.dark_mode = json_expect_str(v, p)?
+                } else if k == "custom_css" {
+                    theme.custom_css = json_expect_str_or_vec(v, p)?
+                } else if k == "logo_light" {
+                    theme.logo_light = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "logo_dark" {
+                    theme.logo_dark = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "favicon" {
+                    theme.favicon = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "font_sans" {
+                    theme.font_sans = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "font_mono" {
+                    theme.font_mono = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "zero_js_reading" {
+                    theme.zero_js_reading = json_expect_bool(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "theme",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_nav(val: std.json.Value, mut nav: NavConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let explicit_auto = false
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("nav", k)
+                if k == "auto_sidebar" {
+                    nav.auto_sidebar = json_expect_bool(v, p)?
+                    explicit_auto = true
+                } else if k == "sidebar" {
+                    nav.sidebar = json_parse_mintlify_groups(v, p)?
+                } else if k == "header_links" {
+                    match v {
+                        .List { items } => {
+                            let links: Vec<NavLink> = []
+                            for li in 0u64..items.len() {
+                                links.push(json_parse_nav_link(items.get(li), join_index(p, li))?)
+                            }
+                            nav.header_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
+                } else if k == "footer_links" {
+                    match v {
+                        .List { items } => {
+                            let links: Vec<NavLink> = []
+                            for li in 0u64..items.len() {
+                                links.push(json_parse_nav_link(items.get(li), join_index(p, li))?)
+                            }
+                            nav.footer_links = move links
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of navigation links",
+                        },
+                    }
+                } else if k == "repo_url" {
+                    nav.repo_url = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "edit_link_base" {
+                    nav.edit_link_base = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                }
+            }
+            if !explicit_auto && !nav.sidebar.is_empty() {
+                nav.auto_sidebar = false
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "nav",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_search(val: std.json.Value, mut search: SearchConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("search", k)
+                if k == "enabled" {
+                    search.enabled = json_expect_bool(v, p)?
+                } else if k == "mode" {
+                    let s = json_expect_str(v, p)?
+                    search.mode = parse_search_mode(s, p)?
+                } else if k == "modal" {
+                    let s = json_expect_str(v, p)?
+                    search.modal = parse_search_modal_mode(s, p)?
+                } else if k == "max_results" {
+                    search.max_results = json_expect_u64(v, p)?
+                } else if k == "typo_tolerance" {
+                    search.typo_tolerance = json_expect_bool(v, p)?
+                } else if k == "max_edit_distance" {
+                    search.max_edit_distance = json_expect_u64(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "search",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_version_entry(val: std.json.Value, path: str) -> VersionEntry fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let id: Option<str> = .None
+            let label: Option<str> = .None
+            let ver_path = ""
+            let banner: Option<str> = .None
+            let deprecated = false
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path(path, k)
+                if k == "id" {
+                    id = .Some(json_expect_str(v, p)?)
+                } else if k == "label" {
+                    label = .Some(json_expect_str(v, p)?)
+                } else if k == "path" {
+                    ver_path = json_expect_str(v, p)?
+                } else if k == "banner" {
+                    banner = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "deprecated" {
+                    deprecated = json_expect_bool(v, p)?
+                }
+            }
+            let .Some(vid) = id else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "id"),
+                    message: "version entry requires 'id'",
+                }
+            }
+            let lbl = match label {
+                .Some(s) => s,
+                .None => vid.clone(),
+            }
+            VersionEntry { id: vid, label: lbl, path: ver_path, banner, deprecated }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected version entry object",
+        },
+    }
+}
+
+priv fn json_parse_versions(val: std.json.Value, mut versions: VersionsConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("versions", k)
+                if k == "enabled" {
+                    versions.enabled = json_expect_bool(v, p)?
+                } else if k == "current_label" {
+                    versions.current_label = json_expect_str(v, p)?
+                } else if k == "default_version" {
+                    versions.default_version = json_expect_str(v, p)?
+                } else if k == "versions" {
+                    match v {
+                        .List { items } => {
+                            let list: Vec<VersionEntry> = []
+                            for vi in 0u64..items.len() {
+                                list.push(json_parse_version_entry(items.get(vi), join_index(p, vi))?)
+                            }
+                            versions.versions = move list
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of version entries",
+                        },
+                    }
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "versions",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_locale_entry(val: std.json.Value, path: str) -> LocaleEntry fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let code: Option<str> = .None
+            let label: Option<str> = .None
+            let dir: TextDir = .Ltr
+            let fallback: Option<str> = .None
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path(path, k)
+                if k == "code" {
+                    code = .Some(json_expect_str(v, p)?)
+                } else if k == "label" {
+                    label = .Some(json_expect_str(v, p)?)
+                } else if k == "dir" {
+                    let s = json_expect_str(v, p)?
+                    dir = parse_text_dir(s, p)?
+                } else if k == "fallback" {
+                    fallback = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                }
+            }
+            let .Some(lc) = code else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "code"),
+                    message: "locale entry requires 'code'",
+                }
+            }
+            let lbl = match label {
+                .Some(s) => s,
+                .None => lc.clone(),
+            }
+            LocaleEntry { code: lc, label: lbl, dir, fallback }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected locale entry object",
+        },
+    }
+}
+
+priv fn json_parse_i18n(val: std.json.Value, mut i18n: I18nConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("i18n", k)
+                if k == "default_locale" {
+                    i18n.default_locale = json_expect_str(v, p)?
+                } else if k == "locales" {
+                    match v {
+                        .List { items } => {
+                            let list: Vec<LocaleEntry> = []
+                            for li in 0u64..items.len() {
+                                list.push(json_parse_locale_entry(items.get(li), join_index(p, li))?)
+                            }
+                            i18n.locales = move list
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: p,
+                            message: "expected array of locale entries",
+                        },
+                    }
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "i18n",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_openapi_obj(val: std.json.Value, mut openapi: OpenApiConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("openapi", k)
+                if k == "specs" {
+                    openapi.specs = json_expect_str_or_vec(v, p)?
+                } else if k == "route_prefix" {
+                    openapi.route_prefix = json_expect_str(v, p)?
+                } else if k == "playground" {
+                    openapi.playground = json_expect_bool(v, p)?
+                } else if k == "proxy_url" {
+                    openapi.proxy_url = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "code_languages" {
+                    openapi.code_languages = json_expect_str_vec(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "openapi",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_seo(val: std.json.Value, mut seo: SeoConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("seo", k)
+                if k == "sitemap" {
+                    seo.sitemap = json_expect_bool(v, p)?
+                } else if k == "robots" {
+                    seo.robots = json_expect_bool(v, p)?
+                } else if k == "og_image" {
+                    seo.og_image = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "auto_og_cards" {
+                    seo.auto_og_cards = json_expect_bool(v, p)?
+                } else if k == "twitter_handle" {
+                    seo.twitter_handle = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "json_ld" {
+                    seo.json_ld = json_expect_bool(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "seo",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_rss(val: std.json.Value, mut rss: RssConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("rss", k)
+                if k == "enabled" {
+                    rss.enabled = json_expect_bool(v, p)?
+                } else if k == "changelog_dir" {
+                    rss.changelog_dir = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "feed_path" {
+                    rss.feed_path = json_expect_str(v, p)?
+                } else if k == "limit" {
+                    rss.limit = json_expect_u64(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "rss",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_llms(val: std.json.Value, mut llms: LlmsConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("llms", k)
+                if k == "enabled" {
+                    llms.enabled = json_expect_bool(v, p)?
+                } else if k == "full_text" {
+                    llms.full_text = json_expect_bool(v, p)?
+                } else if k == "raw_markdown" {
+                    llms.raw_markdown = json_expect_bool(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "llms",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_mcp(val: std.json.Value, mut mcp: McpConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("mcp", k)
+                if k == "enabled" {
+                    mcp.enabled = json_expect_bool(v, p)?
+                } else if k == "transport" {
+                    mcp.transport = json_expect_str(v, p)?
+                } else if k == "host" {
+                    mcp.host = json_expect_str(v, p)?
+                } else if k == "port" {
+                    mcp.port = json_expect_u64(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "mcp",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_markdown(val: std.json.Value, mut md: MarkdownConfig) fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path("markdown", k)
+                if k == "gfm" {
+                    md.gfm = json_expect_bool(v, p)?
+                } else if k == "math" {
+                    md.math = json_expect_bool(v, p)?
+                } else if k == "mermaid" {
+                    md.mermaid = json_expect_bool(v, p)?
+                } else if k == "syntax_highlight" {
+                    md.syntax_highlight = json_expect_bool(v, p)?
+                } else if k == "line_numbers" {
+                    md.line_numbers = json_expect_bool(v, p)?
+                } else if k == "strict_links" {
+                    md.strict_links = json_expect_bool(v, p)?
+                } else if k == "toc_min_depth" {
+                    md.toc_min_depth = json_expect_u64(v, p)?
+                } else if k == "toc_max_depth" {
+                    md.toc_max_depth = json_expect_u64(v, p)?
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: "markdown",
+            message: "expected object",
+        },
+    }
+}
+
+priv fn json_parse_plugin(val: std.json.Value, path: str) -> PluginConfig fails { ConfigError } {
+    match val {
+        .Object { keys, values } => {
+            let name: Option<str> = .None
+            let command: Option<str> = .None
+            let enabled = true
+            let options_json = "{}"
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                let p = join_path(path, k)
+                if k == "name" {
+                    name = .Some(json_expect_str(v, p)?)
+                } else if k == "command" {
+                    command = if v.is_null() { .None } else { .Some(json_expect_str(v, p)?) }
+                } else if k == "enabled" {
+                    enabled = json_expect_bool(v, p)?
+                } else if k == "options_json" {
+                    options_json = json_expect_str(v, p)?
+                } else if k == "options" {
+                    options_json = v.encode()
+                }
+            }
+            let .Some(pname) = name else {
+                fail ConfigError {
+                    kind: .MissingField,
+                    path: join_path(path, "name"),
+                    message: "plugin entry requires 'name'",
+                }
+            }
+            PluginConfig { name: pname, command, enabled, options_json }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            path: path.clone(),
+            message: "expected plugin object",
+        },
+    }
+}
+
+/// Parses a Blood Docs JSON configuration (`blood-docs.json`) or Mintlify-compatible `docs.json`.
+pub fn parse_json_config(src: str) -> SiteConfig fails { ConfigError } {
+    let doc = try {
+        std.json.Value.parse(src)?
+    } catch {
+        err => {
+            let loc = err.location(src)
+            fail ConfigError {
+                kind: .Syntax,
+                line: loc.line,
+                col: loc.column,
+                message: err.format(),
+            }
+        }
+    }
+    let config = SiteConfig.default()
+    match doc {
+        .Object { keys, values } => {
+            // Pass 1: Mintlify docs.json compatibility fields.
+            json_apply_mintlify_compat(keys.view_of(), values.view_of(), mut config)?
+            // Pass 2: Native Blood Docs fields (take precedence over Mintlify aliases).
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if k == "title" {
+                    config.title = json_expect_str(v, "title")?
+                } else if k == "description" {
+                    config.description = json_expect_str(v, "description")?
+                } else if k == "base_url" {
+                    config.base_url = json_expect_str(v, "base_url")?
+                } else if k == "base_path" {
+                    config.base_path = json_expect_str(v, "base_path")?
+                } else if k == "src_dir" {
+                    config.src_dir = json_expect_str(v, "src_dir")?
+                } else if k == "out_dir" {
+                    config.out_dir = json_expect_str(v, "out_dir")?
+                } else if k == "cache_dir" {
+                    config.cache_dir = json_expect_str(v, "cache_dir")?
+                } else if k == "clean_urls" {
+                    config.clean_urls = json_expect_bool(v, "clean_urls")?
+                } else if k == "theme" {
+                    json_parse_theme(v, mut config.theme)?
+                } else if k == "nav" {
+                    json_parse_nav(v, mut config.nav)?
+                } else if k == "search" {
+                    json_parse_search(v, mut config.search)?
+                } else if k == "versions" {
+                    json_parse_versions(v, mut config.versions)?
+                } else if k == "i18n" {
+                    json_parse_i18n(v, mut config.i18n)?
+                } else if k == "openapi" {
+                    if v.is_object() {
+                        json_parse_openapi_obj(v, mut config.openapi)?
+                    } else if !v.is_str() && !v.is_array() {
+                        fail ConfigError {
+                            kind: .InvalidType,
+                            path: "openapi",
+                            message: "expected object, string, or array of spec paths",
+                        }
+                    }
+                } else if k == "seo" {
+                    json_parse_seo(v, mut config.seo)?
+                } else if k == "rss" {
+                    json_parse_rss(v, mut config.rss)?
+                } else if k == "llms" {
+                    json_parse_llms(v, mut config.llms)?
+                } else if k == "mcp" {
+                    json_parse_mcp(v, mut config.mcp)?
+                } else if k == "markdown" {
+                    json_parse_markdown(v, mut config.markdown)?
+                } else if k == "plugins" {
+                    match v {
+                        .List { items } => {
+                            let list: Vec<PluginConfig> = []
+                            for pi in 0u64..items.len() {
+                                list.push(json_parse_plugin(items.get(pi), join_index("plugins", pi))?)
+                            }
+                            config.plugins = move list
+                        },
+                        _ => fail ConfigError {
+                            kind: .InvalidType,
+                            path: "plugins",
+                            message: "expected array of plugin objects",
+                        },
+                    }
+                }
+            }
+        },
+        _ => fail ConfigError {
+            kind: .InvalidType,
+            message: "configuration root must be a JSON object",
+        },
+    }
+    config
+}
+
+/// Dispatches configuration parsing by filename extension (`.toml` or `.json`, case-insensitive).
+pub fn parse_config_auto(filename: str, src: str) -> SiteConfig fails { ConfigError } {
+    let lower = std.text.ascii_lower_str(filename)
+    if lower.ends_with(".toml") {
+        return parse_toml_config(src)?
+    }
+    if lower.ends_with(".json") {
+        return parse_json_config(src)?
+    }
+    fail ConfigError {
+        kind: .UnsupportedFormat,
+        path: filename.clone(),
+        message: "unsupported configuration file '$filename' (expected .toml or .json)",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration validation
+// ---------------------------------------------------------------------------
+
+priv fn has_whitespace(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_traversal_segment(path: str) -> bool {
+    let parts = path.split("/")
+    for part in parts {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates semantic invariants across a parsed [[SiteConfig]] and returns all diagnostics.
+pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+
+    // Directory paths
+    let src_trimmed = config.src_dir.trim()
+    let out_trimmed = config.out_dir.trim()
+    let cache_trimmed = config.cache_dir.trim()
+    if src_trimmed.is_empty() {
+        diags.push(Diagnostic.error("BD_CFG_EMPTY_SRC_DIR", "src_dir must not be empty")
+            .with_hint("set src_dir to your docs folder, e.g. \"docs\""))
+    }
+    if out_trimmed.is_empty() {
+        diags.push(Diagnostic.error("BD_CFG_EMPTY_OUT_DIR", "out_dir must not be empty")
+            .with_hint("set out_dir to your output folder, e.g. \"dist\""))
+    }
+    if cache_trimmed.is_empty() {
+        diags.push(Diagnostic.error("BD_CFG_EMPTY_CACHE_DIR", "cache_dir must not be empty")
+            .with_hint("set cache_dir to a cache directory, e.g. \".blood-docs/cache\""))
+    }
+    if !src_trimmed.is_empty() && !out_trimmed.is_empty() {
+        if normalize_route_path(src_trimmed) == normalize_route_path(out_trimmed) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_SAME_SRC_OUT",
+                "src_dir and out_dir resolve to the same path ('${config.src_dir}')",
+            ).with_hint("use distinct directories so builds do not overwrite source files"))
+        }
+    }
+
+    // base_path
+    if config.base_path.is_empty()
+        || !config.base_path.starts_with("/")
+        || config.base_path.contains("//")
+        || config.base_path.contains("\\")
+        || has_traversal_segment(config.base_path)
+        || has_whitespace(config.base_path)
+    {
+        diags.push(Diagnostic.error(
+            "BD_CFG_INVALID_BASE_PATH",
+            "invalid base_path '${config.base_path}': must start with '/' and contain no whitespace, '//', or '..'",
+        ).with_hint("use \"/\" for root or a prefix like \"/docs\""))
+    } else if config.base_path.len() > 1u64 && config.base_path.ends_with("/") {
+        diags.push(Diagnostic.warning(
+            "BD_CFG_BASE_PATH_SLASH",
+            "base_path '${config.base_path}' has a trailing slash",
+        ).with_hint("remove the trailing slash, e.g. \"${normalize_route_path(config.base_path)}\""))
+    }
+
+    // base_url
+    if !config.base_url.is_empty() {
+        if !config.base_url.starts_with("http://") && !config.base_url.starts_with("https://") {
+            diags.push(Diagnostic.error(
+                "BD_CFG_INVALID_BASE_URL",
+                "invalid base_url '${config.base_url}': must start with 'http://' or 'https://'",
+            ))
+        }
+    }
+
+    // theme
+    let preset = config.theme.preset
+    if preset != "default" && preset != "minimal" && preset != "editorial" {
+        diags.push(Diagnostic.error(
+            "BD_CFG_THEME_PRESET",
+            "invalid theme.preset '$preset'",
+        ).with_hint("supported presets are \"default\", \"minimal\", and \"editorial\""))
+    }
+    let dm = config.theme.dark_mode
+    if dm != "system" && dm != "light" && dm != "dark" && dm != "toggle" {
+        diags.push(Diagnostic.error(
+            "BD_CFG_THEME_DARK_MODE",
+            "invalid theme.dark_mode '$dm'",
+        ).with_hint("supported values are \"system\", \"light\", \"dark\", and \"toggle\""))
+    }
+
+    // search
+    if config.search.max_edit_distance > 3u64 {
+        diags.push(Diagnostic.error(
+            "BD_CFG_SEARCH_EDIT_DISTANCE",
+            "search.max_edit_distance (${config.search.max_edit_distance}) exceeds maximum of 3",
+        ).with_hint("set search.max_edit_distance to 0, 1, 2, or 3"))
+    }
+    if config.search.enabled && config.search.max_results == 0u64 {
+        diags.push(Diagnostic.error(
+            "BD_CFG_SEARCH_MAX_RESULTS",
+            "search.max_results must be greater than 0 when search is enabled",
+        ))
+    }
+
+    // markdown TOC depths
+    if config.markdown.toc_min_depth < 1u64 || config.markdown.toc_min_depth > 6u64 {
+        diags.push(Diagnostic.error(
+            "BD_CFG_TOC_DEPTH",
+            "markdown.toc_min_depth (${config.markdown.toc_min_depth}) must be between 1 and 6",
+        ))
+    }
+    if config.markdown.toc_max_depth < 1u64 || config.markdown.toc_max_depth > 6u64 {
+        diags.push(Diagnostic.error(
+            "BD_CFG_TOC_DEPTH",
+            "markdown.toc_max_depth (${config.markdown.toc_max_depth}) must be between 1 and 6",
+        ))
+    }
+    if config.markdown.toc_min_depth > config.markdown.toc_max_depth {
+        diags.push(Diagnostic.error(
+            "BD_CFG_TOC_RANGE",
+            "markdown.toc_min_depth (${config.markdown.toc_min_depth}) cannot exceed markdown.toc_max_depth (${config.markdown.toc_max_depth})",
+        ))
+    }
+
+    // versions
+    let seen_versions = Set.new<str>()
+    for entry in config.versions.versions {
+        let vid = entry.id.trim()
+        if vid.is_empty() {
+            diags.push(Diagnostic.error("BD_CFG_EMPTY_VERSION_ID", "version entry id must not be empty"))
+        } else if !seen_versions.insert(vid.clone()) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_DUP_VERSION",
+                "duplicate version id '$vid'",
+            ))
+        }
+    }
+    if config.versions.enabled && !config.versions.default_version.is_empty() && !config.versions.versions.is_empty() {
+        if !seen_versions.contains(config.versions.default_version) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_UNKNOWN_DEFAULT_VERSION",
+                "versions.default_version '${config.versions.default_version}' does not match any configured version id",
+            ))
+        }
+    }
+
+    // i18n
+    let def_locale = config.i18n.default_locale.trim()
+    if def_locale.is_empty() {
+        diags.push(Diagnostic.error(
+            "BD_CFG_EMPTY_DEFAULT_LOCALE",
+            "i18n.default_locale must not be empty",
+        ))
+    }
+    let seen_locales = Set.new<str>()
+    for loc in config.i18n.locales {
+        let code = loc.code.trim()
+        if code.is_empty() {
+            diags.push(Diagnostic.error("BD_CFG_EMPTY_LOCALE_CODE", "locale entry code must not be empty"))
+        } else if !seen_locales.insert(code.clone()) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_DUP_LOCALE",
+                "duplicate locale code '$code'",
+            ))
+        }
+    }
+    if !config.i18n.locales.is_empty() && !def_locale.is_empty() && !seen_locales.contains(def_locale) {
+        diags.push(Diagnostic.error(
+            "BD_CFG_UNKNOWN_DEFAULT_LOCALE",
+            "i18n.default_locale '$def_locale' is not listed in i18n.locales",
+        ))
+    }
+    for loc in config.i18n.locales {
+        if loc.fallback is .Some(fb) {
+            if !seen_locales.contains(fb) {
+                diags.push(Diagnostic.error(
+                    "BD_CFG_UNKNOWN_LOCALE_FALLBACK",
+                    "locale '${loc.code}' fallback '$fb' is not listed in i18n.locales",
+                ))
+            }
+        }
+    }
+
+    // openapi
+    if config.openapi.route_prefix.is_empty()
+        || !config.openapi.route_prefix.starts_with("/")
+        || config.openapi.route_prefix.contains("//")
+        || config.openapi.route_prefix.contains("\\")
+        || has_traversal_segment(config.openapi.route_prefix)
+        || has_whitespace(config.openapi.route_prefix)
+    {
+        diags.push(Diagnostic.error(
+            "BD_CFG_OPENAPI_PREFIX",
+            "invalid openapi.route_prefix '${config.openapi.route_prefix}': must start with '/'",
+        ))
+    }
+
+    // rss
+    if config.rss.enabled {
+        if config.rss.feed_path.is_empty() || !config.rss.feed_path.starts_with("/") {
+            diags.push(Diagnostic.error(
+                "BD_CFG_RSS_FEED_PATH",
+                "invalid rss.feed_path '${config.rss.feed_path}': must start with '/'",
+            ))
+        }
+        if config.rss.limit == 0u64 {
+            diags.push(Diagnostic.error(
+                "BD_CFG_RSS_LIMIT",
+                "rss.limit must be greater than 0 when RSS is enabled",
+            ))
+        }
+    }
+
+    // mcp
+    if config.mcp.transport != "stdio" && config.mcp.transport != "http" {
+        diags.push(Diagnostic.error(
+            "BD_CFG_MCP_TRANSPORT",
+            "invalid mcp.transport '${config.mcp.transport}'",
+        ).with_hint("supported transports are \"stdio\" and \"http\""))
+    }
+    if config.mcp.enabled && config.mcp.transport == "http" {
+        if config.mcp.port == 0u64 || config.mcp.port > 65535u64 {
+            diags.push(Diagnostic.error(
+                "BD_CFG_MCP_PORT",
+                "mcp.port (${config.mcp.port}) must be between 1 and 65535 for HTTP transport",
+            ))
+        }
+    }
+
+    // plugins
+    let seen_plugins = Set.new<str>()
+    for plugin in config.plugins {
+        let pname = plugin.name.trim()
+        if pname.is_empty() {
+            diags.push(Diagnostic.error("BD_CFG_EMPTY_PLUGIN_NAME", "plugin name must not be empty"))
+        } else if !seen_plugins.insert(pname.clone()) {
+            diags.push(Diagnostic.warning(
+                "BD_CFG_DUP_PLUGIN",
+                "duplicate plugin name '$pname'",
+            ))
+        }
+    }
+
+    diags
+}

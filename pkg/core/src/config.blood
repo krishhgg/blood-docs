@@ -1,0 +1,273 @@
+namespace bdocs.core
+
+/// Top-level Blood Docs site configuration.
+@derive(Eq, Show)
+pub struct SiteConfig {
+    pub title: str = "Documentation",
+    pub description: str = "",
+    pub base_url: str = "",
+    pub base_path: str = "/",
+    pub src_dir: str = "docs",
+    pub out_dir: str = "dist",
+    pub cache_dir: str = ".blood-docs/cache",
+    pub clean_urls: bool = true,
+    pub theme: ThemeConfig = ThemeConfig {},
+    pub nav: NavConfig = NavConfig {},
+    pub search: SearchConfig = SearchConfig {},
+    pub versions: VersionsConfig = VersionsConfig {},
+    pub i18n: I18nConfig = I18nConfig {},
+    pub openapi: OpenApiConfig = OpenApiConfig {},
+    pub seo: SeoConfig = SeoConfig {},
+    pub rss: RssConfig = RssConfig {},
+    pub llms: LlmsConfig = LlmsConfig {},
+    pub mcp: McpConfig = McpConfig {},
+    pub markdown: MarkdownConfig = MarkdownConfig {},
+    pub plugins: Vec<PluginConfig> = [],
+}
+
+pub fn SiteConfig.default() -> SiteConfig {
+    SiteConfig {}
+}
+
+/// Visual theme, typography, logo, and reading-mode settings.
+@derive(Eq, Show)
+pub struct ThemeConfig {
+    pub preset: str = "default",
+    pub accent_light: str = "#2563eb",
+    pub accent_dark: str = "#60a5fa",
+    pub dark_mode: str = "system",
+    pub custom_css: Vec<str> = [],
+    pub logo_light: Option<str> = .None,
+    pub logo_dark: Option<str> = .None,
+    pub favicon: Option<str> = .None,
+    pub font_sans: Option<str> = .None,
+    pub font_mono: Option<str> = .None,
+    pub zero_js_reading: bool = true,
+}
+
+pub fn ThemeConfig.default() -> ThemeConfig {
+    ThemeConfig {}
+}
+
+/// A header or footer navigation link.
+@derive(Eq, Show)
+pub struct NavLink {
+    pub label: str,
+    pub href: str,
+    pub external: bool = false,
+}
+
+/// One entry inside a sidebar navigation group.
+@derive(Eq, Show)
+pub enum NavItem {
+    Page {
+        path: str,
+        label: Option<str> = .None,
+        badge: Option<str> = .None,
+    },
+    Link {
+        label: str,
+        href: str,
+        external: bool = true,
+    },
+    Group {
+        group: NavGroup,
+    },
+}
+
+/// A titled group of sidebar entries (may contain nested groups).
+@derive(Eq, Show)
+pub struct NavGroup {
+    pub title: str,
+    pub collapsed: bool = false,
+    pub icon: Option<str> = .None,
+    pub items: Vec<NavItem> = [],
+}
+
+/// Sidebar, header, footer, and repository edit-link configuration.
+@derive(Eq, Show)
+pub struct NavConfig {
+    pub auto_sidebar: bool = true,
+    pub sidebar: Vec<NavGroup> = [],
+    pub header_links: Vec<NavLink> = [],
+    pub footer_links: Vec<NavLink> = [],
+    pub repo_url: Option<str> = .None,
+    pub edit_link_base: Option<str> = .None,
+}
+
+pub fn NavConfig.default() -> NavConfig {
+    NavConfig {}
+}
+
+/// Search retrieval strategy.
+@derive(Copy, Eq, Show)
+pub enum SearchMode {
+    Lexical,
+    Semantic,
+    Hybrid,
+}
+
+/// Presentation style for the documentation search modal.
+@derive(Copy, Eq, Show)
+pub enum SearchModalMode {
+    Dedicated,
+    Inline,
+}
+
+/// Built-in search index and query behavior settings.
+@derive(Copy, Eq, Show)
+pub struct SearchConfig {
+    pub enabled: bool = true,
+    pub mode: SearchMode = .Lexical,
+    pub modal: SearchModalMode = .Dedicated,
+    pub max_results: u64 = 10u64,
+    pub typo_tolerance: bool = true,
+    pub max_edit_distance: u64 = 2u64,
+}
+
+pub fn SearchConfig.default() -> SearchConfig {
+    SearchConfig {}
+}
+
+/// A single documented version entry.
+@derive(Eq, Show)
+pub struct VersionEntry {
+    pub id: str,
+    pub label: str,
+    pub path: str = "",
+    pub banner: Option<str> = .None,
+    pub deprecated: bool = false,
+}
+
+/// Multi-version documentation settings.
+@derive(Eq, Show)
+pub struct VersionsConfig {
+    pub enabled: bool = false,
+    pub current_label: str = "Latest",
+    pub default_version: str = "",
+    pub versions: Vec<VersionEntry> = [],
+}
+
+pub fn VersionsConfig.default() -> VersionsConfig {
+    VersionsConfig {}
+}
+
+/// Text writing direction for a locale.
+@derive(Copy, Eq, Show)
+pub enum TextDir {
+    Ltr,
+    Rtl,
+}
+
+/// One configured locale entry.
+@derive(Eq, Show)
+pub struct LocaleEntry {
+    pub code: str,
+    pub label: str,
+    pub dir: TextDir = .Ltr,
+    pub fallback: Option<str> = .None,
+}
+
+/// Internationalization and locale routing configuration.
+@derive(Eq, Show)
+pub struct I18nConfig {
+    pub default_locale: str = "en",
+    pub locales: Vec<LocaleEntry> = [],
+}
+
+pub fn I18nConfig.default() -> I18nConfig {
+    I18nConfig {}
+}
+
+/// OpenAPI reference generation and interactive playground settings.
+@derive(Eq, Show)
+pub struct OpenApiConfig {
+    pub specs: Vec<str> = [],
+    pub route_prefix: str = "/api",
+    pub playground: bool = true,
+    pub proxy_url: Option<str> = .None,
+    pub code_languages: Vec<str> = ["curl", "js", "python", "go", "rust", "blood"],
+}
+
+pub fn OpenApiConfig.default() -> OpenApiConfig {
+    OpenApiConfig {}
+}
+
+/// Search engine optimization, sitemap, robots, and social card settings.
+@derive(Eq, Show)
+pub struct SeoConfig {
+    pub sitemap: bool = true,
+    pub robots: bool = true,
+    pub og_image: Option<str> = .None,
+    pub auto_og_cards: bool = false,
+    pub twitter_handle: Option<str> = .None,
+    pub json_ld: bool = true,
+}
+
+pub fn SeoConfig.default() -> SeoConfig {
+    SeoConfig {}
+}
+
+/// RSS and changelog feed generation settings.
+@derive(Eq, Show)
+pub struct RssConfig {
+    pub enabled: bool = false,
+    pub changelog_dir: Option<str> = .None,
+    pub feed_path: str = "/rss.xml",
+    pub limit: u64 = 50u64,
+}
+
+pub fn RssConfig.default() -> RssConfig {
+    RssConfig {}
+}
+
+/// LLM-friendly output (`llms.txt`, `llms-full.txt`, and raw `.md` mirrors).
+@derive(Copy, Eq, Show)
+pub struct LlmsConfig {
+    pub enabled: bool = true,
+    pub full_text: bool = true,
+    pub raw_markdown: bool = true,
+}
+
+pub fn LlmsConfig.default() -> LlmsConfig {
+    LlmsConfig {}
+}
+
+/// Model Context Protocol documentation server settings.
+@derive(Eq, Show)
+pub struct McpConfig {
+    pub enabled: bool = false,
+    pub transport: str = "stdio",
+    pub host: str = "127.0.0.1",
+    pub port: u64 = 4321u64,
+}
+
+pub fn McpConfig.default() -> McpConfig {
+    McpConfig {}
+}
+
+/// Markdown, MDX, math, diagram, syntax highlighting, and TOC settings.
+@derive(Copy, Eq, Show)
+pub struct MarkdownConfig {
+    pub gfm: bool = true,
+    pub math: bool = false,
+    pub mermaid: bool = false,
+    pub syntax_highlight: bool = true,
+    pub line_numbers: bool = false,
+    pub strict_links: bool = true,
+    pub toc_min_depth: u64 = 2u64,
+    pub toc_max_depth: u64 = 4u64,
+}
+
+pub fn MarkdownConfig.default() -> MarkdownConfig {
+    MarkdownConfig {}
+}
+
+/// External or built-in plugin entry with serialized JSON options payload.
+@derive(Eq, Show)
+pub struct PluginConfig {
+    pub name: str,
+    pub command: Option<str> = .None,
+    pub enabled: bool = true,
+    pub options_json: str = "{}",
+}

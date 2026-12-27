@@ -1,0 +1,366 @@
+namespace bdocs.core
+
+/// Stable logical identifier for a documentation page.
+@derive(Eq, Hash, Ord, Show)
+pub struct PageId {
+    pub value: str,
+}
+
+pub fn PageId.new(value: str) -> PageId {
+    PageId { value: value.clone() }
+}
+
+pub fn PageId.from_route(route: RoutePath) -> PageId {
+    PageId { value: route.path.clone() }
+}
+
+/// Normalized URL route path for a documentation page (always starts with `/`).
+@derive(Eq, Hash, Ord, Show)
+pub struct RoutePath {
+    pub path: str,
+}
+
+pub fn RoutePath.root() -> RoutePath {
+    RoutePath { path: "/" }
+}
+
+pub fn RoutePath.from_raw(raw: str) -> RoutePath {
+    RoutePath { path: normalize_route_path(raw) }
+}
+
+/// Options controlling how a source file path maps to an output URL route.
+@derive(Eq, Show)
+pub struct RouteOptions {
+    pub base_path: str = "/",
+    pub version_prefix: Option<str> = .None,
+    pub locale_prefix: Option<str> = .None,
+    pub clean_urls: bool = true,
+    pub trailing_slash: bool = false,
+}
+
+pub fn RouteOptions.default() -> RouteOptions {
+    RouteOptions {}
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_ascii_range(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
+    let start = from
+    while start < to && is_ascii_space(bytes[start]) {
+        start += 1u64
+    }
+    let end = to
+    while end > start && is_ascii_space(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+priv fn split_normalized_segments(raw: str) -> Vec<str> {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    let segments: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < len {
+        let seg_start = pos
+        while pos < len && bytes[pos] != '/' && bytes[pos] != '\\' {
+            pos += 1u64
+        }
+        let seg_end = pos
+        if pos < len {
+            pos += 1u64
+        }
+        let (t_start, t_end) = trim_ascii_range(bytes, seg_start, seg_end)
+        if t_start == t_end {
+            continue
+        }
+        let seg: view str = raw[t_start..t_end]
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !segments.is_empty() {
+                segments.truncate(segments.len() - 1u64)
+            }
+            continue
+        }
+        segments.push(seg.to_owned())
+    }
+    segments
+}
+
+priv fn join_route_segments(segments: Vec<str>) -> str {
+    if segments.is_empty() {
+        return "/"
+    }
+    let out = std.text.Builder.new()
+    for seg in segments {
+        out.push_byte('/')
+        out.push_str(seg)
+    }
+    out.finish()
+}
+
+/// Normalizes a route path so it always starts with `/`, collapses repeated `/` and `\`,
+/// trims whitespace around segments, removes `.` and `..` traversal without escaping root,
+/// and drops trailing slashes except for `"/"`. Strictly idempotent on all UTF-8 inputs.
+pub fn normalize_route_path(raw: str) -> str {
+    join_route_segments(split_normalized_segments(raw))
+}
+
+priv fn strip_doc_extension(name: str) -> (str, bool) {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".mdx") {
+        let cut = name.len() - 4u64
+        return (name[0u64..cut].clone(), true)
+    }
+    if lower.ends_with(".md") {
+        let cut = name.len() - 3u64
+        return (name[0u64..cut].clone(), true)
+    }
+    if lower.ends_with(".markdown") {
+        let cut = name.len() - 9u64
+        return (name[0u64..cut].clone(), true)
+    }
+    (name.clone(), false)
+}
+
+priv fn is_index_stem(stem: str) -> bool {
+    std.text.eq_ignore_ascii_case(stem, "index") || std.text.eq_ignore_ascii_case(stem, "readme")
+}
+
+priv fn format_route_with_options(
+    page_segments: Vec<str>,
+    is_index: bool,
+    options: RouteOptions,
+) -> RoutePath {
+    let all: Vec<str> = []
+    if !options.base_path.is_empty() {
+        for seg in split_normalized_segments(options.base_path) {
+            all.push(seg.clone())
+        }
+    }
+    if options.locale_prefix is .Some(locale) {
+        for seg in split_normalized_segments(locale) {
+            all.push(seg.clone())
+        }
+    }
+    if options.version_prefix is .Some(version) {
+        for seg in split_normalized_segments(version) {
+            all.push(seg.clone())
+        }
+    }
+    for seg in page_segments {
+        all.push(seg.clone())
+    }
+
+    let base_route = join_route_segments(all)
+    if options.clean_urls {
+        if options.trailing_slash && base_route != "/" {
+            let out = std.text.Builder.from_str(base_route)
+            out.push_byte('/')
+            return RoutePath { path: out.finish() }
+        }
+        return RoutePath { path: base_route }
+    }
+
+    if is_index || base_route == "/" {
+        if base_route == "/" {
+            return RoutePath { path: "/index.html" }
+        }
+        let out = std.text.Builder.from_str(base_route)
+        out.push_str("/index.html")
+        return RoutePath { path: out.finish() }
+    }
+
+    let lower = std.text.ascii_lower_str(base_route)
+    if lower.ends_with(".html") {
+        return RoutePath { path: base_route }
+    }
+    let out = std.text.Builder.from_str(base_route)
+    out.push_str(".html")
+    RoutePath { path: out.finish() }
+}
+
+/// Converts a content-relative Markdown/MDX source path into a normalized [[RoutePath]],
+/// handling `index.md`, `index.mdx`, `README.md`, locale/version/base prefixes, clean URLs,
+/// and trailing slash preferences.
+pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePath {
+    let segments = split_normalized_segments(source_path)
+    let is_index = false
+    if !segments.is_empty() {
+        let last_idx = segments.len() - 1u64
+        let (stem, had_ext) = strip_doc_extension(segments[last_idx])
+        if is_index_stem(stem) && (had_ext || segments[last_idx] == stem) {
+            segments.truncate(last_idx)
+            is_index = true
+        } else if had_ext {
+            if stem.is_empty() {
+                segments.truncate(last_idx)
+            } else {
+                segments[last_idx] = move stem
+            }
+        }
+    }
+    format_route_with_options(segments, is_index, options)
+}
+
+/// Resolves an explicit frontmatter `slug` override using the same prefix and URL rules.
+pub fn slug_to_route(slug: str, options: RouteOptions) -> RoutePath {
+    let segments = split_normalized_segments(slug)
+    let is_index = segments.is_empty()
+    format_route_with_options(segments, is_index, options)
+}
+
+/// Converts a normalized route into a relative HTML file path under the output directory.
+pub fn RoutePath.to_output_rel_path(route: RoutePath, clean_urls: bool) -> str {
+    let norm = normalize_route_path(route.path)
+    if norm == "/" {
+        return "index.html"
+    }
+    let trimmed = norm[1u64..norm.len()].clone()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.ends_with(".html") {
+        return trimmed
+    }
+    if clean_urls {
+        "$trimmed/index.html"
+    } else {
+        "$trimmed.html"
+    }
+}
+
+/// Severity level for a compiler or config diagnostic.
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+pub fn Severity.label(severity: Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warning => "warning",
+        .Info => "info",
+    }
+}
+
+/// Structured diagnostic emitted during config validation, frontmatter parsing, or compilation.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: str,
+    pub file: str = "",
+    pub line: u64 = 0u64,
+    pub col: u64 = 0u64,
+    pub message: str,
+    pub hint: Option<str> = .None,
+}
+
+pub fn Diagnostic.error(code: str, message: str) -> Diagnostic {
+    Diagnostic { severity: .Error, code: code.clone(), message: message.clone() }
+}
+
+pub fn Diagnostic.warning(code: str, message: str) -> Diagnostic {
+    Diagnostic { severity: .Warning, code: code.clone(), message: message.clone() }
+}
+
+pub fn Diagnostic.info(code: str, message: str) -> Diagnostic {
+    Diagnostic { severity: .Info, code: code.clone(), message: message.clone() }
+}
+
+pub fn Diagnostic.with_location(
+    move diag: Diagnostic,
+    file: str,
+    line: u64,
+    col: u64,
+) -> Diagnostic {
+    Diagnostic { file: file.clone(), line, col, ..diag }
+}
+
+pub fn Diagnostic.with_hint(move diag: Diagnostic, hint: str) -> Diagnostic {
+    Diagnostic { hint: .Some(hint.clone()), ..diag }
+}
+
+/// Formats a diagnostic into a human-readable compiler message with optional location and hint.
+pub fn format_diagnostic(diag: Diagnostic) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(diag.severity.label())
+    if !diag.code.is_empty() {
+        out.push_byte('[')
+        out.push_str(diag.code)
+        out.push_byte(']')
+    }
+    if !diag.file.is_empty() {
+        out.push_byte(' ')
+        out.push_str(diag.file)
+        if diag.line > 0u64 {
+            out.push_byte(':')
+            out.push_u64(diag.line)
+            if diag.col > 0u64 {
+                out.push_byte(':')
+                out.push_u64(diag.col)
+            }
+        }
+    } else if diag.line > 0u64 {
+        out.push_str(" line ")
+        out.push_u64(diag.line)
+        if diag.col > 0u64 {
+            out.push_byte(':')
+            out.push_u64(diag.col)
+        }
+    }
+    out.push_str(": ")
+    out.push_str(diag.message)
+    if diag.hint is .Some(hint) {
+        if !hint.is_empty() {
+            out.push_str("\n  hint: ")
+            out.push_str(hint)
+        }
+    }
+    out.finish()
+}
+
+/// Deterministic 64-bit FNV-1a content hash for incremental cache keys and change detection.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ContentHash {
+    pub value: u64,
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash of `data` without unsafe code.
+pub fn hash_bytes(data: [u8]) -> u64 {
+    std.hash.fnv1a(data)
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash of a UTF-8 string.
+pub fn hash_str(text: str) -> u64 {
+    std.hash.fnv1a(text)
+}
+
+/// Formats a 64-bit hash value as 16 lowercase hexadecimal characters.
+pub fn format_hash_hex(hash: u64) -> str {
+    std.text.fmt_hex_u64(hash, 16u64)
+}
+
+pub fn ContentHash.from_bytes(data: [u8]) -> ContentHash {
+    ContentHash { value: hash_bytes(data) }
+}
+
+pub fn ContentHash.from_str(text: str) -> ContentHash {
+    ContentHash { value: hash_str(text) }
+}
+
+/// Deterministically combines two content hashes in order (non-commutative).
+pub fn ContentHash.combine(a: ContentHash, b: ContentHash) -> ContentHash {
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    buf.push_u64_le(a.value)
+    buf.push_u64_le(b.value)
+    ContentHash { value: hash_bytes(buf.view_of()) }
+}
+
+pub fn ContentHash.to_hex(hash: ContentHash) -> str {
+    format_hash_hex(hash.value)
+}

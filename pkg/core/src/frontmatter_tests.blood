@@ -1,0 +1,288 @@
+namespace bdocs.core
+
+@budget(max_heap_allocs: 0)
+priv fn check_no_frontmatter_zero_alloc(src: str) -> u64 {
+    let res = try split_and_parse_frontmatter(src)
+    match res {
+        .Ok(doc) => doc.body_offset + doc.body_line,
+        .Err(_) => 0u64,
+    }
+}
+
+test "split_and_parse_frontmatter no-frontmatter fast path performs zero heap allocations" {
+    let plain = "# Zero Allocation Check\n\nThis body is never copied or heap-allocated.\n"
+    assert check_no_frontmatter_zero_alloc(plain) == 1u64
+}
+
+test "split_and_parse_frontmatter handles no-frontmatter documents in O(1) path" {
+    let empty = split_and_parse_frontmatter("")?
+    assert empty.body_offset == 0u64
+    assert empty.body_line == 1u64
+    assert empty.frontmatter.title == .None
+    assert empty.frontmatter.toc
+
+    let plain = "# Welcome\n\nBody paragraph.\n"
+    let doc = split_and_parse_frontmatter(plain)?
+    assert doc.body_offset == 0u64
+    assert doc.body_line == 1u64
+    assert doc.body_view(plain) == plain
+
+    // Four dashes is a Markdown thematic break, not frontmatter
+    let hr = "----\n\n# Heading\n"
+    let hr_doc = split_and_parse_frontmatter(hr)?
+    assert hr_doc.body_offset == 0u64
+    assert hr_doc.body_line == 1u64
+
+    // UTF-8 BOM without frontmatter skips the 3-byte BOM cleanly
+    let bom_plain = "\u{FEFF}# Hello BOM\n"
+    let bom_doc = split_and_parse_frontmatter(bom_plain)?
+    assert bom_doc.body_offset == 3u64
+    assert bom_doc.body_line == 1u64
+    assert bom_doc.body_view(bom_plain) == "# Hello BOM\n"
+}
+
+test "split_and_parse_frontmatter parses flat YAML via fast path with exact offsets" {
+    let src = "---\ntitle: Getting Started\ndescription: Fast native docs\nslug: /start\nlayout: guide\nsidebar_label: Start Here\nsidebar_position: 3\ndraft: true\nhidden: false\ntoc: false\ntoc_depth: 3\nauthor: Ada\ndate: 2026-04-12\ncanonical: https://docs.example.com/start\nog_image: /og/start.png\nopenapi: GET /v1/users\nbadge: Beta\n# comment line\ncustom_key: custom_val\n---\n# Body\nHello!\n"
+
+    let doc = split_and_parse_frontmatter(src)?
+    let fm = doc.frontmatter
+    assert fm.title == .Some("Getting Started")
+    assert fm.description == .Some("Fast native docs")
+    assert fm.slug == .Some("/start")
+    assert fm.layout == .Some("guide")
+    assert fm.sidebar_label == .Some("Start Here")
+    assert fm.sidebar_position == .Some(3i64)
+    assert fm.draft
+    assert !fm.hidden
+    assert !fm.toc
+    assert fm.toc_depth == .Some(3u64)
+    assert fm.author == .Some("Ada")
+    assert fm.date == .Some("2026-04-12")
+    assert fm.canonical == .Some("https://docs.example.com/start")
+    assert fm.og_image == .Some("/og/start.png")
+    assert fm.openapi == .Some("GET /v1/users")
+    assert fm.badge == .Some("Beta")
+    assert fm.custom.get_cloned("custom_key") == .Some("custom_val")
+    assert doc.body_line == 21u64
+    assert doc.body_view(src) == "# Body\nHello!\n"
+}
+
+test "split_and_parse_frontmatter parses complex YAML lists, quotes, multiline, anchors, and nulls" {
+    let src = "---\ntitle: \"Guide: \\\"YAML\\\" & More\"\ndescription: |\n  First line of summary.\n  Second line of summary.\nsidebar_position: -5\ndraft: false # inline comment\ntags:\n  - blood\n  - docs\n  - \"zero-js\"\nauthor: ~\ncanonical: null\nmeta:\n  tier: core\n  stable: true\n...\n# Complex Body\n"
+
+    let doc = split_and_parse_frontmatter(src)?
+    let fm = doc.frontmatter
+    assert fm.title == .Some("Guide: \"YAML\" & More")
+    assert fm.description == .Some("First line of summary.\nSecond line of summary.\n")
+    assert fm.sidebar_position == .Some(-5i64)
+    assert !fm.draft
+    assert fm.toc
+    assert fm.tags == ["blood", "docs", "zero-js"]
+    assert fm.author == .None
+    assert fm.canonical == .None
+    assert fm.custom.get_cloned("meta") == .Some("{\"tier\":\"core\",\"stable\":\"true\"}")
+    assert doc.body_line == 18u64
+    assert doc.body_view(src) == "# Complex Body\n"
+
+    // Flow tags list + single quotes + folded scalar
+    let flow = "---\ntitle: 'Single: Quoted'\ntags: [cli, config, fast]\ndescription: >\n  Folded\n  text\n---\nBody"
+    let flow_doc = split_and_parse_frontmatter(flow)?
+    assert flow_doc.frontmatter.title == .Some("Single: Quoted")
+    assert flow_doc.frontmatter.tags == ["cli", "config", "fast"]
+    assert flow_doc.frontmatter.description == .Some("Folded text\n")
+    assert flow_doc.body_view(flow) == "Body"
+
+    // YAML anchors and aliases + multi-byte UTF-8
+    let anchored = "---\nshared: &shared_title \"日本語ガイド 🚀\"\ntitle: *shared_title\ndescription: こんにちは世界\n---\n# 本文\n"
+    let anc_doc = split_and_parse_frontmatter(anchored)?
+    assert anc_doc.frontmatter.title == .Some("日本語ガイド 🚀")
+    assert anc_doc.frontmatter.description == .Some("こんにちは世界")
+    assert anc_doc.frontmatter.custom.get_cloned("shared") == .Some("日本語ガイド 🚀")
+    assert anc_doc.body_view(anchored) == "# 本文\n"
+}
+
+test "split_and_parse_frontmatter preserves UTF-8 boundaries on flat fast-path and TOML" {
+    let flat_utf8 = "---\ntitle: 日本語ドキュメント\nauthor: René\n---\n# ようこそ\n"
+    let d1 = split_and_parse_frontmatter(flat_utf8)?
+    assert d1.frontmatter.title == .Some("日本語ドキュメント")
+    assert d1.frontmatter.author == .Some("René")
+    assert flat_utf8.is_char_boundary(d1.body_offset)
+    assert d1.body_view(flat_utf8) == "# ようこそ\n"
+
+    let toml_utf8 = "+++\ntitle = \"Übersicht\"\n+++\n# Inhalt\n"
+    let d2 = split_and_parse_frontmatter(toml_utf8)?
+    assert d2.frontmatter.title == .Some("Übersicht")
+    assert toml_utf8.is_char_boundary(d2.body_offset)
+    assert d2.body_view(toml_utf8) == "# Inhalt\n"
+}
+
+test "split_and_parse_frontmatter handles CRLF, UTF-8 BOM, and empty frontmatter" {
+    let crlf_flat = "---\r\ntitle: Windows Doc\r\ndraft: true\r\n---\r\n# Heading\r\n"
+    let d1 = split_and_parse_frontmatter(crlf_flat)?
+    assert d1.frontmatter.title == .Some("Windows Doc")
+    assert d1.frontmatter.draft
+    assert d1.body_line == 5u64
+    assert d1.body_view(crlf_flat) == "# Heading\r\n"
+
+    let bom_yaml = "\u{FEFF}---\r\ntitle: BOM YAML\r\ntags: [a, b]\r\n---\r\nBody"
+    let d2 = split_and_parse_frontmatter(bom_yaml)?
+    assert d2.frontmatter.title == .Some("BOM YAML")
+    assert d2.frontmatter.tags == ["a", "b"]
+    assert d2.body_line == 5u64
+    assert d2.body_view(bom_yaml) == "Body"
+
+    let empty_yaml = "---\n# only a comment\n---\n# After\n"
+    let d3 = split_and_parse_frontmatter(empty_yaml)?
+    assert d3.frontmatter.title == .None
+    assert d3.frontmatter.toc
+    assert d3.body_line == 4u64
+    assert d3.body_view(empty_yaml) == "# After\n"
+
+    let eof_close = "---\n---"
+    let d4 = split_and_parse_frontmatter(eof_close)?
+    assert d4.body_offset == eof_close.len()
+    assert d4.body_line == 3u64
+    assert d4.body_view(eof_close) == ""
+}
+
+test "split_and_parse_frontmatter parses TOML +++ frontmatter including native dates" {
+    let src = "\u{FEFF}+++\ntitle = \"TOML Page\"\ndescription = \"Written in TOML\"\nslug = \"/toml-page\"\nlayout = \"api\"\nsidebar_label = \"TOML\"\nsidebar_position = -2\ndraft = false\nhidden = true\ntoc = true\ntoc_depth = 4\ntags = [\"toml\", \"frontmatter\"]\nauthor = \"Grace\"\ndate = 2026-04-12\ncanonical = \"https://example.com/toml\"\nog_image = \"/og/toml.png\"\nopenapi = \"POST /v1/items\"\nbadge = \"Stable\"\nweight = 42\nextra = { team = \"core\" }\n+++\n# TOML Body\n"
+
+    let doc = split_and_parse_frontmatter(src)?
+    let fm = doc.frontmatter
+    assert fm.title == .Some("TOML Page")
+    assert fm.description == .Some("Written in TOML")
+    assert fm.slug == .Some("/toml-page")
+    assert fm.layout == .Some("api")
+    assert fm.sidebar_label == .Some("TOML")
+    assert fm.sidebar_position == .Some(-2i64)
+    assert !fm.draft
+    assert fm.hidden
+    assert fm.toc
+    assert fm.toc_depth == .Some(4u64)
+    assert fm.tags == ["toml", "frontmatter"]
+    assert fm.author == .Some("Grace")
+    assert fm.date == .Some("2026-04-12")
+    assert fm.canonical == .Some("https://example.com/toml")
+    assert fm.og_image == .Some("/og/toml.png")
+    assert fm.openapi == .Some("POST /v1/items")
+    assert fm.badge == .Some("Stable")
+    assert fm.custom.get_cloned("weight") == .Some("42")
+    assert fm.custom.get_cloned("extra") == .Some("{\"team\":\"core\"}")
+    assert doc.body_line == 22u64
+    assert doc.body_view(src) == "# TOML Body\n"
+}
+
+test "split_and_parse_frontmatter reports accurate errors for malformed or unterminated blocks" {
+    let unterm_yaml = try split_and_parse_frontmatter("---\ntitle: Oops\n# Body without close\n")
+    assert unterm_yaml.is_err()
+    if unterm_yaml is .Err(err) {
+        assert err.kind == .Unterminated
+        assert err.line == 1u64
+        assert err.to_diagnostic("page.md").code == "BD_FM_UNTERMINATED"
+    }
+
+    let unterm_toml = try split_and_parse_frontmatter("+++\ntitle = \"Oops\"\n")
+    assert unterm_toml.is_err()
+    if unterm_toml is .Err(err) {
+        assert err.kind == .Unterminated
+        assert err.line == 1u64
+    }
+
+    let bare_delim = try split_and_parse_frontmatter("---")
+    assert bare_delim.is_err()
+    if bare_delim is .Err(err) {
+        assert err.kind == .Unterminated
+        assert err.line == 1u64
+    }
+
+    let bad_yaml = try split_and_parse_frontmatter("---\ntitle: ok\nbad: [unclosed\n---\nBody")
+    assert bad_yaml.is_err()
+    if bad_yaml is .Err(err) {
+        assert err.kind == .YamlSyntax
+        assert err.line >= 3u64
+    }
+
+    let bad_toml = try split_and_parse_frontmatter("+++\ntitle = \"ok\"\nbad = [1, 2\n+++\nBody")
+    assert bad_toml.is_err()
+    if bad_toml is .Err(err) {
+        assert err.kind == .TomlSyntax
+        assert err.line >= 3u64
+    }
+
+    let non_map = try split_and_parse_frontmatter("---\n- one\n- two\n---\nBody")
+    assert non_map.is_err()
+    if non_map is .Err(err) {
+        assert err.kind == .InvalidRoot
+    }
+
+    let bad_bool = try split_and_parse_frontmatter("---\ndraft: maybe\n---\nBody")
+    assert bad_bool.is_err()
+    if bad_bool is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+
+    let bad_tags = try split_and_parse_frontmatter("---\ntags: not-a-list\n---\nBody")
+    assert bad_tags.is_err()
+    if bad_tags is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+
+    let bad_toml_depth = try split_and_parse_frontmatter("+++\ntoc_depth = -1\n+++\nBody")
+    assert bad_toml_depth.is_err()
+    if bad_toml_depth is .Err(err) {
+        assert err.kind == .InvalidFieldType
+    }
+}
+
+test "property: YAML fast-path agrees with full pkg/yaml parser on flat headers" {
+    let titles: Vec<str> = ["Intro", "Getting Started", "API v2", "Blood 0.0.23"]
+    let urls: Vec<str> = ["https://docs.example.com/a", "/guide/intro", "v1/reference"]
+    let bools: Vec<str> = ["true", "false", "True", "False"]
+    verify.property(seed: 404u64, trials: 150u64, name: "yaml_fast_matches_full") { mut t =>
+        let b = std.text.Builder.new()
+        let eol = if t.bool() { "\r\n" } else { "\n" }
+        b.push_str("title: ")
+        b.push_str(titles[t.pick(titles.len())])
+        b.push_str(eol)
+        if t.bool() {
+            b.push_str("canonical: ")
+            b.push_str(urls[t.pick(urls.len())])
+            b.push_str(eol)
+        }
+        if t.bool() {
+            b.push_str("draft: ")
+            b.push_str(bools[t.pick(bools.len())])
+            b.push_str(eol)
+        }
+        if t.bool() {
+            b.push_str("toc: ")
+            b.push_str(bools[t.pick(bools.len())])
+            b.push_str(eol)
+        }
+        if t.bool() {
+            let pos = t.uint_span(0u64, 100u64)
+            b.push_str("sidebar_position: ")
+            b.push_u64(pos)
+            b.push_str(eol)
+        }
+        if t.bool() {
+            let depth = t.uint_span(1u64, 6u64)
+            b.push_str("toc_depth: ")
+            b.push_u64(depth)
+            b.push_str(eol)
+        }
+        let block = b.finish()
+        let fast = try_parse_yaml_fast(block)
+        match fast {
+            .Some(fast_fm) => {
+                let full_res = try parse_yaml_frontmatter_full(block, 2u64)
+                match full_res {
+                    .Ok(full_fm) => fast_fm == full_fm,
+                    .Err(_) => false,
+                }
+            },
+            .None => false,
+        }
+    }
+}

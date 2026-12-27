@@ -1,0 +1,649 @@
+namespace bdocs.core
+
+priv fn has_diag_code(diags: Vec<Diagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "SiteConfig.default has expected defaults and passes validation cleanly" {
+    let cfg = SiteConfig.default()
+    assert cfg.src_dir == "docs"
+    assert cfg.out_dir == "dist"
+    assert cfg.cache_dir == ".blood-docs/cache"
+    assert cfg.base_path == "/"
+    assert cfg.clean_urls
+    assert cfg.theme.preset == "default"
+    assert cfg.theme.dark_mode == "system"
+    assert cfg.theme.zero_js_reading
+    assert cfg.nav.auto_sidebar
+    assert cfg.search.enabled
+    assert cfg.search.mode == .Lexical
+    assert cfg.search.modal == .Dedicated
+    assert cfg.search.max_results == 10u64
+    assert cfg.search.typo_tolerance
+    assert cfg.search.max_edit_distance == 2u64
+    assert !cfg.versions.enabled
+    assert cfg.i18n.default_locale == "en"
+    assert cfg.openapi.route_prefix == "/api"
+    assert cfg.openapi.playground
+    assert cfg.openapi.code_languages == ["curl", "js", "python", "go", "rust", "blood"]
+    assert cfg.seo.sitemap
+    assert cfg.seo.robots
+    assert cfg.seo.json_ld
+    assert !cfg.rss.enabled
+    assert cfg.llms.enabled
+    assert cfg.llms.full_text
+    assert cfg.llms.raw_markdown
+    assert !cfg.mcp.enabled
+    assert cfg.mcp.transport == "stdio"
+    assert cfg.markdown.gfm
+    assert cfg.markdown.syntax_highlight
+    assert cfg.markdown.strict_links
+    assert cfg.markdown.toc_min_depth == 2u64
+    assert cfg.markdown.toc_max_depth == 4u64
+    assert cfg.plugins.is_empty()
+
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_toml_config parses full Blood Docs configuration" {
+    let toml_src = r##"
+title = "Blood Docs"
+description = "Native documentation engine"
+base_url = "https://docs.blood-lang.org"
+base_path = "/docs"
+src_dir = "content"
+out_dir = "public"
+cache_dir = ".cache/bdocs"
+clean_urls = false
+
+[theme]
+preset = "editorial"
+accent_light = "#b91c1c"
+accent_dark = "#f87171"
+dark_mode = "toggle"
+custom_css = ["styles/custom.css", "styles/print.css"]
+logo_light = "/img/logo-light.svg"
+logo_dark = "/img/logo-dark.svg"
+favicon = "/favicon.svg"
+font_sans = "Inter"
+font_mono = "JetBrains Mono"
+zero_js_reading = true
+
+[nav]
+repo_url = "https://github.com/example/docs"
+edit_link_base = "https://github.com/example/docs/edit/main/content/"
+
+[[nav.header_links]]
+label = "GitHub"
+href = "https://github.com/example/docs"
+external = true
+
+[[nav.footer_links]]
+label = "License"
+href = "/license"
+
+[[nav.sidebar]]
+title = "Getting Started"
+icon = "rocket"
+items = [
+    "index",
+    { path = "install", label = "Installation", badge = "New" },
+    { label = "Playground", href = "https://play.example.com", external = true },
+    { title = "Advanced", collapsed = true, items = ["advanced/cache"] },
+]
+
+[search]
+enabled = true
+mode = "hybrid"
+modal = "inline"
+max_results = 20
+typo_tolerance = true
+max_edit_distance = 1
+
+[versions]
+enabled = true
+current_label = "v2 (Latest)"
+default_version = "v2"
+
+[[versions.versions]]
+id = "v2"
+label = "2.0"
+path = "v2"
+
+[[versions.versions]]
+id = "v1"
+label = "1.0"
+path = "v1"
+banner = "Upgrade to v2"
+deprecated = true
+
+[i18n]
+default_locale = "en"
+
+[[i18n.locales]]
+code = "en"
+label = "English"
+dir = "ltr"
+
+[[i18n.locales]]
+code = "ar"
+label = "Arabic"
+dir = "rtl"
+fallback = "en"
+
+[openapi]
+specs = ["specs/v2.yaml"]
+route_prefix = "/reference"
+playground = true
+proxy_url = "https://proxy.example.com"
+code_languages = ["curl", "blood", "rust"]
+
+[seo]
+sitemap = true
+robots = true
+og_image = "/img/og.png"
+auto_og_cards = true
+twitter_handle = "@bloodlang"
+json_ld = true
+
+[rss]
+enabled = true
+changelog_dir = "changelog"
+feed_path = "/changelog.xml"
+limit = 25
+
+[llms]
+enabled = true
+full_text = false
+raw_markdown = true
+
+[mcp]
+enabled = true
+transport = "http"
+host = "0.0.0.0"
+port = 8080
+
+[markdown]
+gfm = true
+math = true
+mermaid = true
+syntax_highlight = true
+line_numbers = true
+strict_links = false
+toc_min_depth = 2
+toc_max_depth = 5
+
+[[plugins]]
+name = "analytics"
+command = "bdocs-analytics"
+enabled = true
+options = { domain = "docs.blood-lang.org", sample = 100 }
+
+[[plugins]]
+name = "raw-plugin"
+enabled = false
+options_json = "{\"mode\":\"strict\"}"
+"##
+
+    let cfg = parse_config_auto("blood-docs.toml", toml_src)?
+    assert cfg.title == "Blood Docs"
+    assert cfg.description == "Native documentation engine"
+    assert cfg.base_url == "https://docs.blood-lang.org"
+    assert cfg.base_path == "/docs"
+    assert cfg.src_dir == "content"
+    assert cfg.out_dir == "public"
+    assert cfg.cache_dir == ".cache/bdocs"
+    assert !cfg.clean_urls
+
+    assert cfg.theme.preset == "editorial"
+    assert cfg.theme.accent_light == "#b91c1c"
+    assert cfg.theme.accent_dark == "#f87171"
+    assert cfg.theme.dark_mode == "toggle"
+    assert cfg.theme.custom_css == ["styles/custom.css", "styles/print.css"]
+    assert cfg.theme.logo_light == .Some("/img/logo-light.svg")
+    assert cfg.theme.logo_dark == .Some("/img/logo-dark.svg")
+    assert cfg.theme.favicon == .Some("/favicon.svg")
+    assert cfg.theme.font_sans == .Some("Inter")
+    assert cfg.theme.font_mono == .Some("JetBrains Mono")
+    assert cfg.theme.zero_js_reading
+
+    // Sidebar explicitly provided -> auto_sidebar defaults to false
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar.len() == 1u64
+    assert cfg.nav.sidebar[0u64].title == "Getting Started"
+    assert cfg.nav.sidebar[0u64].icon == .Some("rocket")
+    assert cfg.nav.sidebar[0u64].items.len() == 4u64
+    assert cfg.nav.sidebar[0u64].items[0u64] == .Page { path: "index", label: .None, badge: .None }
+    assert cfg.nav.sidebar[0u64].items[1u64]
+        == .Page { path: "install", label: .Some("Installation"), badge: .Some("New") }
+    assert cfg.nav.sidebar[0u64].items[2u64]
+        == .Link { label: "Playground", href: "https://play.example.com", external: true }
+    assert cfg.nav.sidebar[0u64].items[3u64]
+        == .Group {
+            group: NavGroup {
+                title: "Advanced",
+                collapsed: true,
+                icon: .None,
+                items: [.Page { path: "advanced/cache", label: .None, badge: .None }],
+            },
+        }
+    assert cfg.nav.header_links.len() == 1u64
+    assert cfg.nav.footer_links.len() == 1u64
+    assert cfg.nav.repo_url == .Some("https://github.com/example/docs")
+
+    assert cfg.search.mode == .Hybrid
+    assert cfg.search.modal == .Inline
+    assert cfg.search.max_results == 20u64
+    assert cfg.search.max_edit_distance == 1u64
+
+    assert cfg.versions.enabled
+    assert cfg.versions.default_version == "v2"
+    assert cfg.versions.versions.len() == 2u64
+    assert cfg.versions.versions[1u64].deprecated
+    assert cfg.versions.versions[1u64].banner == .Some("Upgrade to v2")
+
+    assert cfg.i18n.locales.len() == 2u64
+    assert cfg.i18n.locales[1u64].dir == .Rtl
+    assert cfg.i18n.locales[1u64].fallback == .Some("en")
+
+    assert cfg.openapi.specs == ["specs/v2.yaml"]
+    assert cfg.openapi.route_prefix == "/reference"
+    assert cfg.openapi.proxy_url == .Some("https://proxy.example.com")
+    assert cfg.openapi.code_languages == ["curl", "blood", "rust"]
+
+    assert cfg.seo.auto_og_cards
+    assert cfg.seo.twitter_handle == .Some("@bloodlang")
+
+    assert cfg.rss.enabled
+    assert cfg.rss.changelog_dir == .Some("changelog")
+    assert cfg.rss.feed_path == "/changelog.xml"
+    assert cfg.rss.limit == 25u64
+
+    assert cfg.llms.enabled
+    assert !cfg.llms.full_text
+    assert cfg.llms.raw_markdown
+
+    assert cfg.mcp.enabled
+    assert cfg.mcp.transport == "http"
+    assert cfg.mcp.port == 8080u64
+
+    assert cfg.markdown.math
+    assert cfg.markdown.mermaid
+    assert cfg.markdown.line_numbers
+    assert !cfg.markdown.strict_links
+    assert cfg.markdown.toc_max_depth == 5u64
+
+    assert cfg.plugins.len() == 2u64
+    assert cfg.plugins[0u64].name == "analytics"
+    assert cfg.plugins[0u64].command == .Some("bdocs-analytics")
+    assert cfg.plugins[0u64].options_json == "{\"domain\":\"docs.blood-lang.org\",\"sample\":100}"
+    assert cfg.plugins[1u64].options_json == "{\"mode\":\"strict\"}"
+    assert !cfg.plugins[1u64].enabled
+
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_json_config parses native blood-docs.json schema" {
+    let json_src = r##"{
+        "title": "Native JSON Docs",
+        "base_url": "https://example.com",
+        "base_path": "/guide",
+        "src_dir": "pages",
+        "out_dir": "build",
+        "theme": {
+            "preset": "minimal",
+            "accent_light": "#111827",
+            "dark_mode": "dark",
+            "logo_light": null,
+            "zero_js_reading": false
+        },
+        "search": {
+            "mode": "semantic",
+            "modal": "inline",
+            "max_results": 15,
+            "max_edit_distance": 3
+        },
+        "openapi": {
+            "specs": ["openapi.json"],
+            "route_prefix": "/api/v1",
+            "playground": false
+        },
+        "plugins": [
+            {
+                "name": "mermaid-cache",
+                "options": { "theme": "dark", "scale": 2 }
+            }
+        ]
+    }"##
+
+    let cfg = parse_config_auto("blood-docs.json", json_src)?
+    assert cfg.title == "Native JSON Docs"
+    assert cfg.base_path == "/guide"
+    assert cfg.src_dir == "pages"
+    assert cfg.out_dir == "build"
+    assert cfg.theme.preset == "minimal"
+    assert cfg.theme.accent_light == "#111827"
+    assert cfg.theme.dark_mode == "dark"
+    assert cfg.theme.logo_light == .None
+    assert !cfg.theme.zero_js_reading
+    assert cfg.search.mode == .Semantic
+    assert cfg.search.modal == .Inline
+    assert cfg.search.max_results == 15u64
+    assert cfg.search.max_edit_distance == 3u64
+    assert cfg.openapi.specs == ["openapi.json"]
+    assert cfg.openapi.route_prefix == "/api/v1"
+    assert !cfg.openapi.playground
+    assert cfg.plugins.len() == 1u64
+    assert cfg.plugins[0u64].options_json == "{\"theme\":\"dark\",\"scale\":2}"
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_json_config supports Mintlify docs.json drop-in compatibility" {
+    let mintlify_src = r##"{
+        "$schema": "https://mintlify.com/docs.json",
+        "theme": "maple",
+        "name": "Acme Developer Hub",
+        "description": "SDK and API documentation",
+        "favicon": "/favicon.svg",
+        "logo": {
+            "light": "/logo/light.svg",
+            "dark": "/logo/dark.svg"
+        },
+        "colors": {
+            "primary": "#0D9373",
+            "light": "#07C983",
+            "dark": "#0D9373"
+        },
+        "appearance": {
+            "default": "dark"
+        },
+        "fonts": {
+            "body": { "family": "Plus Jakarta Sans" }
+        },
+        "openapi": ["api/core.yaml", "api/webhooks.yaml"],
+        "api": {
+            "openapi": "api/billing.yaml",
+            "playground": { "mode": "hide" }
+        },
+        "navbar": {
+            "links": [
+                { "label": "Support", "href": "mailto:support@acme.dev" }
+            ]
+        },
+        "footer": {
+            "links": [
+                {
+                    "header": "Resources",
+                    "items": [
+                        { "label": "Status", "href": "https://status.acme.dev" }
+                    ]
+                }
+            ]
+        },
+        "navigation": {
+            "tabs": [
+                {
+                    "tab": "Guides",
+                    "groups": [
+                        {
+                            "group": "Getting Started",
+                            "pages": [
+                                "introduction",
+                                "quickstart",
+                                {
+                                    "group": "SDKs",
+                                    "pages": ["sdks/python", "sdks/blood"]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "tab": "API Reference",
+                    "openapi": "api/extra.yaml",
+                    "pages": ["api/overview"]
+                },
+                {
+                    "tab": "Blog",
+                    "href": "https://acme.dev/blog"
+                }
+            ]
+        }
+    }"##
+
+    let cfg = parse_config_auto("docs.json", mintlify_src)?
+    assert cfg.title == "Acme Developer Hub"
+    assert cfg.description == "SDK and API documentation"
+    assert cfg.theme.preset == "minimal"
+    assert cfg.theme.accent_light == "#0D9373"
+    assert cfg.theme.accent_dark == "#07C983"
+    assert cfg.theme.dark_mode == "dark"
+    assert cfg.theme.logo_light == .Some("/logo/light.svg")
+    assert cfg.theme.logo_dark == .Some("/logo/dark.svg")
+    assert cfg.theme.favicon == .Some("/favicon.svg")
+    assert cfg.theme.font_sans == .Some("Plus Jakarta Sans")
+
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar.len() == 2u64
+    assert cfg.nav.sidebar[0u64].title == "Guides"
+    assert cfg.nav.sidebar[1u64].title == "API Reference"
+    assert cfg.nav.header_links.len() == 2u64
+    assert cfg.nav.header_links[0u64].label == "Support"
+    assert cfg.nav.header_links[1u64].label == "Blog"
+    assert cfg.nav.header_links[1u64].external
+    assert cfg.nav.footer_links.len() == 1u64
+    assert cfg.nav.footer_links[0u64].label == "Status"
+
+    assert cfg.openapi.specs == ["api/core.yaml", "api/webhooks.yaml", "api/billing.yaml", "api/extra.yaml"]
+    assert !cfg.openapi.playground
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_json_config supports Mintlify single-string openapi, navigation.groups, and native override" {
+    let src = r##"{
+        "name": "Mintlify Name",
+        "title": "Native Title Wins",
+        "colors": { "primary": "#16A34A" },
+        "openapi": "openapi.yaml",
+        "navigation": {
+            "groups": [
+                { "group": "Start", "pages": ["intro", "install"] }
+            ],
+            "versions": [
+                { "version": "v2", "default": true },
+                { "version": "v1" }
+            ],
+            "languages": [
+                { "language": "en", "default": true },
+                { "language": "es" }
+            ]
+        }
+    }"##
+
+    let cfg = parse_json_config(src)?
+    assert cfg.title == "Native Title Wins"
+    assert cfg.theme.accent_light == "#16A34A"
+    assert cfg.theme.accent_dark == "#16A34A"
+    assert cfg.openapi.specs == ["openapi.yaml"]
+    assert cfg.nav.sidebar.len() == 1u64
+    assert cfg.nav.sidebar[0u64].title == "Start"
+    assert cfg.versions.enabled
+    assert cfg.versions.default_version == "v2"
+    assert cfg.versions.versions.len() == 2u64
+    assert cfg.i18n.default_locale == "en"
+    assert cfg.i18n.locales.len() == 2u64
+    assert validate_config(cfg).is_empty()
+}
+
+test "parse_config_auto rejects unsupported extensions and malformed inputs" {
+    let bad_ext = try parse_config_auto("blood-docs.yaml", "title: bad")
+    assert bad_ext.is_err()
+    if bad_ext is .Err(err) {
+        assert err.kind == .UnsupportedFormat
+        assert err.to_diagnostic("blood-docs.yaml").code == "BD_CFG_FORMAT"
+    }
+
+    let bad_toml = try parse_toml_config("title = [unterminated")
+    assert bad_toml.is_err()
+    if bad_toml is .Err(err) {
+        assert err.kind == .Syntax
+        assert err.line == 1u64
+    }
+
+    let bad_json = try parse_json_config("{\"title\": }")
+    assert bad_json.is_err()
+    if bad_json is .Err(err) {
+        assert err.kind == .Syntax
+        assert err.line == 1u64
+    }
+
+    let bad_type = try parse_toml_config("clean_urls = \"yes\"")
+    assert bad_type.is_err()
+    if bad_type is .Err(err) {
+        assert err.kind == .InvalidType
+        assert err.path == "clean_urls"
+    }
+
+    let bad_enum = try parse_json_config("{\"search\":{\"mode\":\"fuzzy-magic\"}}")
+    assert bad_enum.is_err()
+    if bad_enum is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "search.mode"
+    }
+
+    let neg_u64 = try parse_toml_config("[search]\nmax_results = -5\n")
+    assert neg_u64.is_err()
+    if neg_u64 is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "search.max_results"
+    }
+
+    let missing_plugin_name = try parse_toml_config("[[plugins]]\nenabled = true\n")
+    assert missing_plugin_name.is_err()
+    if missing_plugin_name is .Err(err) {
+        assert err.kind == .MissingField
+        assert err.path == "plugins[0].name"
+    }
+
+    let non_obj_json = try parse_json_config("[1, 2, 3]")
+    assert non_obj_json.is_err()
+    if non_obj_json is .Err(err) {
+        assert err.kind == .InvalidType
+    }
+}
+
+test "parse_json_config supports legacy Mintlify navigation array, anchors, and string logo" {
+    let legacy = r##"{
+        "name": "Legacy Mint",
+        "logo": "/brand/logo.svg",
+        "favicon": { "light": "/fav-light.ico", "dark": "/fav-dark.ico" },
+        "navigation": [
+            { "group": "Core", "pages": ["intro", "architecture"] }
+        ]
+    }"##
+
+    let cfg = parse_json_config(legacy)?
+    assert cfg.title == "Legacy Mint"
+    assert cfg.theme.logo_light == .Some("/brand/logo.svg")
+    assert cfg.theme.logo_dark == .Some("/brand/logo.svg")
+    assert cfg.theme.favicon == .Some("/fav-light.ico")
+    assert !cfg.nav.auto_sidebar
+    assert cfg.nav.sidebar.len() == 1u64
+    assert cfg.nav.sidebar[0u64].title == "Core"
+    assert cfg.nav.sidebar[0u64].items.len() == 2u64
+
+    let with_anchors = r##"{
+        "name": "Anchored",
+        "navigation": {
+            "pages": ["overview"],
+            "anchors": [
+                { "anchor": "Community", "href": "https://discord.gg/example" }
+            ]
+        }
+    }"##
+    let cfg2 = parse_json_config(with_anchors)?
+    assert cfg2.nav.sidebar.len() == 1u64
+    assert cfg2.nav.sidebar[0u64].title == "Documentation"
+    assert cfg2.nav.header_links.len() == 1u64
+    assert cfg2.nav.header_links[0u64].label == "Community"
+    assert cfg2.nav.header_links[0u64].external
+}
+
+test "validate_config catches invalid config invariants" {
+    let bad = SiteConfig {
+        base_url: "ftp://invalid.example.com",
+        base_path: "docs/../secret",
+        src_dir: "  ",
+        out_dir: "",
+        cache_dir: "",
+        theme: ThemeConfig { preset: "neon", dark_mode: "auto" },
+        search: SearchConfig { enabled: true, max_results: 0u64, max_edit_distance: 4u64 },
+        versions: VersionsConfig {
+            enabled: true,
+            default_version: "v9",
+            versions: [
+                VersionEntry { id: "v1", label: "1.0" },
+                VersionEntry { id: "v1", label: "1.0 duplicate" },
+            ],
+        },
+        i18n: I18nConfig {
+            default_locale: "de",
+            locales: [
+                LocaleEntry { code: "en", label: "English" },
+                LocaleEntry { code: "en", label: "English Dup", fallback: .Some("fr") },
+            ],
+        },
+        openapi: OpenApiConfig { route_prefix: "api" },
+        rss: RssConfig { enabled: true, feed_path: "rss.xml", limit: 0u64 },
+        mcp: McpConfig { enabled: true, transport: "grpc", port: 0u64 },
+        markdown: MarkdownConfig { toc_min_depth: 5u64, toc_max_depth: 2u64 },
+        plugins: [
+            PluginConfig { name: "" },
+            PluginConfig { name: "dup" },
+            PluginConfig { name: "dup" },
+        ],
+    }
+
+    let diags = validate_config(bad)
+    assert has_diag_code(diags, "BD_CFG_EMPTY_SRC_DIR")
+    assert has_diag_code(diags, "BD_CFG_EMPTY_OUT_DIR")
+    assert has_diag_code(diags, "BD_CFG_EMPTY_CACHE_DIR")
+    assert has_diag_code(diags, "BD_CFG_INVALID_BASE_PATH")
+    assert has_diag_code(diags, "BD_CFG_INVALID_BASE_URL")
+    assert has_diag_code(diags, "BD_CFG_THEME_PRESET")
+    assert has_diag_code(diags, "BD_CFG_THEME_DARK_MODE")
+    assert has_diag_code(diags, "BD_CFG_SEARCH_EDIT_DISTANCE")
+    assert has_diag_code(diags, "BD_CFG_SEARCH_MAX_RESULTS")
+    assert has_diag_code(diags, "BD_CFG_TOC_RANGE")
+    assert has_diag_code(diags, "BD_CFG_DUP_VERSION")
+    assert has_diag_code(diags, "BD_CFG_UNKNOWN_DEFAULT_VERSION")
+    assert has_diag_code(diags, "BD_CFG_DUP_LOCALE")
+    assert has_diag_code(diags, "BD_CFG_UNKNOWN_DEFAULT_LOCALE")
+    assert has_diag_code(diags, "BD_CFG_UNKNOWN_LOCALE_FALLBACK")
+    assert has_diag_code(diags, "BD_CFG_OPENAPI_PREFIX")
+    assert has_diag_code(diags, "BD_CFG_RSS_FEED_PATH")
+    assert has_diag_code(diags, "BD_CFG_RSS_LIMIT")
+    assert has_diag_code(diags, "BD_CFG_MCP_TRANSPORT")
+    assert has_diag_code(diags, "BD_CFG_EMPTY_PLUGIN_NAME")
+    assert has_diag_code(diags, "BD_CFG_DUP_PLUGIN")
+
+    // Same src_dir and out_dir
+    let same_dir = SiteConfig { src_dir: "./docs", out_dir: "docs/" }
+    assert has_diag_code(validate_config(same_dir), "BD_CFG_SAME_SRC_OUT")
+
+    // Trailing slash base_path warning
+    let slash_cfg = SiteConfig { base_path: "/docs/" }
+    let slash_diags = validate_config(slash_cfg)
+    assert slash_diags.len() == 1u64
+    assert slash_diags[0u64].severity == .Warning
+    assert slash_diags[0u64].code == "BD_CFG_BASE_PATH_SLASH"
+
+    // HTTP MCP port validation
+    let bad_port = SiteConfig { mcp: McpConfig { enabled: true, transport: "http", port: 70000u64 } }
+    assert has_diag_code(validate_config(bad_port), "BD_CFG_MCP_PORT")
+}
