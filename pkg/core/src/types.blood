@@ -309,8 +309,27 @@ pub fn slug_to_route(slug: str, options: RouteOptions) -> RoutePath {
     format_route_with_options(segments, is_index, false, options)
 }
 
+priv fn decode_output_spaces(s: str) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        if bytes[i] == '%' && i + 2u64 < len && bytes[i + 1u64] == '2' && bytes[i + 2u64] == '0' {
+            out.push_byte(' ')
+            i += 3u64
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Converts a normalized route into a relative HTML file path under the output directory.
 ///
+/// Decodes URL-encoded spaces (`%20` -> `' '`) so static HTTP servers resolve percent-encoded
+/// request URLs directly to the emitted files on disk.
 /// Under `clean_urls: true`, root `"/"` maps to `"index.html"` and every non-root route maps
 /// unconditionally to `"<trimmed>/index.html"` (so `RoutePath.from_raw(route.path)` produces the
 /// exact same output path regardless of trailing slashes or `.html` stems).
@@ -321,7 +340,7 @@ pub fn RoutePath.to_output_rel_path(route: RoutePath, clean_urls: bool) -> str {
     if norm == "/" {
         return "index.html"
     }
-    let trimmed = norm[1u64..norm.len()].clone()
+    let trimmed = decode_output_spaces(norm[1u64..norm.len()].clone())
     if clean_urls {
         return "$trimmed/index.html"
     }

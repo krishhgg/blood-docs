@@ -232,6 +232,29 @@ test "detect_output_path_collisions flags exact and POSIX file-vs-directory conf
     assert deep[0u64].code == "BD_ROUTE_COLLISION"
 }
 
+test "to_output_rel_path decodes %20 spaces to filesystem spaces and detects encoded space collisions" {
+    let sp_clean = source_path_to_route("hello world.md", clean_urls: true)
+    assert sp_clean.path == "/hello%20world"
+    assert sp_clean.to_output_rel_path(true) == "hello world/index.html"
+    assert RoutePath.from_raw(sp_clean.path).to_output_rel_path(true) == "hello world/index.html"
+
+    let sp_trailing = source_path_to_route("hello world.md", clean_urls: true, trailing_slash: true)
+    assert sp_trailing.path == "/hello%20world/"
+    assert sp_trailing.to_output_rel_path(true) == "hello world/index.html"
+    assert RoutePath.from_raw(sp_trailing.path).to_output_rel_path(true) == "hello world/index.html"
+
+    let sp_html = source_path_to_route("hello world.md", clean_urls: false)
+    assert sp_html.path == "/hello%20world.html"
+    assert sp_html.to_output_rel_path(false) == "hello world.html"
+
+    // `hello world.md` and `hello%20world.md` write the same decoded output path and collide
+    let sp_encoded = source_path_to_route("hello%20world.md", clean_urls: true)
+    assert sp_encoded.to_output_rel_path(true) == "hello world/index.html"
+    let sp_coll = detect_output_path_collisions([sp_clean, sp_encoded], true)
+    assert sp_coll.len() == 1u64
+    assert sp_coll[0u64].code == "BD_ROUTE_COLLISION"
+}
+
 test "format_diagnostic renders severity, code, location, message, and hint" {
     let full = Diagnostic.error("BD001", "invalid base_path")
         .with_location("blood-docs.toml", 4u64, 13u64)
@@ -355,11 +378,11 @@ test "property: normalize_route_path and source_path_to_route are idempotent wit
         let out_rel = route.to_output_rel_path(clean)
         let roundtrip_out = RoutePath.from_raw(route.path).to_output_rel_path(clean)
         let out_matches = if !clean {
-            out_rel == route.path[1u64..route.path.len()]
+            out_rel == decode_output_spaces(route.path[1u64..route.path.len()].clone())
         } else if rn == "/" {
             out_rel == "index.html"
         } else {
-            out_rel == "${rn[1u64..rn.len()]}/index.html"
+            out_rel == "${decode_output_spaces(rn[1u64..rn.len()].clone())}/index.html"
         }
         t.show("norm1", norm1)
         t.show("norm2", norm2)
@@ -437,11 +460,11 @@ test "property: source_path_to_route always produces normalized root-anchored UR
         let out_rel = route.to_output_rel_path(clean)
         let roundtrip_out = RoutePath.from_raw(route.path).to_output_rel_path(clean)
         let out_matches = if !clean {
-            out_rel == route.path[1u64..route.path.len()]
+            out_rel == decode_output_spaces(route.path[1u64..route.path.len()].clone())
         } else if norm == "/" {
             out_rel == "index.html"
         } else {
-            out_rel == "${norm[1u64..norm.len()]}/index.html"
+            out_rel == "${decode_output_spaces(norm[1u64..norm.len()].clone())}/index.html"
         }
         t.show("src_path", src_path)
         t.show("route", route.path)

@@ -1576,4 +1576,82 @@ test "validate_config rejects query, fragment, backslash, control, and dot segme
         }),
         "BD_CFG_INVALID_VERSION_PATH",
     )
+
+    // Locale route-prefix collisions after case-insensitive / route normalization
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            i18n: I18nConfig {
+                default_locale: "en",
+                locales: [
+                    LocaleEntry { code: "en", label: "English" },
+                    LocaleEntry { code: "EN", label: "English Upper" },
+                ],
+            },
+        }),
+        "BD_CFG_DUP_LOCALE",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            i18n: I18nConfig {
+                default_locale: "en",
+                locales: [
+                    LocaleEntry { code: "en/", label: "English Slash" },
+                    LocaleEntry { code: "en", label: "English" },
+                ],
+            },
+        }),
+        "BD_CFG_DUP_LOCALE",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            i18n: I18nConfig {
+                default_locale: "en",
+                locales: [
+                    LocaleEntry { code: "en", label: "English" },
+                    LocaleEntry { code: "fr?v=1", label: "French" },
+                ],
+            },
+        }),
+        "BD_CFG_INVALID_LOCALE_CODE",
+    )
+}
+
+test "parse_json_config rejects unsupported nested Mintlify navigation keys inside a group" {
+    let nested_tabs = r##"{
+        "name": "Nested Group Tabs",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "Guides",
+                    "tabs": [
+                        { "tab": "Install", "pages": ["intro"], "openapi": "api.yaml" }
+                    ]
+                }
+            ]
+        }
+    }"##
+    let res_tabs = try parse_json_config(nested_tabs)
+    assert res_tabs.is_err()
+    if res_tabs is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.groups[0].tabs"
+    }
+
+    let nested_anchors = r##"{
+        "name": "Nested Group Anchors",
+        "navigation": {
+            "groups": [
+                {
+                    "group": "Guides",
+                    "anchors": [{ "anchor": "API", "pages": ["api"] }]
+                }
+            ]
+        }
+    }"##
+    let res_anchors = try parse_json_config(nested_anchors)
+    assert res_anchors.is_err()
+    if res_anchors is .Err(err) {
+        assert err.kind == .InvalidValue
+        assert err.path == "navigation.groups[0].anchors"
+    }
 }

@@ -47,7 +47,7 @@ test "split_and_parse_frontmatter handles no-frontmatter documents in O(1) path"
     assert bom_doc.body_view(bom_plain) == "# Hello BOM\n"
 }
 
-test "split_and_parse_frontmatter parses flat YAML via fast path with exact offsets" {
+test "split_and_parse_frontmatter parses flat YAML frontmatter with exact offsets" {
     let src = "---\ntitle: Getting Started\ndescription: Fast native docs\nslug: /start\nlayout: guide\nsidebar_label: Start Here\nsidebar_position: 3\ndraft: true\nhidden: false\ntoc: false\ntoc_depth: 3\nauthor: Ada\ndate: 2026-04-12\ncanonical: https://docs.example.com/start\nog_image: /og/start.png\nopenapi: GET /v1/users\nbadge: Beta\n# comment line\ncustom_key: custom_val\n---\n# Body\nHello!\n"
 
     let doc = split_and_parse_frontmatter(src)?
@@ -107,7 +107,7 @@ test "split_and_parse_frontmatter parses complex YAML lists, quotes, multiline, 
     assert anc_doc.body_view(anchored) == "# 本文\n"
 }
 
-test "split_and_parse_frontmatter preserves UTF-8 boundaries on flat fast-path and TOML" {
+test "split_and_parse_frontmatter preserves UTF-8 boundaries on YAML and TOML" {
     let flat_utf8 = "---\ntitle: 日本語ドキュメント\nauthor: René\n---\n# ようこそ\n"
     let d1 = split_and_parse_frontmatter(flat_utf8)?
     assert d1.frontmatter.title == .Some("日本語ドキュメント")

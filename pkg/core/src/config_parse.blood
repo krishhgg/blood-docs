@@ -1375,6 +1375,21 @@ priv fn json_parse_nav_group_with(
                             message: "expected array of navigation items",
                         },
                     }
+                } else if allow_mintlify
+                    && (k == "tabs"
+                        || k == "anchors"
+                        || k == "versions"
+                        || k == "languages"
+                        || k == "dropdowns"
+                        || k == "products"
+                        || k == "menu"
+                        || k == "global")
+                {
+                    fail ConfigError {
+                        kind: .InvalidValue,
+                        path: p,
+                        message: "unsupported Mintlify navigation construct '$k' inside group",
+                    }
                 }
             }
             let .Some(t) = first_some2(move title_primary, move title_group) else {
@@ -3503,6 +3518,7 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
         ))
     }
     let seen_locales = Set.new<str>()
+    let seen_locale_routes = Set.new<str>()
     for loc in config.i18n.locales {
         let code_trimmed = loc.code.trim()
         if code_trimmed.is_empty() {
@@ -3512,11 +3528,24 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
                 "BD_CFG_INVALID_LOCALE_CODE",
                 "locale entry code '${loc.code}' must not have leading or trailing whitespace",
             ))
+        } else if !is_valid_url_path(loc.code, false) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_INVALID_LOCALE_CODE",
+                "invalid locale code '${loc.code}': must be a clean URL prefix with no whitespace, control bytes, '?', '#', '\\', '//', or '.'/'..' segments",
+            ))
         } else if !seen_locales.insert(loc.code.clone()) {
             diags.push(Diagnostic.error(
                 "BD_CFG_DUP_LOCALE",
                 "duplicate locale code '${loc.code}'",
             ))
+        } else {
+            let norm_locale_route = std.text.ascii_lower_str(normalize_route_path(loc.code))
+            if !seen_locale_routes.insert(move norm_locale_route) {
+                diags.push(Diagnostic.error(
+                    "BD_CFG_DUP_LOCALE",
+                    "locale code '${loc.code}' collides with another locale after route normalization",
+                ))
+            }
         }
     }
     if !config.i18n.locales.is_empty() && def_locale_valid && !seen_locales.contains(config.i18n.default_locale) {
