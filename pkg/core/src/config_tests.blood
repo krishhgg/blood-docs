@@ -1502,6 +1502,53 @@ test "validate_config rejects query, fragment, backslash, control, and dot segme
         validate_config(SiteConfig { base_path: "/docs/%2e%2e/sub" }),
         "BD_CFG_INVALID_BASE_PATH",
     )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%2fb" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%5cb" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%00/b" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/%FF/b" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/a/100%" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+
+    // Valid unencoded, lowercase percent-encoded, UTF-8, and Mintlify SemVer+build URL prefixes
+    assert validate_config(SiteConfig { base_path: "/C++" }).is_empty()
+    assert validate_config(SiteConfig { base_path: "/caf%c3%a9" }).is_empty()
+    assert validate_config(SiteConfig { base_path: "/café" }).is_empty()
+
+    let mintlify_build_ver = r##"{
+        "name": "SemVer Docs",
+        "navigation": {
+            "versions": [
+                {
+                    "version": "v1.2.3+build.42",
+                    "groups": [{ "group": "Guide", "pages": ["intro"] }]
+                }
+            ]
+        }
+    }"##
+    let mv_cfg = parse_json_config(mintlify_build_ver)?
+    assert mv_cfg.versions.versions.len() == 1u64
+    assert mv_cfg.versions.versions[0u64].path == "v1.2.3+build.42"
+    assert validate_config(mv_cfg).is_empty()
+    let mv_route = source_path_to_route(
+        "intro.md",
+        version_prefix: .Some(mv_cfg.versions.versions[0u64].path.clone()),
+    )
+    assert mv_route.path == "/v1.2.3%2Bbuild.42/intro"
+    assert mv_route.to_output_rel_path(true) == "v1.2.3+build.42/intro/index.html"
 
     // openapi.route_prefix
     assert has_diag_code(
