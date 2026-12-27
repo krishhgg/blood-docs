@@ -234,3 +234,98 @@ test "verify_html_script_policy enforces foreign-content scanning and HTML RCDAT
     let after_svg = "<svg><circle r=\"5\" /></svg><title>Using <script></title>"
     assert is_strict_zero_js_html(after_svg)
 }
+
+test "verify_html_script_policy tracks WHATWG HTML integration points inside svg and math" {
+    // HTML integration points inside <svg> enter HTML namespace for descendants
+    assert is_strict_zero_js_html(
+        "<svg><foreignObject><textarea>Using the <script> tag</textarea></foreignObject></svg>",
+    )
+    assert is_strict_zero_js_html(
+        "<svg><foreignObject><title>Using <script></title></foreignObject></svg>",
+    )
+    assert is_strict_zero_js_html(
+        "<svg><desc><textarea>Using <script></textarea></desc></svg>",
+    )
+
+    // Real <script> inside <foreignObject> is still rejected
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><foreignObject><script>alert(1)</script></foreignObject></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_SCRIPT_FORBIDDEN",
+    )
+
+    // Nested <svg> inside <foreignObject> re-enters SVG namespace
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><foreignObject><svg><style><img src=x onerror=alert(1)></style></svg></foreignObject></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+
+    // <svg><title> itself stays in Data state so nested tags are scanned
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><title><img src=x onerror=alert(1)></title></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<svg><style><img src=x onerror=alert(1)></style></svg>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+
+    // MathML text integration points and HTML-encoded annotation-xml
+    assert is_strict_zero_js_html(
+        "<math><mtext><textarea>Using <script></textarea></mtext></math>",
+    )
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml encoding=\"text/html\"><textarea>Using <script></textarea></annotation-xml></math>",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><annotation-xml><style><img src=x onerror=alert(1)></style></annotation-xml></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+}
+
+test "verify_html_script_policy_bounded reports exact incremental UTF-8/CRLF line-col and caps output" {
+    let html_doc = "\u{FEFF}<p>Café 日本</p>\r\n<div><img src=\"x\" onerror=\"1\"></div>\n  <a href=\"javascript:2\">🚀</a>\r\n<script onload=\"3\">x</script>\n"
+    let all = verify_html_script_policy(html_doc, .NoScripts)
+    assert all.len() == 4u64
+
+    // Violation 0: onerror on line 2, col 19 ("<div><img src=\"x\" " is 18 chars)
+    assert all[0u64].code == "BD_SAFE_EVENT_HANDLER"
+    assert all[0u64].line == 2u64
+    assert all[0u64].col == 19u64
+
+    // Violation 1: href on line 3, col 6 ("  <a " is 5 chars)
+    assert all[1u64].code == "BD_SAFE_EXECUTABLE_URL"
+    assert all[1u64].line == 3u64
+    assert all[1u64].col == 6u64
+
+    // Violation 2: onload on line 4, col 9 ("<script " is 8 chars)
+    assert all[2u64].code == "BD_SAFE_EVENT_HANDLER"
+    assert all[2u64].line == 4u64
+    assert all[2u64].col == 9u64
+
+    // Violation 3: <script> tag on line 4, col 1 (using pre-captured tag_loc)
+    assert all[3u64].code == "BD_SAFE_SCRIPT_FORBIDDEN"
+    assert all[3u64].line == 4u64
+    assert all[3u64].col == 1u64
+
+    // Bounded verification caps diagnostics cleanly
+    assert verify_html_script_policy_bounded(html_doc, .NoScripts, 0u64).is_empty()
+    let capped = verify_html_script_policy_bounded(html_doc, .NoScripts, 2u64)
+    assert capped.len() == 2u64
+    assert capped[0u64] == all[0u64]
+    assert capped[1u64] == all[1u64]
+}

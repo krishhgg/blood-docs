@@ -494,8 +494,160 @@ priv fn skip_raw_text_element(bytes: [u8], start_pos: u64, tag_name: str) -> u64
     len
 }
 
-priv fn make_safety_diag(html_str: str, offset: u64, code: str, message: str) -> bdocs.core.Diagnostic {
-    let loc = line_col_at(html_str, offset)
+@derive(Copy, Eq)
+priv enum NsKind {
+    Html,
+    Svg,
+    Math,
+}
+
+@derive(Copy, Eq)
+priv enum NsTag {
+    Svg,
+    Math,
+    ForeignObject,
+    Desc,
+    Title,
+    Mi,
+    Mo,
+    Mn,
+    Ms,
+    Mtext,
+    AnnotationXml,
+}
+
+@derive(Copy, Eq)
+priv struct NsFrame {
+    priv ns: NsKind,
+    priv tag: NsTag,
+}
+
+priv fn current_ns(stack: [NsFrame]) -> NsKind {
+    let n = stack.len()
+    if n == 0u64 { .Html } else { stack[n - 1u64].ns }
+}
+
+priv fn classify_ns_tag(bytes: [u8], from: u64, to: u64) -> Option<NsTag> {
+    match to - from {
+        2u64 => {
+            if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mi") { .Some(.Mi) }
+            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mo") { .Some(.Mo) }
+            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mn") { .Some(.Mn) }
+            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "ms") { .Some(.Ms) }
+            else { .None }
+        },
+        3u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "svg") { .Some(.Svg) } else { .None },
+        4u64 => {
+            if std.bytes.eq_ignore_ascii_case(bytes, from, to, "math") { .Some(.Math) }
+            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "desc") { .Some(.Desc) }
+            else { .None }
+        },
+        5u64 => {
+            if std.bytes.eq_ignore_ascii_case(bytes, from, to, "title") { .Some(.Title) }
+            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mtext") { .Some(.Mtext) }
+            else { .None }
+        },
+        13u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "foreignobject") { .Some(.ForeignObject) } else { .None },
+        14u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "annotation-xml") { .Some(.AnnotationXml) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn is_html_annotation_encoding(decoded: [u8]) -> bool {
+    let (st, en) = trim_ascii_ws_bounds(decoded, 0u64, decoded.len())
+    std.bytes.eq_ignore_ascii_case(decoded, st, en, "text/html")
+        || std.bytes.eq_ignore_ascii_case(decoded, st, en, "application/xhtml+xml")
+}
+
+priv fn pop_ns_on_end_tag(mut stack: Vec<NsFrame>, end_tag: NsTag) {
+    let n = stack.len()
+    if n == 0u64 {
+        return
+    }
+    match end_tag {
+        .Svg | .Math => {
+            let i = n
+            while i > 0u64 {
+                i -= 1u64
+                if stack[i].tag == end_tag {
+                    stack.truncate(i)
+                    return
+                }
+            }
+        },
+        .ForeignObject | .Desc | .Title | .Mi | .Mo | .Mn | .Ms | .Mtext | .AnnotationXml => {
+            let top = stack[n - 1u64]
+            if top.ns == .Html && top.tag == end_tag {
+                stack.truncate(n - 1u64)
+            }
+        },
+    }
+}
+
+/// Forward-only incremental `LineCol` cursor matching `line_col_at` in O(N) total time across a
+/// document (including leading UTF-8 BOM, LF, CRLF, lone CR, and UTF-8 scalar columns).
+@derive(Copy)
+priv struct LineColCursor {
+    priv pos: u64,
+    priv line: u64,
+    priv column: u64,
+}
+
+priv fn LineColCursor.new(src: str) -> LineColCursor {
+    let bytes: [u8] = src
+    let start: u64 = if bytes.len() >= 3u64
+        && bytes[0u64] == 0xEFu8
+        && bytes[1u64] == 0xBBu8
+        && bytes[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    LineColCursor { pos: start, line: 1u64, column: 1u64 }
+}
+
+priv fn LineColCursor.advance_to(mut cur: LineColCursor, src: str, byte_offset: u64) -> LineCol {
+    let bytes: [u8] = src
+    let len = bytes.len()
+    let clamped = std.num.min<u64>(byte_offset, len)
+    let target = src.floor_char_boundary(clamped)
+    if target < cur.pos {
+        return line_col_at(src, byte_offset)
+    }
+    while cur.pos < target {
+        let b = bytes[cur.pos]
+        if b == '\n' {
+            cur.line += 1u64
+            cur.column = 1u64
+            cur.pos += 1u64
+        } else if b == '\r' {
+            if cur.pos + 1u64 < len && bytes[cur.pos + 1u64] == '\n' {
+                if cur.pos + 2u64 <= target {
+                    cur.line += 1u64
+                    cur.column = 1u64
+                    cur.pos += 2u64
+                } else {
+                    break
+                }
+            } else {
+                cur.line += 1u64
+                cur.column = 1u64
+                cur.pos += 1u64
+            }
+        } else if b < 0x80u8 {
+            cur.column += 1u64
+            cur.pos += 1u64
+        } else {
+            let dec = std.text.decode_char(src, cur.pos)
+            cur.column += 1u64
+            cur.pos += dec.len
+        }
+    }
+    LineCol { line: cur.line, column: cur.column }
+}
+
+priv fn make_safety_diag_at(loc: LineCol, code: str, message: str) -> bdocs.core.Diagnostic {
     bdocs.core.Diagnostic {
         severity: .Error,
         code: code.clone(),
@@ -507,15 +659,24 @@ priv fn make_safety_diag(html_str: str, offset: u64, code: str, message: str) ->
     }
 }
 
-/// Verifies rendered HTML against `policy` using a byte-level HTML tag, attribute, comment,
-/// quoted-value, and raw-text (`<script>` / `<style>`) scanner.
-pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdocs.core.Diagnostic> {
+/// Verifies rendered HTML against `policy`, stopping once `max_diagnostics` violations have been
+/// recorded. Uses a byte-level HTML tag, attribute, comment, quoted-value, WHATWG namespace /
+/// integration-point, and raw-text (`<script>` / `<style>` / `<title>` / `<textarea>`) scanner
+/// with an O(N) incremental line/column cursor.
+pub fn verify_html_script_policy_bounded(
+    html_str: str,
+    policy: ScriptPolicy,
+    max_diagnostics: u64,
+) -> Vec<bdocs.core.Diagnostic> {
     let diags: Vec<bdocs.core.Diagnostic> = []
+    if max_diagnostics == 0u64 {
+        return diags
+    }
     let bytes: [u8] = html_str
     let len = bytes.len()
     let dec_buf = std.bytes.Bytes.new()
-    let svg_depth: u64 = 0u64
-    let math_depth: u64 = 0u64
+    let ns_stack: Vec<NsFrame> = []
+    let cursor = LineColCursor.new(html_str)
     let pos: u64 = 0u64
 
     while pos < len {
@@ -546,14 +707,8 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
                 while end_name_end < len && !is_tag_name_delim(bytes[end_name_end]) {
                     end_name_end += 1u64
                 }
-                if std.bytes.eq_ignore_ascii_case(bytes, end_name_start, end_name_end, "svg") {
-                    if svg_depth > 0u64 {
-                        svg_depth -= 1u64
-                    }
-                } else if std.bytes.eq_ignore_ascii_case(bytes, end_name_start, end_name_end, "math") {
-                    if math_depth > 0u64 {
-                        math_depth -= 1u64
-                    }
+                if classify_ns_tag(bytes, end_name_start, end_name_end) is .Some(end_tag) {
+                    pop_ns_on_end_tag(mut ns_stack, end_tag)
                 }
                 pos = skip_tag_attrs_to_gt(bytes, end_name_end)
             } else {
@@ -578,36 +733,28 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
         let is_script_tag = std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "script")
         let is_style_tag = !is_script_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "style")
-        let is_title_tag = !is_script_tag
-            && !is_style_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "title")
         let is_textarea_tag = !is_script_tag
             && !is_style_tag
-            && !is_title_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "textarea")
         let is_link_tag = !is_script_tag
             && !is_style_tag
-            && !is_title_tag
             && !is_textarea_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "link")
-        let is_svg_tag = !is_script_tag
-            && !is_style_tag
-            && !is_title_tag
-            && !is_textarea_tag
-            && !is_link_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "svg")
-        let is_math_tag = !is_script_tag
-            && !is_style_tag
-            && !is_title_tag
-            && !is_textarea_tag
-            && !is_link_tag
-            && !is_svg_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "math")
+        let ns_tag = classify_ns_tag(bytes, name_start, name_end)
+        let is_annotation_xml = ns_tag == .Some(.AnnotationXml)
+
+        let tag_loc = if is_script_tag || is_link_tag {
+            cursor.advance_to(html_str, tag_start)
+        } else {
+            LineCol { line: 1u64, column: 1u64 }
+        }
 
         let script_has_src = false
         let script_type_seen = false
         let script_type_allowed = false
         let link_is_js_resource = false
+        let annotation_encoding_seen = false
+        let annotation_is_html = false
         let tag_closed = false
         let self_closing = false
 
@@ -673,33 +820,42 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
             }
 
             if is_event_handler_attr(bytes, attr_start, attr_end) {
+                let loc = cursor.advance_to(html_str, attr_start)
                 let attr_text = std.text.from_utf8_lossy(bytes[attr_start..attr_end])
-                diags.push(make_safety_diag(
-                    html_str,
-                    attr_start,
+                diags.push(make_safety_diag_at(
+                    loc,
                     "BD_SAFE_EVENT_HANDLER",
                     "inline event handler attribute '$attr_text' is forbidden",
                 ))
+                if diags.len() >= max_diagnostics {
+                    return diags
+                }
             }
             if std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "srcdoc") {
-                diags.push(make_safety_diag(
-                    html_str,
-                    attr_start,
+                let loc = cursor.advance_to(html_str, attr_start)
+                diags.push(make_safety_diag_at(
+                    loc,
                     "BD_SAFE_EXECUTABLE_URL",
                     "attribute 'srcdoc' is forbidden",
                 ))
+                if diags.len() >= max_diagnostics {
+                    return diags
+                }
             }
             if has_value && is_url_bearing_attr(bytes, attr_start, attr_end) {
                 decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
                 let is_ping = std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "ping")
                 if has_executable_url(dec_buf.view_of(), is_ping) {
+                    let loc = cursor.advance_to(html_str, attr_start)
                     let attr_text = std.text.from_utf8_lossy(bytes[attr_start..attr_end])
-                    diags.push(make_safety_diag(
-                        html_str,
-                        attr_start,
+                    diags.push(make_safety_diag_at(
+                        loc,
                         "BD_SAFE_EXECUTABLE_URL",
                         "executable URL in attribute '$attr_text' is forbidden",
                     ))
+                    if diags.len() >= max_diagnostics {
+                        return diags
+                    }
                 }
             }
 
@@ -730,32 +886,43 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
                         link_is_js_resource = true
                     }
                 }
+            } else if is_annotation_xml
+                && !annotation_encoding_seen
+                && std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "encoding")
+            {
+                annotation_encoding_seen = true
+                if has_value {
+                    decode_attr_value_into(bytes[val_start..val_end], mut dec_buf)
+                    annotation_is_html = is_html_annotation_encoding(dec_buf.view_of())
+                }
             }
         }
 
-        let in_foreign = svg_depth > 0u64 || math_depth > 0u64
-        if is_svg_tag && tag_closed && !self_closing {
-            svg_depth += 1u64
-            pos = p
-        } else if is_math_tag && tag_closed && !self_closing {
-            math_depth += 1u64
-            pos = p
-        } else if is_script_tag {
+        let cur_ns = current_ns(ns_stack.view_of())
+        let in_foreign = cur_ns != .Html
+
+        if is_script_tag {
             match policy {
-                .NoScripts => diags.push(make_safety_diag(
-                    html_str,
-                    tag_start,
-                    "BD_SAFE_SCRIPT_FORBIDDEN",
-                    "<script> tags are forbidden under ScriptPolicy.NoScripts",
-                )),
+                .NoScripts => {
+                    diags.push(make_safety_diag_at(
+                        tag_loc,
+                        "BD_SAFE_SCRIPT_FORBIDDEN",
+                        "<script> tags are forbidden under ScriptPolicy.NoScripts",
+                    ))
+                    if diags.len() >= max_diagnostics {
+                        return diags
+                    }
+                },
                 .DataOnly => {
                     if !tag_closed || script_has_src || !script_type_seen || !script_type_allowed {
-                        diags.push(make_safety_diag(
-                            html_str,
-                            tag_start,
+                        diags.push(make_safety_diag_at(
+                            tag_loc,
                             "BD_SAFE_SCRIPT_FORBIDDEN",
                             "<script> under ScriptPolicy.DataOnly requires a closed tag with no src and type application/ld+json or application/json",
                         ))
+                        if diags.len() >= max_diagnostics {
+                            return diags
+                        }
                     }
                 },
                 .Interactive => {},
@@ -775,14 +942,6 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
             } else {
                 skip_raw_text_element(bytes, p, "style")
             }
-        } else if is_title_tag {
-            pos = if !tag_closed {
-                len
-            } else if self_closing || in_foreign {
-                p
-            } else {
-                skip_raw_text_element(bytes, p, "title")
-            }
         } else if is_textarea_tag {
             pos = if !tag_closed {
                 len
@@ -791,15 +950,68 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
             } else {
                 skip_raw_text_element(bytes, p, "textarea")
             }
+        } else if ns_tag is .Some(nt) {
+            match nt {
+                .Svg => {
+                    if tag_closed && !self_closing {
+                        ns_stack.push(NsFrame { ns: .Svg, tag: .Svg })
+                    }
+                    pos = p
+                },
+                .Math => {
+                    if tag_closed && !self_closing {
+                        ns_stack.push(NsFrame { ns: .Math, tag: .Math })
+                    }
+                    pos = p
+                },
+                .Title => {
+                    if cur_ns == .Html {
+                        pos = if !tag_closed {
+                            len
+                        } else if self_closing {
+                            p
+                        } else {
+                            skip_raw_text_element(bytes, p, "title")
+                        }
+                    } else {
+                        if cur_ns == .Svg && tag_closed && !self_closing {
+                            ns_stack.push(NsFrame { ns: .Html, tag: .Title })
+                        }
+                        pos = p
+                    }
+                },
+                .ForeignObject | .Desc => {
+                    if cur_ns == .Svg && tag_closed && !self_closing {
+                        ns_stack.push(NsFrame { ns: .Html, tag: nt })
+                    }
+                    pos = p
+                },
+                .Mi | .Mo | .Mn | .Ms | .Mtext => {
+                    if cur_ns == .Math && tag_closed && !self_closing {
+                        ns_stack.push(NsFrame { ns: .Html, tag: nt })
+                    }
+                    pos = p
+                },
+                .AnnotationXml => {
+                    if cur_ns == .Math && annotation_is_html && tag_closed && !self_closing {
+                        ns_stack.push(NsFrame { ns: .Html, tag: .AnnotationXml })
+                    }
+                    pos = p
+                },
+            }
         } else {
             if is_link_tag && link_is_js_resource {
                 match policy {
-                    .NoScripts | .DataOnly => diags.push(make_safety_diag(
-                        html_str,
-                        tag_start,
-                        "BD_SAFE_JS_RESOURCE",
-                        "<link> script or worker preload is forbidden under active ScriptPolicy",
-                    )),
+                    .NoScripts | .DataOnly => {
+                        diags.push(make_safety_diag_at(
+                            tag_loc,
+                            "BD_SAFE_JS_RESOURCE",
+                            "<link> script or worker preload is forbidden under active ScriptPolicy",
+                        ))
+                        if diags.len() >= max_diagnostics {
+                            return diags
+                        }
+                    },
                     .Interactive => {},
                 }
             }
@@ -810,7 +1022,13 @@ pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdo
     diags
 }
 
+/// Verifies rendered HTML against `policy` using a byte-level HTML tag, attribute, comment,
+/// quoted-value, WHATWG namespace / integration-point, and raw-text scanner.
+pub fn verify_html_script_policy(html_str: str, policy: ScriptPolicy) -> Vec<bdocs.core.Diagnostic> {
+    verify_html_script_policy_bounded(html_str, policy, std.u64.MAX)
+}
+
 /// Returns `true` when `html_str` satisfies `ScriptPolicy.NoScripts` with zero violations.
 pub fn is_strict_zero_js_html(html_str: str) -> bool {
-    verify_html_script_policy(html_str, .NoScripts).is_empty()
+    verify_html_script_policy_bounded(html_str, .NoScripts, 1u64).is_empty()
 }

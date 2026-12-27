@@ -87,15 +87,18 @@ priv struct RenderScratch {
     priv output_truncated: bool,
     priv clean_block_mark: html.Buffer.Mark,
     priv clean_headings_len: u64,
+    priv pre_raw_html_mark: html.Buffer.Mark,
+    priv pre_raw_html_headings_len: u64,
+    priv saw_raw_html: bool,
     priv rollback_on_limit: bool,
-    priv rolled_back_block: bool,
+    priv rolled_back_headings_len: Option<u64>,
     priv cur_span: SourceSpan,
     priv truncated_span: SourceSpan,
 }
 
 priv fn RenderScratch.new() -> RenderScratch {
     let html_buf = html.Buffer.new()
-    let clean_block_mark = html_buf.mark()
+    let init_mark = html_buf.mark()
     RenderScratch {
         html_buf,
         plain_buf: std.bytes.Bytes.new(),
@@ -107,10 +110,13 @@ priv fn RenderScratch.new() -> RenderScratch {
         link_stack: [],
         pending_close_bytes: 0u64,
         output_truncated: false,
-        clean_block_mark,
+        clean_block_mark: init_mark,
         clean_headings_len: 0u64,
+        pre_raw_html_mark: init_mark,
+        pre_raw_html_headings_len: 0u64,
+        saw_raw_html: false,
         rollback_on_limit: false,
-        rolled_back_block: false,
+        rolled_back_headings_len: .None,
         cur_span: SourceSpan.empty(0u64),
         truncated_span: SourceSpan.empty(0u64),
     }
@@ -118,7 +124,9 @@ priv fn RenderScratch.new() -> RenderScratch {
 
 priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.html_buf.clear()
-    s.clean_block_mark = s.html_buf.mark()
+    let init_mark = s.html_buf.mark()
+    s.clean_block_mark = init_mark
+    s.pre_raw_html_mark = init_mark
     s.plain_buf.clear()
     s.alt_buf.clear()
     s.tmp_buf.clear()
@@ -129,8 +137,10 @@ priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.pending_close_bytes = 0u64
     s.output_truncated = false
     s.clean_headings_len = 0u64
+    s.pre_raw_html_headings_len = 0u64
+    s.saw_raw_html = false
     s.rollback_on_limit = false
-    s.rolled_back_block = false
+    s.rolled_back_headings_len = .None
     s.cur_span = SourceSpan.empty(0u64)
     s.truncated_span = SourceSpan.empty(0u64)
 }
@@ -411,10 +421,17 @@ priv fn trigger_output_limit(mut s: RenderScratch) {
     }
     s.output_truncated = true
     s.truncated_span = s.cur_span
-    if s.rollback_on_limit {
+    if s.saw_raw_html {
+        let rolled = s.html_buf.rollback(s.pre_raw_html_mark)
+        assert rolled
+        s.rolled_back_headings_len = .Some(s.pre_raw_html_headings_len)
+        s.open_tags.clear()
+        s.link_stack.clear()
+        s.pending_close_bytes = 0u64
+    } else if s.rollback_on_limit {
         let rolled = s.html_buf.rollback(s.clean_block_mark)
         assert rolled
-        s.rolled_back_block = true
+        s.rolled_back_headings_len = .Some(s.clean_headings_len)
         s.open_tags.clear()
         s.link_stack.clear()
         s.pending_close_bytes = 0u64
@@ -427,7 +444,7 @@ priv fn rollback_on_overflow(mut s: RenderScratch, local_mark: html.Buffer.Mark)
     if s.output_truncated {
         return
     }
-    if s.rollback_on_limit {
+    if s.saw_raw_html || s.rollback_on_limit {
         trigger_output_limit(mut s)
     } else {
         let _ = s.html_buf.rollback(local_mark)
@@ -513,6 +530,11 @@ priv fn write_raw(mut s: RenderScratch, raw: [u8], max_out: u64) -> bool {
     if s.html_buf.len() + s.pending_close_bytes > max_out {
         rollback_on_overflow(mut s, mark)
         return false
+    }
+    if !s.saw_raw_html {
+        s.pre_raw_html_mark = s.clean_block_mark
+        s.pre_raw_html_headings_len = s.clean_headings_len
+        s.saw_raw_html = true
     }
     true
 }
@@ -994,7 +1016,7 @@ priv fn render_batch(
         if s.output_truncated {
             return
         }
-        if s.open_tags.is_empty() {
+        if s.open_tags.is_empty() && !s.saw_raw_html {
             s.clean_block_mark = s.html_buf.mark()
             s.clean_headings_len = headings.len()
         }
@@ -1230,8 +1252,8 @@ pub fn MarkdownCompiler.compile_page(
     }
 
     if scratch.output_truncated {
-        if scratch.rolled_back_block {
-            headings.truncate(scratch.clean_headings_len)
+        if scratch.rolled_back_headings_len is .Some(hlen) {
+            headings.truncate(hlen)
         }
         emit_located_diag(
             mut diags,
@@ -1252,7 +1274,8 @@ pub fn MarkdownCompiler.compile_page(
     comp.stream.reset()
 
     let script_policy: ScriptPolicy = .NoScripts
-    for sd in verify_html_script_policy(html_out, script_policy) {
+    let safety_cap = std.num.max<u64>(options.limits.max_diagnostics, 1u64)
+    for sd in verify_html_script_policy_bounded(html_out, script_policy, safety_cap) {
         let attached = bdocs.core.Diagnostic {
             severity: sd.severity,
             code: sd.code.clone(),

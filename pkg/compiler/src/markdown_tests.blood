@@ -507,21 +507,48 @@ test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_
     assert !single.html.contains("<b>")
     assert single.html == ""
 
-    // Multi-paragraph: first raw-HTML paragraph completes cleanly, second truncates (both before
-    // and after emitting <i>) and rolls back cleanly to the completed first paragraph
-    let multi_src = "First <b>ok</b>.\n\nSecond <i>truncated</i>.\n"
+    // Clean paragraph followed by truncated raw-HTML paragraph preserves the clean prefix
+    let multi_clean = "First paragraph.\n\nSecond <i>truncated</i>.\n"
     for cap in [40u64, 46u64] {
         let multi_opts = CompileOptions {
             allow_raw_html: true,
             limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
             ..CompileOptions.default()
         }
-        let multi = compile_markdown("raw-multi.md", multi_src, multi_opts)
+        let multi = compile_markdown("raw-multi.md", multi_clean, multi_opts)
         assert multi.html.len() <= cap
         assert count_diag_code(multi.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
-        assert multi.html == "<p>First <b>ok</b>.</p>\n"
+        assert multi.html == "<p>First paragraph.</p>\n"
         assert !multi.html.contains("<i>")
     }
+
+    // Cross-block raw HTML: <div>\n\n# A\n\n</div> truncating before </div> rolls back completely
+    let cross_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 24u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let cross_page = compile_markdown("cross-raw.md", "<div>\n\n# A\n\n</div>\n", cross_opts)
+    assert cross_page.html.len() <= 24u64
+    assert count_diag_code(cross_page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert cross_page.html == ""
+    assert cross_page.headings.is_empty()
+
+    // Clean intro before cross-block raw HTML preserves intro and drops unclosed <div> and # A
+    let cross_intro_opts = CompileOptions {
+        allow_raw_html: true,
+        limits: CompileLimits { max_output_bytes: 34u64, ..CompileLimits.default() },
+        ..CompileOptions.default()
+    }
+    let cross_intro = compile_markdown(
+        "cross-intro.md",
+        "Intro\n\n<div>\n\n# A\n\n</div>\n",
+        cross_intro_opts,
+    )
+    assert cross_intro.html.len() <= 34u64
+    assert count_diag_code(cross_intro.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert cross_intro.html == "<p>Intro</p>\n"
+    assert cross_intro.headings.is_empty()
 }
 
 test "compile_markdown reports honest generated-HTML coordinates on post-render ScriptPolicy diagnostics" {
