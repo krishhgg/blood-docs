@@ -46,17 +46,79 @@ priv fn is_ascii_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-priv fn is_hex_pair(bytes: [u8], at: u64, hi_lo: u8, hi_up: u8, lo_lo: u8, lo_up: u8) -> bool {
-    at + 2u64 < bytes.len()
-        && bytes[at] == '%'
-        && (bytes[at + 1u64] == hi_lo || bytes[at + 1u64] == hi_up)
-        && (bytes[at + 2u64] == lo_lo || bytes[at + 2u64] == lo_up)
+priv fn is_rfc3986_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
 }
 
-/// Stage 1: Strip query/fragment suffixes (`?`, `#`), drop all ASCII control bytes
-/// (`< 0x20` except `\t`/`\r`/`\n`, plus `0x7F`), convert `\t`/`\r`/`\n` to `' '`, and
-/// normalize `\` to `/`.
-priv fn strip_control_and_query(raw: str) -> std.bytes.Bytes {
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(10u8 + (b - 'a'))
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(10u8 + (b - 'A'))
+    }
+    .None
+}
+
+/// Drops ASCII control bytes (`< 0x20` except `\t`/`\r`/`\n`, plus `0x7F`), maps `\t`/`\r`/`\n`
+/// to `' '`, and normalizes `\` to `/`.
+priv fn sanitize_path_bytes(bytes: [u8], limit: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b = bytes[i]
+        if b == '\\' {
+            out.push_byte('/')
+        } else if b == '\t' || b == '\r' || b == '\n' {
+            out.push_byte(' ')
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            // Drop control bytes so split sequences like `%\x012e%2e` cannot survive.
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Percent-decodes all valid `%XX` hex sequences into raw bytes.
+priv fn decode_percent_bytes(bytes: [u8]) -> std.bytes.Bytes {
+    let limit = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < limit {
+        let b = bytes[i]
+        if b == '%' && i + 2u64 < limit {
+            if parse_hex_nibble(bytes[i + 1u64]) is .Some(hi) {
+                if parse_hex_nibble(bytes[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out
+}
+
+/// Preprocesses a URL path in strictly ordered stages:
+/// 1. Truncate at `?` or `#`, strip ASCII control bytes, and normalize `\` to `/`.
+/// 2. Percent-decode all `%XX` sequences, normalize invalid UTF-8 lossily to `U+FFFD`, then
+///    strip any newly decoded ASCII control bytes and normalize decoded `\` to `/`.
+priv fn preprocess_url_bytes(raw: str) -> std.bytes.Bytes {
     let bytes: [u8] = raw
     let limit = bytes.len()
     for i in 0u64..limit {
@@ -66,55 +128,17 @@ priv fn strip_control_and_query(raw: str) -> std.bytes.Bytes {
             break
         }
     }
-    let out = std.bytes.Bytes.with_capacity(limit)
-    for i in 0u64..limit {
-        let b = bytes[i]
-        if b == '\\' {
-            out.push_byte('/')
-        } else if b == '\t' || b == '\r' || b == '\n' {
-            out.push_byte(' ')
-        } else if b < 0x20u8 || b == 0x7Fu8 {
-            // Drop control bytes completely before percent-decoding so split percent
-            // sequences like `%\x012e%2e` cannot form new decodable escapes on pass 2.
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out
+    let stage1 = sanitize_path_bytes(bytes, limit)
+    let decoded_raw = decode_percent_bytes(stage1.view_of())
+    let decoded_utf8 = std.text.from_utf8_lossy(decoded_raw.view_of())
+    let utf8_bytes: [u8] = decoded_utf8
+    sanitize_path_bytes(utf8_bytes, utf8_bytes.len())
 }
 
-/// Stage 2: Decode percent-encoded `.` (`%2e`), `/` (`%2f`), and `\` (`%5c`) on the already
-/// control-stripped buffer so no traversal or separator bypasses survive into segment splitting.
-priv fn decode_reserved_percent_bytes(bytes: [u8]) -> std.bytes.Bytes {
-    let limit = bytes.len()
-    let out = std.bytes.Bytes.with_capacity(limit)
-    let i: u64 = 0u64
-    while i < limit {
-        let b = bytes[i]
-        if b == '%' && i + 2u64 < limit {
-            if is_hex_pair(bytes, i, '2', '2', 'e', 'E') {
-                out.push_byte('.')
-                i += 3u64
-            } else if is_hex_pair(bytes, i, '2', '2', 'f', 'F')
-                || is_hex_pair(bytes, i, '5', '5', 'c', 'C')
-            {
-                out.push_byte('/')
-                i += 3u64
-            } else {
-                out.push_byte(b)
-                i += 1u64
-            }
-        } else {
-            out.push_byte(b)
-            i += 1u64
-        }
-    }
-    out
-}
-
-priv fn preprocess_route_bytes(raw: str) -> std.bytes.Bytes {
-    let stage1 = strip_control_and_query(raw)
-    decode_reserved_percent_bytes(stage1.view_of())
+/// Preprocesses a filesystem source path without percent-decoding literal `%` characters.
+priv fn preprocess_fs_bytes(raw: str) -> std.bytes.Bytes {
+    let bytes: [u8] = raw
+    sanitize_path_bytes(bytes, bytes.len())
 }
 
 priv fn trim_ascii_range(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
@@ -129,22 +153,25 @@ priv fn trim_ascii_range(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
     (start, end)
 }
 
-priv fn encode_segment_spaces(bytes: [u8], from: u64, to: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(to - from)
-    for i in from..to {
+/// Encodes a clean UTF-8 segment using canonical RFC 3986 unreserved encoding:
+/// keeps ASCII `[A-Za-z0-9._~-]` literal and percent-encodes all other bytes as uppercase `%XX`.
+priv fn encode_url_segment(segment: str) -> str {
+    let bytes: [u8] = segment
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
         let b = bytes[i]
-        if b == ' ' {
-            out.push_str("%20")
-        } else {
+        if is_rfc3986_unreserved(b) {
             out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(b >> 4u8))
+            out.push_byte(hex_upper_nibble(b & 0x0Fu8))
         }
     }
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn push_normalized_segments(mut segments: Vec<str>, raw: str) {
-    let pre = preprocess_route_bytes(raw)
-    let bytes = pre.view_of()
+priv fn push_clean_segments_from_bytes(mut segments: Vec<str>, bytes: [u8]) {
     let len = bytes.len()
     let pos: u64 = 0u64
     while pos < len {
@@ -170,33 +197,53 @@ priv fn push_normalized_segments(mut segments: Vec<str>, raw: str) {
             }
             continue
         }
-        segments.push(encode_segment_spaces(bytes, t_start, t_end))
+        segments.push(std.text.from_utf8_lossy(bytes[t_start..t_end]))
     }
 }
 
-priv fn split_normalized_segments(raw: str) -> Vec<str> {
+priv fn split_normalized_url_segments(raw: str) -> Vec<str> {
     let segments: Vec<str> = []
-    push_normalized_segments(mut segments, raw)
+    let pre = preprocess_url_bytes(raw)
+    push_clean_segments_from_bytes(mut segments, pre.view_of())
     segments
 }
 
-priv fn join_route_segments(segments: Vec<str>) -> str {
+priv fn split_normalized_fs_segments(raw: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    let pre = preprocess_fs_bytes(raw)
+    push_clean_segments_from_bytes(mut segments, pre.view_of())
+    segments
+}
+
+priv fn join_encoded_route_segments(segments: Vec<str>) -> str {
     if segments.is_empty() {
         return "/"
     }
     let out = std.text.Builder.new()
     for seg in segments {
         out.push_byte('/')
-        out.push_str(seg)
+        out.push_str(encode_url_segment(seg))
     }
     out.finish()
 }
 
-/// Normalizes a route path so it always starts with `/`, collapses repeated `/` and `\`,
-/// trims whitespace around segments, removes `.` and `..` traversal without escaping root,
-/// and drops trailing slashes except for `"/"`. Strictly idempotent on all UTF-8 inputs.
+priv fn join_rel_segments(segments: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    for i in 0u64..segments.len() {
+        if i > 0u64 {
+            out.push_byte('/')
+        }
+        out.push_str(segments[i])
+    }
+    out.finish()
+}
+
+/// Normalizes a URL route path so it always starts with `/`, collapses repeated `/` and `\`,
+/// strips query/fragment suffixes and ASCII control bytes, percent-decodes and canonicalizes
+/// UTF-8 segments using RFC 3986 unreserved encoding (uppercase `%XX`), resolves `.` and `..`
+/// without escaping root, and drops trailing slashes except for `"/"`. Strictly idempotent.
 pub fn normalize_route_path(raw: str) -> str {
-    join_route_segments(split_normalized_segments(raw))
+    join_encoded_route_segments(split_normalized_url_segments(raw))
 }
 
 priv fn strip_doc_extension(name: str) -> (str, bool) {
@@ -228,17 +275,17 @@ priv fn format_route_with_options(
 ) -> RoutePath {
     let all: Vec<str> = []
     if !options.base_path.is_empty() {
-        for seg in split_normalized_segments(options.base_path) {
+        for seg in split_normalized_url_segments(options.base_path) {
             all.push(seg.clone())
         }
     }
     if options.locale_prefix is .Some(locale) {
-        for seg in split_normalized_segments(locale) {
+        for seg in split_normalized_url_segments(locale) {
             all.push(seg.clone())
         }
     }
     if options.version_prefix is .Some(version) {
-        for seg in split_normalized_segments(version) {
+        for seg in split_normalized_url_segments(version) {
             all.push(seg.clone())
         }
     }
@@ -246,7 +293,7 @@ priv fn format_route_with_options(
         all.push(seg.clone())
     }
 
-    let base_route = join_route_segments(all)
+    let base_route = join_encoded_route_segments(all)
     if options.clean_urls {
         if options.trailing_slash && base_route != "/" {
             let out = std.text.Builder.from_str(base_route)
@@ -274,11 +321,13 @@ priv fn format_route_with_options(
     RoutePath { path: out.finish() }
 }
 
-/// Converts a content-relative Markdown/MDX source path into a normalized [[RoutePath]],
-/// handling `index.md`, `index.mdx`, `README.md`, dot-stems (e.g. `.md`, `..md`, `...md`),
-/// locale/version/base prefixes, clean URLs, and trailing slash preferences.
+/// Converts a content-relative Markdown/MDX filesystem path into a canonical RFC 3986
+/// [[RoutePath]] without percent-decoding literal `%` characters in source filenames.
+///
+/// Handles `index.md`, `index.mdx`, `README.md`, dot-stems (e.g. `.md`, `..md`, `...md`),
+/// locale/version/base URL prefixes, clean URLs, and trailing slash preferences.
 pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePath {
-    let segments = split_normalized_segments(source_path)
+    let segments = split_normalized_fs_segments(source_path)
     let is_index = false
     let had_doc_ext = false
     if !segments.is_empty() {
@@ -291,7 +340,8 @@ pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePat
         } else if had_ext {
             segments.truncate(last_idx)
             let before_len = segments.len()
-            push_normalized_segments(mut segments, stem)
+            let stem_pre = preprocess_fs_bytes(stem)
+            push_clean_segments_from_bytes(mut segments, stem_pre.view_of())
             // If stripping the extension produced an empty, `.`, or `..` stem, the resulting
             // route points to a directory rather than a leaf file.
             if segments.len() <= before_len {
@@ -302,60 +352,45 @@ pub fn source_path_to_route(source_path: str, options: RouteOptions) -> RoutePat
     format_route_with_options(segments, is_index, had_doc_ext, options)
 }
 
-/// Resolves an explicit frontmatter `slug` override using the same prefix and URL rules.
+/// Resolves an explicit frontmatter `slug` override using the same URL normalization, prefix,
+/// and output URL rules.
 pub fn slug_to_route(slug: str, options: RouteOptions) -> RoutePath {
-    let segments = split_normalized_segments(slug)
+    let segments = split_normalized_url_segments(slug)
     let is_index = segments.is_empty()
     format_route_with_options(segments, is_index, false, options)
 }
 
-priv fn decode_output_spaces(s: str) -> str {
-    let bytes: [u8] = s
-    let len = bytes.len()
-    let out = std.bytes.Bytes.with_capacity(len)
-    let i: u64 = 0u64
-    while i < len {
-        if bytes[i] == '%' && i + 2u64 < len && bytes[i + 1u64] == '2' && bytes[i + 2u64] == '0' {
-            out.push_byte(' ')
-            i += 3u64
-        } else {
-            out.push_byte(bytes[i])
-            i += 1u64
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-/// Converts a normalized route into a relative HTML file path under the output directory.
+/// Converts a route into a decoded UTF-8 relative HTML file path under the output directory.
 ///
-/// Decodes URL-encoded spaces (`%20` -> `' '`) so static HTTP servers resolve percent-encoded
-/// request URLs directly to the emitted files on disk.
+/// Percent-decodes all canonical `%XX` sequences back to UTF-8 so standard static HTTP servers
+/// resolve percent-encoded URLs directly to the emitted files on disk (forming an exact
+/// bijection with canonical RFC 3986 URL routes).
 /// Under `clean_urls: true`, root `"/"` maps to `"index.html"` and every non-root route maps
-/// unconditionally to `"<trimmed>/index.html"` (so `RoutePath.from_raw(route.path)` produces the
-/// exact same output path regardless of trailing slashes or `.html` stems).
-/// Under `clean_urls: false`, trailing-slash routes map to `"<trimmed>/index.html"`, `.html`
-/// routes map directly to `"<trimmed>"`, and other routes map to `"<trimmed>.html"`.
+/// unconditionally to `"<decoded>/index.html"`.
+/// Under `clean_urls: false`, trailing-slash routes map to `"<decoded>/index.html"`, `.html`
+/// routes map directly to `"<decoded>"`, and other routes map to `"<decoded>.html"`.
 pub fn RoutePath.to_output_rel_path(route: RoutePath, clean_urls: bool) -> str {
-    let norm = normalize_route_path(route.path)
-    if norm == "/" {
+    let pre = preprocess_url_bytes(route.path)
+    let pre_bytes = pre.view_of()
+    let segments: Vec<str> = []
+    push_clean_segments_from_bytes(mut segments, pre_bytes)
+    if segments.is_empty() {
         return "index.html"
     }
-    let trimmed = decode_output_spaces(norm[1u64..norm.len()].clone())
+    let rel = join_rel_segments(segments)
     if clean_urls {
-        return "$trimmed/index.html"
+        return "$rel/index.html"
     }
-    let pre = preprocess_route_bytes(route.path)
-    let pre_bytes = pre.view_of()
     let (_, pre_end) = trim_ascii_range(pre_bytes, 0u64, pre_bytes.len())
     let has_trailing_slash = pre_end > 1u64 && pre_bytes[pre_end - 1u64] == '/'
     if has_trailing_slash {
-        return "$trimmed/index.html"
+        return "$rel/index.html"
     }
-    let lower = std.text.ascii_lower_str(trimmed)
+    let lower = std.text.ascii_lower_str(rel)
     if lower.ends_with(".html") {
-        return trimmed
+        return rel
     }
-    "$trimmed.html"
+    "$rel.html"
 }
 
 /// Detects exact output-path collisions and POSIX file-vs-directory-prefix collisions across a
