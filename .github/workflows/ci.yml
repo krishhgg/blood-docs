@@ -17,6 +17,8 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.23"
+  # Verified against https://github.com/anomalyco/blood/releases/download/v0.0.23/SHA256SUMS.txt
+  BLOOD_LINUX_X86_64_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
 
 defaults:
   run:
@@ -29,12 +31,16 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check tracked files for env files and secrets
         run: |
           set -euo pipefail
           failed=0
+          tracked_files_list="$(mktemp)"
+          trap 'rm -f "${tracked_files_list}"' EXIT
+
+          git ls-files -z > "${tracked_files_list}"
 
           while IFS= read -r -d '' path; do
             base="$(basename "${path}")"
@@ -46,7 +52,7 @@ jobs:
                 failed=1
                 ;;
             esac
-          done < <(git ls-files -z)
+          done < "${tracked_files_list}"
 
           secret_patterns=(
             '-----BEGI[N] ([A-Z0-9]+ )?PRIVATE KEY-----'
@@ -88,7 +94,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install clang and lld
         run: |
@@ -113,24 +119,8 @@ jobs:
 
           curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --tlsv1.2 \
             "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
-          curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --tlsv1.2 \
-            "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
 
-          tr -d '\r' < "${tmp_dir}/SHA256SUMS.txt" \
-            | awk -v file="${archive}" 'NF == 2 && $2 == file { print $1 "  " $2 }' \
-            > "${tmp_dir}/expected.sha256"
-
-          if [ "$(wc -l < "${tmp_dir}/expected.sha256")" -ne 1 ]; then
-            echo "Expected exactly one SHA-256 entry for ${archive} in SHA256SUMS.txt" >&2
-            exit 1
-          fi
-
-          expected_hash="$(awk '{ print $1 }' "${tmp_dir}/expected.sha256")"
-          if ! printf '%s\n' "${expected_hash}" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-            echo "Malformed SHA-256 hash in SHA256SUMS.txt: ${expected_hash}" >&2
-            exit 1
-          fi
-
+          printf '%s  %s\n' "${BLOOD_LINUX_X86_64_SHA256}" "${archive}" > "${tmp_dir}/expected.sha256"
           (cd "${tmp_dir}" && sha256sum -c expected.sha256)
 
           rm -rf "${HOME}/.local/blood"
@@ -150,10 +140,10 @@ jobs:
           fi
 
       - name: Cache Blood build cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood
-          key: blood-cache-${{ runner.os }}-v${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+          key: blood-cache-${{ runner.os }}-v${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', '**/package.blood', 'package.lock') }}
           restore-keys: |
             blood-cache-${{ runner.os }}-v${{ env.BLOOD_VERSION }}-
 
