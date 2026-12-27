@@ -1,0 +1,158 @@
+namespace bdocs.compiler
+
+/// Sanitizes arbitrary UTF-8 text into a lowercase, hyphen-separated HTML ID fragment.
+///
+/// Preserves ASCII `[a-z0-9]` (lowercasing ASCII uppercase) and valid non-ASCII UTF-8 letters and
+/// digits (lowercasing cased Unicode letters), collapses runs of whitespace, punctuation, symbols,
+/// and control characters into a single `-`, and trims leading/trailing `-`. Returns `""` when no
+/// valid alphanumeric scalar is present.
+priv fn slugify_fragment(text: str) -> str {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let out = std.text.Builder.with_capacity(len)
+    let pending_dash = false
+    let has_output = false
+    let at: u64 = 0u64
+
+    while at < len {
+        let b = bytes[at]
+        if b < 0x80u8 {
+            at += 1u64
+            let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            let is_ascii_alnum = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+            if is_ascii_alnum {
+                if pending_dash && has_output {
+                    out.push_byte('-')
+                }
+                pending_dash = false
+                out.push_byte(lower)
+                has_output = true
+            } else if has_output {
+                pending_dash = true
+            }
+        } else {
+            let dec = std.text.decode_char(text, at)
+            at += dec.len
+            let c = dec.c
+            if std.text.is_alphanumeric(c) {
+                let lc = std.text.lower_char(c)
+                let code: u32 = lc
+                let safe_emit = code >= 0x80u32
+                    || (code >= 0x61u32 && code <= 0x7Au32)
+                    || (code >= 0x30u32 && code <= 0x39u32)
+                if safe_emit {
+                    if pending_dash && has_output {
+                        out.push_byte('-')
+                    }
+                    pending_dash = false
+                    out.push_char(lc)
+                    has_output = true
+                } else if has_output {
+                    pending_dash = true
+                }
+            } else if has_output {
+                pending_dash = true
+            }
+        }
+    }
+
+    out.finish()
+}
+
+/// Deterministically converts heading text into a valid HTML `id` slug.
+///
+/// - Lowercases ASCII uppercase and cased Unicode letters while preserving ASCII `[a-z0-9]` and
+///   valid non-ASCII UTF-8 letters/digits (including CJK and accented characters).
+/// - Collapses runs of whitespace/punctuation into a single `-` and trims leading/trailing `-`.
+/// - Falls back to `"section"` for empty or punctuation-only input.
+/// - Guarantees zero ASCII whitespace, quotes, `<`, `>`, `&`, `#`, or control bytes in the result.
+pub fn slugify_heading(text: str) -> str {
+    let slug = slugify_fragment(text)
+    if slug.is_empty() {
+        "section"
+    } else {
+        slug
+    }
+}
+
+/// Page-scoped HTML `id` registry shared across headings, generated component controls, diagram
+/// and math anchors, and interactive island anchors to guarantee zero ID collisions per page.
+pub struct IdRegistry {
+    priv used: Set<str>,
+    priv scoped_counters: Map<str, u64>,
+    priv heading_counters: Map<str, u64>,
+}
+
+/// Creates an empty page-scoped [[IdRegistry]].
+pub fn IdRegistry.new() -> IdRegistry {
+    IdRegistry {
+        used: Set.new<str>(),
+        scoped_counters: Map.new<str, u64>(),
+        heading_counters: Map.new<str, u64>(),
+    }
+}
+
+/// Registers a heading text and returns its unique HTML `id` within the page.
+///
+/// Claims `base = slugify_heading(heading_text)` if unused; otherwise probes `base-1`, `base-2`,
+/// ... against the unified `used` set until an unclaimed ID is found.
+pub fn IdRegistry.register_heading(mut reg: IdRegistry, heading_text: str) -> str {
+    let base = slugify_heading(heading_text)
+    if !reg.used.contains(base) {
+        let _ = reg.used.insert(base.clone())
+        return base
+    }
+
+    let suffix = (reg.heading_counters.get_cloned(base) ?? 0u64) + 1u64
+    loop (n: u64 = suffix) {
+        let candidate = "$base-$n"
+        if !reg.used.contains(candidate) {
+            reg.heading_counters.insert(base.clone(), n)
+            let _ = reg.used.insert(candidate.clone())
+            return candidate
+        }
+        continue(n + 1u64)
+    }
+}
+
+/// Reserves a unique scoped HTML `id` (such as `bdocs-tab-1`, `bdocs-mermaid-1`, or
+/// `bdocs-island-1`) from the same unified `used` set as headings.
+pub fn IdRegistry.reserve_scoped(
+    mut reg: IdRegistry,
+    prefix: str,
+    hint: Option<str> = .None,
+) -> str {
+    let clean_prefix_raw = slugify_fragment(prefix)
+    let clean_prefix = if clean_prefix_raw.is_empty() { "bdocs" } else { clean_prefix_raw }
+    let stem = if hint is .Some(h) {
+        let clean_hint = slugify_fragment(h)
+        if clean_hint.is_empty() {
+            clean_prefix
+        } else {
+            "$clean_prefix-$clean_hint"
+        }
+    } else {
+        clean_prefix
+    }
+
+    let next_num = (reg.scoped_counters.get_cloned(stem) ?? 0u64) + 1u64
+    loop (n: u64 = next_num) {
+        let candidate = "$stem-$n"
+        if !reg.used.contains(candidate) {
+            reg.scoped_counters.insert(stem.clone(), n)
+            let _ = reg.used.insert(candidate.clone())
+            return candidate
+        }
+        continue(n + 1u64)
+    }
+}
+
+/// Returns `true` if `id` has already been claimed in this registry.
+pub fn IdRegistry.contains(reg: IdRegistry, id: str) -> bool {
+    reg.used.contains(id)
+}
+
+/// Returns the total number of unique IDs claimed in this registry.
+pub fn IdRegistry.count(reg: IdRegistry) -> u64 {
+    reg.used.len()
+}

@@ -1,0 +1,138 @@
+namespace bdocs.bench
+
+test "parse_args parses defaults, flags, equals syntax, and rejects invalid arguments" {
+    let empty: Vec<str> = []
+    let def = try parse_args(empty.view_of())
+    assert def == .Ok(Options {
+        pages: 10_000u64,
+        workers: 4u64,
+        runs: 5u64,
+        warmup: 1u64,
+        show_help: false,
+    })
+
+    let custom_args: Vec<str> = [
+        "--pages", "256",
+        "--workers=2",
+        "--runs", "3",
+        "--warmup=0",
+    ]
+    let custom = try parse_args(custom_args.view_of())
+    assert custom == .Ok(Options {
+        pages: 256u64,
+        workers: 2u64,
+        runs: 3u64,
+        warmup: 0u64,
+        show_help: false,
+    })
+
+    let help_args: Vec<str> = ["-h"]
+    assert (try parse_args(help_args.view_of())) == .Ok(Options { show_help: true })
+
+    let zero_pages: Vec<str> = ["--pages", "0"]
+    assert (try parse_args(zero_pages.view_of())).is_err()
+
+    let zero_workers: Vec<str> = ["--workers=0"]
+    assert (try parse_args(zero_workers.view_of())).is_err()
+
+    let bad_flag: Vec<str> = ["--unknown"]
+    assert (try parse_args(bad_flag.view_of())).is_err()
+
+    let missing_val: Vec<str> = ["--runs"]
+    assert (try parse_args(missing_val.view_of())).is_err()
+}
+
+test "generate_corpus creates strictly distinct valid documentation pages" {
+    let corpus = generate_corpus(32u64)
+    assert corpus.len() == 32u64
+
+    let unique_pages = Set.new<str>()
+    let unique_titles = Set.new<str>()
+    for page in corpus {
+        assert unique_pages.insert(page.clone())
+        let split_res = try bdocs.core.split_and_parse_frontmatter(page)
+        assert split_res.is_ok()
+        if split_res is .Ok(split) {
+            assert split.frontmatter.title is .Some(_)
+            if split.frontmatter.title is .Some(title) {
+                assert unique_titles.insert(title.clone())
+            }
+            assert !split.body_view(page).is_empty()
+        }
+    }
+    assert unique_pages.len() == 32u64
+    assert unique_titles.len() == 32u64
+}
+
+test "worker_chunk_range partitions any corpus contiguously without gaps or overlap" {
+    let totals: Vec<u64> = [1u64, 4u64, 13u64, 64u64, 10_000u64]
+    let worker_counts: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 7u64]
+    for total in totals {
+        for workers in worker_counts {
+            let eff = std.num.min<u64>(workers, total)
+            let cursor: u64 = 0u64
+            for w in 0u64..eff {
+                let (lo, hi) = worker_chunk_range(total, eff, w)
+                assert lo == cursor
+                assert hi > lo
+                cursor = hi
+            }
+            assert cursor == total
+        }
+    }
+    assert worker_chunk_range(10u64, 0u64, 0u64) == (10u64, 10u64)
+    assert worker_chunk_range(10u64, 4u64, 4u64) == (10u64, 10u64)
+}
+
+test "benchmark determinism: 1-worker and 4-worker checksums match identically with zero errors" {
+    let corpus = generate_corpus(20u64)
+    let m1 = execute_partitioned(corpus.view_of(), 1u64)
+    let m4 = execute_partitioned(corpus.view_of(), 4u64)
+
+    assert m1.pages == 20u64
+    assert m4.pages == 20u64
+    assert m1.error_count == 0u64
+    assert m4.error_count == 0u64
+    assert m1.input_bytes == m4.input_bytes
+    assert m1.output_bytes == m4.output_bytes
+    assert m1.output_bytes > 0u64
+    assert m1.checksum == m4.checksum
+}
+
+test "benchmark determinism: uneven worker partition matches single-worker checksum" {
+    let corpus = generate_corpus(13u64)
+    let m1 = execute_partitioned(corpus.view_of(), 1u64)
+    let m3 = execute_partitioned(corpus.view_of(), 3u64)
+
+    assert m1.pages == 13u64
+    assert m3.pages == 13u64
+    assert m1.error_count == 0u64
+    assert m3.error_count == 0u64
+    assert m1.output_bytes == m3.output_bytes
+    assert m1.checksum == m3.checksum
+}
+
+test "summarize_runs computes cold, warm median, and warm p95 accurately" {
+    let runs: Vec<RunMetrics> = [
+        RunMetrics { pages: 100u64, elapsed_ns: 50_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
+        RunMetrics { pages: 100u64, elapsed_ns: 10_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
+        RunMetrics { pages: 100u64, elapsed_ns: 30_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
+        RunMetrics { pages: 100u64, elapsed_ns: 20_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
+        RunMetrics { pages: 100u64, elapsed_ns: 40_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
+    ]
+    let sum = summarize_runs(80_000_000u64, runs.view_of())
+    assert sum.cold_ns == 80_000_000u64
+    assert sum.warm_median_ns == 30_000_000u64
+    assert sum.warm_p95_ns == 50_000_000u64
+    assert sum.checksum == 42u64
+    assert sum.error_count == 0u64
+
+    // Even count median averages the two middle sorted values
+    let even_runs: Vec<RunMetrics> = [
+        RunMetrics { pages: 100u64, elapsed_ns: 40_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 7u64 },
+        RunMetrics { pages: 100u64, elapsed_ns: 20_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 7u64 },
+    ]
+    let even_sum = summarize_runs(40_000_000u64, even_runs.view_of())
+    assert even_sum.warm_median_ns == 30_000_000u64
+    assert even_sum.warm_p95_ns == 40_000_000u64
+}

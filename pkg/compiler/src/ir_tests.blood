@@ -1,0 +1,162 @@
+namespace bdocs.compiler
+
+test "DocDialect.from_path matches .mdx case-insensitively and defaults to Markdown" {
+    assert DocDialect.from_path("docs/intro.mdx") == .Mdx
+    assert DocDialect.from_path("docs/INTRO.MDX") == .Mdx
+    assert DocDialect.from_path("guide/Components.Mdx") == .Mdx
+    assert DocDialect.from_path(".mdx") == .Mdx
+
+    assert DocDialect.from_path("docs/intro.md") == .Markdown
+    assert DocDialect.from_path("docs/INTRO.MD") == .Markdown
+    assert DocDialect.from_path("docs/guide.markdown") == .Markdown
+    assert DocDialect.from_path("docs/guide.mdx.bak") == .Markdown
+    assert DocDialect.from_path("README") == .Markdown
+    assert DocDialect.from_path("") == .Markdown
+}
+
+test "CompileLimits and CompileOptions defaults match specification" {
+    let limits = CompileLimits.default()
+    assert limits.max_input_bytes == 4_194_304u64
+    assert limits.max_output_bytes == 8_388_608u64
+    assert limits.max_headings == 2_048u64
+    assert limits.max_links == 8_192u64
+    assert limits.max_diagnostics == 256u64
+    assert limits.max_equations == 512u64
+    assert limits.max_diagrams == 128u64
+    assert limits.max_expanded_nodes == 16_384u64
+    assert limits.max_deferred_md_bytes == 1_048_576u64
+
+    let options = CompileOptions.default()
+    assert options.dialect == .Markdown
+    assert !options.allow_raw_html
+    assert options.math_enabled
+    assert options.mermaid_enabled
+    assert options.toc_min_depth == 2u64
+    assert options.toc_max_depth == 4u64
+    assert options.limits == limits
+    assert options.compiler_version == "0.1.0"
+}
+
+test "CompileOptions.fingerprint is deterministic and sensitive to every option and limit" {
+    let base = CompileOptions.default()
+    let base_hash = base.fingerprint()
+    assert base_hash == CompileOptions.default().fingerprint()
+    assert base_hash.to_hex().len() == 16u64
+
+    let seen = Set.new<bdocs.core.ContentHash>()
+    assert seen.insert(base_hash)
+
+    let variants: Vec<CompileOptions> = [
+        CompileOptions { dialect: .Mdx, ..CompileOptions.default() },
+        CompileOptions { allow_raw_html: true, ..CompileOptions.default() },
+        CompileOptions { math_enabled: false, ..CompileOptions.default() },
+        CompileOptions { mermaid_enabled: false, ..CompileOptions.default() },
+        CompileOptions { toc_min_depth: 1u64, ..CompileOptions.default() },
+        CompileOptions { toc_max_depth: 6u64, ..CompileOptions.default() },
+        CompileOptions { compiler_version: "0.2.0", ..CompileOptions.default() },
+        CompileOptions {
+            limits: CompileLimits { max_input_bytes: 1_048_576u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_output_bytes: 4_194_304u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_headings: 512u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_links: 1_024u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_diagnostics: 64u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_equations: 128u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_diagrams: 32u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_expanded_nodes: 4_096u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+        CompileOptions {
+            limits: CompileLimits { max_deferred_md_bytes: 524_288u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    ]
+
+    for variant in variants {
+        let h = variant.fingerprint()
+        assert h != base_hash
+        assert seen.insert(h)
+    }
+    assert seen.len() == 17u64
+}
+
+test "CompiledPage owns structured IR with separate requires_js and ScriptPolicy" {
+    let options = CompileOptions.default()
+    let heading = Heading {
+        level: 2u64,
+        id: "overview",
+        text: "Overview",
+        span: SourceSpan.new(0u64, 11u64),
+    }
+    let child_toc = TocEntry {
+        level: 3u64,
+        id: "details",
+        text: "Details",
+        children: [],
+    }
+    let root_toc = TocEntry {
+        level: 2u64,
+        id: "overview",
+        text: "Overview",
+        children: [child_toc],
+    }
+    let link = ExtractedLink {
+        target: "/docs/setup#install",
+        resolved_route: .Some(bdocs.core.RoutePath.from_raw("/docs/setup")),
+        anchor: .Some("install"),
+        kind: .InternalPage,
+        text: "Setup",
+        span: SourceSpan.new(12u64, 38u64),
+    }
+    let dep = PageDependency {
+        path: "partials/banner.mdx",
+        kind: .Partial,
+        span: SourceSpan.new(40u64, 65u64),
+    }
+    let page = CompiledPage {
+        source_path: "docs/index.md",
+        dialect: DocDialect.from_path("docs/index.md"),
+        frontmatter: bdocs.core.Frontmatter.default(),
+        body_offset: 0u64,
+        html: "<h2 id=\"overview\">Overview</h2>\n",
+        plain_text: "Overview",
+        headings: [heading],
+        toc: [root_toc],
+        links: [link],
+        dependencies: [dep],
+        requires_js: false,
+        script_policy: .DataOnly,
+        diagnostics: [],
+        source_hash: bdocs.core.ContentHash.from_str("## Overview\n"),
+        output_hash: bdocs.core.ContentHash.from_str("<h2 id=\"overview\">Overview</h2>\n"),
+        options_hash: options.fingerprint(),
+    }
+
+    assert !page.requires_js
+    assert page.script_policy == .DataOnly
+    assert page.toc.len() == 1u64
+    assert page.toc[0u64].children.len() == 1u64
+    assert page.links[0u64].kind == .InternalPage
+    assert page.dependencies[0u64].kind == .Partial
+    assert page == page.clone()
+}
