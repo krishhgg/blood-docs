@@ -339,6 +339,32 @@ test "verify_html_script_policy tracks WHATWG HTML integration points inside svg
         ).view_of(),
         "BD_SAFE_EVENT_HANDLER",
     )
+
+    // WHATWG §13.2.5: <svg> directly inside MathML <annotation-xml> enters SVG namespace
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml encoding=\"image/svg+xml\"><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>",
+    )
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>",
+    )
+    assert is_strict_zero_js_html(
+        "<math><annotation-xml><g></g><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>",
+    )
+    // Negative controls: <style> inside SVG-in-annotation-xml is still foreign, and intervening <g> blocks the transition
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><annotation-xml encoding=\"image/svg+xml\"><svg><style><img src=x onerror=alert(1)></style></svg></annotation-xml></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
+    assert has_diag_code(
+        verify_html_script_policy(
+            "<math><annotation-xml><g><svg><foreignObject><textarea><img src=x onerror=alert(1)></textarea></foreignObject></svg></g></annotation-xml></math>",
+            .NoScripts,
+        ).view_of(),
+        "BD_SAFE_EVENT_HANDLER",
+    )
 }
 
 test "verify_html_script_policy_bounded reports exact incremental UTF-8/CRLF line-col and caps output" {

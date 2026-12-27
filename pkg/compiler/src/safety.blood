@@ -619,60 +619,96 @@ priv fn is_math_text_exception_bytes(bytes: [u8], from: u64, to: u64) -> bool {
         || std.bytes.eq_ignore_ascii_case(bytes, from, to, "malignmark")
 }
 
-@derive(Copy, Eq)
-priv enum NsTag {
-    Svg,
-    Math,
-    ForeignObject,
-    Desc,
-    Title,
-    Mi,
-    Mo,
-    Mn,
-    Ms,
-    Mtext,
-    AnnotationXml,
-    Mglyph,
-    Malignmark,
+priv fn eq_bytes_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
+
+/// WHATWG HTML §13.2.5 tree-construction dispatcher namespace for a start tag given the current
+/// open-element namespace (`top_ns`) and whether the adjusted current node is a MathML
+/// `annotation-xml` element.
+priv fn effective_start_tag_ns(
+    top_ns: NsKind,
+    top_is_math_annotation_xml: bool,
+    tag_name: [u8],
+) -> NsKind {
+    if top_ns == .MathTextIntegration {
+        if is_math_text_exception_bytes(tag_name, 0u64, tag_name.len()) { .Math } else { .Html }
+    } else if top_is_math_annotation_xml
+        && std.bytes.eq_ignore_ascii_case(tag_name, 0u64, tag_name.len(), "svg")
+    {
+        .Html
+    } else {
+        top_ns
+    }
+}
+
+/// WHATWG HTML §13.2.6.4.7 / §13.2.6.5 child namespace entered by a non-self-closing start tag
+/// after dispatching in `effective_ns`.
+priv fn child_ns_for_start_tag(
+    effective_ns: NsKind,
+    tag_name: [u8],
+    is_html_annotation_xml: bool,
+) -> NsKind {
+    let n = tag_name.len()
+    if !is_foreign_ns(effective_ns) {
+        if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "svg") {
+            .Svg
+        } else if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "math") {
+            .Math
+        } else {
+            .Html
+        }
+    } else if effective_ns == .Svg {
+        if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "foreignobject")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "desc")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "title")
+        {
+            .Html
+        } else {
+            .Svg
+        }
+    } else {
+        if std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mi")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mo")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mn")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "ms")
+            || std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "mtext")
+        {
+            .MathTextIntegration
+        } else if is_html_annotation_xml
+            && std.bytes.eq_ignore_ascii_case(tag_name, 0u64, n, "annotation-xml")
+        {
+            .Html
+        } else {
+            .Math
+        }
+    }
+}
+
+priv const MAX_NS_STACK_DEPTH: u64 = 256u64
 
 @derive(Copy, Eq)
 priv struct NsFrame {
     priv ns: NsKind,
-    priv tag: NsTag,
+    priv is_math_annotation_xml: bool,
+    priv name_start: u64,
+    priv name_end: u64,
 }
 
 priv fn current_ns(stack: [NsFrame]) -> NsKind {
     let n = stack.len()
     if n == 0u64 { .Html } else { stack[n - 1u64].ns }
-}
-
-priv fn classify_ns_tag(bytes: [u8], from: u64, to: u64) -> Option<NsTag> {
-    match to - from {
-        2u64 => {
-            if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mi") { .Some(.Mi) }
-            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mo") { .Some(.Mo) }
-            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mn") { .Some(.Mn) }
-            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "ms") { .Some(.Ms) }
-            else { .None }
-        },
-        3u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "svg") { .Some(.Svg) } else { .None },
-        4u64 => {
-            if std.bytes.eq_ignore_ascii_case(bytes, from, to, "math") { .Some(.Math) }
-            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "desc") { .Some(.Desc) }
-            else { .None }
-        },
-        5u64 => {
-            if std.bytes.eq_ignore_ascii_case(bytes, from, to, "title") { .Some(.Title) }
-            else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mtext") { .Some(.Mtext) }
-            else { .None }
-        },
-        6u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "mglyph") { .Some(.Mglyph) } else { .None },
-        10u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "malignmark") { .Some(.Malignmark) } else { .None },
-        13u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "foreignobject") { .Some(.ForeignObject) } else { .None },
-        14u64 => if std.bytes.eq_ignore_ascii_case(bytes, from, to, "annotation-xml") { .Some(.AnnotationXml) } else { .None },
-        _ => .None,
-    }
 }
 
 priv fn is_html_annotation_encoding(decoded: [u8]) -> bool {
@@ -687,34 +723,29 @@ priv fn pop_foreign_frames(mut stack: Vec<NsFrame>) {
     }
 }
 
-priv fn pop_ns_on_end_tag(mut stack: Vec<NsFrame>, end_tag: NsTag) {
+priv fn pop_ns_on_end_tag(mut stack: Vec<NsFrame>, bytes: [u8], end_name: [u8]) {
     let n = stack.len()
     if n == 0u64 {
         return
     }
-    match end_tag {
-        .Svg | .Math => {
-            let i = n
-            while i > 0u64 {
-                i -= 1u64
-                if stack[i].tag == end_tag {
-                    stack.truncate(i)
-                    return
-                }
+    if is_foreign_ns(stack[n - 1u64].ns) {
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            let frame = stack[i]
+            if eq_bytes_ignore_ascii_case(bytes[frame.name_start..frame.name_end], end_name) {
+                stack.truncate(i)
+                return
             }
-        },
-        .ForeignObject | .Desc | .Title | .Mi | .Mo | .Mn | .Ms | .Mtext | .AnnotationXml => {
-            let top = stack[n - 1u64]
-            if !is_foreign_ns(top.ns) && top.tag == end_tag {
-                stack.truncate(n - 1u64)
+            if !is_foreign_ns(frame.ns) {
+                return
             }
-        },
-        .Mglyph | .Malignmark => {
-            let top = stack[n - 1u64]
-            if top.ns == .Math && top.tag == end_tag {
-                stack.truncate(n - 1u64)
-            }
-        },
+        }
+        return
+    }
+    let top = stack[n - 1u64]
+    if eq_bytes_ignore_ascii_case(bytes[top.name_start..top.name_end], end_name) {
+        stack.truncate(n - 1u64)
     }
 }
 
@@ -845,8 +876,8 @@ pub fn verify_html_script_policy_bounded(
                     && is_foreign_breakout_end_tag_bytes(bytes, end_name_start, end_name_end)
                 {
                     pop_foreign_frames(mut ns_stack)
-                } else if classify_ns_tag(bytes, end_name_start, end_name_end) is .Some(end_tag) {
-                    pop_ns_on_end_tag(mut ns_stack, end_tag)
+                } else {
+                    pop_ns_on_end_tag(mut ns_stack, bytes, bytes[end_name_start..end_name_end])
                 }
                 pos = skip_tag_attrs_to_gt(bytes, end_name_end)
             } else {
@@ -874,17 +905,28 @@ pub fn verify_html_script_policy_bounded(
         let is_textarea_tag = !is_script_tag
             && !is_style_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "textarea")
+        let is_title_tag = !is_script_tag
+            && !is_style_tag
+            && !is_textarea_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "title")
         let is_link_tag = !is_script_tag
             && !is_style_tag
             && !is_textarea_tag
+            && !is_title_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "link")
         let is_font_tag = !is_script_tag
             && !is_style_tag
             && !is_textarea_tag
+            && !is_title_tag
             && !is_link_tag
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "font")
-        let ns_tag = classify_ns_tag(bytes, name_start, name_end)
-        let is_annotation_xml = ns_tag == .Some(.AnnotationXml)
+        let is_annotation_xml = !is_script_tag
+            && !is_style_tag
+            && !is_textarea_tag
+            && !is_title_tag
+            && !is_link_tag
+            && !is_font_tag
+            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "annotation-xml")
 
         let tag_loc = if is_script_tag || is_link_tag {
             cursor.advance_to(html_str, tag_start)
@@ -1054,12 +1096,13 @@ pub fn verify_html_script_policy_bounded(
             pop_foreign_frames(mut ns_stack)
             cur_ns = current_ns(ns_stack.view_of())
         }
-        let effective_ns: NsKind = if cur_ns == .MathTextIntegration {
-            if is_math_text_exception_bytes(bytes, name_start, name_end) { .Math } else { .Html }
-        } else {
-            cur_ns
-        }
+        let top_is_math_ann_xml = !ns_stack.is_empty()
+            && ns_stack[ns_stack.len() - 1u64].is_math_annotation_xml
+        let tag_bytes = bytes[name_start..name_end]
+        let effective_ns = effective_start_tag_ns(cur_ns, top_is_math_ann_xml, tag_bytes)
         let in_foreign = is_foreign_ns(effective_ns)
+        let is_html_ann_xml = effective_ns == .Math && is_annotation_xml && annotation_is_html
+        let child_ns = child_ns_for_start_tag(effective_ns, tag_bytes, is_html_ann_xml)
 
         if is_script_tag {
             match policy {
@@ -1087,6 +1130,14 @@ pub fn verify_html_script_policy_bounded(
                 },
                 .Interactive => {},
             }
+            if in_foreign && tag_closed && !self_closing && ns_stack.len() < MAX_NS_STACK_DEPTH {
+                ns_stack.push(NsFrame {
+                    ns: child_ns,
+                    is_math_annotation_xml: false,
+                    name_start: name_start,
+                    name_end: name_end,
+                })
+            }
             pos = if !tag_closed {
                 len
             } else if in_foreign {
@@ -1094,74 +1145,25 @@ pub fn verify_html_script_policy_bounded(
             } else {
                 skip_raw_text_element(bytes, p, "script")
             }
-        } else if is_style_tag {
+        } else if is_style_tag || is_textarea_tag || is_title_tag {
+            if in_foreign && tag_closed && !self_closing && ns_stack.len() < MAX_NS_STACK_DEPTH {
+                ns_stack.push(NsFrame {
+                    ns: child_ns,
+                    is_math_annotation_xml: false,
+                    name_start: name_start,
+                    name_end: name_end,
+                })
+            }
             pos = if !tag_closed {
                 len
             } else if in_foreign {
                 p
-            } else {
+            } else if is_style_tag {
                 skip_raw_text_element(bytes, p, "style")
-            }
-        } else if is_textarea_tag {
-            pos = if !tag_closed {
-                len
-            } else if in_foreign {
-                p
-            } else {
+            } else if is_textarea_tag {
                 skip_raw_text_element(bytes, p, "textarea")
-            }
-        } else if ns_tag is .Some(nt) {
-            match nt {
-                .Svg => {
-                    if (!in_foreign || effective_ns == .Svg) && tag_closed && !self_closing {
-                        ns_stack.push(NsFrame { ns: .Svg, tag: .Svg })
-                    }
-                    pos = p
-                },
-                .Math => {
-                    if (!in_foreign || effective_ns == .Math) && tag_closed && !self_closing {
-                        ns_stack.push(NsFrame { ns: .Math, tag: .Math })
-                    }
-                    pos = p
-                },
-                .Title => {
-                    if !in_foreign {
-                        pos = if !tag_closed {
-                            len
-                        } else {
-                            skip_raw_text_element(bytes, p, "title")
-                        }
-                    } else {
-                        if effective_ns == .Svg && tag_closed && !self_closing {
-                            ns_stack.push(NsFrame { ns: .Html, tag: .Title })
-                        }
-                        pos = p
-                    }
-                },
-                .ForeignObject | .Desc => {
-                    if effective_ns == .Svg && tag_closed && !self_closing {
-                        ns_stack.push(NsFrame { ns: .Html, tag: nt })
-                    }
-                    pos = p
-                },
-                .Mi | .Mo | .Mn | .Ms | .Mtext => {
-                    if effective_ns == .Math && tag_closed && !self_closing {
-                        ns_stack.push(NsFrame { ns: .MathTextIntegration, tag: nt })
-                    }
-                    pos = p
-                },
-                .AnnotationXml => {
-                    if effective_ns == .Math && annotation_is_html && tag_closed && !self_closing {
-                        ns_stack.push(NsFrame { ns: .Html, tag: .AnnotationXml })
-                    }
-                    pos = p
-                },
-                .Mglyph | .Malignmark => {
-                    if effective_ns == .Math && tag_closed && !self_closing {
-                        ns_stack.push(NsFrame { ns: .Math, tag: nt })
-                    }
-                    pos = p
-                },
+            } else {
+                skip_raw_text_element(bytes, p, "title")
             }
         } else {
             if is_link_tag && link_is_js_resource {
@@ -1178,6 +1180,19 @@ pub fn verify_html_script_policy_bounded(
                     },
                     .Interactive => {},
                 }
+            }
+            if tag_closed
+                && !self_closing
+                && (in_foreign || is_foreign_ns(child_ns))
+                && ns_stack.len() < MAX_NS_STACK_DEPTH
+            {
+                let is_math_ann_xml = effective_ns == .Math && is_annotation_xml && !annotation_is_html
+                ns_stack.push(NsFrame {
+                    ns: child_ns,
+                    is_math_annotation_xml: is_math_ann_xml,
+                    name_start: name_start,
+                    name_end: name_end,
+                })
             }
             pos = p
         }

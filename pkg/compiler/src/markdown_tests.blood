@@ -758,6 +758,38 @@ test "compile_markdown rolls back partial raw-HTML blocks cleanly on max_output_
     assert math_malignmark.html.len() <= 58u64
     assert count_diag_code(math_malignmark.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
     assert math_malignmark.html == "<p>A <math><mtext><malignmark/></mtext></math></p>\n"
+
+    // MathML <annotation-xml> -> <svg> transition agrees between markdown.blood and safety.blood
+    let raw_opts = CompileOptions { allow_raw_html: true, ..CompileOptions.default() }
+    let ann_svg_encoded = compile_markdown(
+        "ann-svg-enc.md",
+        "<math><annotation-xml encoding=\"image/svg+xml\"><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>\n",
+        raw_opts,
+    )
+    assert ann_svg_encoded.diagnostics.is_empty()
+    assert is_strict_zero_js_html(ann_svg_encoded.html)
+
+    let ann_svg_plain = compile_markdown(
+        "ann-svg-plain.md",
+        "<math><annotation-xml><svg><foreignObject><textarea>Using <script></textarea></foreignObject></svg></annotation-xml></math>\n",
+        raw_opts,
+    )
+    assert ann_svg_plain.diagnostics.is_empty()
+    assert is_strict_zero_js_html(ann_svg_plain.html)
+
+    let ann_svg_bad_style = compile_markdown(
+        "ann-svg-bad-style.md",
+        "<math><annotation-xml encoding=\"image/svg+xml\"><svg><style><img src=x onerror=alert(1)></style></svg></annotation-xml></math>\n",
+        raw_opts,
+    )
+    assert count_diag_code(ann_svg_bad_style.diagnostics.view_of(), "BD_SAFE_EVENT_HANDLER") == 1u64
+
+    let math_direct_svg_bad = compile_markdown(
+        "math-direct-svg-bad.md",
+        "<math><svg><foreignObject><textarea><img src=x onerror=alert(1)></textarea></foreignObject></svg></math>\n",
+        raw_opts,
+    )
+    assert count_diag_code(math_direct_svg_bad.diagnostics.view_of(), "BD_SAFE_EVENT_HANDLER") == 1u64
 }
 
 test "compile_markdown reports honest generated-HTML coordinates on post-render ScriptPolicy diagnostics" {

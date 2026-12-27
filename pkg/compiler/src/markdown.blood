@@ -691,17 +691,10 @@ priv fn update_raw_html_balance(
             let is_math_ann_xml_top = !raw_open_tags.is_empty()
                 && raw_open_tags[raw_open_tags.len() - 1u64].child_ns == .Math
                 && raw_open_tags[raw_open_tags.len() - 1u64].tag == "annotation-xml"
-            let effective_ns: NsKind = if cur_ns == .MathTextIntegration {
-                if is_math_text_exception_bytes(raw, name_start, name_end) { .Math } else { .Html }
-            } else if is_math_ann_xml_top
-                && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "svg")
-            {
-                .Html
-            } else {
-                cur_ns
-            }
+            let tag_bytes = raw[name_start..name_end]
+            let effective_ns = effective_start_tag_ns(cur_ns, is_math_ann_xml_top, tag_bytes)
             let in_foreign = is_foreign_ns(effective_ns)
-            let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[name_start..name_end]))
+            let tag_name = std.text.ascii_lower_str(std.text.from_utf8_lossy(tag_bytes))
 
             if !in_foreign && is_raw_void_tag(tag_name) {
                 pos = after_gt
@@ -729,30 +722,10 @@ priv fn update_raw_html_balance(
                 ambiguous = true
                 return
             }
-            let next_ns: NsKind = if !in_foreign && tag_name == "svg" {
-                .Svg
-            } else if !in_foreign && tag_name == "math" {
-                .Math
-            } else if effective_ns == .Svg
-                && (tag_name == "foreignobject" || tag_name == "desc" || tag_name == "title")
-            {
-                .Html
-            } else if effective_ns == .Math
-                && (tag_name == "mi"
-                    || tag_name == "mo"
-                    || tag_name == "mn"
-                    || tag_name == "ms"
-                    || tag_name == "mtext")
-            {
-                .MathTextIntegration
-            } else if effective_ns == .Math
+            let is_html_ann_xml = effective_ns == .Math
                 && tag_name == "annotation-xml"
                 && annotation_xml_has_html_encoding(raw, name_end, after_gt, mut dec)
-            {
-                .Html
-            } else {
-                effective_ns
-            }
+            let next_ns = child_ns_for_start_tag(effective_ns, tag_bytes, is_html_ann_xml)
             raw_open_tags.push(RawTagFrame { tag: move tag_name, child_ns: next_ns })
             pos = after_gt
             continue
