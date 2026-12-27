@@ -64,7 +64,7 @@ priv struct WorkerChunkResult {
 }
 
 pub fn help_text() -> str {
-    "Usage: bdocs-bench [options]\n\nPhase 1A parser baseline: frontmatter + stock md GFM HTML (pre-extensions).\n\nOptions:\n  --pages N      Number of distinct synthetic pages (default: 10000, range: 1..=1000000)\n  --workers W    Number of worker threads via PoolTasks (default: 4, range: 1..=256)\n  --runs R       Number of measured runs (default: 5, range: 1..=10000)\n  --warmup K     Number of warmup runs (default: 1, range: 0..=1000)\n  -h, --help     Show this help message\n\nNotes:\n  - checksum folds length-framed parsed frontmatter metadata (title, description, slug,\n    draft, hidden, tags, date, author) combined with rendered HTML in page index order.\n  - cold_ms is the first executed pass (warmup 1 if --warmup > 0, else measured run 1).\n  - When --warmup 0, warm_median_ms and warm_p95_ms are reported as n/a alongside\n    measured_median_ms and measured_p95_ms.\n"
+    "Usage: bdocs-bench [options]\n\nPhase 1A parser baseline: frontmatter + stock md GFM HTML (pre-extensions).\n\nOptions:\n  --pages N      Number of distinct synthetic pages (default: 10000, range: 1..=1000000)\n  --workers W    Number of worker threads via PoolTasks (default: 4, range: 1..=256)\n  --runs R       Number of measured runs (default: 5, range: 1..=10000)\n  --warmup K     Number of warmup runs (default: 1, range: 0..=1000)\n  -h, --help     Show this help message\n\nNotes:\n  - checksum folds all parsed frontmatter fields (including sorted custom metadata)\n    combined with rendered HTML in page index order.\n  - cold_ms is the first executed pass (warmup 1 if --warmup > 0, else measured run 1).\n  - When --warmup 0, warm_median_ms and warm_p95_ms are reported as n/a alongside\n    measured_median_ms and measured_p95_ms.\n"
 }
 
 priv fn parse_u64_flag(flag: str, raw: str, min_value: u64, max_value: u64) -> u64 fails { CliError } {
@@ -260,20 +260,80 @@ priv fn push_opt_str(mut buf: std.bytes.Bytes, opt: Option<str>) {
     }
 }
 
+priv fn push_opt_i64(mut buf: std.bytes.Bytes, opt: Option<i64>) {
+    if opt is .Some(n) {
+        buf.push_byte(1u8)
+        push_len_str(mut buf, "$n")
+    } else {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn push_opt_u64(mut buf: std.bytes.Bytes, opt: Option<u64>) {
+    if opt is .Some(n) {
+        buf.push_byte(1u8)
+        buf.push_u64_le(n)
+    } else {
+        buf.push_byte(0u8)
+    }
+}
+
 priv fn hash_frontmatter_and_html(fm: bdocs.core.Frontmatter, html: str) -> u64 {
+    let bdocs.core.Frontmatter {
+        title,
+        description,
+        slug,
+        layout,
+        sidebar_label,
+        sidebar_position,
+        draft,
+        hidden,
+        toc,
+        toc_depth,
+        tags,
+        author,
+        date,
+        canonical,
+        og_image,
+        openapi,
+        badge,
+        custom,
+    } = fm
+
     let buf = std.bytes.Bytes.with_capacity(256u64)
-    buf.push_bytes(b"bdocs.bench.fm.v1\0")
-    push_opt_str(mut buf, fm.title)
-    push_opt_str(mut buf, fm.description)
-    push_opt_str(mut buf, fm.slug)
-    buf.push_byte(if fm.draft { 1u8 } else { 0u8 })
-    buf.push_byte(if fm.hidden { 1u8 } else { 0u8 })
-    buf.push_u64_le(fm.tags.len())
-    for tag in fm.tags {
+    buf.push_bytes(b"bdocs.bench.fm.v2\0")
+    push_opt_str(mut buf, title)
+    push_opt_str(mut buf, description)
+    push_opt_str(mut buf, slug)
+    push_opt_str(mut buf, layout)
+    push_opt_str(mut buf, sidebar_label)
+    push_opt_i64(mut buf, sidebar_position)
+    buf.push_byte(if draft { 1u8 } else { 0u8 })
+    buf.push_byte(if hidden { 1u8 } else { 0u8 })
+    buf.push_byte(if toc { 1u8 } else { 0u8 })
+    push_opt_u64(mut buf, toc_depth)
+    buf.push_u64_le(tags.len())
+    for tag in tags {
         push_len_str(mut buf, tag)
     }
-    push_opt_str(mut buf, fm.date)
-    push_opt_str(mut buf, fm.author)
+    push_opt_str(mut buf, author)
+    push_opt_str(mut buf, date)
+    push_opt_str(mut buf, canonical)
+    push_opt_str(mut buf, og_image)
+    push_opt_str(mut buf, openapi)
+    push_opt_str(mut buf, badge)
+    buf.push_u64_le(custom.len())
+    if custom.len() > 0u64 {
+        let keys = Vec.with_capacity<str>(custom.len())
+        for k in custom.keys_view() {
+            keys.push(k.clone())
+        }
+        keys.sort()
+        for k in keys {
+            push_len_str(mut buf, k)
+            push_opt_str(mut buf, custom.get_cloned(k))
+        }
+    }
 
     let fm_hash = bdocs.core.ContentHash.from_bytes(buf.view_of())
     let html_hash = bdocs.core.ContentHash.from_str(html)

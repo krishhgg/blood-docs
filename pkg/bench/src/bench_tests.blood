@@ -156,34 +156,55 @@ test "benchmark determinism: uneven worker partition matches single-worker check
     assert m1.checksum == m3.checksum
 }
 
-test "checksum covers both parsed YAML frontmatter and rendered HTML" {
+test "checksum covers all parsed YAML frontmatter fields and rendered HTML" {
     let base: Vec<str> = [
-        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\ndraft: false\n---\n\n# Heading\n\nSame body.\n",
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\nsidebar_position: 1\nsidebar_label: \"Intro\"\nlayout: \"doc\"\ntoc: true\nog_image: \"/a.png\"\ndraft: false\nzeta: \"z\"\nalpha: \"a\"\n---\n\n# Heading\n\nSame body.\n",
     ]
     let diff_title: Vec<str> = [
-        "---\ntitle: \"Beta\"\ndescription: \"Desc\"\ndraft: false\n---\n\n# Heading\n\nSame body.\n",
+        "---\ntitle: \"Beta\"\ndescription: \"Desc\"\nsidebar_position: 1\nsidebar_label: \"Intro\"\nlayout: \"doc\"\ntoc: true\nog_image: \"/a.png\"\ndraft: false\nzeta: \"z\"\nalpha: \"a\"\n---\n\n# Heading\n\nSame body.\n",
     ]
     let diff_draft: Vec<str> = [
-        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\ndraft: true\n---\n\n# Heading\n\nSame body.\n",
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\nsidebar_position: 1\nsidebar_label: \"Intro\"\nlayout: \"doc\"\ntoc: true\nog_image: \"/a.png\"\ndraft: true\nzeta: \"z\"\nalpha: \"a\"\n---\n\n# Heading\n\nSame body.\n",
+    ]
+    let diff_sidebar_pos: Vec<str> = [
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\nsidebar_position: 2\nsidebar_label: \"Intro\"\nlayout: \"doc\"\ntoc: true\nog_image: \"/a.png\"\ndraft: false\nzeta: \"z\"\nalpha: \"a\"\n---\n\n# Heading\n\nSame body.\n",
+    ]
+    let diff_custom: Vec<str> = [
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\nsidebar_position: 1\nsidebar_label: \"Intro\"\nlayout: \"doc\"\ntoc: true\nog_image: \"/a.png\"\ndraft: false\nzeta: \"changed\"\nalpha: \"a\"\n---\n\n# Heading\n\nSame body.\n",
+    ]
+    let reordered_custom: Vec<str> = [
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\nsidebar_position: 1\nsidebar_label: \"Intro\"\nlayout: \"doc\"\ntoc: true\nog_image: \"/a.png\"\ndraft: false\nalpha: \"a\"\nzeta: \"z\"\n---\n\n# Heading\n\nSame body.\n",
     ]
     let diff_html: Vec<str> = [
-        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\ndraft: false\n---\n\n# Heading\n\nUpdated body.\n",
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\nsidebar_position: 1\nsidebar_label: \"Intro\"\nlayout: \"doc\"\ntoc: true\nog_image: \"/a.png\"\ndraft: false\nzeta: \"z\"\nalpha: \"a\"\n---\n\n# Heading\n\nUpdated body.\n",
     ]
 
     let m_base = execute_partitioned(base.view_of(), 1u64)
     let m_title = execute_partitioned(diff_title.view_of(), 1u64)
     let m_draft = execute_partitioned(diff_draft.view_of(), 1u64)
+    let m_pos = execute_partitioned(diff_sidebar_pos.view_of(), 1u64)
+    let m_custom = execute_partitioned(diff_custom.view_of(), 1u64)
+    let m_reordered = execute_partitioned(reordered_custom.view_of(), 1u64)
     let m_html = execute_partitioned(diff_html.view_of(), 1u64)
 
     assert m_base.error_count == 0u64
     assert m_title.error_count == 0u64
     assert m_draft.error_count == 0u64
+    assert m_pos.error_count == 0u64
+    assert m_custom.error_count == 0u64
+    assert m_reordered.error_count == 0u64
     assert m_html.error_count == 0u64
 
     // Identical HTML output bytes, distinct frontmatter -> distinct checksum
     assert m_base.output_bytes == m_title.output_bytes
+    assert m_base.output_bytes == m_pos.output_bytes
     assert m_base.checksum != m_title.checksum
     assert m_base.checksum != m_draft.checksum
+    assert m_base.checksum != m_pos.checksum
+    assert m_base.checksum != m_custom.checksum
+
+    // Sorted custom key hashing is deterministic regardless of YAML key order
+    assert m_base.checksum == m_reordered.checksum
 
     // Identical frontmatter, distinct HTML -> distinct checksum
     assert m_base.checksum != m_html.checksum

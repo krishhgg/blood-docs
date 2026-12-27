@@ -13,8 +13,8 @@ This directory maps every user-facing feature in Blood Docs to concrete, repeata
 
 - Run every journey through `.cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh drive [--expect-exit N] <label> -- <cmd...>`.
 - Use distinct, descriptive `<label>` values per assertion so each step writes its own `.cmd`, `.stdout`, `.stderr`, `.exit`, and `.summary.txt` files under `/tmp/blood-docs-verify-evidence-$RUN_ID`.
-- Execute all binaries inside `/tmp/blood-docs-verify-$RUN_ID` (handled automatically by `drive`) so the git worktree remains clean.
-- Always run `cleanup` after verification and verify that `/tmp/blood-docs-verify-$RUN_ID` is removed while `/tmp/blood-docs-verify-evidence-$RUN_ID` survives intact.
+- Execute all binaries inside `/tmp/blood-docs-verify-scratch-$RUN_ID` (handled automatically by `drive`) so the git worktree remains clean.
+- Always run `cleanup` after verification and verify that `/tmp/blood-docs-verify-scratch-$RUN_ID` is removed while `/tmp/blood-docs-verify-evidence-$RUN_ID` survives intact.
 
 ## Proof and skip reporting
 

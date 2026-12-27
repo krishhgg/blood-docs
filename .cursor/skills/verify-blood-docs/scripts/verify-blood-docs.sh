@@ -12,9 +12,19 @@ if [[ ! "${RUN_ID}" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 2
 fi
 
-SCRATCH_DIR="/tmp/blood-docs-verify-${RUN_ID}"
+SCRATCH_DIR="/tmp/blood-docs-verify-scratch-${RUN_ID}"
 BIN_DIR="${SCRATCH_DIR}/bin"
 EVIDENCE_DIR="/tmp/blood-docs-verify-evidence-${RUN_ID}"
+STAGE_DIR=""
+
+cleanup_stage() {
+  if [[ -n "${STAGE_DIR:-}" && -d "${STAGE_DIR}" ]]; then
+    rm -rf "${STAGE_DIR}"
+    STAGE_DIR=""
+  fi
+}
+
+trap cleanup_stage EXIT
 
 usage() {
   cat <<'EOF'
@@ -35,12 +45,10 @@ EOF
 cmd_launch() {
   mkdir -p "${BIN_DIR}" "${EVIDENCE_DIR}"
 
-  local stage_dir
-  stage_dir="$(mktemp -d "${REPO_ROOT}/.verify-stage.XXXXXX")"
-  trap 'rm -rf "${stage_dir}"' RETURN
+  STAGE_DIR="$(mktemp -d "${REPO_ROOT}/.verify-stage.XXXXXX")"
 
   local stage_rel
-  stage_rel="$(basename -- "${stage_dir}")"
+  stage_rel="$(basename -- "${STAGE_DIR}")"
 
   (
     cd -- "${REPO_ROOT}"
@@ -48,9 +56,10 @@ cmd_launch() {
     "${BLOOD_BIN}" build bdocs.bench.main -o "./${stage_rel}/bdocs-bench" --release
   )
 
-  mv -f "${stage_dir}/blood-docs" "${BIN_DIR}/blood-docs"
-  mv -f "${stage_dir}/bdocs-bench" "${BIN_DIR}/bdocs-bench"
+  mv -f "${STAGE_DIR}/blood-docs" "${BIN_DIR}/blood-docs"
+  mv -f "${STAGE_DIR}/bdocs-bench" "${BIN_DIR}/bdocs-bench"
   chmod +x "${BIN_DIR}/blood-docs" "${BIN_DIR}/bdocs-bench"
+  cleanup_stage
 
   cat >"${SCRATCH_DIR}/run.env" <<EOF
 RUN_ID=${RUN_ID}

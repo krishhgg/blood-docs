@@ -11,7 +11,7 @@ See [features/README.md](features/README.md) for the complete user-facing featur
 
 ## Launch
 
-Choose a unique `RUN_ID` (alphanumeric, `.`, `_`, `-`) and build release binaries for both entry points (`bdocs.cli.main` and `bdocs.bench.main`) into `/tmp/blood-docs-verify-$RUN_ID/bin`:
+Choose a unique `RUN_ID` (alphanumeric, `.`, `_`, `-`) and build release binaries for both entry points (`bdocs.cli.main` and `bdocs.bench.main`) into `/tmp/blood-docs-verify-scratch-$RUN_ID/bin`:
 
 ```sh
 export RUN_ID="pr-$(date +%Y%m%d-%H%M%S)"
@@ -20,7 +20,7 @@ export BLOOD_BIN="${BLOOD_BIN:-blood}"
 ```
 
 - Uses `BLOOD_BIN` (defaults to `blood`), working portably across native macOS/Linux toolchains and containerized wrapper scripts.
-- Stages release binaries transiently and moves them immediately into `/tmp/blood-docs-verify-$RUN_ID/bin`, leaving the git working tree clean even if a build fails.
+- Stages release binaries transiently and moves them immediately into `/tmp/blood-docs-verify-scratch-$RUN_ID/bin`, leaving the git working tree clean even if a build fails (via top-level `EXIT` trap cleanup).
 - Creates the separate evidence directory `/tmp/blood-docs-verify-evidence-$RUN_ID`.
 
 ## Doctor
@@ -32,11 +32,11 @@ Run a strictly read-only health check before driving user journeys:
 ```
 
 Verifies:
-1. `/tmp/blood-docs-verify-$RUN_ID/bin/blood-docs` and `/tmp/blood-docs-verify-$RUN_ID/bin/bdocs-bench` exist and are executable.
+1. `/tmp/blood-docs-verify-scratch-$RUN_ID/bin/blood-docs` and `/tmp/blood-docs-verify-scratch-$RUN_ID/bin/bdocs-bench` exist and are executable.
 2. `blood-docs --version` exits `0` and matches `^blood-docs [0-9]+\.[0-9]+\.[0-9]+`.
 3. `blood-docs --help` exits `0` and prints `Usage: blood-docs`.
 4. `bdocs-bench --help` exits `0` and prints `Usage: bdocs-bench`.
-5. Both binaries execute cleanly from the isolated scratch directory `/tmp/blood-docs-verify-$RUN_ID`.
+5. Both binaries execute cleanly from the isolated scratch directory `/tmp/blood-docs-verify-scratch-$RUN_ID`.
 
 ## Drive
 
@@ -47,8 +47,8 @@ Drive mapped journeys from [features/README.md](features/README.md) using the `d
 .cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh drive --expect-exit <code> <label> -- <command...>
 ```
 
-- Prepends `/tmp/blood-docs-verify-$RUN_ID/bin` to `PATH` and exports `BDOCS_BIN` and `BDOCS_BENCH_BIN`, so commands can invoke `blood-docs` and `bdocs-bench` directly.
-- Executes inside `/tmp/blood-docs-verify-$RUN_ID` so the repository working tree is never polluted.
+- Prepends `/tmp/blood-docs-verify-scratch-$RUN_ID/bin` to `PATH` and exports `BDOCS_BIN` and `BDOCS_BENCH_BIN`, so commands can invoke `blood-docs` and `bdocs-bench` directly.
+- Executes inside `/tmp/blood-docs-verify-scratch-$RUN_ID` so the repository working tree is never polluted.
 - Fails immediately if the observed exit code does not match the expected exit code (default `0`).
 
 Feature journeys currently mapped:
@@ -79,7 +79,7 @@ Remove the isolated scratch directory and compiled binaries while strictly prese
 .cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh cleanup
 ```
 
-- Deletes `/tmp/blood-docs-verify-$RUN_ID` only.
+- Deletes `/tmp/blood-docs-verify-scratch-$RUN_ID` only (strictly disjoint prefix from `/tmp/blood-docs-verify-evidence-$RUN_ID` for all valid `RUN_ID` values).
 - Preserves `/tmp/blood-docs-verify-evidence-$RUN_ID` intact for inspection and reporting.
 - Never kills unrelated processes by name.
 
@@ -88,10 +88,10 @@ Remove the isolated scratch directory and compiled binaries while strictly prese
 All lifecycle operations go through the single portable helper script:
 
 - [scripts/verify-blood-docs.sh](scripts/verify-blood-docs.sh)
-  - `verify-blood-docs.sh launch` — build release binaries into `/tmp/blood-docs-verify-$RUN_ID/bin`
+  - `verify-blood-docs.sh launch` — build release binaries into `/tmp/blood-docs-verify-scratch-$RUN_ID/bin`
   - `verify-blood-docs.sh doctor` — read-only binary & banner health check
   - `verify-blood-docs.sh drive [--expect-exit N] <label> -- <cmd...>` — run isolated command and persist evidence in `/tmp/blood-docs-verify-evidence-$RUN_ID`
-  - `verify-blood-docs.sh cleanup` — delete `/tmp/blood-docs-verify-$RUN_ID` while keeping `/tmp/blood-docs-verify-evidence-$RUN_ID`
+  - `verify-blood-docs.sh cleanup` — delete `/tmp/blood-docs-verify-scratch-$RUN_ID` while keeping `/tmp/blood-docs-verify-evidence-$RUN_ID`
 
 Environment variables:
 - `RUN_ID` — per-run isolation suffix (default: `default`, restricted to `[A-Za-z0-9._-]`)
