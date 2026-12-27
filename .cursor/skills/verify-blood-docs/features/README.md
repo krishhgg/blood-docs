@@ -1,0 +1,40 @@
+# Blood Docs Verification Feature Map
+
+This directory maps every user-facing feature in Blood Docs to concrete, repeatable end-to-end verification journeys driven through real compiled release binaries.
+
+## Baseline preconditions
+
+- Blood `0.0.23` toolchain available via `BLOOD_BIN` (defaults to `blood`; can point to a wrapper script when running in a container).
+- Locked dependencies fetched (`${BLOOD_BIN} pkg fetch`).
+- Isolated release binaries built with `RUN_ID=<id> .cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh launch`.
+- Read-only health check passing (`RUN_ID=<id> .cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh doctor`).
+
+## Driving conventions
+
+- Run every journey through `.cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh drive [--expect-exit N] <label> -- <cmd...>`.
+- Use distinct, descriptive `<label>` values per assertion so each step writes its own `.cmd`, `.stdout`, `.stderr`, `.exit`, and `.summary.txt` files under `/tmp/blood-docs-verify-evidence-$RUN_ID`.
+- Execute all binaries inside `/tmp/blood-docs-verify-$RUN_ID` (handled automatically by `drive`) so the git worktree remains clean.
+- Always run `cleanup` after verification and verify that `/tmp/blood-docs-verify-$RUN_ID` is removed while `/tmp/blood-docs-verify-evidence-$RUN_ID` survives intact.
+
+## Proof and skip reporting
+
+- Every verified feature must cite concrete evidence files in `/tmp/blood-docs-verify-evidence-$RUN_ID`, observed exit statuses, and key verified outputs (such as version banners, matching multi-worker checksums, and zero errors).
+- If any feature or environment constraint cannot be executed (for example, platform-specific behavior), report it explicitly as skipped with the exact reason — never report an unrun journey as passed.
+
+## Feature entry contract
+
+Every feature file under `.cursor/skills/verify-blood-docs/features/` must follow this exact layout:
+
+1. H1 title (`# <Feature Name>`) followed by a single concise paragraph describing the feature from a user's point of view.
+2. Exactly these four H2 sections in order:
+   - `## Sub-features`
+   - `## How to get to it (user POV)`
+   - `## Driving it with verify-blood-docs.sh`
+   - `## Gotchas`
+
+When a PR adds, changes, or removes a user-facing feature, update this index and the affected feature file in the same PR.
+
+## Features
+
+- [CLI Basics](cli-basics.md) — `blood-docs` version banner, help output, and unknown command handling.
+- [Benchmark CLI](benchmark-cli.md) — `bdocs-bench` Phase 1A baseline parser benchmark, multi-worker checksum determinism, zero-warmup summary clarity, and strict argument bounds.

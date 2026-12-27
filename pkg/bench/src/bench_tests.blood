@@ -1,6 +1,6 @@
 namespace bdocs.bench
 
-test "parse_args parses defaults, flags, equals syntax, and rejects invalid arguments" {
+test "parse_args parses defaults, flags, bounds, and rejects invalid or extreme arguments" {
     let empty: Vec<str> = []
     let def = try parse_args(empty.view_of())
     assert def == .Ok(Options {
@@ -26,14 +26,58 @@ test "parse_args parses defaults, flags, equals syntax, and rejects invalid argu
         show_help: false,
     })
 
+    // Exact upper bounds are accepted
+    let max_args: Vec<str> = [
+        "--pages", "$MAX_PAGES",
+        "--workers", "$MAX_WORKERS",
+        "--runs", "$MAX_RUNS",
+        "--warmup", "$MAX_WARMUP",
+    ]
+    assert (try parse_args(max_args.view_of())) == .Ok(Options {
+        pages: MAX_PAGES,
+        workers: MAX_WORKERS,
+        runs: MAX_RUNS,
+        warmup: MAX_WARMUP,
+        show_help: false,
+    })
+
     let help_args: Vec<str> = ["-h"]
     assert (try parse_args(help_args.view_of())) == .Ok(Options { show_help: true })
 
+    // Zero / negative / malformed rejections
     let zero_pages: Vec<str> = ["--pages", "0"]
     assert (try parse_args(zero_pages.view_of())).is_err()
 
     let zero_workers: Vec<str> = ["--workers=0"]
     assert (try parse_args(zero_workers.view_of())).is_err()
+
+    let zero_runs: Vec<str> = ["--runs=0"]
+    assert (try parse_args(zero_runs.view_of())).is_err()
+
+    // Over-limit and u64.MAX rejections never trap or OOM
+    let over_pages: Vec<str> = ["--pages", "${MAX_PAGES + 1u64}"]
+    assert (try parse_args(over_pages.view_of())).is_err()
+
+    let huge_pages: Vec<str> = ["--pages", "18446744073709551615"]
+    assert (try parse_args(huge_pages.view_of())).is_err()
+
+    let over_workers: Vec<str> = ["--workers=${MAX_WORKERS + 1u64}"]
+    assert (try parse_args(over_workers.view_of())).is_err()
+
+    let huge_workers: Vec<str> = ["--workers", "18446744073709551615"]
+    assert (try parse_args(huge_workers.view_of())).is_err()
+
+    let over_runs: Vec<str> = ["--runs", "${MAX_RUNS + 1u64}"]
+    assert (try parse_args(over_runs.view_of())).is_err()
+
+    let huge_runs: Vec<str> = ["--pages", "1", "--runs", "18446744073709551615"]
+    assert (try parse_args(huge_runs.view_of())).is_err()
+
+    let over_warmup: Vec<str> = ["--warmup=${MAX_WARMUP + 1u64}"]
+    assert (try parse_args(over_warmup.view_of())).is_err()
+
+    let huge_warmup: Vec<str> = ["--warmup", "18446744073709551615"]
+    assert (try parse_args(huge_warmup.view_of())).is_err()
 
     let bad_flag: Vec<str> = ["--unknown"]
     assert (try parse_args(bad_flag.view_of())).is_err()
@@ -112,7 +156,40 @@ test "benchmark determinism: uneven worker partition matches single-worker check
     assert m1.checksum == m3.checksum
 }
 
-test "summarize_runs computes cold, warm median, and warm p95 accurately" {
+test "checksum covers both parsed YAML frontmatter and rendered HTML" {
+    let base: Vec<str> = [
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\ndraft: false\n---\n\n# Heading\n\nSame body.\n",
+    ]
+    let diff_title: Vec<str> = [
+        "---\ntitle: \"Beta\"\ndescription: \"Desc\"\ndraft: false\n---\n\n# Heading\n\nSame body.\n",
+    ]
+    let diff_draft: Vec<str> = [
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\ndraft: true\n---\n\n# Heading\n\nSame body.\n",
+    ]
+    let diff_html: Vec<str> = [
+        "---\ntitle: \"Alpha\"\ndescription: \"Desc\"\ndraft: false\n---\n\n# Heading\n\nUpdated body.\n",
+    ]
+
+    let m_base = execute_partitioned(base.view_of(), 1u64)
+    let m_title = execute_partitioned(diff_title.view_of(), 1u64)
+    let m_draft = execute_partitioned(diff_draft.view_of(), 1u64)
+    let m_html = execute_partitioned(diff_html.view_of(), 1u64)
+
+    assert m_base.error_count == 0u64
+    assert m_title.error_count == 0u64
+    assert m_draft.error_count == 0u64
+    assert m_html.error_count == 0u64
+
+    // Identical HTML output bytes, distinct frontmatter -> distinct checksum
+    assert m_base.output_bytes == m_title.output_bytes
+    assert m_base.checksum != m_title.checksum
+    assert m_base.checksum != m_draft.checksum
+
+    // Identical frontmatter, distinct HTML -> distinct checksum
+    assert m_base.checksum != m_html.checksum
+}
+
+test "summarize_runs and format_summary distinguish warmup > 0 from warmup == 0" {
     let runs: Vec<RunMetrics> = [
         RunMetrics { pages: 100u64, elapsed_ns: 50_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
         RunMetrics { pages: 100u64, elapsed_ns: 10_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
@@ -120,19 +197,63 @@ test "summarize_runs computes cold, warm median, and warm p95 accurately" {
         RunMetrics { pages: 100u64, elapsed_ns: 20_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
         RunMetrics { pages: 100u64, elapsed_ns: 40_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 42u64 },
     ]
-    let sum = summarize_runs(80_000_000u64, runs.view_of())
-    assert sum.cold_ns == 80_000_000u64
-    assert sum.warm_median_ns == 30_000_000u64
-    assert sum.warm_p95_ns == 50_000_000u64
-    assert sum.checksum == 42u64
-    assert sum.error_count == 0u64
+    let warmed = summarize_runs(1u64, 80_000_000u64, runs.view_of())
+    assert warmed.warmup_runs == 1u64
+    assert warmed.cold_ns == 80_000_000u64
+    assert warmed.measured_median_ns == 30_000_000u64
+    assert warmed.measured_p95_ns == 50_000_000u64
+    assert warmed.warm_median_ns == .Some(30_000_000u64)
+    assert warmed.warm_p95_ns == .Some(50_000_000u64)
+    assert warmed.checksum == 42u64
+    assert warmed.error_count == 0u64
+    let warmed_text = format_summary(warmed, .Some(10_485_760u64))
+    assert warmed_text.contains("warm_median_ms: 30.00")
+    assert warmed_text.contains("warm_p95_ms: 50.00")
+    assert warmed_text.contains("(frontmatter+html, index-ordered)")
+
+    // --warmup 0 --runs 1: cold pass is not conflated as warm
+    let single_cold: Vec<RunMetrics> = [
+        RunMetrics { pages: 100u64, elapsed_ns: 45_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 99u64 },
+    ]
+    let zero_one = summarize_runs(0u64, 45_000_000u64, single_cold.view_of())
+    assert zero_one.warmup_runs == 0u64
+    assert zero_one.cold_ns == 45_000_000u64
+    assert zero_one.measured_median_ns == 45_000_000u64
+    assert zero_one.measured_p95_ns == 45_000_000u64
+    assert zero_one.warm_median_ns == .None
+    assert zero_one.warm_p95_ns == .None
+    let zero_one_text = format_summary(zero_one, .None)
+    assert zero_one_text.contains("cold_ms: 45.00")
+    assert zero_one_text.contains("measured_median_ms: 45.00")
+    assert zero_one_text.contains("warm_median_ms: n/a")
+    assert zero_one_text.contains("warm_p95_ms: n/a")
+
+    // --warmup 0 --runs 3: reports cold + measured median/p95 and n/a for warm metrics
+    let zero_three_runs: Vec<RunMetrics> = [
+        RunMetrics { pages: 100u64, elapsed_ns: 60_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 7u64 },
+        RunMetrics { pages: 100u64, elapsed_ns: 20_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 7u64 },
+        RunMetrics { pages: 100u64, elapsed_ns: 40_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 7u64 },
+    ]
+    let zero_three = summarize_runs(0u64, 60_000_000u64, zero_three_runs.view_of())
+    assert zero_three.cold_ns == 60_000_000u64
+    assert zero_three.measured_median_ns == 40_000_000u64
+    assert zero_three.measured_p95_ns == 60_000_000u64
+    assert zero_three.warm_median_ns == .None
+    assert zero_three.warm_p95_ns == .None
+    let zero_three_text = format_summary(zero_three, .None)
+    assert zero_three_text.contains("cold_ms: 60.00")
+    assert zero_three_text.contains("measured_median_ms: 40.00")
+    assert zero_three_text.contains("measured_p95_ms: 60.00")
+    assert zero_three_text.contains("warm_median_ms: n/a")
+    assert zero_three_text.contains("warm_p95_ms: n/a")
 
     // Even count median averages the two middle sorted values
     let even_runs: Vec<RunMetrics> = [
         RunMetrics { pages: 100u64, elapsed_ns: 40_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 7u64 },
         RunMetrics { pages: 100u64, elapsed_ns: 20_000_000u64, input_bytes: 1000u64, output_bytes: 2000u64, error_count: 0u64, checksum: 7u64 },
     ]
-    let even_sum = summarize_runs(40_000_000u64, even_runs.view_of())
-    assert even_sum.warm_median_ns == 30_000_000u64
-    assert even_sum.warm_p95_ns == 40_000_000u64
+    let even_sum = summarize_runs(1u64, 40_000_000u64, even_runs.view_of())
+    assert even_sum.measured_median_ns == 30_000_000u64
+    assert even_sum.warm_median_ns == .Some(30_000_000u64)
+    assert even_sum.warm_p95_ns == .Some(40_000_000u64)
 }
