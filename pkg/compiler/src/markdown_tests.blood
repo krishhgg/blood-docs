@@ -808,3 +808,33 @@ test "compile_markdown reports honest generated-HTML coordinates on post-render 
     assert !formatted.contains("docs/fm-script.md:1:1")
     assert formatted.contains("generated HTML at line 1, column 1")
 }
+
+test "compile_markdown budgets trimmed image destinations tightly at exact max_output_bytes" {
+    let md_doc = "![preview](<  /image.png  >)\n"
+    let expected = "<p><img src=\"/image.png\" alt=\"preview\"></p>\n"
+    assert expected.len() == 44u64
+
+    for cap in 44u64..48u64 {
+        let page = compile_markdown(
+            "img-exact.md",
+            md_doc,
+            CompileOptions {
+                limits: CompileLimits { max_output_bytes: cap, ..CompileLimits.default() },
+                ..CompileOptions.default()
+            },
+        )
+        assert page.html == expected
+        assert page.diagnostics.is_empty()
+    }
+
+    let too_tight = compile_markdown(
+        "img-tight.md",
+        md_doc,
+        CompileOptions {
+            limits: CompileLimits { max_output_bytes: 43u64, ..CompileLimits.default() },
+            ..CompileOptions.default()
+        },
+    )
+    assert too_tight.html.len() <= 43u64
+    assert count_diag_code(too_tight.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+}

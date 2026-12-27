@@ -955,15 +955,16 @@ priv fn write_image_tag(mut s: RenderScratch, dest: str, alt: [u8], title: Optio
     if s.output_truncated {
         return false
     }
+    let dest_bytes: [u8] = dest
+    let clean_dest = trimmed_url_slice(dest_bytes)
     let title_min = match title { .Some(t) => 9u64 + t.len(), .None => 0u64 }
-    if 19u64 + dest.len() + alt.len() + title_min > remaining_budget(s, max_out) {
+    if 19u64 + clean_dest.len() + alt.len() + title_min > remaining_budget(s, max_out) {
         trigger_output_limit(mut s)
         return false
     }
     let mark = s.html_buf.mark()
-    let dest_bytes: [u8] = dest
     s.html_buf.raw_trusted("<img src=\"")
-    push_escaped_to_html_buf(mut s.html_buf, trimmed_url_slice(dest_bytes))
+    push_escaped_to_html_buf(mut s.html_buf, clean_dest)
     s.html_buf.raw_trusted("\" alt=\"")
     push_escaped_to_html_buf(mut s.html_buf, alt)
     s.html_buf.raw_trusted("\"")
@@ -985,7 +986,8 @@ priv fn write_autolink(mut s: RenderScratch, href_prefix: str, text: [u8], max_o
     if s.output_truncated {
         return false
     }
-    if 15u64 + href_prefix.len() + text.len() + text.len() > remaining_budget(s, max_out) {
+    let clean_href = trimmed_url_slice(text)
+    if 15u64 + href_prefix.len() + clean_href.len() + text.len() > remaining_budget(s, max_out) {
         trigger_output_limit(mut s)
         return false
     }
@@ -994,7 +996,7 @@ priv fn write_autolink(mut s: RenderScratch, href_prefix: str, text: [u8], max_o
     if !href_prefix.is_empty() {
         s.html_buf.raw_trusted(href_prefix)
     }
-    push_escaped_to_html_buf(mut s.html_buf, trimmed_url_slice(text))
+    push_escaped_to_html_buf(mut s.html_buf, clean_href)
     s.html_buf.raw_trusted("\">")
     push_escaped_to_html_buf(mut s.html_buf, text)
     s.html_buf.raw_trusted("</a>")
