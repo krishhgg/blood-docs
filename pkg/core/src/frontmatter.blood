@@ -263,45 +263,128 @@ priv fn advance_toml_string_state(line: [u8], init_state: TomlScanState) -> Toml
 // Error-path key line locator (zero overhead on valid documents)
 // ---------------------------------------------------------------------------
 
-priv fn line_matches_key_assignment(line: [u8], key: str, sep: u8) -> bool {
+priv fn decode_yaml_key_token(token: str) -> Option<str> {
+    let bytes: [u8] = token
+    if bytes.is_empty() {
+        return .None
+    }
+    if bytes[0u64] != '"' && bytes[0u64] != '\'' {
+        return .Some(token.clone())
+    }
+    let parsed = try yaml.parse(token)
+    match parsed {
+        .Ok(doc) => {
+            let .Some(root) = doc.root_id() else { return .None }
+            doc.as_str(root)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn skip_yaml_inline_props(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (bytes[i] == '&' || bytes[i] == '!') {
+        while i < end && !is_horiz_space(bytes[i]) && bytes[i] != '\n' && bytes[i] != '\r' {
+            i += 1u64
+        }
+        while i < end && is_horiz_space(bytes[i]) {
+            i += 1u64
+        }
+    }
+    i
+}
+
+priv fn extract_yaml_block_key_token(line: [u8]) -> Option<str> {
     let len = line.len()
-    let i: u64 = 0u64
-    let key_bytes: [u8] = key
-    if key_bytes.is_empty() || len <= key_bytes.len() {
-        return false
+    let i = skip_yaml_inline_props(line, 0u64, len)
+    if i >= len || line[i] == '#' {
+        return .None
     }
-    if line[0u64] == '"' || line[0u64] == '\'' {
-        let quote = line[0u64]
-        if len < key_bytes.len() + 3u64 {
-            return false
+    if line[i] == '?' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
+        i += 1u64
+        while i < len && is_horiz_space(line[i]) {
+            i += 1u64
         }
-        for k in 0u64..key_bytes.len() {
-            if line[1u64 + k] != key_bytes[k] {
-                return false
+        i = skip_yaml_inline_props(line, i, len)
+        if i >= len || line[i] == '#' {
+            return .None
+        }
+    }
+    let tok_start = i
+    if line[i] == '"' {
+        i += 1u64
+        while i < len {
+            let b = line[i]
+            if b == '\\' {
+                i = if i + 1u64 < len { i + 2u64 } else { len }
+            } else if b == '"' {
+                i += 1u64
+                break
+            } else {
+                i += 1u64
             }
         }
-        if line[1u64 + key_bytes.len()] != quote {
-            return false
+        if i < tok_start + 2u64 || line[i - 1u64] != '"' {
+            return .None
         }
-        i = 2u64 + key_bytes.len()
-    } else {
-        for k in 0u64..key_bytes.len() {
-            if line[k] != key_bytes[k] {
-                return false
+        let tok_end = i
+        while i < len && is_horiz_space(line[i]) {
+            i += 1u64
+        }
+        if i < len && line[i] == ':' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
+            return .Some(std.text.from_utf8_lossy(line[tok_start..tok_end]))
+        }
+        return .None
+    }
+    if line[i] == '\'' {
+        i += 1u64
+        while i < len {
+            if line[i] == '\'' {
+                if i + 1u64 < len && line[i + 1u64] == '\'' {
+                    i += 2u64
+                } else {
+                    i += 1u64
+                    break
+                }
+            } else {
+                i += 1u64
             }
         }
-        i = key_bytes.len()
+        if i < tok_start + 2u64 || line[i - 1u64] != '\'' {
+            return .None
+        }
+        let tok_end = i
+        while i < len && is_horiz_space(line[i]) {
+            i += 1u64
+        }
+        if i < len && line[i] == ':' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
+            return .Some(std.text.from_utf8_lossy(line[tok_start..tok_end]))
+        }
+        return .None
     }
-    while i < len && is_horiz_space(line[i]) {
+    let colon_pos = len
+    while i < len {
+        let b = line[i]
+        if b == '#' && i > tok_start && is_horiz_space(line[i - 1u64]) {
+            break
+        }
+        if b == ':' && (i + 1u64 == len || is_horiz_space(line[i + 1u64])) {
+            colon_pos = i
+            break
+        }
         i += 1u64
     }
-    if i >= len || line[i] != sep {
-        return false
+    if colon_pos == len {
+        return .None
     }
-    if sep == ':' {
-        return i + 1u64 == len || is_horiz_space(line[i + 1u64])
+    let tok_end = colon_pos
+    while tok_end > tok_start && is_horiz_space(line[tok_end - 1u64]) {
+        tok_end -= 1u64
     }
-    true
+    if tok_end == tok_start {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(line[tok_start..tok_end]))
 }
 
 priv fn find_yaml_root_indent(bytes: [u8]) -> u64 {
@@ -321,13 +404,229 @@ priv fn find_yaml_root_indent(bytes: [u8]) -> u64 {
     0u64
 }
 
-priv fn find_yaml_key_line(block: str, key: str, content_start_line: u64) -> u64 {
+priv fn is_yaml_flow_sep(b: u8) -> bool {
+    is_horiz_space(b) || b == '\n' || b == '\r' || b == ',' || b == '}' || b == ']'
+}
+
+priv fn find_yaml_flow_key_line(bytes: [u8], key: str, content_start_line: u64) -> u64 {
+    let len = bytes.len()
+    let i: u64 = 0u64
+    let cur_line = content_start_line
+
+    // Advance to the opening `{` of the root flow mapping, skipping comments and properties.
+    while i < len {
+        let b = bytes[i]
+        if b == '{' {
+            break
+        }
+        if b == '#' {
+            while i < len && bytes[i] != '\n' {
+                i += 1u64
+            }
+        } else {
+            if b == '\n' {
+                cur_line += 1u64
+            }
+            i += 1u64
+        }
+    }
+    if i >= len {
+        return content_start_line
+    }
+
+    let depth: u64 = 1u64
+    i += 1u64
+    let expect_key = true
+
+    while i < len && depth > 0u64 {
+        // Skip whitespace and comments while counting newlines.
+        while i < len {
+            let b = bytes[i]
+            if is_horiz_space(b) || b == '\r' {
+                i += 1u64
+            } else if b == '\n' {
+                cur_line += 1u64
+                i += 1u64
+            } else if b == '#' {
+                while i < len && bytes[i] != '\n' {
+                    i += 1u64
+                }
+            } else {
+                break
+            }
+        }
+        if i >= len {
+            break
+        }
+
+        if depth == 1u64 && expect_key {
+            let b = bytes[i]
+            if b == '}' {
+                break
+            }
+            if b == ',' {
+                i += 1u64
+                continue
+            }
+            if b == '?' && (i + 1u64 == len || is_yaml_flow_sep(bytes[i + 1u64])) {
+                i += 1u64
+                continue
+            }
+            if b == '&' || b == '!' {
+                while i < len && !is_yaml_flow_sep(bytes[i]) {
+                    i += 1u64
+                }
+                continue
+            }
+            if b == '{' || b == '[' {
+                depth += 1u64
+                i += 1u64
+                expect_key = false
+                continue
+            }
+
+            let key_line = cur_line
+            let tok_start = i
+            let tok_end = i
+            if b == '"' {
+                i += 1u64
+                while i < len {
+                    let sb = bytes[i]
+                    if sb == '\\' {
+                        if i + 1u64 < len && bytes[i + 1u64] == '\n' {
+                            cur_line += 1u64
+                        }
+                        i = if i + 1u64 < len { i + 2u64 } else { len }
+                    } else if sb == '"' {
+                        i += 1u64
+                        break
+                    } else {
+                        if sb == '\n' {
+                            cur_line += 1u64
+                        }
+                        i += 1u64
+                    }
+                }
+                tok_end = i
+            } else if b == '\'' {
+                i += 1u64
+                while i < len {
+                    let sb = bytes[i]
+                    if sb == '\'' {
+                        if i + 1u64 < len && bytes[i + 1u64] == '\'' {
+                            i += 2u64
+                        } else {
+                            i += 1u64
+                            break
+                        }
+                    } else {
+                        if sb == '\n' {
+                            cur_line += 1u64
+                        }
+                        i += 1u64
+                    }
+                }
+                tok_end = i
+            } else {
+                while i < len {
+                    let sb = bytes[i]
+                    if sb == '\n' || sb == '\r' || sb == ',' || sb == '}' || sb == ']' {
+                        break
+                    }
+                    if sb == ':' && (i + 1u64 == len || is_yaml_flow_sep(bytes[i + 1u64])) {
+                        break
+                    }
+                    if sb == '#' && i > tok_start && is_horiz_space(bytes[i - 1u64]) {
+                        break
+                    }
+                    i += 1u64
+                }
+                tok_end = i
+                while tok_end > tok_start && is_horiz_space(bytes[tok_end - 1u64]) {
+                    tok_end -= 1u64
+                }
+            }
+
+            if tok_end > tok_start {
+                let raw_tok = std.text.from_utf8_lossy(bytes[tok_start..tok_end])
+                if decode_yaml_key_token(raw_tok) is .Some(decoded) && decoded == key {
+                    return key_line
+                }
+            }
+            expect_key = false
+        } else {
+            let b = bytes[i]
+            if b == '"' {
+                i += 1u64
+                while i < len {
+                    let sb = bytes[i]
+                    if sb == '\\' {
+                        if i + 1u64 < len && bytes[i + 1u64] == '\n' {
+                            cur_line += 1u64
+                        }
+                        i = if i + 1u64 < len { i + 2u64 } else { len }
+                    } else if sb == '"' {
+                        i += 1u64
+                        break
+                    } else {
+                        if sb == '\n' {
+                            cur_line += 1u64
+                        }
+                        i += 1u64
+                    }
+                }
+            } else if b == '\'' {
+                i += 1u64
+                while i < len {
+                    let sb = bytes[i]
+                    if sb == '\'' {
+                        if i + 1u64 < len && bytes[i + 1u64] == '\'' {
+                            i += 2u64
+                        } else {
+                            i += 1u64
+                            break
+                        }
+                    } else {
+                        if sb == '\n' {
+                            cur_line += 1u64
+                        }
+                        i += 1u64
+                    }
+                }
+            } else if b == '{' || b == '[' {
+                depth += 1u64
+                i += 1u64
+            } else if b == '}' || b == ']' {
+                depth -= 1u64
+                i += 1u64
+            } else if b == ',' && depth == 1u64 {
+                expect_key = true
+                i += 1u64
+            } else {
+                if b == '\n' {
+                    cur_line += 1u64
+                }
+                i += 1u64
+            }
+        }
+    }
+    content_start_line
+}
+
+priv fn find_yaml_key_line(
+    block: str,
+    key: str,
+    is_flow_root: bool,
+    content_start_line: u64,
+) -> u64 {
     let bytes: [u8] = block
+    if is_flow_root {
+        return find_yaml_flow_key_line(bytes, key, content_start_line)
+    }
     let len = bytes.len()
     let root_indent = find_yaml_root_indent(bytes)
     let at: u64 = 0u64
     let cur_line = content_start_line
-    let found = content_start_line
     while at < len {
         let start = at
         let end = std.bytes.next_line(bytes, mut at)
@@ -337,13 +636,15 @@ priv fn find_yaml_key_line(block: str, key: str, content_start_line: u64) -> u64
             indent += 1u64
         }
         if indent == root_indent && indent < line.len() {
-            if line_matches_key_assignment(line[indent..line.len()], key, ':') {
-                found = cur_line
+            if extract_yaml_block_key_token(line[indent..line.len()]) is .Some(raw_tok) {
+                if decode_yaml_key_token(raw_tok) is .Some(decoded) && decoded == key {
+                    return cur_line
+                }
             }
         }
         cur_line += 1u64
     }
-    found
+    content_start_line
 }
 
 priv fn extract_toml_first_key_token(line: [u8], is_table: bool) -> Option<str> {
@@ -483,11 +784,12 @@ priv fn find_toml_key_line(block: str, key: str, content_start_line: u64) -> u64
 priv fn yaml_with_field_line(
     block: str,
     key: str,
+    is_flow_root: bool,
     content_start_line: u64,
     err: FrontmatterError,
 ) -> FrontmatterError {
     FrontmatterError {
-        line: find_yaml_key_line(block, key, content_start_line),
+        line: find_yaml_key_line(block, key, is_flow_root, content_start_line),
         col: err.col,
         kind: err.kind,
         message: err.message.clone(),
@@ -787,6 +1089,29 @@ priv fn yaml_check_writer_budget(
     }
 }
 
+priv fn yaml_write_scalar_json(
+    doc: yaml.Doc,
+    src: [u8],
+    resolved: yaml.NodeId,
+    mut writer: std.json.Writer,
+    node_budget: u64,
+    value_limit: u64,
+    line: u64,
+) fails { FrontmatterError } {
+    let scalar_len: u64 = 0u64
+    if doc.is_null_with(src, resolved) {
+        writer.null()
+    } else if doc.as_str_with(src, resolved) is .Some(s) {
+        scalar_len = s.len()
+        writer.str(s)
+    } else {
+        writer.null()
+    }
+    if scalar_len >= 64u64 || (node_budget & 15u64) == 0u64 {
+        yaml_check_writer_budget(writer.len(), value_limit, line)?
+    }
+}
+
 /// Serializes any nested YAML collection/scalar directly into a single shared JSON writer
 /// without re-escaping child JSON as strings, enforcing cycle detection, node/alias caps,
 /// and a strict output-byte budget.
@@ -829,33 +1154,47 @@ priv fn yaml_write_json_value(
 
     match doc.kind(resolved) {
         .Scalar => {
-            if doc.is_null_with(src, resolved) {
-                writer.null()
-            } else if doc.as_str_with(src, resolved) is .Some(s) {
-                writer.str(s)
-            } else {
-                writer.null()
-            }
-            yaml_check_writer_budget(writer.len(), value_limit, line)?
+            yaml_write_scalar_json(doc, src, resolved, mut writer, node_budget, value_limit, line)?
         },
         .Seq => {
             let _ = visiting.insert(resolved.idx)
             writer.begin_array()
-            yaml_check_writer_budget(writer.len(), value_limit, line)?
+            if (node_budget & 15u64) == 0u64 {
+                yaml_check_writer_budget(writer.len(), value_limit, line)?
+            }
             let cur = doc.first_child(resolved)
             while cur is .Some(child) {
-                yaml_write_json_value(
-                    doc,
-                    src,
-                    child,
-                    mut writer,
-                    mut visiting,
-                    mut alias_budget,
-                    mut node_budget,
-                    value_limit,
-                    depth + 1u64,
-                    line,
-                )?
+                if doc.kind(child) == .Scalar {
+                    if node_budget == 0u64 {
+                        fail FrontmatterError {
+                            kind: .AliasLimit,
+                            line,
+                            message: "YAML frontmatter expansion node limit exceeded",
+                        }
+                    }
+                    node_budget -= 1u64
+                    if depth + 1u64 > YAML_MAX_CUSTOM_DEPTH {
+                        fail FrontmatterError {
+                            kind: .AliasLimit,
+                            line,
+                            message: "YAML frontmatter nesting depth limit exceeded",
+                        }
+                    }
+                    yaml_write_scalar_json(doc, src, child, mut writer, node_budget, value_limit, line)?
+                } else {
+                    yaml_write_json_value(
+                        doc,
+                        src,
+                        child,
+                        mut writer,
+                        mut visiting,
+                        mut alias_budget,
+                        mut node_budget,
+                        value_limit,
+                        depth + 1u64,
+                        line,
+                    )?
+                }
                 cur = doc.next_child(resolved, child)
             }
             writer.end_array()
@@ -864,6 +1203,7 @@ priv fn yaml_write_json_value(
         },
         .Map => {
             let _ = visiting.insert(resolved.idx)
+            let seen_map_keys = Set.new<str>()
             writer.begin_object()
             yaml_check_writer_budget(writer.len(), value_limit, line)?
             let cur = doc.first_child(resolved)
@@ -878,20 +1218,48 @@ priv fn yaml_write_json_value(
                     }
                 }
                 if doc.as_str_with(src, k_resolved) is .Some(k_str) {
+                    if !seen_map_keys.insert(k_str.clone()) {
+                        fail FrontmatterError {
+                            kind: .YamlSyntax,
+                            line,
+                            message: "duplicate YAML mapping key '$k_str' in frontmatter",
+                        }
+                    }
                     writer.key(k_str)
-                    yaml_check_writer_budget(writer.len(), value_limit, line)?
-                    yaml_write_json_value(
-                        doc,
-                        src,
-                        val_node,
-                        mut writer,
-                        mut visiting,
-                        mut alias_budget,
-                        mut node_budget,
-                        value_limit,
-                        depth + 1u64,
-                        line,
-                    )?
+                    if k_str.len() >= 64u64 || (node_budget & 15u64) == 0u64 {
+                        yaml_check_writer_budget(writer.len(), value_limit, line)?
+                    }
+                    if doc.kind(val_node) == .Scalar {
+                        if node_budget == 0u64 {
+                            fail FrontmatterError {
+                                kind: .AliasLimit,
+                                line,
+                                message: "YAML frontmatter expansion node limit exceeded",
+                            }
+                        }
+                        node_budget -= 1u64
+                        if depth + 1u64 > YAML_MAX_CUSTOM_DEPTH {
+                            fail FrontmatterError {
+                                kind: .AliasLimit,
+                                line,
+                                message: "YAML frontmatter nesting depth limit exceeded",
+                            }
+                        }
+                        yaml_write_scalar_json(doc, src, val_node, mut writer, node_budget, value_limit, line)?
+                    } else {
+                        yaml_write_json_value(
+                            doc,
+                            src,
+                            val_node,
+                            mut writer,
+                            mut visiting,
+                            mut alias_budget,
+                            mut node_budget,
+                            value_limit,
+                            depth + 1u64,
+                            line,
+                        )?
+                    }
                 }
                 cur = doc.next_child(resolved, val_node)
             }
@@ -964,6 +1332,13 @@ priv fn yaml_node_to_custom_str(
                 line,
             )?
             let encoded = writer.finish()
+            if encoded.len() > value_limit {
+                fail FrontmatterError {
+                    kind: .OutputLimit,
+                    line,
+                    message: "YAML frontmatter custom value exceeds output byte limit",
+                }
+            }
             if encoded.len() > total_bytes_remaining {
                 fail FrontmatterError {
                     kind: .OutputLimit,
@@ -1070,8 +1445,9 @@ priv fn parse_yaml_frontmatter_full(
     let bytes: [u8] = block
     let scratch = yaml.ParseScratch.new()
     let doc = yaml.Doc.new()
+    let opts = yaml.Options { allow_duplicate_keys: false }
     try {
-        yaml.Doc.parse_view_into(bytes, mut scratch, mut doc)?
+        yaml.Doc.parse_view_into_with(bytes, opts, mut scratch, mut doc)?
     } catch {
         yaml.Error { line, col, msg, .. } => {
             let doc_line = if line > 0u64 { content_start_line + line - 1u64 } else { content_start_line }
@@ -1101,8 +1477,19 @@ priv fn parse_yaml_frontmatter_full(
             message: "YAML frontmatter root must be a key-value mapping",
         }
     }
+    // Frontmatter has 17 known fields; any root mapping with more than
+    // `YAML_MAX_CUSTOM_NODES + 17` unique keys is guaranteed to exceed the custom-node budget.
+    if doc.pair_count(root) > YAML_MAX_CUSTOM_NODES + 17u64 {
+        fail FrontmatterError {
+            kind: .AliasLimit,
+            line: content_start_line,
+            message: "YAML frontmatter expansion node limit exceeded",
+        }
+    }
 
+    let is_flow_root = doc.is_flow(root)
     let fm = Frontmatter.default()
+    let seen_root_keys = Set.new<str>()
     let visiting = Set.new<u32>()
     let _ = visiting.insert(root.idx)
     let cur = doc.first_child(root)
@@ -1114,6 +1501,13 @@ priv fn parse_yaml_frontmatter_full(
                 kind: .InvalidFieldType,
                 line: content_start_line,
                 message: "YAML frontmatter keys must be scalar strings",
+            }
+        }
+        if !seen_root_keys.insert(key.clone()) {
+            fail FrontmatterError {
+                kind: .YamlSyntax,
+                line: find_yaml_key_line(block, key, is_flow_root, content_start_line),
+                message: "duplicate YAML frontmatter key '$key'",
             }
         }
 
@@ -1209,7 +1603,7 @@ priv fn parse_yaml_frontmatter_full(
             }
         }
         if key_res is .Err(err) {
-            fail yaml_with_field_line(block, key, content_start_line, err)
+            fail yaml_with_field_line(block, key, is_flow_root, content_start_line, err)
         }
 
         cur = doc.next_child(root, val_node)
@@ -1287,14 +1681,27 @@ priv fn toml_fm_expect_u64(val: toml.Value, field: str, line: u64) -> u64 fails 
     }
 }
 
-priv fn toml_fm_value_to_custom_str(val: toml.Value) -> str {
+priv fn toml_fm_value_to_custom_str(
+    val: toml.Value,
+    field: str,
+    line: u64,
+) -> str fails { FrontmatterError } {
     match val {
         .Str { v } => v.clone(),
         .Int { v } => "$v",
         .Float { v } => "$v",
         .Bool { v } => if v { "true" } else { "false" },
         .DateTime { raw, .. } => raw.clone(),
-        .Array { .. } | .Table { .. } => toml_value_to_json(val),
+        .Array { .. } | .Table { .. } => {
+            let .Some(encoded) = toml_value_to_json_checked(val) else {
+                fail FrontmatterError {
+                    kind: .InvalidFieldType,
+                    line,
+                    message: "TOML frontmatter field '$field' cannot contain non-finite floats (nan, inf, -inf) in JSON-encoded collections",
+                }
+            }
+            encoded
+        },
     }
 }
 
@@ -1369,7 +1776,12 @@ priv fn parse_toml_frontmatter(
                     } else if entry.key == "badge" {
                         fm.badge = .Some(toml_fm_expect_str(entry.value, "badge", content_start_line)?)
                     } else {
-                        fm.custom.insert(entry.key.clone(), toml_fm_value_to_custom_str(entry.value))
+                        let custom_val = toml_fm_value_to_custom_str(
+                            entry.value,
+                            entry.key,
+                            content_start_line,
+                        )?
+                        fm.custom.insert(entry.key.clone(), move custom_val)
                     }
                 }
                 if entry_res is .Err(err) {

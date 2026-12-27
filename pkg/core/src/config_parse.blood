@@ -182,35 +182,61 @@ priv fn toml_expect_str_or_vec(val: toml.Value, path: str) -> Vec<str> fails { C
     }
 }
 
-priv fn write_toml_value_json(mut writer: std.json.Writer, val: toml.Value) {
+priv fn write_toml_value_json_checked(mut writer: std.json.Writer, val: toml.Value) -> bool {
     match val {
-        .Str { v } => writer.str(v),
-        .Int { v } => writer.i64(v),
-        .Float { v } => writer.f64(v),
-        .Bool { v } => writer.bool(v),
-        .DateTime { raw, .. } => writer.str(raw),
+        .Str { v } => {
+            writer.str(v)
+            true
+        },
+        .Int { v } => {
+            writer.i64(v)
+            true
+        },
+        .Float { v } => {
+            if !std.f64.is_finite(v) {
+                return false
+            }
+            writer.f64(v)
+            true
+        },
+        .Bool { v } => {
+            writer.bool(v)
+            true
+        },
+        .DateTime { raw, .. } => {
+            writer.str(raw)
+            true
+        },
         .Array { items } => {
             writer.begin_array()
             for item in items {
-                write_toml_value_json(mut writer, item)
+                if !write_toml_value_json_checked(mut writer, item) {
+                    return false
+                }
             }
             writer.end_array()
+            true
         },
         .Table { entries } => {
             writer.begin_object()
             for entry in entries {
                 writer.key(entry.key)
-                write_toml_value_json(mut writer, entry.value)
+                if !write_toml_value_json_checked(mut writer, entry.value) {
+                    return false
+                }
             }
             writer.end_object()
+            true
         },
     }
 }
 
-priv fn toml_value_to_json(val: toml.Value) -> str {
+priv fn toml_value_to_json_checked(val: toml.Value) -> Option<str> {
     let writer = std.json.Writer.new()
-    write_toml_value_json(mut writer, val)
-    writer.finish()
+    if !write_toml_value_json_checked(mut writer, val) {
+        return .None
+    }
+    .Some(writer.finish())
 }
 
 priv fn toml_parse_theme(val: toml.Value, mut theme: ThemeConfig) fails { ConfigError } {
@@ -995,7 +1021,14 @@ priv fn toml_parse_plugin(val: toml.Value, path: str) -> PluginConfig fails { Co
                     let raw_json = toml_expect_str(entry.value, p)?
                     opt_json_str = .Some(validate_options_json_str(raw_json, p)?)
                 } else if entry.key == "options" {
-                    opt_obj_str = .Some(toml_value_to_json(entry.value))
+                    let .Some(encoded) = toml_value_to_json_checked(entry.value) else {
+                        fail ConfigError {
+                            kind: .InvalidValue,
+                            path: p,
+                            message: "plugin options cannot contain non-finite floats (nan, inf, -inf)",
+                        }
+                    }
+                    opt_obj_str = .Some(encoded)
                 }
             }
             let .Some(pname) = name else {
@@ -3249,25 +3282,49 @@ pub fn parse_config_auto(filename: str, src: str) -> SiteConfig fails { ConfigEr
 // Configuration validation
 // ---------------------------------------------------------------------------
 
-priv fn has_whitespace(s: str) -> bool {
-    let bytes: [u8] = s
-    for i in 0u64..bytes.len() {
-        let b = bytes[i]
-        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+priv fn has_dot_or_traversal_segment(path: str) -> bool {
+    let parts = path.split("/")
+    for part in parts {
+        if part == "." || part == ".." {
             return true
         }
     }
     false
 }
 
-priv fn has_traversal_segment(path: str) -> bool {
-    let parts = path.split("/")
-    for part in parts {
-        if part == ".." {
+priv fn has_invalid_url_path_bytes(path: str) -> bool {
+    let bytes: [u8] = path
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '?' || b == '#' || b == '\\' {
             return true
         }
     }
     false
+}
+
+priv fn is_valid_url_path(path: str, require_leading_slash: bool) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if require_leading_slash && !path.starts_with("/") {
+        return false
+    }
+    if path.contains("//")
+        || has_invalid_url_path_bytes(path)
+        || has_dot_or_traversal_segment(path)
+    {
+        return false
+    }
+    // Reject percent-encoded traversal or separator sequences (e.g. `%2e`, `%2f`, `%5c`) that
+    // `normalize_route_path` would silently rewrite during routing.
+    let anchored = if path.starts_with("/") { path.clone() } else { "/$path" }
+    let expected = if anchored.len() > 1u64 && anchored.ends_with("/") {
+        anchored[0u64..(anchored.len() - 1u64)].clone()
+    } else {
+        anchored.clone()
+    }
+    normalize_route_path(anchored) == expected
 }
 
 priv fn normalize_fs_dir(path: str) -> str {
@@ -3319,16 +3376,10 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
     }
 
     // base_path
-    if config.base_path.is_empty()
-        || !config.base_path.starts_with("/")
-        || config.base_path.contains("//")
-        || config.base_path.contains("\\")
-        || has_traversal_segment(config.base_path)
-        || has_whitespace(config.base_path)
-    {
+    if !is_valid_url_path(config.base_path, true) {
         diags.push(Diagnostic.error(
             "BD_CFG_INVALID_BASE_PATH",
-            "invalid base_path '${config.base_path}': must start with '/' and contain no whitespace, '//', or '..'",
+            "invalid base_path '${config.base_path}': must start with '/' and contain no whitespace, control bytes, '?', '#', '\\', '//', or '.'/'..' segments",
         ).with_hint("use \"/\" for root or a prefix like \"/docs\""))
     } else if config.base_path.len() > 1u64 && config.base_path.ends_with("/") {
         diags.push(Diagnostic.warning(
@@ -3414,6 +3465,12 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
                 "duplicate version id '${entry.id}'",
             ))
         }
+        if !entry.path.is_empty() && !is_valid_url_path(entry.path, false) {
+            diags.push(Diagnostic.error(
+                "BD_CFG_INVALID_VERSION_PATH",
+                "invalid version '${entry.id}' path '${entry.path}': must contain no whitespace, control bytes, '?', '#', '\\', '//', or '.'/'..' segments",
+            ).with_hint("use a clean URL prefix such as \"v2\" or \"/v2\""))
+        }
     }
     if !config.versions.default_version.is_empty() && config.versions.default_version != config.versions.default_version.trim() {
         diags.push(Diagnostic.error(
@@ -3480,25 +3537,19 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
     }
 
     // openapi
-    if config.openapi.route_prefix.is_empty()
-        || !config.openapi.route_prefix.starts_with("/")
-        || config.openapi.route_prefix.contains("//")
-        || config.openapi.route_prefix.contains("\\")
-        || has_traversal_segment(config.openapi.route_prefix)
-        || has_whitespace(config.openapi.route_prefix)
-    {
+    if !is_valid_url_path(config.openapi.route_prefix, true) {
         diags.push(Diagnostic.error(
             "BD_CFG_OPENAPI_PREFIX",
-            "invalid openapi.route_prefix '${config.openapi.route_prefix}': must start with '/'",
+            "invalid openapi.route_prefix '${config.openapi.route_prefix}': must start with '/' and contain no whitespace, control bytes, '?', '#', '\\', '//', or '.'/'..' segments",
         ))
     }
 
     // rss
     if config.rss.enabled {
-        if config.rss.feed_path.is_empty() || !config.rss.feed_path.starts_with("/") {
+        if !is_valid_url_path(config.rss.feed_path, true) {
             diags.push(Diagnostic.error(
                 "BD_CFG_RSS_FEED_PATH",
-                "invalid rss.feed_path '${config.rss.feed_path}': must start with '/'",
+                "invalid rss.feed_path '${config.rss.feed_path}': must start with '/' and contain no whitespace, control bytes, '?', '#', '\\', '//', or '.'/'..' segments",
             ))
         }
         if config.rss.limit == 0u64 {

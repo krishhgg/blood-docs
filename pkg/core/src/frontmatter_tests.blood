@@ -414,7 +414,7 @@ test "YAML fast-path agrees with pkg/yaml on U+FFFE/U+FFFF, comment controls, an
     }
 }
 
-test "YAML frontmatter with >64 lines and >4096 fields delegates past fast-path and hits consistent node limit" {
+test "YAML frontmatter with >64 lines delegates past fast-path cleanly" {
     // 65 unique flat lines exceed fast-path's 64-line cap and must parse identically via pkg/yaml
     let b65 = std.text.Builder.new()
     for i in 0u64..65u64 {
@@ -428,14 +428,114 @@ test "YAML frontmatter with >64 lines and >4096 fields delegates past fast-path 
     let full65 = parse_yaml_frontmatter_full(block65, 2u64)?
     assert doc65.frontmatter == full65
     assert doc65.frontmatter.custom.len() == 65u64
+}
 
-    // >4,096 fields built via O(log n) std.text.repeat delegates past fast-path and hits node limit
-    let many_block = std.text.repeat("k: v\n", 4100u64)
+test "YAML frontmatter exceeding 4096 custom nodes hits consistent node limit" {
+    // >4,096 expanded custom nodes across 65 small anchored sequences (65 * 69 = 4,485 nodes,
+    // only 329 alias expansions < 1,024 alias cap, ~18 KiB < 256 KiB byte cap) hits the 4,096
+    // custom-node limit cleanly on native, VM, and release
+    let many_buf = std.text.Builder.from_str(
+        "a: &a [x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a]\n",
+    )
+    for i in 0u64..65u64 {
+        many_buf.push_byte('g')
+        many_buf.push_u64(i)
+        many_buf.push_str(": *b\n")
+    }
+    let many_block = many_buf.finish()
     assert try_parse_yaml_fast(many_block).is_none()
     let res = try split_and_parse_frontmatter("---\n${many_block}---\nBody")
     assert res.is_err()
     if res is .Err(err) {
         assert err.kind == .AliasLimit
+        assert err.message.contains("node limit")
+    }
+}
+
+test "YAML frontmatter rejects duplicate keys at root, custom, escaped, alias, and nested levels" {
+    // Duplicate known field (ASCII fast-path delegates and pkg/yaml rejects)
+    let dup_draft = "draft: true\ndraft: false\n"
+    assert try_parse_yaml_fast(dup_draft).is_none()
+    let r1 = try split_and_parse_frontmatter("---\n${dup_draft}---\nBody")
+    assert r1.is_err()
+    if r1 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    // Duplicate custom key
+    let dup_custom = "foo: 1\nfoo: 2\n"
+    assert try_parse_yaml_fast(dup_custom).is_none()
+    let r2 = try split_and_parse_frontmatter("---\n${dup_custom}---\nBody")
+    assert r2.is_err()
+    if r2 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    // Escaped duplicate key
+    let dup_esc = "draft: true\n\"dr\\u0061ft\": false\n"
+    let r3 = try split_and_parse_frontmatter("---\n${dup_esc}---\nBody")
+    assert r3.is_err()
+    if r3 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    // Duplicate key in nested YAML mapping
+    let dup_nested = "meta:\n  a: 1\n  a: 2\n"
+    let r4 = try split_and_parse_frontmatter("---\n${dup_nested}---\nBody")
+    assert r4.is_err()
+    if r4 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+
+    // Duplicate key created via YAML alias key
+    let dup_alias = "seed: &k draft\n*k: true\ndraft: false\n"
+    let r5 = try split_and_parse_frontmatter("---\n${dup_alias}---\nBody")
+    assert r5.is_err()
+    if r5 is .Err(err) {
+        assert err.kind == .YamlSyntax
+    }
+}
+
+test "YAML frontmatter diagnostics report exact line for escaped keys and multiline flow mappings" {
+    let esc_src = "---\ntitle: Hello\n\"dr\\u0061ft\": wrong\n---\nBody"
+    let r1 = try split_and_parse_frontmatter(esc_src)
+    assert r1.is_err()
+    if r1 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let flow_src = "---\n{ title: Hello,\n draft: wrong }\n---\nBody"
+    let r2 = try split_and_parse_frontmatter(flow_src)
+    assert r2.is_err()
+    if r2 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 3u64
+    }
+
+    let nested_flow_src = "---\n{\n  nested: { draft: true },\n  \"dr\\u0061ft\": wrong\n}\n---\nBody"
+    let r3 = try split_and_parse_frontmatter(nested_flow_src)
+    assert r3.is_err()
+    if r3 is .Err(err) {
+        assert err.kind == .InvalidFieldType
+        assert err.line == 4u64
+    }
+}
+
+test "TOML frontmatter rejects non-finite floats in nested custom collections" {
+    let cases: Vec<str> = [
+        "+++\ntitle = \"Hello\"\nmeta = { score = nan }\n+++\nBody",
+        "+++\ntitle = \"Hello\"\nmeta = { score = +inf }\n+++\nBody",
+        "+++\ntitle = \"Hello\"\nmeta = { score = -inf }\n+++\nBody",
+        "+++\ntitle = \"Hello\"\nscores = [1.0, inf]\n+++\nBody",
+    ]
+    for src in cases {
+        let res = try split_and_parse_frontmatter(src)
+        assert res.is_err()
+        if res is .Err(err) {
+            assert err.kind == .InvalidFieldType
+            assert err.line == 3u64
+        }
     }
 }
 

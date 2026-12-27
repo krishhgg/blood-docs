@@ -1462,3 +1462,118 @@ openapi = ["a.yaml", "b.yaml", "a.yaml"]
     assert tt == jt
     assert tt.openapi.specs == ["a.yaml", "b.yaml"]
 }
+
+test "parse_toml_config rejects non-finite floats in plugin options" {
+    let cases: Vec<str> = [
+        "[[plugins]]\nname = \"p\"\noptions = { score = nan }\n",
+        "[[plugins]]\nname = \"p\"\noptions = { score = +inf }\n",
+        "[[plugins]]\nname = \"p\"\noptions = { score = -inf }\n",
+        "[[plugins]]\nname = \"p\"\noptions = { nested = [1.5, nan] }\n",
+    ]
+    for src in cases {
+        let res = try parse_toml_config(src)
+        assert res.is_err()
+        if res is .Err(err) {
+            assert err.kind == .InvalidValue
+            assert err.path == "plugins[0].options"
+        }
+    }
+}
+
+test "validate_config rejects query, fragment, backslash, control, and dot segments in URL paths" {
+    // base_path
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/manual?lang=en/sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/manual#frag" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs/./sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs\x01/sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { base_path: "/docs/%2e%2e/sub" }),
+        "BD_CFG_INVALID_BASE_PATH",
+    )
+
+    // openapi.route_prefix
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api?v=2" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api#ref" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { openapi: OpenApiConfig { route_prefix: "/api/./v1" } }),
+        "BD_CFG_OPENAPI_PREFIX",
+    )
+
+    // rss.feed_path
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss.xml?fmt=1" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss.xml#top" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/../rss.xml" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig { rss: RssConfig { enabled: true, feed_path: "/rss\\feed.xml" } }),
+        "BD_CFG_RSS_FEED_PATH",
+    )
+
+    // VersionEntry.path
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "/v2?draft=1" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "/v2#latest" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "v2/../v1" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+    assert has_diag_code(
+        validate_config(SiteConfig {
+            versions: VersionsConfig {
+                enabled: true,
+                default_version: "v2",
+                versions: [VersionEntry { id: "v2", label: "2.0", path: "v2\x01" }],
+            },
+        }),
+        "BD_CFG_INVALID_VERSION_PATH",
+    )
+}
