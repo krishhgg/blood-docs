@@ -2,12 +2,14 @@ namespace bdocs.site
 
 /// Where in a page's source an issue belongs. Positions stay symbolic until
 /// [[Issue.locate]] so that planning never needs every source in memory.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum IssueAnchor {
     /// The whole file, reported at 1:1.
     Page,
     /// The frontmatter `slug` entry.
     Slug,
+    /// The link to `target` inside the block at `span`, skipping `earlier` identical ones.
+    Link { target: str, span: bdocs.compiler.SourceSpan, earlier: u64 },
 }
 
 /// A problem found while assembling the site.
@@ -50,6 +52,35 @@ priv fn slug_offset(src: str) -> u64 {
     0u64
 }
 
+priv fn starts_destination(before: view str) -> bool {
+    before.ends_with("](") || before.ends_with("](<") || before.ends_with("<")
+}
+
+/// Offset of a link destination. The compiler only records the enclosing block, so look for the
+/// destination in the block's text. A reference link, or a destination written with escapes,
+/// falls back to the start of the block.
+priv fn link_offset(src: str, target: str, span: bdocs.compiler.SourceSpan, earlier: u64) -> u64 {
+    let bytes: [u8] = src
+    let end = std.num.min<u64>(span.end, bytes.len())
+    if target.is_empty() || span.start >= end {
+        return span.start
+    }
+    let left = earlier
+    let at = std.bytes.find(bytes, span.start, end, target)
+    while at < end {
+        let after = at + target.len()
+        let closed = after == end || bytes[after] == ')' || bytes[after] == '>' || bytes[after] == ' ' || bytes[after] == '\n'
+        if closed && starts_destination(src[span.start..at]) {
+            if left == 0u64 {
+                return at
+            }
+            left -= 1u64
+        }
+        at = std.bytes.find(bytes, after, end, target)
+    }
+    span.start
+}
+
 /// Completes the diagnostic with a line and column. `src` is the source of `issue.page`.
 pub fn Issue.locate(issue: Issue, src: str) -> bdocs.core.Diagnostic {
     if issue.page.is_none() {
@@ -58,6 +89,7 @@ pub fn Issue.locate(issue: Issue, src: str) -> bdocs.core.Diagnostic {
     let offset = match issue.anchor {
         .Page => 0u64,
         .Slug => slug_offset(src),
+        .Link { target, span, earlier } => link_offset(src, target, span, earlier),
     }
     let at = bdocs.compiler.line_col_at(src, offset)
     issue.diagnostic.clone().with_location(issue.diagnostic.file, at.line, at.column)

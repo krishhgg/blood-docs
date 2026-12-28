@@ -1,5 +1,18 @@
 namespace bdocs.site
 
+/// A link that has to be checked against the rest of the site.
+@derive(Eq, Show)
+pub struct PageLink {
+    /// The destination as the compiler wrote it.
+    pub target: str,
+    pub kind: bdocs.compiler.LinkKind,
+    /// Relative to the content root. `.None` for a bare `#anchor`.
+    pub route: Option<str> = .None,
+    pub anchor: Option<str> = .None,
+    /// The enclosing block, which is as precise as the compiler gets.
+    pub span: bdocs.compiler.SourceSpan,
+}
+
 /// What the site needs to know about one page after its HTML has been dropped.
 /// Build one per compiled page, then release the page: planning reads only summaries.
 @derive(Eq, Show)
@@ -13,6 +26,9 @@ pub struct PageSummary {
     pub badge: Option<str> = .None,
     pub draft: bool = false,
     pub hidden: bool = false,
+    pub heading_ids: Vec<str> = [],
+    /// Internal links and assets in document order. Web and mail links are left out.
+    pub links: Vec<PageLink> = [],
     /// Why this page cannot be published, when compilation left it incomplete.
     pub blocker: Option<str> = .None,
 }
@@ -119,6 +135,23 @@ priv fn page_blocker(page: bdocs.compiler.CompiledPage) -> Option<str> {
     .None
 }
 
+priv fn page_links(page: bdocs.compiler.CompiledPage) -> Vec<PageLink> {
+    let links: Vec<PageLink> = []
+    for link in page.links {
+        if link.kind is .External | .Mailto {
+            continue
+        }
+        links.push(PageLink {
+            target: link.target.clone(),
+            kind: link.kind,
+            route: if link.resolved_route is .Some(r) { .Some(r.path.clone()) } else { .None },
+            anchor: link.anchor.clone(),
+            span: link.span,
+        })
+    }
+    links
+}
+
 pub fn PageSummary.from_page(page: bdocs.compiler.CompiledPage) -> PageSummary {
     let path = clean_source_path(page.source_path)
     let fm = page.frontmatter
@@ -131,6 +164,8 @@ pub fn PageSummary.from_page(page: bdocs.compiler.CompiledPage) -> PageSummary {
         draft: fm.draft,
         hidden: fm.hidden,
         blocker: page_blocker(page),
+        heading_ids: [h.id.clone() for h in page.headings],
+        links: page_links(page),
         source_path: path,
     }
 }

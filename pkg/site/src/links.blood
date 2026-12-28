@@ -1,0 +1,101 @@
+namespace bdocs.site
+
+priv fn resolve_link(site: Site, lookup: Lookup, kind: bdocs.compiler.LinkKind, route: str) -> Option<Target> {
+    if kind == .Asset {
+        if lookup.find_asset(route) is .Some(i) {
+            return .Some(.Asset { index: i })
+        }
+    }
+    lookup.find(site, route)
+}
+
+/// The fragment as a browser compares it with ids: percent-decoded, without any text directive.
+priv fn decoded_anchor(anchor: str) -> str {
+    let bytes: [u8] = anchor
+    let end = std.bytes.find(bytes, 0u64, bytes.len(), ":~:")
+    let raw = anchor[0u64..end].clone()
+    let text = ""
+    if (try std.url.decode_component(raw, mut text)) is .Ok(_) { text } else { raw }
+}
+
+/// `#top` and an empty fragment always scroll to the top of a page.
+priv fn has_anchor(page: PageSummary, anchor: str) -> bool {
+    anchor.is_empty() || std.text.eq_ignore_ascii_case(anchor, "top") || page.heading_ids.contains(anchor)
+}
+
+/// Heading ids are lower case with hyphens, so `#Max_Size` most likely meant `#max-size`.
+priv fn anchor_hint(page: PageSummary, anchor: str) -> Option<str> {
+    let close = bdocs.compiler.slugify_heading(anchor)
+    if page.heading_ids.contains(close) { .Some("did you mean '#$close'?") } else { .None }
+}
+
+/// Checks the links of page `i` against every page and asset. Pages can be checked in any order
+/// or on different workers. Problems are errors when `strict_links` is on, otherwise warnings.
+pub fn check_page_links(
+    config: bdocs.core.SiteConfig, site: Site, lookup: Lookup, pages: [PageSummary], i: u64,
+) -> Vec<Issue> {
+    let issues: Vec<Issue> = []
+    if site.pages[i].address.is_none() {
+        return issues
+    }
+    let links = pages[i].links.view_of()
+    for k in 0u64..links.len() {
+        let link = links[k]
+        let code = ""
+        let message = ""
+        let hint: Option<str> = .None
+        let landing: Option<u64> = if link.kind == .Anchor { .Some(i) } else { .None }
+        if link.route is .Some(route) {
+            let found = resolve_link(site, lookup, link.kind, route)
+            if found is .Some(.Page { index }) {
+                landing = .Some(index)
+            } else if found is .Some(.Draft { index }) {
+                code = "BD_SITE_BROKEN_LINK"
+                message = "'${link.target}' links to '${pages[index].source_path}', which is a draft"
+            } else if found.is_none() && link.kind == .Asset {
+                code = "BD_SITE_MISSING_ASSET"
+                message = "'${link.target}' does not match any file (looked for '$route')"
+            } else if found.is_none() {
+                code = "BD_SITE_BROKEN_LINK"
+                message = "'${link.target}' does not match any page (looked for '$route')"
+            }
+        }
+        if landing is .Some(p) && link.anchor is .Some(raw) {
+            let anchor = decoded_anchor(raw)
+            if !has_anchor(pages[p], anchor) {
+                code = "BD_SITE_BROKEN_ANCHOR"
+                message = "'${link.target}' needs a heading with id '$anchor', but '${pages[p].source_path}' has none"
+                hint = anchor_hint(pages[p], anchor)
+            }
+        }
+        if code.is_empty() {
+            continue
+        }
+        let earlier = 0u64
+        for j in 0u64..k {
+            if links[j].span == link.span && links[j].target == link.target {
+                earlier += 1u64
+            }
+        }
+        issues.push(Issue {
+            diagnostic: bdocs.core.Diagnostic {
+                severity: if config.markdown.strict_links { .Error } else { .Warning },
+                code, message, hint, file: pages[i].source_path.clone(), line: 1u64, col: 1u64,
+            },
+            page: .Some(i),
+            anchor: .Link { target: link.target.clone(), span: link.span, earlier },
+        })
+    }
+    issues
+}
+
+/// [[check_page_links]] for the whole site, in page order.
+pub fn check_links(config: bdocs.core.SiteConfig, site: Site, lookup: Lookup, pages: [PageSummary]) -> Vec<Issue> {
+    let issues: Vec<Issue> = []
+    for i in 0u64..pages.len() {
+        for issue in move check_page_links(config, site, lookup, pages, i) {
+            issues.push(issue)
+        }
+    }
+    issues
+}

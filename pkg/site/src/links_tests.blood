@@ -1,0 +1,91 @@
+namespace bdocs.site
+
+/// Plans a site from path and source pairs and lists every link problem as `file:line:col code`.
+priv fn link_report(config: bdocs.core.SiteConfig, files: [(str, str)], assets: [str]) -> Vec<str> {
+    let pages = [page_at(f.0, f.1) for f in files]
+    let site = plan_site(config, pages.view_of(), assets)
+    let found: Vec<str> = []
+    for issue in check_links(config, site, Lookup.new(site), pages.view_of()) {
+        let diag = issue.locate(files[issue.page ?? 0u64].1)
+        found.push("${diag.file}:${diag.line}:${diag.col} ${diag.code} ${diag.severity.label()}")
+    }
+    found
+}
+
+priv fn article(config: bdocs.core.SiteConfig, files: [(str, str)], assets: [str], options: bdocs.compiler.CompileOptions) -> str {
+    let pages = [page_at(f.0, f.1) for f in files]
+    let site = plan_site(config, pages.view_of(), assets)
+    let out = html.Buffer.new()
+    write_article(mut out, bdocs.compiler.compile_markdown(files[0u64].0, files[0u64].1, options), site, Lookup.new(site))
+    out.to_str()
+}
+
+test "each kind of broken link is found at its own line and column" {
+    let src = "---\ntitle: A\n---\n\nSee [ok](b.md#café), `x` and\n[gone](gone.md).\n\n- [bad](b.md#nope)\n- [same page](#missing)\n\n![pic](img/none.png) [file](/files/a.pdf)\n"
+    let files = [("guide/a.md", src), ("guide/b.md", "# B\n\n## Café\n"), ("guide/d.md", "---\ndraft: true\n---\n[x](nowhere.md)")]
+    assert link_report(bdocs.core.SiteConfig.default(), files, []) == [
+        "guide/a.md:6:8 BD_SITE_BROKEN_LINK error",
+        "guide/a.md:8:9 BD_SITE_BROKEN_ANCHOR error",
+        "guide/a.md:9:15 BD_SITE_BROKEN_ANCHOR error",
+        "guide/a.md:11:8 BD_SITE_MISSING_ASSET error",
+        "guide/a.md:11:29 BD_SITE_MISSING_ASSET error",
+    ]
+}
+
+test "strict_links decides between errors and warnings" {
+    let config = bdocs.core.SiteConfig.default()
+    config.markdown.strict_links = false
+    assert link_report(config, [("a.md", "[x](gone.md)")], []) == ["a.md:1:5 BD_SITE_BROKEN_LINK warning"]
+}
+
+test "links to drafts are broken and say why" {
+    let pages = [page_at("a.md", "[x](b.md)"), page_at("b.md", "---\ndraft: true\n---\n")]
+    let config = bdocs.core.SiteConfig.default()
+    let site = plan_site(config, pages, [])
+    let issues = check_links(config, site, Lookup.new(site), pages)
+    assert issues.len() == 1u64
+    assert issues[0u64].diagnostic.message == "'b.md' links to 'b.md', which is a draft"
+}
+
+test "repeated, reference and escaped links are located as closely as the source allows" {
+    let src = "[a](x.md) [b](x.md)\n\nText\n[ref][r] and [amp](y&amp;z.md)\n\n[r]: x.md\n"
+    assert link_report(bdocs.core.SiteConfig.default(), [("a.md", src)], []) == [
+        "a.md:1:5 BD_SITE_BROKEN_LINK error",
+        "a.md:1:15 BD_SITE_BROKEN_LINK error",
+        "a.md:3:1 BD_SITE_BROKEN_LINK error",
+        "a.md:3:1 BD_SITE_BROKEN_LINK error",
+    ]
+}
+
+test "anchors decode percent escapes, allow top and suggest the likely heading" {
+    let src = "# Max size\n\n## 順序\n\n[a](#%E9%A0%86%E5%BA%8F) [b](#top) [c](#) [d](#max-size:~:text=x) [e](#%ZZ)"
+    assert link_report(bdocs.core.SiteConfig.default(), [("a.md", src)], []) == ["a.md:5:71 BD_SITE_BROKEN_ANCHOR error"]
+    let pages = [page_at("a.md", "# Max size\n\n[a](#Max_Size)")]
+    let config = bdocs.core.SiteConfig.default()
+    let site = plan_site(config, pages, [])
+    assert check_links(config, site, Lookup.new(site), pages)[0u64].diagnostic.hint == .Some("did you mean '#max-size'?")
+}
+
+test "links are rewritten with prefixes, slugs, queries, anchors and escapes" {
+    let config = versioned()
+    config.base_path = "/docs"
+    let src = "[s](../setup.md?a=1&b=2#go) [r](/fr/setup) [i](index.md) [h](#x) [w](https://x.test/setup.md)\n\n![p](a&b.png) [![q](a&b.png)](../setup.md) <me@x.test> [gone](gone.md) `<a href=\"../setup.md\">`"
+    let files = [("fr/guide/index.md", src), ("fr/setup.md", "---\nslug: /début\n---\n## Go")]
+    assert article(config, files, ["fr/guide/a&b.png"], bdocs.compiler.CompileOptions.default()) == r##"<p><a href="/docs/fr/d%C3%A9but/?a=1&amp;b=2#go">s</a> <a href="/docs/fr/d%C3%A9but/">r</a> <a href="/docs/fr/guide/">i</a> <a href="#x">h</a> <a href="https://x.test/setup.md">w</a></p>
+<p><img src="/docs/fr/guide/a%26b.png" alt="p"> <a href="/docs/fr/d%C3%A9but/"><img src="/docs/fr/guide/a%26b.png" alt="q"></a> <a href="mailto:me@x.test">me@x.test</a> <a href="gone.md">gone</a> <code>&lt;a href=&quot;../setup.md&quot;&gt;</code></p>
+"##
+}
+
+test "raw HTML cannot push recorded links out of step" {
+    let options = bdocs.compiler.CompileOptions { allow_raw_html: true }
+    let src = "<a href=\"b.md\">raw</a> <a href=\"c.md\">raw</a> [b](b.md) <a href=\"other.md\">raw</a> [c](c.md)"
+    let files = [("a.md", src), ("b.md", "# B"), ("c.md", "# C")]
+    let out = article(bdocs.core.SiteConfig.default(), files, [], options)
+    assert out == "<p><a href=\"/b/\">raw</a> <a href=\"/c/\">raw</a> <a href=\"/b/\">b</a> <a href=\"other.md\">raw</a> <a href=\"/c/\">c</a></p>\n"
+}
+
+test "an asset wins for image destinations and a page wins for the same text in a link" {
+    let files = [("a.md", "[x](b) ![x](b)"), ("b.md", "# B")]
+    assert article(bdocs.core.SiteConfig.default(), files, ["b"], bdocs.compiler.CompileOptions.default())
+        == "<p><a href=\"/b/\">x</a> <img src=\"/b\" alt=\"x\"></p>\n"
+}

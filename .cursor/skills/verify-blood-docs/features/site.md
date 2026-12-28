@@ -11,6 +11,8 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Output collisions name both sources and point at the `slug` line when a slug caused them.
 - A sidebar per locale and version, generated from folders or taken from the configuration.
 - Breadcrumbs, previous and next pages, and an outline that follows `toc` and `toc_depth`.
+- Broken pages, `#anchors` and assets, each with file, line and column. They are errors when `strict_links` is on.
+- Links and image sources in compiled HTML rewritten to their final URLs.
 
 ## How to get to it (user POV)
 
@@ -21,6 +23,8 @@ Lay content out as `[locale/][version/]page.md`. The version folder is the versi
 Call `Lookup.new(site)` and `plan_navigation(config, site, summaries, lookup)` for the sidebars and each page's neighbours. A generated sidebar starts with the home page, then follows `sidebar_position` and then natural name order. A folder takes its label, link and position from its `index.md` or `README.md`. With `auto_sidebar` off, the configured groups are used instead. A listed page that does not exist fails the build when `strict_links` is on. Other locales and versions reuse the shared sidebar and leave out pages they do not have.
 
 A listed path or a configured link may name a file (`guide.md`), a folder (`guide/`) or a route (`/guide`). `guide.md` and `guide/index.md` are never mixed up. A link looks in its own locale and version first. An empty link, a draft, or an address of another host without `external = true` is refused. Sidebars stop at 64 levels, and a page below that is reported. Problems are in `nav.issues`, and `nav.has_errors()` says whether to stop.
+
+Call `check_links(config, site, lookup, summaries)` for every link problem, or `check_page_links` for one page. Both return issues to pass through `locate`. `write_article(out, page, site, lookup)` copies a page's compiled HTML with its links rewritten. The compiled page itself keeps the links as written, so it stays valid when the base path, a slug or a prefix changes.
 
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
@@ -47,6 +51,12 @@ diff "$SKILL/fixtures/broken-site/expected/routes.txt" "$EV/site-collisions.stdo
 
 "$SCRIPT" drive --expect-exit 1 site-broken-sidebar -- site-driver navigation "$SKILL/fixtures/broken-site"
 diff "$SKILL/fixtures/broken-site/expected/navigation.txt" "$EV/site-broken-sidebar.stdout"
+
+"$SCRIPT" drive site-check -- site-driver check "$SKILL/fixtures/site"
+test ! -s "$EV/site-check.stdout"
+
+"$SCRIPT" drive --expect-exit 1 site-broken -- site-driver check "$SKILL/fixtures/broken-site"
+diff "$SKILL/fixtures/broken-site/expected/check.txt" "$EV/site-broken.stdout"
 )
 ```
 
@@ -56,3 +66,6 @@ diff "$SKILL/fixtures/broken-site/expected/navigation.txt" "$EV/site-broken-side
 - `RoutePath.to_output_rel_path` would include a base path if the route had one. The site builder adds the base path to links only.
 - Two outputs that differ only in case, or in how an accent is encoded, are an error on every system. Default macOS and Windows disks would keep only one of them.
 - `pkg/site/src/path_key_tables.blood` is generated. To move to a newer Unicode version, run `python3 tools/unicode_tables.py` in `pkg/site` with a Python that has it.
+- The compiler records the block around a link, not the link itself. `locate` searches that block for the destination. A reference link, or one written with escapes, is reported at the start of its block. A copy of the same link inside a code span earlier in the block can take its place.
+- The compiler resolves a link without an extension against the page's route. From `guides/index.md`, write `setup.md` rather than `setup`, which means `/setup`.
+- Links inside raw HTML are not in the compiler's link list. They are neither checked nor rewritten, so write them as final URLs with the base path.
