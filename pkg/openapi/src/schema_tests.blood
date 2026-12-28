@@ -1,7 +1,7 @@
 namespace bdocs.openapi
 
 priv fn wrap(version: str, rest: str) -> str {
-    "{\"openapi\":\"$version\",\"info\":{\"title\":\"T\",\"version\":\"1\"}$rest}"
+    "{\"openapi\":\"$version\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{}$rest}"
 }
 
 priv fn load_text(text: str) -> LoadResult {

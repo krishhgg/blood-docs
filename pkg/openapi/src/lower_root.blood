@@ -81,17 +81,79 @@ priv fn lower_components(mut st: State, n: NodeRef, load: str -> Option<str>) ->
         }
         out.schemas.push(NamedSchema { name: key_of(mut st, c), schema })
     }
-    out.extras = extras_of(mut st, n, ["schemas"])
+    for c in members(mut st, n, "parameters") {
+        if parameter_at(mut st, c, load) is .Some(parameter) {
+            out.parameters.push(NamedParameter { name: key_of(mut st, c), parameter })
+        }
+    }
+    out.headers = header_entries(mut st, n, load)
+    for c in members(mut st, n, "requestBodies") {
+        if request_body_at(mut st, c, load) is .Some(request_body) {
+            out.request_bodies.push(NamedRequestBody { name: key_of(mut st, c), request_body })
+        }
+    }
+    for c in members(mut st, n, "responses") {
+        if response_at(mut st, c, load) is .Some(response) {
+            out.responses.push(NamedResponse { name: key_of(mut st, c), response })
+        }
+    }
+    for c in members(mut st, n, "examples") {
+        if lower_example(mut st, c, load) is .Some(example) { out.examples.push(example) }
+    }
+    if child_of(st, n, "pathItems") is .Some(c) {
+        if st.v31 {
+            report(mut st, .Info, c, "BD_OAS_UNSUPPORTED", "`pathItems` components are read only where a path references them", .None)
+        }
+    }
+    out.extras = extras_of(mut st, n, [
+        "schemas", "parameters", "headers", "requestBodies", "responses", "examples", "securitySchemes",
+        if st.v31 { "pathItems" } else { "schemas" },
+    ])
     out
 }
 
 priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
     let spec = ApiSpec { version: if st.v31 { .V31 } else { .V30 }, info: lower_info(mut st) }
+    spec.servers = lower_servers(mut st, ROOT)
+    if spec.servers.is_empty() { spec.servers.push(Server {}) }
+    spec.tags = lower_tags(mut st)
+    spec.external_docs = external_docs_field(mut st, ROOT)
+    spec.security = lower_security(mut st, ROOT)
     if child_of(st, ROOT, "components") is .Some(c) {
-        if expect_kind(mut st, c, .Object) { spec.components = lower_components(mut st, c, load) }
+        if expect_kind(mut st, c, .Object) {
+            spec.components = lower_components(mut st, c, load)
+            spec.security_schemes = lower_security_schemes(mut st, c, load)
+        }
     }
-    spec.extras = extras_of(mut st, ROOT, ["openapi", "info", "components"])
+    let paths: Vec<NodeRef> = []
+    for c in members(mut st, ROOT, "paths") {
+        let key = key_of(mut st, c)
+        if key.starts_with("/") {
+            paths.push(c)
+        } else {
+            if !key.starts_with("x-") { report_error(mut st, c, "BD_OAS_VALUE", "path `$key` must start with `/`") }
+            spec.extras.push(Extra { name: key, json: json_at(mut st, c) })
+        }
+    }
+    spec.paths = lower_paths(mut st, paths, load)
+    let known: Vec<str> = ["openapi", "info", "servers", "tags", "externalDocs", "security", "components", "paths"]
+    if st.v31 {
+        known.push("webhooks")
+        let hooks = members(mut st, ROOT, "webhooks")
+        spec.webhooks = lower_paths(mut st, hooks, load)
+        paths.append_copy(hooks)
+    } else if child_of(st, ROOT, "paths").is_none() {
+        report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `paths`")
+    }
+    check_operation_ids(mut st, paths)
+    spec.extras.append_move(extras_of(mut st, ROOT, known))
+    // Schemas last: headers and everything above can add them, but schemas add nothing else.
+    lower_headers(mut st, load)
     lower_schemas(mut st, load)
     spec.schemas = std.mem.take(mut st.schemas)
+    spec.parameters = std.mem.take(mut st.parameters)
+    spec.headers = std.mem.take(mut st.headers)
+    spec.request_bodies = std.mem.take(mut st.request_bodies)
+    spec.responses = std.mem.take(mut st.responses)
     spec
 }

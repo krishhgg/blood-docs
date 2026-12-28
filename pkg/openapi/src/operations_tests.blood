@@ -1,0 +1,93 @@
+namespace bdocs.openapi
+
+priv const PATHS: str = """
+openapi: 3.0.3
+info: {title: T, version: '1'}
+servers: [{url: https://root}]
+security: [{key: []}]
+paths:
+  /a/{id}:
+    servers: [{url: https://path}]
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: q, in: query, schema: {type: string}}
+    get:
+      parameters: [{name: q, in: query, description: own, schema: {type: integer}}]
+      responses: {200: {$$ref: '#/components/responses/R'}, 404: {$$ref: '#/components/responses/R'}}
+    post:
+      servers: [{url: https://op}]
+      security: []
+      responses: {200: {description: ok}}
+components:
+  securitySchemes: {key: {type: apiKey, in: header, name: K}}
+  responses: {R: {description: shared}}
+"""
+
+test "operations merge shared parameters and servers" {
+    let r = load("a.yaml", PATHS, .Yaml, { _ => .None })
+    assert r.diagnostics.is_empty()
+    let spec = spec_of(r)?
+    let .Some(get) = spec.find_operation("GET /a/{id}") else { fail NotFound {} }
+    let .Some(post) = spec.find_operation(" post  /a/{id} ") else { fail NotFound {} }
+    assert [spec.parameter(p).name.clone() for p in get.parameters] == ["id", "q"]
+    assert spec.parameter(get.parameters[1]).description == .Some("own")
+    assert [spec.parameter(p).name.clone() for p in post.parameters] == ["id", "q"]
+    assert spec.parameter(post.parameters[1]).description.is_none()
+    assert spec.parameter(get.parameters[0]).shape.style == .Simple
+    assert spec.parameter(get.parameters[1]).shape.style == .Form && spec.parameter(get.parameters[1]).shape.explode
+    assert get.responses[0].response == get.responses[1].response
+    assert get.servers[0].url == "https://path" && post.servers[0].url == "https://op"
+    assert get.security.is_none() && post.security == .Some([])
+    assert spec.find_operation("PUT /a/{id}").is_none() && spec.find_operation("").is_none()
+}
+
+test "wrong values are located and do not hide the rest" {
+    let text = "openapi: 3.0.3\r\ninfo: {title: T, version: 1.0}\r\npaths:\r\n  /é: {get: {operationId: x, responses: {99: {description: d}}}, 'post': {operationId: x, responses: {}}}\r\n  b: {}\r\ncomponents: {schemas: {A: {type: strin}, B: {type: 'null'}, C: {maxLength: -1}}}\r\n"
+    let r = load("a.yaml", text, .Yaml, { _ => .None })
+    let got = ["${d.code} ${d.line}:${d.col}" for d in r.diagnostics]
+    assert got == [
+        "BD_OAS_TYPE 2:18",
+        "BD_OAS_VALUE 4:42",
+        "BD_OAS_DUPLICATE_OPERATION 4:75",
+        "BD_OAS_VALUE 5:3",
+        "BD_OAS_VALUE 6:28",
+        "BD_OAS_VALUE 6:46",
+        "BD_OAS_VALUE 6:65",
+    ]
+    assert spec_of(r)?.info.version == "1.0"
+}
+
+/// `uses` paths that each refer to one shared path item holding `shared`.
+priv fn fan_out(uses: u64, shared: str, components: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{")
+    for i in 0..uses {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("\"/$i\":{\"$$ref\":\"#/components/pathItems/P\"}")
+    }
+    b.push_str("},\"components\":{\"pathItems\":{\"P\":{$shared}}$components}}")
+    b.to_str() ?? ""
+}
+
+@timeout(ms: 20000)
+test "one large value referenced many times stops at the output limit" {
+    let uses: u64 = 20_000
+    let limits = Limits { max_output_bytes: 33_554_432 }
+    // Inline parameters already have IDs after the first use, and with no operation only
+    // visiting them is charged.
+    let parameters = "{\"name\":\"first\",\"in\":\"query\",\"schema\":true}"
+    for i in 0..5_000 { parameters.push(",{\"name\":\"q$i\",\"in\":\"query\",\"schema\":true}") }
+    let listed = fan_out(uses, "\"parameters\":[$parameters]", "")
+    // Each use of the response has its own description, so each needs its own copy.
+    let body = "\"get\":{\"responses\":{\"200\":{\"$$ref\":\"#/components/responses/R\",\"description\":\"d\"}}}"
+    let example = repeat("e", 200_000)
+    let r = ",\"responses\":{\"R\":{\"description\":\"r\",\"content\":{\"a/b\":{\"example\":\"$example\"}}}}"
+    let copied = fan_out(uses, body, r)
+    for text in [listed, copied] {
+        let start = std.perf.now_ns()
+        let result = load_with("api.json", text, .Json, limits, { _ => .None })
+        assert (std.perf.now_ns() - start) / 1_000_000_000 < 10
+        assert result.spec.is_none()
+        assert codes(result).contains("BD_OAS_LIMIT")
+    }
+}

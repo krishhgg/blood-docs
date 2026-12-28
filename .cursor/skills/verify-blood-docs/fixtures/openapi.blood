@@ -2,6 +2,7 @@
 ///
 ///   report FILE [--all]     summarize one description; --all prints every diagnostic
 ///   same FILE FILE          compare two complete models
+///   bench FILE SAMPLES      time parsing and resolving, with the file already in memory
 namespace bdocs.oas_driver
 
 priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -56,6 +57,8 @@ priv fn report(path: str, all: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
         print("no model")?
         return 1
     }
+    let operations: u64 = 0
+    for p in s.paths { operations += p.operations.len() }
     let properties: u64 = 0
     let extras: u64 = 0
     for x in s.schemas {
@@ -63,11 +66,47 @@ priv fn report(path: str, all: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
         extras += x.extras.len()
     }
     print("version ${s.version} title ${s.info.title} ${s.info.version}")?
+    print("paths ${s.paths.len()} operations $operations webhooks ${s.webhooks.len()} servers ${s.servers.len()} tags ${s.tags.len()}")?
     print("schemas ${s.schemas.len()} named ${s.components.schemas.len()} properties $properties schema-extras $extras")?
+    print("parameters ${s.parameters.len()} headers ${s.headers.len()} bodies ${s.request_bodies.len()} responses ${s.responses.len()} security-schemes ${s.security_schemes.len()}")?
     if r.has_errors() { 1 } else { 0 }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+/// Peak resident memory of this process. Linux only.
+priv fn peak_rss() -> str needs { std.sys.Fs } {
+    let status = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? ""
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") { return line[6..].trim() }
+    }
+    "unknown"
+}
+
+priv fn bench(path: str, samples: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let format = format_of(path)
+    let times: Vec<u64> = []
+    let bytes: u64 = 0
+    let allocations: u64 = 0
+    for i in 0..samples + 5 {
+        let heap = std.perf.heap_bytes()
+        let count = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        let r = bdocs.openapi.load(path, text, format, { _ => .None })
+        let took = std.perf.now_ns() - start
+        if r.spec.is_none().black_box() { return 1 }
+        // The first five runs warm the caches.
+        if i >= 5 { times.push(took) }
+        bytes = std.perf.heap_bytes() - heap
+        allocations = std.perf.heap_allocs() - count
+    }
+    let first = times[0]
+    times.sort()
+    let n = times.len()
+    print("bench $path bytes=${text.len()} samples=$n first_us=${first / 1000} min_us=${times[0] / 1000} median_us=${times[n / 2] / 1000} p95_us=${times[n * 95 / 100] / 1000} max_us=${times[n - 1] / 1000} heap_bytes_per_load=$bytes heap_allocs_per_load=$allocations peak_rss=${peak_rss()}")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() >= 2 && args[0] == "report" {
@@ -83,7 +122,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             print("same")?
             return 0
         }
-        std.sys.Stdio.eprintln("usage: report FILE [--all] | same FILE FILE")
+        if args.len() == 3 && args[0] == "bench" { return bench(args[1], std.num.parse_u64(args[2])?)? }
+        std.sys.Stdio.eprintln("usage: report FILE [--all] | same FILE FILE | bench FILE SAMPLES")
         2
     }
 }

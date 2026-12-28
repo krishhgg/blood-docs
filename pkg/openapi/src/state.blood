@@ -43,6 +43,12 @@ priv struct State {
     schemas: Vec<Schema>,
     /// Source of each schema, or `.None` for a placeholder that is already complete.
     schema_nodes: Vec<Option<NodeRef>>,
+    parameters: Vec<Parameter>,
+    headers: Vec<Header>,
+    /// Source of each header, and the description written beside its reference.
+    header_nodes: Vec<(NodeRef, Option<str>)>,
+    request_bodies: Vec<RequestBody>,
+    responses: Vec<Response>,
 }
 
 /// Applies the rule that a caller can lower a limit but never raise one. Positions, counts and
@@ -73,6 +79,11 @@ priv fn state_new(wanted: Limits) -> State {
         warnings: 0,
         schemas: [],
         schema_nodes: [],
+        parameters: [],
+        headers: [],
+        header_nodes: [],
+        request_bodies: [],
+        responses: [],
     }
 }
 
@@ -353,14 +364,11 @@ priv fn text_list(mut st: State, items: Vec<NodeRef>) -> Vec<str> {
 }
 
 /// OpenAPI and JSON Schema features this model leaves as [[Extra]] values.
-priv const UNSUPPORTED: [str; 43] = [
+priv const UNSUPPORTED: [str; 27] = [
     "$$anchor", "$$comment", "$$defs", "$$dynamicAnchor", "$$dynamicRef", "$$id", "$$schema", "$$vocabulary",
     "callbacks", "contains", "contentSchema", "dependentRequired", "dependentSchemas", "else", "if",
     "jsonSchemaDialect", "links", "maxContains", "minContains", "patternProperties", "propertyNames",
     "then", "unevaluatedItems", "unevaluatedProperties", "xml", "nullable", "definitions",
-    // Read by the operations layer, which is not part of the model yet.
-    "servers", "tags", "security", "paths", "webhooks", "externalDocs", "parameters", "headers", "requestBodies",
-    "responses", "examples", "securitySchemes", "pathItems", "summary", "in", "content",
 ]
 
 /// Keeps one field as JSON. Extensions are expected; anything else is reported.
@@ -395,6 +403,10 @@ priv fn extras_of(mut st: State, n: NodeRef, known: [str]) -> Vec<Extra> {
 // IDs
 
 priv const MEMO_SCHEMA: u32 = 1
+priv const MEMO_PARAMETER: u32 = 2
+priv const MEMO_HEADER: u32 = 3
+priv const MEMO_REQUEST_BODY: u32 = 4
+priv const MEMO_RESPONSE: u32 = 5
 
 /// The ID already given to a value. A value used as two kinds of object is reported.
 priv fn memo_get(mut st: State, n: NodeRef, kind: u32) -> Option<u32> {
