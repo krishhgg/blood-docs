@@ -6,6 +6,7 @@ Use the Blood compiler API to build navigation, index readable text and track lo
 
 - Nested table of contents and normalized search text.
 - Document routes and deduplicated asset dependencies for encoded URLs.
+- HTTP and HTTPS destinations without `//` stay external. Embedded NULs become U+FFFD in both rendered URLs and asset metadata.
 - Link truncation with suppressed warnings and reuse of the compiler.
 
 ## How to get to it (user POV)
@@ -49,9 +50,21 @@ pub fn main() -> u8 {
     if route.path != "/docs/sub/next" || page.links[0u64].anchor != .Some("top")
         || page.links[1u64].kind != .Asset || page.dependencies.len() != 1u64
         || page.dependencies[0u64].path != "docs/sub/book.pdf" { return 5u8 }
+    let urls = "[a](http:example.test/report.pdf) ![y](p\x00ic.png) [z](p%2500ic.png)"
+    let dest = worker.compile_page(path, urls, bdocs.compiler.CompileOptions.default())
+    if dest.links.len() != 3u64 || !dest.diagnostics.is_empty()
+        || !dest.html.contains("href=\"http:example.test/report.pdf\"")
+        || dest.links[0u64].target != "http:example.test/report.pdf"
+        || dest.links[0u64].kind != .External || !dest.links[0u64].resolved_route.is_none() { return 7u8 }
+    if !dest.html.contains("src=\"p\u{FFFD}ic.png\"") || dest.links[1u64].target != "p\u{FFFD}ic.png"
+        || dest.links[1u64].kind != .Asset || dest.dependencies.len() != 2u64
+        || dest.dependencies[0u64].path != "docs/sub/p\u{FFFD}ic.png" { return 8u8 }
+    if !dest.html.contains("href=\"p%2500ic.png\"") || dest.links[2u64].target != "p%2500ic.png"
+        || dest.links[2u64].kind != .Asset || dest.dependencies[1u64].path != "docs/sub/p%00ic.png" { return 9u8 }
     provide { std.sys.SystemStdio } {
         let proof = "${page.plain_text} | ${route.path} | ${page.dependencies[0u64].path}\n"
-        let result = try std.sys.Stdio.write_out(proof)
+        let targets = "${dest.links[0u64].kind} | ${dest.dependencies[0u64].path} | ${dest.dependencies[1u64].path}\n"
+        let result = try std.sys.Stdio.write_out("$proof$targets")
         if result is .Err(_) { return 6u8 }
     }
     0u8
@@ -61,10 +74,11 @@ BLOOD
 mv "$stage/verify-markdown" "$BIN/"
 "$SCRIPT" drive markdown-extraction -- verify-markdown
 grep -Fxq 'Guide Setup Next PDF cover | /docs/sub/next | docs/sub/book.pdf' "$EV/markdown-extraction.stdout"
+grep -Fxq 'LinkKind.External | docs/sub/p�ic.png | docs/sub/p%00ic.png' "$EV/markdown-extraction.stdout"
 )
 ```
 
 ## Gotchas
 
-- The fixture must exit zero. Its exit codes distinguish truncation (1), reuse (2), navigation or text (3), routes or assets (4–5) and output failure (6).
+- The fixture must exit zero. Its exit codes distinguish truncation (1), reuse (2), navigation or text (3), routes or assets (4–5), output failure (6), external links (7), embedded NULs (8) and percent escapes (9).
 - Skip caching a page with `links_truncated` even when diagnostics are empty. Never publish or cache a page with an error diagnostic.
