@@ -28,7 +28,7 @@ priv fn push_toc(mut buf: std.bytes.Bytes, entries: [bdocs.compiler.TocEntry]) {
 priv fn compiled_page_hash(mut buf: std.bytes.Bytes, page: bdocs.compiler.CompiledPage) -> u64 {
     let bdocs.compiler.CompiledPage {
         source_path, dialect, frontmatter, body_offset, html, plain_text,
-        headings, toc, links, dependencies, requires_js, script_policy,
+        headings, toc, links, links_truncated, dependencies, requires_js, script_policy,
         diagnostics, source_hash, output_hash, options_hash,
     } = page
 
@@ -74,6 +74,7 @@ priv fn compiled_page_hash(mut buf: std.bytes.Bytes, page: bdocs.compiler.Compil
         push_len_str(mut buf, text)
         push_span(mut buf, span)
     }
+    buf.push_byte(if links_truncated { 1u8 } else { 0u8 })
     buf.push_u64_le(dependencies.len())
     for dep in dependencies {
         let bdocs.compiler.PageDependency { path, kind, span } = dep
