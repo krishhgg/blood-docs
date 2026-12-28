@@ -1,0 +1,273 @@
+namespace bdocs.site
+
+// The colors live in pairs so one rule set serves both schemes. Text and token colors keep at
+// least 4.5:1 contrast on every surface they appear on, including highlighted lines.
+// theme_tests.blood measures this.
+
+priv fn light_colors() -> str {
+    r##"
+  --bdocs-page: #ffffff;
+  --bdocs-ink: #1b2129;
+  --bdocs-soft: #555f6d;
+  --bdocs-rule: #dce1e7;
+  --bdocs-wash: #f4f6f8;
+  --bdocs-mark: #e3ebf8;
+  --bdocs-tok-kw: #a3246c;
+  --bdocs-tok-str: #17683d;
+  --bdocs-tok-cmt: #5a6472;
+  --bdocs-tok-num: #8f4700;
+  --bdocs-tok-ty: #08626f;
+  --bdocs-tok-fn: #234fb0;
+  --bdocs-tok-prop: #2f5079;
+  --bdocs-tok-param: #75480f;
+  --bdocs-tok-const: #8f4700;
+  --bdocs-tok-add: #12633a;
+  --bdocs-tok-del: #ac241c;
+  --bdocs-tok-info: #4d45a3;
+"##
+}
+
+priv fn dark_colors() -> str {
+    r##"
+  --bdocs-page: #13161b;
+  --bdocs-ink: #e4e7ec;
+  --bdocs-soft: #a3acb9;
+  --bdocs-rule: #2c323b;
+  --bdocs-wash: #1b1f26;
+  --bdocs-mark: #26334a;
+  --bdocs-tok-kw: #f29bc8;
+  --bdocs-tok-str: #9bd6a6;
+  --bdocs-tok-cmt: #a0a9b7;
+  --bdocs-tok-num: #f0b27a;
+  --bdocs-tok-ty: #7fd1de;
+  --bdocs-tok-fn: #9cc0ff;
+  --bdocs-tok-prop: #b9cbe6;
+  --bdocs-tok-param: #e5c08f;
+  --bdocs-tok-const: #f0b27a;
+  --bdocs-tok-add: #8fd9a0;
+  --bdocs-tok-del: #ff9d94;
+  --bdocs-tok-info: #bdb6ff;
+"##
+}
+
+// Prose is set in a book face and everything around it in the interface face, so the text you
+// read and the tools you use never look alike. All fonts are already on the reader's device.
+priv fn layout_css() -> str {
+    r##"
+*, ::before, ::after { box-sizing: border-box }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100% }
+body {
+  margin: 0;
+  background: var(--bdocs-page);
+  color: var(--bdocs-ink);
+  font: 1rem/1.5 var(--bdocs-sans);
+}
+a { color: var(--bdocs-accent); text-underline-offset: .18em; text-decoration-thickness: 1px }
+a:hover { text-decoration-thickness: 2px }
+:focus-visible { outline: 2px solid var(--bdocs-accent); outline-offset: 3px; border-radius: 2px }
+main:focus { outline: 0 }
+ul, ol { padding: 0; margin: 0 }
+nav ul, nav ol, footer ul { list-style: none }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer }
+
+.bdocs-skip { position: absolute; inset-block-start: .5rem; inset-inline-start: .5rem; z-index: 3; padding: .5rem .9rem; background: var(--bdocs-page) }
+.bdocs-skip:not(:focus) { clip-path: inset(50%) }
+
+.bdocs-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .25rem 2rem;
+  padding: 1rem var(--bdocs-gutter);
+  border-block-end: 1px solid var(--bdocs-rule);
+}
+.bdocs-brand { font-weight: 700; font-size: 1.125rem; letter-spacing: -.01em; color: inherit; text-decoration: none }
+.bdocs-brand img { display: block; height: 1.75rem; width: auto }
+.bdocs-top ul { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem }
+.bdocs-top nav a { color: var(--bdocs-soft); font-size: .9375rem; text-decoration: none }
+.bdocs-top nav a:hover { color: var(--bdocs-ink); text-decoration: underline }
+
+.bdocs-sidebar { font-size: .9375rem; line-height: 1.4; overflow-wrap: anywhere }
+.bdocs-sidebar a, .bdocs-group { display: block; padding: .3rem 0 }
+.bdocs-sidebar a { color: var(--bdocs-soft); text-decoration: none }
+.bdocs-sidebar a:hover { color: var(--bdocs-ink); text-decoration: underline }
+.bdocs-sidebar > ul > .bdocs-open:not(:first-child) { margin-block-start: 1.5rem }
+.bdocs-sidebar > ul > .bdocs-open + li:not(.bdocs-open) { margin-block-start: 1.5rem }
+.bdocs-sidebar .bdocs-open > a, .bdocs-group { color: var(--bdocs-ink); font-weight: 650 }
+.bdocs-sidebar ul ul { border-inline-start: 1px solid var(--bdocs-rule); padding-inline-start: .9rem }
+.bdocs-sidebar ul ul ul { margin-block-end: .4rem }
+.bdocs-sidebar a[aria-current] { color: var(--bdocs-accent); font-weight: 650; position: relative }
+.bdocs-sidebar ul ul a[aria-current]::before {
+  content: "";
+  position: absolute;
+  inset-block: .3rem;
+  inset-inline-start: calc(-.9rem - 2px);
+  width: 3px;
+  background: var(--bdocs-accent);
+}
+.bdocs-more > a::after { content: " \203A" }
+[dir="rtl"] .bdocs-more > a::after { content: " \2039" }
+.bdocs-badge { margin-inline-start: .5em; padding: .05em .45em; border: 1px solid; border-radius: .25em; font-size: .75em; font-weight: 600 }
+.bdocs-menu { margin-inline-start: auto; padding: .75rem 0; font-size: .9375rem; font-weight: 650 }
+.bdocs-close { display: block; margin-inline-start: auto; padding: .4rem 0; color: var(--bdocs-soft) }
+
+.bdocs-outline { font-size: .875rem; line-height: 1.4; overflow-wrap: anywhere }
+.bdocs-outline summary, .bdocs-outline-title { font-weight: 650 }
+.bdocs-outline-title { margin: 0 }
+.bdocs-outline a { display: block; padding: .25rem 0; color: var(--bdocs-soft); text-decoration: none }
+.bdocs-outline a:hover { color: var(--bdocs-ink); text-decoration: underline }
+.bdocs-outline ol ol { padding-inline-start: .9rem }
+
+main { min-width: 0; max-width: 42rem }
+.bdocs-trail ol { display: flex; flex-wrap: wrap; gap: 0 .5rem; margin-block-end: .75rem; font-size: .875rem; color: var(--bdocs-soft) }
+.bdocs-trail li + li::before { content: "/"; margin-inline-end: .5rem; color: var(--bdocs-soft) }
+.bdocs-trail a { color: inherit; text-decoration: none }
+.bdocs-trail a:hover { color: var(--bdocs-ink); text-decoration: underline }
+
+article { font-family: var(--bdocs-serif); font-size: 1.125rem; line-height: 1.65; overflow-wrap: break-word }
+article > * { margin-block: 0 1.25rem }
+article :is(h1, h2, h3, h4, h5, h6) {
+  font-family: var(--bdocs-sans);
+  font-weight: 680;
+  line-height: 1.2;
+  text-wrap: balance;
+  scroll-margin-block-start: 4.5rem;
+}
+article h1 { font-size: clamp(2rem, 1.75rem + 1.25vw, 2.5rem); letter-spacing: -.022em; margin-block-end: .9rem }
+article h2 { font-size: 1.5rem; letter-spacing: -.014em; margin-block: 3rem .9rem }
+article h3 { font-size: 1.1875rem; margin-block: 2.25rem .6rem }
+article :is(h4, h5, h6) { font-size: 1rem; margin-block: 2rem .5rem }
+article :is(h2, h3, h4, h5, h6) { overflow-wrap: anywhere }
+article :target { text-decoration: underline var(--bdocs-accent) 3px; text-underline-offset: .22em }
+.bdocs-lead { font-size: 1.25rem; line-height: 1.5; color: var(--bdocs-soft); margin-block-end: 2.25rem }
+article :is(ul, ol) { padding-inline-start: 1.4em }
+article li { margin-block: .4em }
+article li > p { margin-block: 0 .6em }
+article li::marker { color: var(--bdocs-soft); font-variant-numeric: tabular-nums }
+article li:has(> input) { list-style: none }
+article li > input { margin-inline: -1.4em .5em; accent-color: var(--bdocs-accent) }
+article blockquote { margin-inline: 0; padding-inline-start: 1.25rem; border-inline-start: 3px solid var(--bdocs-accent) }
+article blockquote > :last-child { margin-block-end: 0 }
+article hr { border: 0; border-block-start: 1px solid var(--bdocs-rule); margin-block: 3rem }
+article img { display: block; max-width: 100%; height: auto; margin-block: 2rem; border-radius: 6px }
+article a > img, article p > img:not(:only-child) { display: inline-block; margin-block: 0; vertical-align: middle }
+
+code { font-family: var(--bdocs-mono); font-size: .86em }
+:not(pre) > code { padding: .12em .32em; border-radius: 4px; background: var(--bdocs-wash); overflow-wrap: anywhere }
+:is(h1, h2, h3, h4, h5, h6) > code { padding: 0; background: none; font-size: .94em }
+a > code { text-decoration: inherit }
+pre {
+  overflow-x: auto;
+  padding: 1rem 1.15rem;
+  border: 1px solid var(--bdocs-rule);
+  border-radius: 6px;
+  background: var(--bdocs-wash);
+  font: .875rem/1.65 var(--bdocs-mono);
+  tab-size: 4;
+}
+pre > code { font-size: inherit }
+article > pre, .bdocs-figure { margin-block: 1.5rem 1.75rem }
+
+.bdocs-figure { margin-inline: 0; border: 1px solid var(--bdocs-rule); border-radius: 6px; background: var(--bdocs-wash); overflow: hidden }
+.bdocs-figure figcaption { padding: .55rem 1.15rem; border-block-end: 1px solid var(--bdocs-rule); font: 600 .8125rem/1.4 var(--bdocs-mono); color: var(--bdocs-soft); overflow-wrap: anywhere }
+.bdocs-figure pre { margin: 0; border: 0; border-radius: 0 }
+.bdocs-numbered { counter-reset: bdocs-line; padding-inline-start: 0 }
+.bdocs-numbered > code { display: inline-block; min-width: 100% }
+.bdocs-numbered .bdocs-line::before {
+  counter-increment: bdocs-line;
+  content: counter(bdocs-line);
+  display: inline-block;
+  width: 3.25rem;
+  padding-inline-end: 1.15rem;
+  text-align: end;
+  color: var(--bdocs-soft);
+}
+.bdocs-line-hl { display: inline-block; min-width: 100%; background: var(--bdocs-mark); box-shadow: inset 3px 0 var(--bdocs-accent) }
+pre:not(.bdocs-numbered) .bdocs-line-hl { margin-inline: -1.15rem; padding-inline: 1.15rem; min-width: calc(100% + 2.3rem) }
+.tok-kw { color: var(--bdocs-tok-kw) }
+.tok-str { color: var(--bdocs-tok-str) }
+.tok-cmt { color: var(--bdocs-tok-cmt); font-style: italic }
+.tok-num { color: var(--bdocs-tok-num) }
+.tok-ty { color: var(--bdocs-tok-ty) }
+.tok-fn { color: var(--bdocs-tok-fn) }
+.tok-prop { color: var(--bdocs-tok-prop) }
+.tok-param { color: var(--bdocs-tok-param) }
+.tok-const { color: var(--bdocs-tok-const) }
+.tok-add { color: var(--bdocs-tok-add) }
+.tok-del { color: var(--bdocs-tok-del) }
+.tok-info { color: var(--bdocs-tok-info) }
+
+.bdocs-scroll { overflow-x: auto; margin-block: 1.75rem }
+table { border-collapse: collapse; min-width: 100%; font: .9375rem/1.45 var(--bdocs-sans); font-variant-numeric: tabular-nums }
+th, td { padding: .6rem 1.25rem .6rem 0; border-block-end: 1px solid var(--bdocs-rule); text-align: start; vertical-align: top; overflow-wrap: normal }
+:is(th, td):last-child { padding-inline-end: 0 }
+th { border-block-end-color: var(--bdocs-soft); font-weight: 650; vertical-align: bottom }
+
+.bdocs-pager { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1.25rem 2rem; margin-block-start: 4rem; padding-block-start: 1.5rem; border-block-start: 1px solid var(--bdocs-rule) }
+.bdocs-pager a { font-size: 1.125rem; font-weight: 650; text-decoration: none; overflow-wrap: anywhere }
+.bdocs-pager a:hover { text-decoration: underline }
+.bdocs-pager a[rel="next"] { margin-inline-start: auto; text-align: end }
+.bdocs-pager span { display: block; font-size: .875rem; font-weight: 400; color: var(--bdocs-soft) }
+.bdocs-foot { margin-block: 3rem 2rem; font-size: .875rem; color: var(--bdocs-soft) }
+.bdocs-foot a { color: inherit }
+.bdocs-foot ul { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin-block-start: 1rem }
+
+@media (max-width: 59.99rem) {
+  .bdocs-frame { display: flex; flex-direction: column; padding-inline: var(--bdocs-gutter) }
+  .bdocs-top:has(.bdocs-menu) { position: sticky; inset-block-start: 0; z-index: 1; flex-wrap: nowrap; padding-block: 0; background: var(--bdocs-page) }
+  .bdocs-links { display: none }
+  .bdocs-outline { width: 100%; max-width: 42rem; margin-inline: auto }
+  .bdocs-menu-links { margin-block-end: .75rem; padding-block-end: .75rem; border-block-end: 1px solid var(--bdocs-rule) }
+  main { padding-block-start: 1.75rem; width: 100%; margin-inline: auto }
+  .bdocs-sidebar { padding: .5rem var(--bdocs-gutter) 2rem }
+  .bdocs-sidebar a, .bdocs-group { padding-block: .55rem }
+  .bdocs-sidebar[popover] { position: fixed; inset: 0 auto 0 0; margin: 0; border: 0; border-inline-end: 1px solid var(--bdocs-rule); width: min(21rem, 100vw - 3rem); height: 100dvh; max-height: none; overflow-y: auto; background: var(--bdocs-page); color: inherit }
+  [dir="rtl"] .bdocs-sidebar[popover] { inset: 0 0 0 auto }
+  .bdocs-sidebar::backdrop { background: rgb(0 0 0 / .45) }
+}
+@media (max-width: 79.99rem) {
+  .bdocs-outline { border-block-end: 1px solid var(--bdocs-rule) }
+  .bdocs-outline summary { padding-block: .75rem; cursor: pointer }
+  .bdocs-outline ol { margin-block-end: .75rem }
+  .bdocs-outline a { padding-block: .4rem }
+  .bdocs-outline-title { display: none }
+}
+@media (min-width: 60rem) {
+  .bdocs-menu, .bdocs-menu-links, .bdocs-close { display: none }
+  .bdocs-frame { display: grid; grid-template-columns: 15.5rem minmax(0, 42rem); justify-content: center; column-gap: 3.5rem; padding-inline: var(--bdocs-gutter) }
+  .bdocs-sidebar[popover] {
+    display: block; position: sticky; inset: 0 auto auto; grid-area: 1 / 1 / 3 / 2; align-self: start;
+    width: auto; height: auto; max-height: 100vh; margin: 0; border: 0; padding: 2.25rem .5rem 2.25rem 3px;
+    overflow-y: auto; background: none; color: inherit;
+  }
+  main { grid-column: 2; padding-block-start: 2.5rem }
+}
+@media (min-width: 80rem) {
+  .bdocs-frame { grid-template-columns: 15.5rem minmax(0, 42rem) 12.5rem }
+  main { grid-row: 1 }
+  .bdocs-outline { grid-area: 1 / 3; position: sticky; inset-block-start: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding-block: 2.5rem }
+}
+/* Beside the text the outline is always open. A browser without ::details-content keeps the toggle. */
+@supports selector(::details-content) {
+  @media (min-width: 80rem) {
+    .bdocs-outline summary { display: none }
+    .bdocs-outline-title { margin-block-end: .4rem }
+    .bdocs-outline details::details-content { content-visibility: visible; display: block; height: auto }
+  }
+  @media (max-width: 79.99rem) { .bdocs-outline-title { display: none } }
+}
+@supports not selector(::details-content) { .bdocs-outline-title { display: none } }
+/* Without popovers, list the pages after the text instead of behind a button that does nothing. */
+@supports not selector(:popover-open) {
+  @media (max-width: 59.99rem) {
+    .bdocs-menu, .bdocs-close { display: none }
+    .bdocs-sidebar[popover] { position: static; order: 1; width: auto; height: auto; border: 0; padding-inline: 0 }
+  }
+}
+@media print {
+  .bdocs-top, .bdocs-sidebar[popover], .bdocs-outline, .bdocs-pager, .bdocs-foot, .bdocs-skip { display: none }
+  main { max-width: none }
+  pre { white-space: pre-wrap }
+}
+"##
+}

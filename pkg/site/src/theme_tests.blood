@@ -1,0 +1,106 @@
+namespace bdocs.site
+
+/// Reads `#rrggbb` after `--bdocs-<name>: ` and returns its WCAG relative luminance.
+priv fn luminance(colors: str, name: str) -> f64 {
+    let prefix = "--bdocs-$name: #"
+    let bytes: [u8] = colors
+    let at = (colors.find(prefix) ?? bytes.len()) + prefix.len()
+    let total = 0.0f64
+    let weights = [0.2126f64, 0.7152f64, 0.0722f64]
+    for channel in 0u64..3u64 {
+        let value = 0u64
+        for b in bytes[at + channel * 2u64..at + channel * 2u64 + 2u64] {
+            value = value * 16u64 + (if b >= 'a' { b - 'a' + 10u8 } else { b - '0' }).to_u64()
+        }
+        let v = value.to_f64() / 255.0f64
+        total += weights[channel] * (if v <= 0.04045f64 { v / 12.92f64 } else { std.f64.pow((v + 0.055f64) / 1.055f64, 2.4f64) })
+    }
+    total
+}
+
+priv fn contrast(colors: str, ink: str, surface: str) -> f64 {
+    let a = luminance(colors, ink)
+    let b = luminance(colors, surface)
+    if a > b { (a + 0.05f64) / (b + 0.05f64) } else { (b + 0.05f64) / (a + 0.05f64) }
+}
+
+priv fn stylesheet_of(theme: bdocs.core.ThemeConfig) -> (OutputFile, Vec<str>) {
+    let issues: Vec<Issue> = []
+    let file = build_stylesheet(theme, mut issues)
+    (file, [i.diagnostic.message.clone() for i in issues])
+}
+
+test "the contrast formula agrees with the published extremes" {
+    let colors = "--bdocs-a: #000000;--bdocs-b: #ffffff;--bdocs-c: #767676;"
+    assert contrast(colors, "a", "b") == 21.0f64 && contrast(colors, "a", "a") == 1.0f64
+    // #767676 is the well-known lightest gray that passes on white, at 4.54.
+    assert contrast(colors, "c", "b") > 4.54f64 && contrast(colors, "c", "b") < 4.55f64
+}
+
+test "every text and token color keeps 4.5 to 1 on every surface" {
+    let light = "--bdocs-accent: #2563eb;${light_colors()}"
+    let dark = "--bdocs-accent: #60a5fa;${dark_colors()}"
+    for colors in [light, dark] {
+        for ink in ["ink", "soft"] {
+            for surface in ["page", "wash", "mark"] {
+                assert contrast(colors, ink, surface) >= 4.5f64
+            }
+        }
+        assert contrast(colors, "accent", "page") >= 4.5f64
+        assert contrast(colors, "accent", "wash") >= 4.5f64
+        for token in ["kw", "str", "cmt", "num", "ty", "fn", "prop", "param", "const", "add", "del", "info"] {
+            assert contrast(colors, "tok-$token", "wash") >= 4.5f64
+            assert contrast(colors, "tok-$token", "mark") >= 4.5f64
+            assert layout_css().contains(".tok-$token { color: var(--bdocs-tok-$token)")
+        }
+    }
+}
+
+test "the stylesheet is named after its contents and asks for nothing else" {
+    let theme = bdocs.core.ThemeConfig.default()
+    let (first, issues) = stylesheet_of(theme)
+    let (again, _) = stylesheet_of(theme)
+    theme.accent_light = "oklch(50% 0.2 260)"
+    let (changed, _) = stylesheet_of(theme)
+    assert issues.is_empty() && first == again && first.path != changed.path
+    assert first.path.starts_with("assets/bdocs-") && first.path.ends_with(".css")
+    assert changed.contents.contains("--bdocs-accent: oklch(50% 0.2 260);")
+    assert !first.contents.contains("url(") && !first.contents.contains("@import") && !first.contents.contains("@font-face")
+}
+
+test "dark_mode picks the schemes" {
+    let theme = bdocs.core.ThemeConfig.default()
+    let dark_query = "@media (prefers-color-scheme: dark)"
+    let (system, _) = stylesheet_of(theme)
+    assert system.contents.contains("color-scheme: light dark;") && system.contents.contains(dark_query)
+    theme.dark_mode = "light"
+    let (light, _) = stylesheet_of(theme)
+    assert light.contents.contains("color-scheme: light;") && !light.contents.contains(dark_query)
+    theme.dark_mode = "dark"
+    let (dark, _) = stylesheet_of(theme)
+    assert dark.contents.contains("color-scheme: dark;") && !dark.contents.contains(dark_query)
+    assert dark.contents.contains("--bdocs-accent: #60a5fa;") && !dark.contents.contains("--bdocs-page: #ffffff;")
+    theme.dark_mode = "toggle"
+    theme.preset = "neon"
+    let (_, issues) = stylesheet_of(theme)
+    assert issues.len() == 2u64 && issues[1u64].contains("needs JavaScript")
+}
+
+test "a theme value cannot leave its declaration" {
+    for value in ["#2563eb", "rgb(0 0 0 / 50%)", "\"Inter\", sans-serif", "light-dark(#111, #eee)"] {
+        assert is_css_value(value)
+    }
+    for value in [
+        "", "  ", "red; color: blue", "red}", "red{", "</style>", "url(https://x.test/a.png)", "red /* x", "\"open",
+        "rgb(0", ")(", "\\3b", "@import", "red !important", "a\nb", "a\x00b",
+    ] {
+        assert !is_css_value(value)
+    }
+    let theme = bdocs.core.ThemeConfig { accent_dark: "red}", font_mono: .Some("a;b"), ..bdocs.core.ThemeConfig.default() }
+    let (file, issues) = stylesheet_of(theme)
+    assert issues == [
+        "theme.accent_dark is not a plain CSS value: 'red}'",
+        "theme.font_mono is not a plain CSS value: 'a;b'",
+    ]
+    assert !file.contents.contains("red}") && !file.contents.contains("a;b")
+}

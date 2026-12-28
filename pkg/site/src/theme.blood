@@ -1,0 +1,86 @@
+namespace bdocs.site
+
+/// A generated file, ready to write below the output directory.
+@derive(Eq, Show)
+pub struct OutputFile {
+    pub path: str,
+    pub contents: str,
+}
+
+/// Accepts a configured color or font list only when it cannot end its own declaration.
+priv fn is_css_value(value: str) -> bool {
+    let depth = 0u64
+    let double = 0u64
+    let single = 0u64
+    let bytes: [u8] = value
+    for b in bytes {
+        if b < 0x20u8 || b == ';' || b == '{' || b == '}' || b == '<' || b == '>' || b == '\\' || b == '@' || b == '!' {
+            return false
+        }
+        if b == '(' { depth += 1u64 }
+        if b == ')' {
+            if depth == 0u64 { return false }
+            depth -= 1u64
+        }
+        if b == '"' { double += 1u64 }
+        if b == '\'' { single += 1u64 }
+    }
+    !value.trim().is_empty() && !value.contains("/*") && !value.contains(":")
+        && depth == 0u64 && double % 2u64 == 0u64 && single % 2u64 == 0u64
+}
+
+priv fn theme_issue(severity: bdocs.core.Severity, message: str) -> Issue {
+    Issue {
+        diagnostic: bdocs.core.Diagnostic { severity, code: "BD_SITE_THEME", message: message.clone() },
+    }
+}
+
+priv fn css_value(name: str, value: str, fallback: str, mut issues: Vec<Issue>) -> str {
+    if is_css_value(value) {
+        return value.trim()
+    }
+    issues.push(theme_issue(.Error, "theme.$name is not a plain CSS value: '$value'"))
+    fallback.clone()
+}
+
+/// The stylesheet every page links to. Its name contains a hash of its contents, so it can be
+/// cached forever and still change with the theme.
+pub fn build_stylesheet(theme: bdocs.core.ThemeConfig, mut issues: Vec<Issue>) -> OutputFile {
+    if theme.preset != "default" {
+        issues.push(theme_issue(.Warning, "theme.preset '${theme.preset}' is not available yet, so the default is used"))
+    }
+    if theme.dark_mode == "toggle" {
+        issues.push(theme_issue(.Warning, "theme.dark_mode 'toggle' needs JavaScript, so pages follow the system setting"))
+    }
+    let light = css_value("accent_light", theme.accent_light, "#2563eb", mut issues)
+    let dark = css_value("accent_dark", theme.accent_dark, "#60a5fa", mut issues)
+    let sans = "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Noto Sans\", sans-serif"
+    // Charter ships with Apple systems, Sitka with Windows and Noto Serif with Android.
+    let serif = "Charter, \"Sitka Text\", Cambria, \"Noto Serif\", \"Source Serif 4\", serif"
+    if theme.font_sans is .Some(font) {
+        // One configured face means one face everywhere, prose included.
+        sans = "${css_value("font_sans", font, sans, mut issues)}, system-ui, sans-serif"
+        serif = sans.clone()
+    }
+    let mono = "ui-monospace, \"SF Mono\", \"Cascadia Code\", Consolas, \"Noto Sans Mono\", monospace"
+    if theme.font_mono is .Some(font) {
+        mono = "${css_value("font_mono", font, mono, mut issues)}, ui-monospace, monospace"
+    }
+
+    let css = std.text.Builder.new()
+    let first_dark = theme.dark_mode == "dark"
+    css.push_str(":root {\n  color-scheme: ")
+    css.push_str(if first_dark { "dark" } else if theme.dark_mode == "light" { "light" } else { "light dark" })
+    css.push_str(";\n  --bdocs-sans: $sans;\n  --bdocs-serif: $serif;\n  --bdocs-mono: $mono;\n  --bdocs-gutter: clamp(1.25rem, 4vw, 2.5rem);")
+    css.push_str("\n  --bdocs-accent: ${if first_dark { dark.clone() } else { light }};")
+    css.push_str(if first_dark { dark_colors() } else { light_colors() })
+    css.push_str("}\n")
+    if !first_dark && theme.dark_mode != "light" {
+        css.push_str("@media (prefers-color-scheme: dark) {\n:root {\n  --bdocs-accent: $dark;")
+        css.push_str(dark_colors())
+        css.push_str("}\n}\n")
+    }
+    css.push_str(layout_css())
+    let contents = css.finish()
+    OutputFile { path: "assets/bdocs-${bdocs.core.format_hash_hex(bdocs.core.hash_str(contents))}.css", contents }
+}
