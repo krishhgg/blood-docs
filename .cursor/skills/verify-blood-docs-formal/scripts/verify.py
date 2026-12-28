@@ -12,14 +12,32 @@ SKILL = Path(__file__).resolve().parents[1]
 ROOT = SKILL.parents[2]
 BLOOD = os.environ.get("BLOOD_BIN", "blood")
 
-# Remove one statement at a time. Require a specific runtime counterexample.
-MUTATIONS = {
-    "s.links.truncate(mark.links_len)": "links Doc.Heading",
-    "s.links_truncated = mark.links_truncated": "links-truncated Doc.Heading",
-    "comp.scratch.reset()": "reuse-probe Doc.Paragraph",
-    "s.pending_close_bytes += close.closing_len()": "byte-budget Doc.Paragraph",
-    "rollback_to_clean_boundary(mut scratch)": "html Doc.Deferred",
+# Require the first counterexample, including all four limits.
+MARKDOWN_DELETIONS = {
+    "s.links.truncate(mark.links_len)":
+        "links Doc.Heading bytes=93 headings=2 links=2 diagnostics=0",
+    "s.links_truncated = mark.links_truncated":
+        "links-truncated Doc.Heading bytes=93 headings=2 links=1 diagnostics=0",
+    "comp.scratch.reset()":
+        "reuse-probe Doc.Paragraph bytes=0 headings=0 links=0 diagnostics=0",
+    "s.pending_close_bytes += close.closing_len()":
+        "byte-budget Doc.Paragraph bytes=46 headings=1 links=0 diagnostics=0",
+    "rollback_to_clean_boundary(mut scratch)":
+        "html Doc.Deferred bytes=142 headings=2 links=0 diagnostics=0",
 }
+
+# SourceSpan.merge has the same struct literal. Match the whole constructor.
+SPAN_NEW = """pub fn SourceSpan.new(start: u64, end: u64) -> SourceSpan {
+    if end < start {
+        SourceSpan { start, end: start }
+    } else {
+        SourceSpan { start, end }
+    }
+}"""
+SHORT_SPAN = SPAN_NEW.replace(
+    "SourceSpan { start, end }",
+    "SourceSpan { start, end: if end > start { end - 1u64 } else { end } }",
+)
 
 
 def stage(work):
@@ -52,9 +70,21 @@ def run(work, expected=None):
             raise SystemExit(f"Clean check failed ({result.returncode})\n{result.stdout}")
         print(first, flush=True)
     else:
-        if result.returncode != 1 or not first.startswith(f"FAIL {expected} "):
+        if result.returncode != 1 or first != f"FAIL {expected}":
             raise SystemExit(f"Expected {expected}, got exit {result.returncode}\n{result.stdout}")
         print(f"Caught mutation: {first}", flush=True)
+
+
+def check_mutation(work, filename, before, after, expected):
+    source = work / "pkg/compiler/src" / filename
+    original = source.read_text()
+    if original.count(before) != 1:
+        raise SystemExit(f"Expected one mutation site in {filename} for {before}")
+    try:
+        source.write_text(original.replace(before, after))
+        run(work, expected)
+    finally:
+        source.write_text(original)
 
 
 def main():
@@ -66,15 +96,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bdocs-rollback-") as scratch:
         work = Path(scratch)
         stage(work)
-        source = work / "pkg/compiler/src/markdown.blood"
-        original = source.read_text()
         run(work)
-        for statement, expected in MUTATIONS.items():
-            if original.count(statement) != 1:
-                raise SystemExit(f"Expected one mutation site for {statement}")
-            source.write_text(original.replace(statement, ""))
-            run(work, expected)
-        source.write_text(original)
+        for statement, expected in MARKDOWN_DELETIONS.items():
+            check_mutation(work, "markdown.blood", statement, "", expected)
+        check_mutation(work, "span.blood", SPAN_NEW, SHORT_SPAN,
+                       "heading-span Doc.Paragraph bytes=18 headings=1 links=0 diagnostics=0")
         run(work)
     print(f"Verified in {time.monotonic() - start:.1f}s")
 

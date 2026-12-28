@@ -15,9 +15,9 @@ A stale heading or link can send readers to missing content, and an unmarked inc
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify.py
 ```
 
-Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies the current workspace sources and lockfile to a temporary directory and uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here. The full check took 32 seconds on the synced revision.
+Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies the current workspace sources and lockfile to a temporary directory and uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here.
 
-Expect `PASS 39360 cases`, five caught mutations, then the same clean pass. Each variant starts from the original source. A missing mutation site, build failure, crash, wrong failure or unexpected pass stops the run.
+Expect `PASS 39360 cases`, six caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
 
 ## What the bound means
 
@@ -33,6 +33,7 @@ Expect `PASS 39360 cases`, five caught mutations, then the same clean pass. Each
 The other rows allow 512 deferred bytes. Inputs use GFM at `d/index.md`, default TOC depths and one feed chunk. The UTF-8 label is `é` and the destination `go%2Emd#x` must resolve to `/d/go` with anchor `x`.
 
 - `expected` selects literal HTML and search text by the byte lengths of complete writes including closing tags. `check_page` compares output hash, full headings and nested TOC, ordered link records including labels, spans and routes, and asset records including spans.
+- Build expected spans as struct literals from the input bytes. The H2 text `K` occupies `[3, 4)` and the first image occupies `[6, 17)`. The linked inline content spans `LINK.len()` bytes from its document-specific start. Calling `SourceSpan.new` here would let a constructor error change both sides of the comparison.
 - Only retained links beyond the cap set `links_truncated`. A discarded write may already have warned. Check warning and error codes, severities and counts separately, including suppressed warnings and the first error at zero diagnostic capacity.
 - Compare the entire `CompiledPage` from a fresh compiler with one worker reused throughout the sweep. After every case compile a different page on the worker with the same asset paths in reverse order, and compare it to its own fresh result.
 
@@ -42,17 +43,18 @@ This is exhaustive only for these documents, limits and reuse sequence. It assum
 
 The first `FAIL` gives the property, document and four limits. Read `source` and `expected` for that tuple, then compare the printed fresh, reused and probe pages. For example, at 93 bytes the H3 can open its anchor but cannot keep its image. With a link cap of two, leaving that anchor in the returned links after dropping the heading is a rollback bug.
 
-| Removed operation in the scratch copy | First failure on the synced code |
+| Mutation in the scratch copy | First failure on the synced code |
 | --- | --- |
-| Restore link count | Heading, 93 bytes, stale link |
-| Restore truncation flag | Heading, 93 bytes, stale flag with warnings off |
-| Reset scratch before compilation | Paragraph, zero bytes and zero headings, recovery probe differs |
-| Reserve closing bytes in `open_tag` | Paragraph, 46 bytes, final HTML exceeds the budget |
-| Roll back after deferred overflow | Deferred, 142 bytes, unclosed div retained |
+| Skip restoring link count | Heading, 93 bytes, stale link |
+| Skip restoring the truncation flag | Heading, 93 bytes, stale flag with warnings off |
+| Skip resetting scratch before compilation | Paragraph, zero bytes and zero headings, recovery probe differs |
+| Skip reserving closing bytes in `open_tag` | Paragraph, 46 bytes, final HTML exceeds the budget |
+| Skip rollback after deferred overflow | Deferred, 142 bytes, unclosed div retained |
+| Shorten every nonempty `SourceSpan.new` result by one byte | Paragraph, 18 bytes, heading cap 1, link and diagnostic caps 0. `heading-span` fails because `K` has range `[3, 3)` instead of `[3, 4)`. |
 
 ## Keep in sync
 
-Last verified compiler commit `d10301fc1010fdbdeb89313ee79df6b11ec0037e`.
+Last verified compiler commit `d10301fc1010fdbdeb89313ee79df6b11ec0037e`. The six controls were checked against `a449e57b81475eecb305aa8d4e86449035cea62d`, which has the same compiler sources and dependency lock.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
