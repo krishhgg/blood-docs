@@ -347,10 +347,15 @@ test "strip_typescript: instantiation expressions, literal types and const param
     ts_fixture("const f = «<const T extends object>»(x«: T»)«: T» => x;", true)
 }
 
-priv fn ts_relocated(src: str, expected: str) {
-    let one = strip_typescript("case.ts", src, TsStripOptions {})
+priv fn ts_relocated_jsx(src: str, expected: str) {
+    let one = strip_typescript("case.tsx", src, TsStripOptions {})
     assert one.changed && one.diagnostics.is_empty() && one.code == expected
     assert ts_aligned(src, one.code)
+    ts_fixture(expected, true)
+}
+
+priv fn ts_relocated(src: str, expected: str) {
+    ts_relocated_jsx(src, expected)
     ts_fixture(expected, false)
 }
 
@@ -755,4 +760,139 @@ test "strip_typescript: JSX attribute names and comment trivia distinguish gener
     ts_fixture("const f=«<T extends» /* a */ «object>»(x«:T»)=>x; const el=<A value={f({})}/>;", true)
     ts_fixture("const f=()=>{}\n<div>Hi! x as T</div>;", true)
     ts_fixture("const x=1,y=2; const el=<A>{x «as number» < -y > /foo!/.test(\"foo!\")}</A>;", true)
+}
+
+test "strip_typescript: contextual names end before a new statement" {
+    let names: Vec<str> = ["declare", "type", "module", "namespace", "abstract", "async"]
+    let tails: Vec<str> = [
+        "const x=42; console.log(typeof x);", "class X {static {console.log(42)}}",
+        "function x(){return 42};console.log(x())", "let x=1; console.log(x)", "var x=42; console.log(x)",
+    ]
+    let gaps: Vec<str> = ["\n", " /*\n*/ "]
+    for name in names {
+        for gap in gaps {
+            for tail in tails { ts_fixture("const $name=1; $name$gap$tail", true) }
+            ts_fixture("const $name=1; let x=0; $name${gap}x=42; console.log(x)", true)
+        }
+    }
+    ts_fixture("const abstract=1; const n=abstract\nclass X {}\nconsole.log(typeof n);", false)
+    ts_fixture("const async=1; async\n«function f():void;» function f(){} console.log(async);", false)
+    ts_fixture("const declare=24; console.log(declare / (3 «as number») / 2);", true)
+    ts_fixture("class C {declare /*\n*/ x«: number» = 42} console.log(Object.keys(new C()));", false)
+}
+
+test "strip_typescript: declare requires a same-line declaration keyword" {
+    let gaps: Vec<str> = ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}", " /*\n*/ ", " // comment\n"]
+    let tails: Vec<str> = [
+        "const x=42; console.log(typeof x);", "class X {static {console.log(42)}}",
+        "let x«: number»=42; console.log(x);", "function f(x«:number») {return x} console.log(f(42));",
+        "var v=42; console.log(v);", "«type Alias = number;» const x«:Alias»=42; console.log(x);",
+    ]
+    for gap in gaps {
+        for tail in tails { ts_fixture("const declare=1; declare$gap$tail", false) }
+    }
+    ts_fixture("const declare=1; declare\n«abstract» class X {static {console.log(42)}}", true)
+    ts_fixture("const declare=1; declare\nclass X {} /foo!/.test(\"foo!\") && console.log(42);", true)
+    ts_fixture("const declare=1; declare\nconst x = 24\n / (3 «as number») / 2; console.log(x);", true)
+    let ambient: Vec<str> = [
+        "const x: number;", "var x: number;", "let x: number;", "class X { x: number }",
+        "abstract class X {}", "namespace N { const x: number }", "module \"m\" {}",
+        "function f(x:number): number;", "interface X {value: number}", "type X = number;",
+    ]
+    for decl in ambient {
+        ts_fixture("«declare $decl» console.log(1);", false)
+        ts_fixture("«declare» /* hi */ «$decl» console.log(1);", true)
+    }
+    ts_fixture("«declare const»\n«x: number;» console.log(1);", true)
+    ts_fixture("«declare» /* hi */ «const»\n«x: number;» console.log(1);", false)
+}
+
+test "strip_typescript: is starts a new statement after an annotation" {
+    let bindings: Vec<str> = ["let a«: number»", "var a«: string»", "let a«: Map<string, number>[]»",
+        "«type T=number»", "let a«: number», b«:string»"]
+    for binding in bindings {
+        ts_fixture("const is=()=>console.log(42); $binding\nis();", false)
+        ts_fixture("const is=()=>console.log(42); $binding /*\n*/ is();", true)
+    }
+    ts_fixture("function isNum(x«:unknown»)«: x is number» {return typeof x === \"number\"} console.log(isNum(42));", false)
+    ts_fixture("function check(x«:unknown»)«: asserts x is number» {if(typeof x!==\"number\") throw 1} check(42);", true)
+}
+
+test "strip_typescript: field initializer continuations retain calls and side effects" {
+    let ops: Vec<str> = ["+", "-", "*", "/", "%", "&&", "||", "??", "&", "|", "^", "**", "<<", "<=", ">="]
+    for op in ops { ts_fixture("let n=2; class C { a=1\n$op (n++) } console.log(new C().a,n);", true) }
+    ts_fixture("let n=0; class C { a=1\n+ (n++) } console.log(new C().a,n);", false)
+    ts_fixture("class C { a=1\n+ (2) } console.log(new C().a);", false)
+    ts_fixture("class C { a=1\n+ (2 «as number») } console.log(new C().a);", true)
+    ts_fixture("class C { a=1\n+ (2); b«: number»=3 } console.log(new C().a);", false)
+    ts_fixture("class C {a={}\ninstanceof (Object) } console.log(new C().a);", false)
+    ts_fixture("class C {a=1\nin ({1:1}) } console.log(new C().a);", false)
+    ts_fixture("let n=0; const f=[()=>++n]; class C {a=f\n[0]() } console.log(new C().a,n);", true)
+    ts_fixture("let n=0; function foo(){return ++n} class C {a=1\n* foo() } console.log(new C().a,n);", true)
+}
+
+test "strip_typescript: computed fields stay separate when modifiers disappear" {
+    let keys: Vec<str> = ["readonly", "public", "private", "protected", "public readonly"]
+    let gaps: Vec<str> = ["", "declare b: string;\n", "declare b: string; declare d: string;\n"]
+    let head = "const f={}; class C { a = f\n"
+    let tail = "[1] = 2 } const c=new C(); console.log(c.a===f,c[1],f[1]);"
+    for key in keys {
+        let spaces = ts_repeat(" ", key.len())
+        for gap in gaps {
+            let erased = gap.replace("declare b: string;", "                  ").replace("declare d: string;", "                  ")
+            ts_relocated("$head$gap$key $tail", "$head$erased;$spaces$tail")
+        }
+    }
+}
+
+test "strip_typescript: comparison grouping respects relational and equality precedence" {
+    let head = "const x=1,y=2; console.log("
+    let rel: Vec<str> = ["3 <= ", "0 >= ", "3<=", "0>=", "3 < ", "0 > ", "3 < 4 >= ", "3 + "]
+    let low: Vec<str> = ["3 == ", "0 != ", "1 && ", "0 || "]
+    for p in rel {
+        ts_relocated("$head${p}x as number < y > (0));", "$head(${p}x         < y) > (0));")
+        ts_relocated("$head${p}x < y as number > (0));", "$head(${p}x < y        ) > (0));")
+    }
+    for p in low {
+        ts_relocated("$head${p}x as number < y > (0));", "$head$p(x         < y) > (0));")
+        ts_relocated("$head${p}x < y as number > (0));", "$head$p(x < y        ) > (0));")
+    }
+    ts_relocated("const x=1,y=2; let a:Box<number>=x as number < y > (0); console.log(a);",
+        "const x=1,y=2; let a            =(x         < y) > (0); console.log(a);")
+}
+
+test "strip_typescript: JSX statements, closing tag comments and const type parameters" {
+    ts_relocated_jsx("const f=1\ntype T=number;\n<div>Hi! x as T</div>;", "const f=1\n;             \n<div>Hi! x as T</div>;")
+    ts_relocated_jsx("const f=1\ninterface T {}\n<div>Hi! x as T</div>;", "const f=1\n;             \n<div>Hi! x as T</div>;")
+    ts_relocated_jsx("const f=1\ndeclare const X: number;\n<div>Hi! x as T</div>;", "const f=1\n;                       \n<div>Hi! x as T</div>;")
+    ts_relocated_jsx("const f=1\ntype T=number;\ntype U=number;\n<div>Hi! x as T</div>;", "const f=1\n              \n;             \n<div>Hi! x as T</div>;")
+    let comments: Vec<str> = [" /* > */", " // >\n", "/* foo > bar */ "]
+    for comment in comments {
+        ts_fixture("const el=<A>Hi! x as T</A$comment>; /foo!/.test(\"foo!\") && console.log(1);", true)
+        ts_fixture("const el=<A>Hi! x as T</A$comment>; /x as T/.test(\"x as T\") && console.log(1);", true)
+    }
+    ts_fixture("const f=«<const»/*hi*/ «T,>»(x«:T»)=>x; console.log(f(42));", true)
+    ts_fixture("const f = «<const» /*hi*/ «T,>»(x«:T»)=>x; console.log(f(42));", true)
+    ts_fixture("const f = «<const»/**/«T,>»(x«:T»)=>x; console.log(f(42));", true)
+}
+
+test "strip_typescript: flat comparisons do not exhaust the generic nesting budget" {
+    let paths: Vec<str> = ["x.js", "x.jsx", "x.mjs", "x.cjs", "x.ts", "x.tsx"]
+    let flags = ts_repeat("1 < 2,", 128u64)
+    let src = "const flags=[${flags}1 < 2];"
+    for path in paths {
+        let res = strip_typescript(path, src, TsStripOptions { allow_jsx: path.ends_with("x") })
+        assert res.code == src && !res.changed && res.diagnostics.is_empty()
+    }
+    ts_fixture("const f=x=>x;const xs=[${flags}1 < 2,1 < 2,f«<A,B>»(42)]; console.log(xs[130]);", true)
+    let nested = ts_repeat("A<T,", 128u64)
+    let close = ts_repeat(">", 128u64)
+    ts_fixture("«type T=${nested}U$close;»", false)
+    let deep = strip_typescript("x.ts", "type T=A<T,${nested}U$close>;", TsStripOptions { allow_jsx: false })
+    assert deep.code.is_empty() && deep.diagnostics.len() == 1u64 && deep.diagnostics[0u64].code == "BD_TS_DEPTH_LIMIT"
+}
+
+test "strip_typescript: readonly type members accept all property names" {
+    let keys: Vec<str> = ["\"a\"", "'a'", "1", "[k: string]", "answer"]
+    for key in keys { ts_fixture("const f=x=>x; console.log(f«<{readonly $key: number}>»(42));", true) }
 }

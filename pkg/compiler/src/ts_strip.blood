@@ -48,6 +48,12 @@ priv fn TsTokens.line_break(s: TsTokens, i: u64) -> bool {
     i < s.tokens.len() && s.tokens[i].newline
 }
 
+// A line terminator, even in a block comment, separates a contextual
+// modifier from the declaration it would otherwise introduce.
+priv fn TsTokens.same_line_word(s: TsTokens, i: u64) -> bool {
+    !s.line_break(i + 1u64) && ts_word(s.at(i + 1u64))
+}
+
 priv fn TsTokens.add(mut s: TsTokens, a: u64, b: u64, newline: bool, prefix: bool) {
     let after = s.tokens.len() + 1u64
     s.tokens.push(TsToken { start: a, end: b, after, newline, prefix })
@@ -177,9 +183,9 @@ priv fn ts_jsx_start(src: str, a: u64) -> bool {
     if ts_byte(src, i) == '>' { return true }
     if !ts_name(ts_byte(src, i)) { return false }
     while ts_name(ts_byte(src, i)) || ts_digit(ts_byte(src, i)) { i += 1u64 }
+    let const_param = i == a + 6u64 && src[a + 1u64..i] == "const"
     i = ts_significant(src, i)
-    if i > a + 6u64 && src[a + 1u64..src.len()].starts_with("const")
-        && ts_space(src, a + 6u64) > 0u64 && ts_name(ts_byte(src, i)) {
+    if const_param && ts_name(ts_byte(src, i)) {
         while ts_name(ts_byte(src, i)) || ts_digit(ts_byte(src, i)) { i += 1u64 }
         i = ts_significant(src, i)
     }
@@ -262,7 +268,12 @@ priv fn TsTokens.literal_end(mut s: TsTokens, start: u64, depth: u64, jsx: bool)
             i += 1u64
             continue
         } else if !tag && c == '<' && d == '/' {
-            while i < s.src.len() && s.src.byte(i) != '>' { i += 1u64 }
+            i += 2u64
+            while i < s.src.len() && s.src.byte(i) != '>' {
+                if s.src.byte(i) == '/' && (ts_byte(s.src, i + 1u64) == '*' || ts_byte(s.src, i + 1u64) == '/') {
+                    i = ts_significant(s.src, i)
+                } else { i += 1u64 }
+            }
             if i < s.src.len() { i += 1u64 }
             break
         } else if c == '<' && !tag {
@@ -303,6 +314,34 @@ priv struct TsAngle {
     priv binding: u64,
 }
 
+// Until a '>' arrives, a comma can separate either types or independent
+// comparisons. Keep the most recent candidates in a bounded circular stack.
+// A close that reaches a displaced candidate proves excessive nesting.
+priv struct TsAngles {
+    priv slots: Vec<TsAngle> = [],
+    priv limit: u64,
+    priv pending: u64 = 0u64,
+    priv comma: u64 = 0u64,
+}
+
+priv fn TsAngles.push(mut a: TsAngles, angle: TsAngle) -> bool {
+    if a.limit == 0u64 { return false }
+    let slot = a.pending % a.limit
+    if a.pending >= a.limit && a.slots[slot].open > a.comma { return false }
+    if slot == a.slots.len() { a.slots.push(angle) }
+    else { a.slots[slot] = angle }
+    a.pending += 1u64
+    true
+}
+
+priv fn TsAngles.pop(mut a: TsAngles) -> TsAngle {
+    a.pending -= 1u64
+    let slot = a.pending % a.limit
+    let angle = a.slots[slot]
+    a.slots[slot].open = 0u64
+    angle
+}
+
 priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, statements: bool) -> u64 {
     if depth > MAX_TS_DEPTH {
         s.overflow = .Some(start - 1u64)
@@ -310,7 +349,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
     }
     let i = start
     let prefix = true
-    let angles: Vec<TsAngle> = []
+    let angles = TsAngles { limit: MAX_TS_DEPTH - depth }
     let closed_angle = 0u64
     let assertion = 0u64
     let first = s.tokens.len()
@@ -352,7 +391,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
         // An initializer, including one on a later line, can still be divided.
         if newline && (c == '/' || (s.jsx && c == '<'))
             && (((s.at(declaration) == "type" || s.at(declaration) == "declare")
-                && ts_word(s.at(declaration + 1u64)) && !s.line_break(declaration + 1u64))
+                && s.same_line_word(declaration))
             || s.tokens[k - 1u64].statement_after || (variable > 0u64 && ts_word(s.at(variable))
                 && s.annotation(variable + 1u64) == k)) {
             prefix = true
@@ -387,7 +426,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
         let word = s.at(k)
         // Don't carry speculative comparison angles across statement boundaries.
         if s.statement_start(k) {
-            angles.clear()
+            angles.pending = 0u64
             assertion = 0u64
             declaration = 0u64
             if variable != k { variable = 0u64 }
@@ -422,7 +461,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
         if word == "function" && !property { function_head = k }
         if word == "class" || word == "function" || word == "interface" || word == "declare" || word == "type" {
             let head = k
-            if head > first && (s.at(head - 1u64) == "async" || s.at(head - 1u64) == "abstract") { head -= 1u64 }
+            if head > first && !newline && (s.at(head - 1u64) == "async" || s.at(head - 1u64) == "abstract") { head -= 1u64 }
             let before = s.at(head - 1u64)
             if (head == first && (close == 0u8 || close == '}')) || before == ";" || before == "}" || before == "export"
                 || before == "default" || (s.line_break(head) && !s.tokens[head].prefix) {
@@ -433,14 +472,14 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
             declaration = 0u64
             assertion = 0u64
         }
-        if c == close && close != 0u8 && (c != '>' || angles.is_empty()) { return i }
+        if c == close && close != 0u8 && (c != '>' || angles.pending == 0u64) { return i }
         if c == '(' || c == '[' || c == '{' {
             let stop = if c == '(' { ')' } else if c == '[' { ']' } else { '}' }
             let qualified = k > first && (s.at(k - 2u64) == "." || s.at(k - 2u64) == "?.")
             let control = c == '(' && statements && !qualified && (ts_control(before)
                 || (before == "await" && k > first && s.at(k - 2u64) == "for"))
             let kind = s.at(declaration)
-            let declared = c == '{' && ((kind == "class" || kind == "interface") && angles.is_empty() && before != "extends"
+            let declared = c == '{' && ((kind == "class" || kind == "interface") && angles.pending == 0u64 && before != "extends"
                 || (kind == "function" && s.signature(declaration + 1u64) == k))
             if declared { declaration = 0u64 }
             // A return annotation separates the parameter list from a body.
@@ -469,21 +508,24 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
             continue
         }
         if module_end { s.tokens[k].statement_after = true }
-        if c == '<' {
-            if angles.len() + depth >= MAX_TS_DEPTH {
+        if c == '<' && d != '=' {
+            if !angles.push(TsAngle { open: k, binding: variable }) {
                 s.overflow = .Some(a)
                 break
             }
-            angles.push(TsAngle { open: k, binding: variable })
-        } else if c == '>' && !angles.is_empty() {
-            let last = angles.len() - 1u64
-            let angle = angles[last]
+        } else if c == '>' && angles.pending > 0u64 {
+            let angle = angles.pop()
+            if angle.open == 0u64 {
+                s.overflow = .Some(a)
+                break
+            }
             s.tokens[angle.open].after = k + 1u64
             closed_angle = angle.open
             variable = angle.binding
-            angles.truncate(last)
+        } else if c == ',' {
+            angles.comma = k
         } else if c == ';' || s.at(k) == "&&" || s.at(k) == "||" {
-            angles.clear()
+            angles.pending = 0u64
         }
         if ts_name(c) {
             let prev = s.at(k - 1u64)
@@ -714,7 +756,7 @@ priv fn TsTokens.scan_type(s: TsTokens, start: u64, assertion: bool) -> u64 {
             branches += 1u64
         } else if op == ":" && branches > 0u64 {
             branches -= 1u64
-        } else if op != "|" && op != "&" && op != "is" { break }
+        } else if op != "|" && op != "&" && (op != "is" || s.line_break(i)) { break }
         i += 1u64
     }
     i
@@ -792,7 +834,7 @@ priv fn TsTokens.declaration(s: TsTokens, mut e: TsEdits, start: u64) -> u64 {
         if s.at(i) == "{" || s.at(i) == "*" { return s.specifiers(mut e, i) }
         if s.at(i) == "default" { i += 1u64 }
     }
-    let ambient = s.at(i) == "declare"
+    let ambient = s.at(i) == "declare" && s.same_line_word(i)
     if ambient { i += 1u64 }
     let w = s.at(i)
     let name = s.at(i + 1u64)
@@ -812,13 +854,13 @@ priv fn TsTokens.declaration(s: TsTokens, mut e: TsEdits, start: u64) -> u64 {
         } else { return s.specifiers(mut e, i + 1u64) }
     } else if exported && w == "type" && (name == "{" || name == "*") {
         stop = s.specifiers(mut e, i + 1u64)
-    } else if w == "type" && ts_word(name) && !s.line_break(i + 1u64) {
+    } else if w == "type" && s.same_line_word(i) {
         let eq = i + 2u64
         if s.angles(eq) { eq = s.next(eq) }
         if s.at(eq) == "=" { stop = s.semi(s.type_end(eq + 1u64)) }
     } else if ambient && w == "module" && ts_string(name) && s.at(i + 2u64) != "{" {
         stop = s.semi(i + 2u64)
-    } else if (w == "interface" && ts_word(name)) || (ambient && (w == "class"
+    } else if (w == "interface" && s.same_line_word(i)) || (ambient && (w == "class"
         || w == "namespace" || w == "module" || w == "global" || w == "enum"
         || (w == "const" && name == "enum") || w == "abstract")) {
         let brace = s.body(i + 1u64)
@@ -832,7 +874,7 @@ priv fn TsTokens.declaration(s: TsTokens, mut e: TsEdits, start: u64) -> u64 {
             j += 1u64
         }
         stop = s.semi(j)
-    } else if w == "function" || (w == "async" && name == "function") {
+    } else if w == "function" || (w == "async" && name == "function" && !s.line_break(i + 1u64)) {
         let begin = if w == "async" { i + 2u64 } else { i + 1u64 }
         let end = s.signature(begin)
         if end > begin && (ambient || s.at(end) == ";" || s.line_break(end) && s.at(end) != "{") {
@@ -854,11 +896,16 @@ priv fn TsTokens.declaration(s: TsTokens, mut e: TsEdits, start: u64) -> u64 {
 // In a class, joining an initializer to a computed key can mutate the value.
 priv fn TsEdits.erase_declaration(mut e: TsEdits, s: TsTokens, start: u64, stop: u64) {
     e.erase(s, start, stop)
+    e.preserve_boundary(s, start, stop)
+}
+
+priv fn TsEdits.preserve_boundary(mut e: TsEdits, s: TsTokens, start: u64, stop: u64) {
     if e.pending_asi == start || (start > 1u64 && s.line_break(start)
         && (!s.tokens[start].prefix || s.at(start - 1u64) == "}")) {
         e.pending_asi = stop
         let tail = s.at(stop)
-        if tail == "(" || tail == "[" || tail == "\u{60}" || tail == "+" || tail == "-" || tail == "*" || tail.starts_with("/") {
+        if tail == "(" || tail == "[" || tail == "\u{60}" || tail == "+" || tail == "-" || tail == "*" || tail.starts_with("/")
+            || (tail == "<" && s.tokens[stop].literal) {
             e.bytes[s.tokens[start].start] = ';'
         }
     }
@@ -872,13 +919,17 @@ priv fn ts_modifier(w: str) -> bool {
         || w == "override" || w == "abstract" || w == "declare"
 }
 
+priv fn ts_member_name(w: str) -> bool {
+    ts_word(w) || ts_string(w) || ts_numeric(w) || w == "["
+}
+
 priv fn TsTokens.member(s: TsTokens, mut e: TsEdits, start: u64) -> (u64, bool) {
     let i = start
     let ambient = false
     while ts_modifier(s.at(i)) || s.at(i) == "static" || s.at(i) == "async"
         || s.at(i) == "get" || s.at(i) == "set" {
         let next = s.at(i + 1u64)
-        if !ts_word(next) && next != "#" && next != "[" && next != "*" && !ts_string(next) && !ts_numeric(next) { break }
+        if !ts_member_name(next) && next != "#" && next != "*" { break }
         if ts_modifier(s.at(i)) {
             if s.line_break(i + 1u64) { break }
             ambient = ambient || s.at(i) == "abstract" || s.at(i) == "declare"
@@ -886,8 +937,11 @@ priv fn TsTokens.member(s: TsTokens, mut e: TsEdits, start: u64) -> (u64, bool) 
         }
         i += 1u64
     }
+    let key = i
     if s.at(i) == "*" || s.at(i) == "#" { i += 1u64 }
-    if i >= s.tokens.len() || s.at(i) == "{" { return (i, false) }
+    // A line break inside an initializer can precede an operator and
+    // parenthesized operand, which must never become an overload signature.
+    if !ts_member_name(s.at(i)) { return (start, false) }
     let name_end = s.next(i)
     if s.at(i) == "[" {
         if ts_word(s.at(i + 1u64)) && s.at(i + 2u64) == ":" && s.at(name_end) == ":" {
@@ -906,6 +960,9 @@ priv fn TsTokens.member(s: TsTokens, mut e: TsEdits, start: u64) -> (u64, bool) 
         end = s.semi(end)
         e.erase_declaration(s, start, end)
         return (end, true)
+    }
+    if key > start && ts_modifier(s.at(start)) && (s.at(key) == "[" || s.at(key) == "*") {
+        e.preserve_boundary(s, start, key)
     }
     (i, false)
 }
@@ -1047,7 +1104,7 @@ priv fn TsTokens.type_items(s: TsTokens, start: u64, end: u64, kind: TsItems, de
             if s.at(i) == "extends" { i = s.type_expr(i + 1u64, depth) }
             if s.at(i) == "=" { i = s.type_expr(i + 1u64, depth) }
         } else if kind == .Members {
-            if s.at(i) == "readonly" && (ts_word(s.at(i + 1u64)) || s.at(i + 1u64) == "[") { i += 1u64 }
+            if s.at(i) == "readonly" && ts_member_name(s.at(i + 1u64)) { i += 1u64 }
             if s.at(i) == "[" {
                 let key = i + 1u64
                 if ts_word(s.at(key)) && (s.at(key + 1u64) == ":" || s.at(key + 1u64) == "in") { key += 2u64 }
@@ -1176,6 +1233,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
     let binding = params
     let variable = false
     let member = scope == .Class
+    let initializer = false
     let ternaries = 0u64
     let operand = start
     let instantiated = 0u64
@@ -1194,16 +1252,29 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
             || w == "??" || w == "|" || w == "&" || w == "^" || w == "case" || w == "default" || w == "else" || w == "do") {
             operand = i + 1u64
         }
-        if scope == .Class && (member || (s.line_break(i) && !s.tokens[i].prefix))
-            && w != ";" && w != "{" {
+        // Keep relational operators at the same precedence as '<'. Do this
+        // in the walker so the closing '>' in a type followed by '=' still
+        // belongs to the type, as in 'let a: Box<T>=value'.
+        if (w == "<" || w == ">") && next == "=" && s.tokens[i].end == s.tokens[i + 1u64].start {
+            i += 2u64
+            continue
+        }
+        // In a field initializer a new line can still be a subscript,
+        // multiplication or a relational expression. Only start a new
+        // member where the previous expression can actually end.
+        if scope == .Class && !property && w != ";" && w != "{" && (member
+            || (s.line_break(i) && !s.tokens[i].prefix && (!initializer || s.statement_start(i)
+                || w == "#" || w == "of" || s.tokens[i - 1u64].statement_after))) {
             member = false
             let (end, complete) = s.member(mut e, i)
             if end > i {
                 member = complete
+                initializer = false
                 i = end
                 continue
             }
         }
+        if scope == .Class && (w == "=" || w == ";") { initializer = w == "=" }
         if binding {
             binding = false
             let end = s.binding(mut e, i, scope)
@@ -1226,7 +1297,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
             i = s.next(i)
             continue
         }
-        if !property && w == "abstract" && next == "class" {
+        if !property && w == "abstract" && next == "class" && !s.line_break(i + 1u64) {
             e.erase(s, i, i + 1u64)
         } else if !property && w == "class" && next != ":" && next != "(" {
             i = s.class_body(mut e, i)
@@ -1237,7 +1308,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
             continue
         } else if w == "{" || w == "[" {
             s.walk(mut e, i + 1u64, s.next(i) - 1u64, .Code)
-            if scope == .Class && w == "{" && prev != "=" { member = true }
+            if scope == .Class && w == "{" && !initializer { member = true }
             i = s.next(i)
             continue
         } else if s.angles(i) {
