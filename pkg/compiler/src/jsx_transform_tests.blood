@@ -617,3 +617,42 @@ test "jsx permits trivia around a single namespace separator" {
     assert jsx_error("<svg : path : more/>", "BD_JSX_INVALID_SYNTAX")
     assert jsx_error("<A.B : path/>", "BD_JSX_INVALID_SYNTAX")
 }
+
+test "jsx recognizes keyword method names in objects and classes" {
+    let methods: Vec<str> = [
+        "class()", "class /* c */ ()", "async class()", "*class()", "async /* a */ * /* b */ class()",
+        "get class()", "get /* c */ class()", "class(x=1)", "['class']()", "function()", "if()", "render()",
+    ]
+    let owners: Vec<str> = ["const o={", "const o={...p, ", "class C { ", "class C { static "]
+    for owner in owners {
+        for method in methods {
+            let prefix = "$owner$method{return "
+            assert js_identity("${prefix}/[<x/>]/.test(\"j\")}}")
+            assert jsx_case("${prefix}<i/>}}", "${prefix}_jsx(\"i\", {})}}")
+        }
+    }
+    assert js_identity("const o={class(){return /[<x/>]/.test(\"j\")}}; console.log(o.class());")
+    assert jsx_case("class C { m(){} async class(){return <i/>} }",
+        "class C { m(){} async class(){return _jsx(\"i\", {})} }")
+    assert jsx_case("const o={set class(v){this.x=<i/>}}", "const o={set class(v){this.x=_jsx(\"i\", {})}}")
+    assert jsx_case("class C {static /* c */ {this.x=<i/>}}", "class C {static /* c */ {this.x=_jsx(\"i\", {})}}")
+}
+
+test "jsx treats class expressions in property values and methods as classes" {
+    let values: Vec<str> = [
+        "({value:class {} / 2}).value", "({class:class {} < 2}).class", "(class { static x = class {} / 2; }).x",
+        "({ ...class { static n = 3 } }).n", "({class(){return 2}}).class()/2",
+    ]
+    for expr in values { assert jsx_case("<p>{$expr}</p>", "_jsx(\"p\", { children: $expr })") }
+    assert jsx_case("const o={class(){return class {render(){return <i/>}}}}",
+        "const o={class(){return class {render(){return _jsx(\"i\", {})}}}}")
+}
+
+test "jsx computed method names require an expression and can contain JSX" {
+    assert jsx_error("<X v={({[](){}})}/>", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<X v={class {[](){}}}/>", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<X v={{[/*empty*/]:1}}/>", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_case("<X v={{[<i/>.type](){return <B/>}}}/>",
+        "_jsx(X, { v: {[_jsx(\"i\", {}).type](){return _jsx(B, {})}} })")
+    assert jsx_case("<X v={{[[]]:[]}}/>", "_jsx(X, { v: {[[]]:[]} })")
+}

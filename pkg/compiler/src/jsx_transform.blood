@@ -360,7 +360,7 @@ priv fn JsGoal.accepts_operand(g: JsGoal) -> bool {
 priv enum JsFunction { None, Expression, Declaration }
 
 @derive(Copy, Eq)
-priv enum JsGroupKind { Other, Group, Array, Index, Class, Interpolation }
+priv enum JsGroupKind { Other, Group, Array, Index, Object, Class, Interpolation }
 
 // Contain pending class/function heads and conditional operators in their
 // own delimiter. Only statement lists admit labels and case clauses.
@@ -369,6 +369,7 @@ priv struct JsGroup {
     priv close: u8 = 0u8,
     priv after: JsGoal = .Value,
     priv kind: JsGroupKind = .Other,
+    priv property_name: bool = false,
     priv function: JsFunction = .None,
     priv classes: u64 = 0u64,
     priv class_decl: bool = false,
@@ -380,7 +381,14 @@ priv struct JsGroup {
 
 priv fn js_word(mut scope: JsGroup, before: JsGoal, word: str, b: [u8], end: u64) -> JsGoal {
     if before == .Module { return .Module }
-    if before == .Statement && scope.kind == .Class && word != "static" { return .Value }
+    // A method name stays an IdentifierName even after modifiers or '*'.
+    // Computed keys, parameters and method bodies get their own groups.
+    if scope.property_name {
+        if scope.kind == .Class && word == "static" && js_at(b, js_trivia(b, end)) == '{' {
+            return .Statement
+        }
+        return .Value
+    }
     if before == .Binding { return .Bound }
     if before == .Statement || before == .Export || (scope.for_header && before == .Operand) {
         if word == "let" || word == "var" || word == "const" {
@@ -420,8 +428,7 @@ priv fn js_word(mut scope: JsGroup, before: JsGoal, word: str, b: [u8], end: u64
     if word == "new" { return .Construct }
     if word == "export" || (word == "default" && before == .Export) { return .Export }
     if word == "async" { return if declaring { .AsyncDecl } else { .Async } }
-    if word == "else" || word == "do" || word == "try" || word == "finally"
-        || (word == "static" && before == .Statement) { return .Statement }
+    if word == "else" || word == "do" || word == "try" || word == "finally" { return .Statement }
     if word == "throw" || word == "await" || word == "case" || word == "extends"
         || word == "typeof" || word == "delete" || word == "void" || word == "in"
         || word == "instanceof" || (word == "of" && scope.for_header && !before.accepts_operand()) {
@@ -526,6 +533,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             goal = .Statement
             scope.variables = false
         }
+        if scope.kind == .Class && goal == .Statement { scope.property_name = true }
         let operand = goal.accepts_operand()
         let closing = c == ')' || c == ']' || c == '}'
         if depth > 0u64 && (closing || c == ',' || c == ';') && (incomplete || scope.questions > 0u64) {
@@ -649,7 +657,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 let params = c == '(' && scope.function != .None
                 let control = c == '(' && (goal == .Control || goal == .For || goal == .Catch)
                 let kind: JsGroupKind = if c == '[' {
-                    if operand && goal != .Member { .Array } else { .Index }
+                    if operand && goal != .Member && !scope.property_name { .Array } else { .Index }
                 } else if operand && goal != .Member && !params && !control {
                     .Group
                 } else { .Other }
@@ -676,7 +684,8 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 let after: JsGoal = if goal == .Module { .ModuleEnd }
                     else if goal == .Arrow { .ArrowEnd }
                     else if block { .Statement } else { .Value }
-                scope = JsGroup { close: '}', statements, after, kind: if class_body { .Class } else { .Other } }
+                let kind: JsGroupKind = if class_body { .Class } else if statements { .Other } else { .Object }
+                scope = JsGroup { close: '}', statements, after, kind, property_name: kind == .Object }
                 goal = if statements { .Statement } else { .Operand }
             } else if closing {
                 if scope.close != c && depth > 0u64 {
@@ -691,7 +700,10 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 incomplete = true
             } else if c == '.' {
                 let spread = next == '.' && js_at(b, i + 2u64) == '.'
-                if spread { p.pos += 2u64 }
+                if spread {
+                    p.pos += 2u64
+                    scope.property_name = false
+                }
                 goal = if spread { .Operand } else { .Member }
                 incomplete = true
             } else if (c == '+' || c == '-') && next == c {
@@ -701,6 +713,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             } else {
                 if c == ',' && parents.is_empty() { comma = true }
                 if c == ':' || c == ';' || c == ',' || c == '=' {
+                    scope.property_name = scope.kind == .Object && c == ','
                     scope.function = .None
                     scope.classes = 0u64
                 }
