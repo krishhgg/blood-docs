@@ -1469,3 +1469,67 @@ test "strip_typescript: grouped returns reject literal targets inside patterns" 
         ts_fixture("const f=()«: ({ok:[x]}:{ok:[true]})=>boolean» => ({ok:[x]})=>x;", jsx)
     }
 }
+
+test "strip_typescript: conditional calls keep their callee and arguments" {
+    for jsx in [false, true] {
+        for head in ["make«<42>»", "make«<string | number>»", "make«<((x:number)=>number) | number>»",
+            "obj.make«<42>»", "make?.«<42>»", "get()«<42>»", "make«<number>»", "make"] {
+            ts_fixture("const f = ok ? $head(arg()) : x => x;", jsx)
+            ts_fixture("const f = ok ? $head(arg()) : x => (y«:number»)«:number» => x+y;", jsx)
+            ts_fixture("const f = ok ? (x«:number»)«:number» => x : $head(arg());", jsx)
+        }
+        ts_fixture("const f = ok ? make«<[number]>»([42]) : x => {return x};", jsx)
+    }
+}
+
+test "strip_typescript: conditional separators exclude curried return annotations" {
+    for jsx in [false, true] {
+        ts_fixture("const f = ok ? (g) : x => (y«:number»)«:number» => x+y;", jsx)
+        ts_fixture("const f = ok ? (g) : x => (y«:number»)«: ()=>number» => ()=>x+y;", jsx)
+        ts_fixture("const f = ok ? (g) : x => «<T,>»(y«:T»)«: T» => y;", jsx)
+        ts_fixture("const f = ok ? (g) : x => (y«:number»)«:number» => x ? y : x;", jsx)
+        ts_fixture("const f = ok ? (x)«: T» => (y«:T»)«:T» => x : z;", jsx)
+        ts_fixture("const f = ok ? «<T,>»(x«:T»)«: (()=>T)» => ()=>x : g;", jsx)
+    }
+}
+
+test "strip_typescript: conditional calls and nested arrows keep distinct colons" {
+    for jsx in [false, true] {
+        ts_fixture("const f = a ? b ? make«<42>»(42) : x => (y«:T»)«:T» => y : g;", jsx)
+        ts_fixture("const f = a ? (g) : x => b ? (y«:T»)«:T» => y : (y«:T»)«:T» => x;", jsx)
+        ts_fixture("const f = a ? (x)«: T» => b ? (y«:T»)«:T» => y : (y«:T»)«:T» => x : g;", jsx)
+    }
+    ts_fixture("const f = ok ? make«<42>»(42) : x => <div>Hi! x as T {x}</div>;", true)
+}
+
+test "strip_typescript: conditional lookahead distinguishes nested calls from parameter lists" {
+    for jsx in [false, true] {
+        for call in ["get()", "get«<42>»()", "get«<number>»(...args)", "async«<42>»()", "obj.async()"] {
+            ts_fixture("const f=a ? (x)«: T» => b ? $call : y=>y : z;", jsx)
+            ts_fixture("const f=a ? $call : x => (y«:T»)«:T» => x+y;", jsx)
+        }
+        ts_fixture("const f=a ? (g) : x => b ? (y)«: T» => y : z;", jsx)
+        ts_fixture("const f=a ? (g) : x => async «<T,>»(y)«:Promise<T>» => y;", jsx)
+    }
+}
+
+test "strip_typescript: conditional chains reserve the correct grouped branch" {
+    for jsx in [false, true] {
+        let chain = ts_repeat("ok ? (g) : x => ", 128u64)
+        ts_fixture("const f = ${chain}(y«:number»)«:number» => y;", jsx)
+        ts_fixture("const f = ok ? (x)«: T» => (g) : y => y;", jsx)
+        ts_fixture("const f = ok ? (g) : x => b ? (y)«: T» => y : g;", jsx)
+    }
+}
+
+test "strip_typescript: conditional async calls and annotated async arrows" {
+    for jsx in [false, true] {
+        for head in ["()", "(x)", "(x«:number»)", "«<T,>»(x«:T»)"] {
+            ts_fixture("const f=ok ? async $head«:P» => 42 : async x=>x;", jsx)
+        }
+        ts_fixture("const f=ok ? (g) : x=> async ()«:P»=>42;", jsx)
+        ts_fixture("const f=ok ? async«<number>»() : x=>x;", jsx)
+        ts_fixture("const f=ok ? async«<number>»(v) : x=>x;", jsx)
+        ts_fixture("const f=a ? (x)«: T» => b ? async«<number>»() : y=>y : z;", jsx)
+    }
+}

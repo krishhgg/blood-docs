@@ -1355,21 +1355,99 @@ priv fn TsTokens.class_body(s: TsTokens, mut e: TsEdits, start: u64) -> u64 {
     s.next(i)
 }
 
-// In "ok ? (x) : y => y" the colon belongs to the conditional. For
-// "ok ? (x): T => x : y" there must still be a separator after the arrow.
-priv fn TsTokens.has_separators(s: TsTokens, start: u64, pending: u64) -> bool {
-    let i = start
-    let needed = pending
-    while i < s.tokens.len() && needed > 0u64 {
-        let w = s.at(i)
-        if w == ";" || w == "," || w == ")" || w == "]" || w == "}" { break }
-        if w == "?" { needed += 1u64 }
-        if w == ":" { needed -= 1u64 }
-        if s.angles(i) && s.type_list(i + 1u64, s.next(i) - 1u64, false) {
-            i = s.next(i)
-        } else { i = if w == "<" && !s.tokens[i].literal { i + 1u64 } else { s.next(i) } }
+@derive(Copy, Eq)
+priv enum TsHead { Value, Group, Parameters, AsyncCall }
+
+// Only a group such as (x) can be either a branch value or a parameter
+// list. A callee fixes the first interpretation, a typed binding the second.
+priv fn TsTokens.arrow_head(s: TsTokens, head: u64, open: u64) -> TsHead {
+    let callable = !s.tokens[head].prefix
+    if callable {
+        if s.syntax(head - 1u64) != "async" || s.line_break(head) { return .Value }
+        if head != open && (!s.type_list(head + 1u64, open - 1u64, true)
+            || !ts_reference(s.at(head + 1u64))) { return .Value }
     }
-    needed == 0u64
+    // Empty or spread arguments can follow a callee named async. Once
+    // type arguments disappear, pass two must still see the same call.
+    let list = if callable { TsHead.AsyncCall } else { TsHead.Parameters }
+    let last = s.next(open) - 1u64
+    let i = open + 1u64
+    if head != open && (!callable || !s.tokens[head].arguments || s.at(open - 2u64) == ",") { return .Parameters }
+    if i == last || s.at(last - 1u64) == "," { return list }
+    while i < last {
+        let w = s.at(i)
+        if w == "..." { return list }
+        if !ts_binding_name(w) && w != "{" && w != "[" { return .Value }
+        i = s.next(i)
+        if s.at(i) == ":" || (s.at(i) == "?" && (i + 1u64 == last
+            || s.at(i + 1u64) == ":" || s.at(i + 1u64) == ",")) { return .Parameters }
+        if s.at(i) == "=" {
+            while i < last && s.at(i) != "," { i = s.next(i) }
+        }
+        if i < last && s.at(i) != "," { return .Value }
+        i += 1u64
+    }
+    .Group
+}
+
+// A colon after (g) might start a return annotation or the alternate
+// branch. Keep the last such candidate for each unmatched question mark.
+// A definite separator supersedes it. Reuse the scan across long chains.
+priv struct TsBranches {
+    priv stop: u64 = 0u64,
+    priv index: u64 = 0u64,
+    priv candidates: Vec<u64> = [],
+}
+
+priv fn TsTokens.branch_value(s: TsTokens, group: u64, end: u64, pending: u64, mut plan: TsBranches) -> bool {
+    if group >= plan.stop {
+        plan.index = 0u64
+        plan.candidates.clear()
+        plan.candidates.push(group)
+        let outer = pending - 1u64
+        let i = end + 1u64
+        while i < s.tokens.len() && !plan.candidates.is_empty() {
+            let w = s.at(i)
+            if w == ";" || w == "," || w == ")" || w == "]" || w == "}" || s.tokens[i].boundary { break }
+            if w == "?" { plan.candidates.push(0u64) }
+            if w == ":" {
+                // Reserve one separator for each enclosing true branch.
+                if plan.candidates.len() == 1u64 && outer > 0u64 { outer -= 1u64 }
+                else { plan.candidates.truncate(plan.candidates.len() - 1u64) }
+            }
+            let angle = s.angles(i) && (s.tokens[i].arguments || s.tokens[i].prefix
+                || s.syntax(i - 1u64) == "async")
+            let open = if angle { s.next(i) } else { i }
+            if s.at(open) == "(" {
+                let after = s.next(open)
+                if s.at(after) == ":" {
+                    let tail = s.signature(open)
+                    if s.tokens[open].has_body {
+                        i = tail
+                        continue
+                    }
+                    if s.at(tail) == "=>" {
+                        let kind = s.arrow_head(i, open)
+                        if kind == .Group {
+                            let top = plan.candidates.len() - 1u64
+                            plan.candidates[top] = open
+                        }
+                        if kind != .Value {
+                            i = tail + 1u64
+                            continue
+                        }
+                    }
+                }
+                i = after
+            } else if angle { i = open }
+            else { i = if w == "<" && !s.tokens[i].literal { i + 1u64 } else { s.next(i) } }
+        }
+        plan.stop = i
+    }
+    while plan.index < plan.candidates.len() && plan.candidates[plan.index] < group {
+        plan.index += 1u64
+    }
+    plan.index < plan.candidates.len() && plan.candidates[plan.index] == group
 }
 
 // JavaScript forbids a line break between the parameter list and =>.
@@ -1387,21 +1465,30 @@ priv fn TsEdits.arrow_close(mut e: TsEdits, s: TsTokens, close: u64, last: u64) 
     }
 }
 
-priv fn TsTokens.parens(s: TsTokens, mut e: TsEdits, i: u64, ctor: bool, ternaries: u64, member: bool) -> u64 {
+// Decide once, before classifying the angles. A callee owns type arguments
+// and a value list, even when the alternate starts with a bare arrow.
+priv fn TsTokens.parameter_end(s: TsTokens, head: u64, i: u64, ternaries: u64, member: bool, mut plan: TsBranches) -> u64 {
     let after = s.next(i)
     let end = s.signature(i)
     let prev = s.at(i - 1u64)
     let method = s.tokens[i].has_body || s.at(end) == "{" && !s.tokens[end].boundary && (ts_word(prev) || prev == ">" || prev == "]"
         || prev == "*" || ts_string(prev) || ts_numeric(prev))
         && (member || !s.tokens[after - 1u64].statement_after || prev == "catch" || end > after)
-    let arrow = s.at(end) == "=>" && (after == end || ternaries == 0u64
-        || ((s.tokens[i].prefix || prev == "async" || prev == ">")
-            && s.has_separators(end + 1u64, ternaries)))
-    if arrow || method {
+    if method { return end }
+    if s.at(end) != "=>" { return 0u64 }
+    if end == after || ternaries == 0u64 { return end }
+    let kind = s.arrow_head(head, i)
+    if kind == .Parameters || (kind != .Value && !s.branch_value(i, end, ternaries, mut plan)) { return end }
+    0u64
+}
+
+priv fn TsTokens.parens(s: TsTokens, mut e: TsEdits, i: u64, end: u64, ctor: bool) -> u64 {
+    let after = s.next(i)
+    if end != 0u64 {
         let scope: TsScope = if ctor { .Constructor } else { .Parameters }
         s.walk(mut e, i + 1u64, after - 1u64, scope)
         e.erase(s, after, end)
-        if arrow && end > after { e.arrow_close(s, after - 1u64, end - 1u64) }
+        if s.at(end) == "=>" && end > after { e.arrow_close(s, after - 1u64, end - 1u64) }
         return end
     }
     s.walk(mut e, i + 1u64, after - 1u64, .Code)
@@ -1648,6 +1735,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
     let member = scope == .Class
     let initializer = false
     let ternaries = 0u64
+    let plan = TsBranches {}
     let operand = start
     let instantiated = 0u64
     let comparison = 0u64
@@ -1720,7 +1808,8 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
             continue
         } else if w == "(" {
             let ctor = scope == .Class && (prev == "constructor" || prev == "'constructor'" || prev == "\"constructor\"")
-            i = s.parens(mut e, i, ctor, ternaries, scope == .Class)
+            let end = s.parameter_end(i, i, ternaries, scope == .Class, mut plan)
+            i = s.parens(mut e, i, end, ctor)
             continue
         } else if w == "{" || w == "[" {
             s.walk(mut e, i + 1u64, s.next(i) - 1u64, .Code)
@@ -1730,8 +1819,8 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
         } else if s.angles(i) {
             let after = s.next(i)
             let tail = s.at(after)
-            let body = if tail == "(" { s.signature(after) } else { 0u64 }
-            let signature = s.at(body) == "=>" || (s.at(body) == "{" && !s.tokens[body].boundary)
+            let end = if tail == "(" { s.parameter_end(i, after, ternaries, scope == .Class, mut plan) } else { 0u64 }
+            let signature = end != 0u64
             let call = s.angle_tail(after) || tail == "?."
             let standalone = tail.is_empty() || tail == ";" || tail == "," || tail == ")"
                 || tail == "]" || tail == "}" || tail == ":" || tail == "?" || tail == "as"
@@ -1755,7 +1844,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
                     }
                 }
                 instantiated = after
-                i = after
+                i = if tail == "(" { s.parens(mut e, after, end, false) } else { after }
                 continue
             }
             if call && !s.tokens[i].prefix {
