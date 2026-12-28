@@ -95,6 +95,7 @@ It turns JavaScript off and visits every page at 320, 768 and 1280 pixels in bot
 - `pkg/site/src/path_key_tables.blood` is generated. To move to a newer Unicode version, run `python3 tools/unicode_tables.py` in `pkg/site` with a Python that has it.
 - The compiler records the block around a link, not the link itself. `locate` searches that block for the destination. A reference link, or one written with escapes, is reported at the start of its block. A copy of the same link inside a code span earlier in the block can take its place.
 - The compiler resolves a link without an extension against the page's route. From `guides/index.md`, write `setup.md` rather than `setup`, which means `/setup`.
+- The compiler puts each Markdown table in `<div class="bdocs-scroll">`, so a wide table scrolls and the page does not. A table written as raw HTML gets no wrapper.
 - Wide code blocks scroll by keyboard only where the browser makes scroll areas focusable, as Chromium and Firefox do.
 - `theme.preset` accepts only `default`, and `dark_mode = "toggle"` follows the system setting. Both warn.
 - Links inside raw HTML are not in the compiler's link list. They are neither checked nor rewritten, so write them as final URLs with the base path.
