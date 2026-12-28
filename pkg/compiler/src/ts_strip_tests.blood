@@ -1176,3 +1176,85 @@ test "strip_typescript: speculative generic parameters cannot consume JSX" {
     let text = ts_repeat("(", 150u64)
     ts_fixture("const el=<T>${text}Hi! x as T</T>; const n«:number»=1;", true)
 }
+
+test "strip_typescript: contextual type references stop before runtime statements" {
+    for name in ["abstract", "asserts", "normal"] {
+        for jsx in [false, true] {
+            let head = "log(1); «type $name=number;»"
+            ts_fixture("$head let x«:$name»\n{ log(42) } log(2);", jsx)
+            ts_fixture("$head let x«:$name»;\n{ log(42) } log(2);", jsx)
+            ts_fixture("$head «type X=$name»\nlog(42);", jsx)
+            ts_fixture("$head const x=1 «as $name»\nlog(x);", jsx)
+            ts_fixture("$head function f()«:$name» {return 42} log(f());", jsx)
+            ts_fixture("$head class C { x«:$name»\nfoo(){return 42} } log(new C().foo());", jsx)
+            ts_fixture("$head let x«:$name» /*\r\n*/ /foo!/.test(s) && log(42);", jsx)
+        }
+        ts_fixture("let view«:unknown»=null; «type $name=number;» let x«:$name»\n{view=<div>Hit!</div>} export default view;", true)
+    }
+    ts_fixture("«type F=abstract new <T>(x:T)=>T;» «declare let s:unique symbol;» log(42);", true)
+    ts_fixture("function check(x«:unknown»)«:asserts x is string» {log(x)} check('ok');", true)
+}
+
+test "strip_typescript: destructured generic signatures in type positions" {
+    for arg in ["{v}:{v:T}", "[v]:[T]", "{v:x}:{v:T}", "{a:[x]}:{a:[T]}", "[,v,...xs]:[T,T,...T[]]"] {
+        for jsx in [false, true] {
+            let f = "<T>($arg)=>T"
+            ts_fixture("log(1); «type F={fn:$f};» log(42);", jsx)
+            ts_fixture("log(1); «type F=$f;» log(42);", jsx)
+            ts_fixture("log(1); «interface F {fn:$f}» log(42);", jsx)
+            ts_fixture("log(1); function f(x«:$f»){} log(42);", jsx)
+            ts_fixture("log(1); const x«: {fn:$f}»=o; log(42);", jsx)
+            ts_fixture("log(1); foo«<$f>»(); log(42);", jsx)
+        }
+    }
+    ts_fixture("const o={fn:<T>({x «as string»})!</T>}; log(42);", true)
+}
+
+test "strip_typescript: nested TSX type signatures keep their depth budget" {
+    for n in [125u64, 126u64, 127u64] {
+        let nested = "${ts_repeat("(", n)}T${ts_repeat(")", n)}"
+        for head in ["type F={fn:<T>", "type F={fn:<T,>"] {
+            let decl = "$head(v:$nested)=>T};"
+            if n <= 126u64 { ts_fixture("«$decl» log(42);", true) }
+            else {
+                let r = strip_typescript("test.tsx", "$decl log(42);", TsStripOptions {})
+                assert r.code.is_empty() && !r.changed && r.diagnostics.len() == 1u64
+                assert r.diagnostics[0u64].code == "BD_TS_DEPTH_LIMIT"
+            }
+        }
+        ts_fixture("const v=<T>($nested)!</T>; log(42);", true)
+    }
+}
+
+test "strip_typescript: nested member and mapped types keep trailing effects" {
+    for ty in ["{test(v:unknown):asserts v is T}", "{[K in keyof T as K]:T[K]}", "{get a():T}", "{set a(v:T)}"] {
+        ts_fixture("log(1); «type F={fn:<T>(x:$ty)=>T};» log(42);", true)
+        ts_fixture("log(1); foo«<<T>(x:$ty)=>T>»(); log(42);", true)
+    }
+}
+
+test "strip_typescript: depth errors survive unresolved JSX lookahead" {
+    let deep = "<T>(v:${ts_repeat("(", 130u64)}T${ts_repeat(")", 130u64)})=>T"
+    let cases = ["type F=Array<{fn:$deep}>;", "class C { f?:$deep }", "let x: number | $deep;",
+        "const f=():$deep=>{throw 1};", "foo<number,$deep>();"]
+    for src in cases {
+        let out = strip_typescript("test.tsx", "$src log(42);", TsStripOptions {})
+        assert out.code.is_empty() && !out.changed && out.diagnostics.len() == 1u64
+        assert out.diagnostics[0u64].code == "BD_TS_DEPTH_LIMIT"
+    }
+    let text = ts_repeat("(", 160u64)
+    ts_fixture("const x=ok?<T>($text</T>:<T>($text</T>; log(42);", true)
+}
+
+test "strip_typescript: class field annotations differ from conditional JSX" {
+    ts_fixture("class C { x=ok ? o.name : <div>Hi! x as T</div> } const y«:number»=1;", true)
+    ts_fixture("class C { x=ok ? o?.name : <div>Hi! x as T</div> } const y«:number»=1;", true)
+    ts_fixture("class C { «public» f«?: {fn:<T>({v}:{v:T})=>T}» } log(42);", true)
+}
+
+test "strip_typescript: uncertain JSX type boundaries block emission" {
+    let out = strip_typescript("broken.tsx", "let f: string | <T>runtime!</T>; log(42);", TsStripOptions {})
+    assert out.code.is_empty() && !out.changed && out.diagnostics.len() == 1u64
+    assert out.diagnostics[0u64].code == "BD_TS_UNSUPPORTED_SYNTAX"
+    assert out.diagnostics[0u64].col == 17u64
+}
