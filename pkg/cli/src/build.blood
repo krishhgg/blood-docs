@@ -1,0 +1,123 @@
+namespace bdocs.cli
+
+priv struct BuildPaths {
+    source: str,
+    target: str,
+}
+
+priv fn build_paths(args: [str]) -> Option<BuildPaths> {
+    if args.len() != 4 { return .None }
+    let (source, target) = if args[0] == "--page" && args[2] == "--out" {
+        (args[1].clone(), args[3].clone())
+    } else if args[0] == "--out" && args[2] == "--page" {
+        (args[3].clone(), args[1].clone())
+    } else {
+        return .None
+    }
+    if source.starts_with("-") || target.starts_with("-")
+        || !source.ends_with(".md") || !target.ends_with(".html") {
+        return .None
+    }
+    .Some(BuildPaths { source, target })
+}
+
+// Compare while the input is still open. Let the OS resolve parent components,
+// including paths through symlinked directories followed by "..".
+priv fn target_mode(target: str, source: std.sys.FileId) -> u32 needs { std.sys.Fs } fails { PageError } {
+    let private_mode = 384u32 // 0600, further restricted by the process umask
+    let st = try {
+        std.sys.Fs.lstat(target)?
+    } catch {
+        err => {
+            if err.kind is .NotFound { return private_mode }
+            fail PageError { message: "cannot inspect output '$target' (${err.kind})" }
+        }
+    }
+    if st.kind != .File {
+        fail PageError { message: "expected a regular output file, found ${st.kind} at '$target'" }
+    }
+    let .Some(id) = st.file_id() else {
+        fail PageError { message: "cannot identify output '$target'" }
+    }
+    if id == source { fail PageError { message: "output '$target' aliases the input" } }
+    private_mode & st.mode.to_u32()
+}
+
+priv fn read_open_page(fd: std.os.Fd, paths: BuildPaths, limit: u64) -> (str, u32)
+    needs { std.sys.Fs } fails { PageError, std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.len > limit {
+        fail PageError { message: "expected a regular .md file of at most $limit bytes" }
+    }
+    let .Some(id) = st.file_id() else {
+        fail PageError { message: "cannot identify input file" }
+    }
+    let mode = target_mode(paths.target, id)?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit)?
+    let src = try {
+        bytes.into_str()?
+    } catch {
+        std.Malformed { at } => fail PageError { message: "invalid UTF-8 at byte $at" },
+    }
+    (src, mode)
+}
+
+priv fn read_page(paths: BuildPaths, limit: u64) -> (str, u32)
+    needs { std.sys.Fs } fails { PageError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(paths.source, .ReadNonBlockNoFollow)?
+    let result = {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        read_open_page(fd, paths, limit)?
+    }
+    std.sys.Fs.close(move fd)?
+    result
+}
+
+priv fn publish(target: str, mode: u32, doc: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(target, mode)?
+    match try file.write_all(doc) {
+        .Err(err) => {
+            file.abort()
+            fail err
+        },
+        .Ok(_) => file.commit()?,
+    }
+}
+
+priv fn build_page(paths: BuildPaths) needs { std.sys.Fs, std.sys.Stdio } fails { PageError } {
+    let options = bdocs.compiler.CompileOptions.default()
+    let (src, mode) = try {
+        read_page(paths, options.limits.max_input_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PageError { message: "cannot read regular Markdown file ($kind)" },
+        PageError { message } => fail PageError { message },
+    }
+    let page = bdocs.compiler.compile_markdown(paths.source, src, options)
+    for diag in page.diagnostics {
+        if diag.severity != .Error {
+            std.sys.Stdio.eprintln("${paths.source}:${diag.line}:${diag.col}: ${diag.severity.label()}: ${diag.code} ${diag.message}")
+        }
+    }
+    let doc = render_page(page)?
+    try {
+        publish(paths.target, mode, doc)?
+    } catch {
+        err => fail PageError { message: "cannot publish '${paths.target}' (${err.kind}). Check the output directory exists and is writable." },
+    }
+}
+
+priv fn build_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(paths) = build_paths(args) else {
+        std.sys.Stdio.eprintln("Usage: blood-docs build --page INPUT.md --out OUTPUT.html")
+        return 2u8
+    }
+    try {
+        build_page(paths)?
+        0u8
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${paths.source}: ${err.message}")
+            1u8
+        },
+    }
+}

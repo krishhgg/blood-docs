@@ -1,0 +1,69 @@
+namespace bdocs.cli
+
+priv fn markdown(src: str) -> bdocs.compiler.CompiledPage {
+    bdocs.compiler.compile_markdown("guide.md", src, bdocs.compiler.CompileOptions.default())
+}
+
+test "reading page keeps the article verbatim and escapes metadata and nested navigation" {
+    let page = markdown("---\ntitle: 'A </title> & B'\ndescription: 'a \"quote\" & <tag>'\n---\n# Book\n\n## Café & thé\n\n### Café & thé\n\n## `<b>`\n\n##\n")
+    let doc = render_page(page)?
+    assert doc.contains("<title>A &lt;/title&gt; &amp; B</title>")
+    assert doc.contains("content=\"a &quot;quote&quot; &amp; &lt;tag&gt;\"")
+    assert doc.contains("<article>${page.html}</article>")
+    assert doc.contains("<li><a href=\"#café-thé\">Café &amp; thé</a><ol><li><a href=\"#café-thé-1\">Café &amp; thé</a></li></ol></li>")
+    assert doc.contains("href=\"#b\">&lt;b&gt;</a>")
+    assert doc.contains("href=\"#section\">Section</a>")
+    assert bdocs.compiler.is_strict_zero_js_html(doc)
+}
+
+test "reading page picks the first nonblank title and honors the author's TOC range" {
+    let doc = render_page(markdown("---\ntitle: '  '\n---\n# A & B\n# C\n##### Deep"))?
+    assert doc.contains("<title>A &amp; B</title>")
+    assert !doc.contains("<nav")
+    let blank = render_page(markdown("Text only"))?
+    assert blank.contains("<title>Blood Docs</title>")
+    assert !blank.contains("<nav")
+    let off = render_page(markdown("---\ntoc: false\n---\n## Here"))?
+    assert !off.contains("<nav")
+    let shallow = render_page(markdown("---\ntoc_depth: 2\n---\n## A\n### B"))?
+    assert shallow.contains("href=\"#a\"")
+    assert !shallow.contains("href=\"#b\"")
+    let deep = render_page(markdown("+++\ntoc_depth = 6\n+++\n###### Deep"))?
+    assert deep.contains("href=\"#deep\"")
+}
+
+test "reading page fails closed on incomplete, draft, interactive and unsafe results" {
+    assert (try render_page(markdown("---\ndraft: true\n---\n# Draft"))) is .Err(_)
+    assert (try render_page(markdown("---\ntitle: broken"))) is .Err(_)
+    let page = markdown("Body")
+    page.links_truncated = true
+    assert (try render_page(page)) is .Err(_)
+    page.links_truncated = false
+    page.requires_js = true
+    assert (try render_page(page)) is .Err(_)
+    page.requires_js = false
+    page.script_policy = .DataOnly
+    assert (try render_page(page)) is .Err(_)
+    page.script_policy = .NoScripts
+    page.html = "<script>1</script>"
+    assert (try render_page(page)) is .Err(_)
+}
+
+test "reading page enforces the complete byte boundary including UTF-8 and escaped text" {
+    let page = markdown("# A & B\n## Café\n\nText")
+    let doc = render_page(page)?
+    assert render_page(page, doc.len())? == doc
+    assert (try render_page(page, doc.len() - 1u64)) is .Err(_)
+}
+
+// Blood 0.0.23's VM spends its byte budget generating this full-size input.
+@tag("native")
+test "reading page counts its wrapper in the output limit" {
+    let page = markdown("")
+    let overhead = render_page(page)?.len()
+    let limit = bdocs.compiler.CompileLimits.default().max_output_bytes
+    page.html = std.text.repeat("x", limit - overhead)
+    assert render_page(page)?.len() == limit
+    page.html.push("x")
+    assert (try render_page(page)) is .Err(_)
+}

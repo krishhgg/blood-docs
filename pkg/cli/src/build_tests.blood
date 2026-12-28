@@ -1,0 +1,71 @@
+namespace bdocs.cli
+
+priv layer ShortWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..6])?
+        fail std.sys.io(.BrokenPipe, "stage write")
+    }
+    ..
+}
+
+priv layer FailedClose: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let result = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close(move fd)?
+        // Only the staged document is larger than this test's short source.
+        if result is .Ok(st) && st.len > 100 {
+            fail std.sys.io(.TimedOut, "stage close")
+        }
+    }
+    ..
+}
+
+priv layer FailedRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "stage rename")
+    }
+    ..
+}
+
+@tag("native")
+test "page build preserves the old file or absence, cleans up and recovers after publication faults" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("page_build")?
+        defer { temp.close_quiet() }
+        let dir = temp.path()
+        let source = std.path.join(dir, "guide.md")
+        let target = std.path.join(dir, "guide.html")
+        let args: Vec<str> = ["--page", source.clone(), "--out", target.clone()]
+        std.sys.Fs.write_atomic(source, "# New")?
+        for existing in [false, true] {
+            if existing { std.sys.Fs.write_atomic(target, "KEEP")? }
+            for fault in 0u64..3u64 {
+                let status = match fault {
+                    0 => provide { ShortWrite } { build_command(args.view_of()) },
+                    1 => provide { FailedClose } { build_command(args.view_of()) },
+                    _ => provide { FailedRename } { build_command(args.view_of()) },
+                }
+                assert status == 1u8
+                assert std.sys.Fs.read_text(source)? == "# New"
+                assert std.sys.Fs.exists(target)? == existing
+                if existing { assert std.sys.Fs.read_text(target)? == "KEEP" }
+                assert std.sys.Fs.list(dir)?.len() == if existing { 2u64 } else { 1u64 }
+            }
+            assert build_command(args.view_of()) == 0u8
+            assert std.sys.Fs.read_text(target)?.contains("<title>New</title>")
+            assert std.sys.Fs.list(dir)?.len() == 2u64
+        }
+    }
+}
+
+test "page build requires exactly one Markdown source and HTML destination" {
+    assert build_paths(["--out", "d/o.html", "--page", "./-in.md"]) is .Some(_)
+    assert build_paths(["--page", "p.md", "--out", "o.html"]) is .Some(_)
+    assert build_paths(["--page", "p.md"]) is .None
+    assert build_paths(["--out", "o.html", "--out", "q.html"]) is .None
+    assert build_paths(["--page", "p.md", "--page", "q.md"]) is .None
+    assert build_paths(["--page", "p.mdx", "--out", "o.html"]) is .None
+    assert build_paths(["--page", "--bad.md", "--out", "o.html"]) is .None
+    assert build_paths(["--page", "p.md", "--out", "o.htm"]) is .None
+    assert build_paths(["--page", "p.md", "--out", "o.html", "extra"]) is .None
+}
