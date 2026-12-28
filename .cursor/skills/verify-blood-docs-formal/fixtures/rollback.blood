@@ -1,6 +1,6 @@
 namespace bdocs.bench
 
-// The expected snapshots are literal renderings of these four documents.
+// The expected snapshots are literal renderings of these six documents.
 // In particular, no call to the compiler supplies a cutoff or a metadata oracle.
 priv const PREFIX: str = "## K\n\n![B](b.png)\n\n"
 priv const LINK: str = "[![é](i.png)](go%2Emd#x) &"
@@ -8,9 +8,13 @@ priv const H2: str = "<h2 id=\"k\">K</h2>\n"
 priv const IMAGE: str = "<p><img src=\"b.png\" alt=\"B\"></p>\n"
 priv const OPEN: str = "<a href=\"go%2Emd#x\">"
 priv const INNER: str = "<img src=\"i.png\" alt=\"é\">"
+priv const FENCE: str = "```js title=\"x\"\nlet <\n```\n"
+priv const CODE_OPEN: str = "<figure class=\"bdocs-figure\"><figcaption>x</figcaption><pre class=\"bdocs-code\"><code class=\"language-js\">"
+priv const CODE: str = "<span class=\"tok-kw\">let</span> <span class=\"tok-op\">&lt;</span>\n"
+priv const CODE_CLOSE: str = "</code></pre></figure>\n"
 
 @derive(Copy, Eq, Show)
-priv enum Doc { Paragraph, Heading, Raw, Deferred }
+priv enum Doc { Paragraph, Heading, Raw, Deferred, Code, RawCode }
 
 priv fn source(doc: Doc) -> str {
     match doc {
@@ -18,6 +22,8 @@ priv fn source(doc: Doc) -> str {
         .Heading => "${PREFIX}### $LINK\n",
         .Raw => "${PREFIX}<div>\n\n### $LINK\n\n</div>\n",
         .Deferred => "${PREFIX}<div>\n\n### X\n\n[Y](go%2Emd#x)\n\n![é](i.png)\n\n[ref]\n\n</div>\n",
+        .Code => "${PREFIX}$FENCE",
+        .RawCode => "${PREFIX}<div>\n\n$FENCE\n</div>\n",
     }
 }
 
@@ -31,10 +37,11 @@ priv struct Snapshot {
 
 // A paragraph can unwind at any complete inline write. A heading is atomic.
 // In raw mode only the entire balanced div can follow the clean prefix.
+// A highlighted block keeps all of its code or none of it.
 priv fn expected(doc: Doc, bytes: u64, headings: u64) -> Snapshot {
     if headings == 0u64 { return Snapshot { error: "BD_CMP_HEADINGS_LIMIT" } }
     if bytes < H2.len() { return Snapshot {} }
-    let raw = doc == .Raw || doc == .Deferred
+    let raw = doc == .Raw || doc == .Deferred || doc == .RawCode
     let base = "$H2$IMAGE"
     if bytes < base.len() {
         let empty = "${H2}<p></p>\n"
@@ -52,6 +59,17 @@ priv fn expected(doc: Doc, bytes: u64, headings: u64) -> Snapshot {
         if bytes < linked.len() { return Snapshot { html: opened, text: "K B", links: 2u64 } }
         if bytes < full.len() { return Snapshot { html: linked, text: "K B é", links: 3u64 } }
         return Snapshot { html: full, text: "K B é &", links: 3u64, error: "" }
+    }
+    if doc == .Code || doc == .RawCode {
+        let empty = "${base}${CODE_OPEN}$CODE_CLOSE"
+        let full = if raw {
+            "${base}<div>\n${CODE_OPEN}${CODE}${CODE_CLOSE}</div>\n"
+        } else {
+            "${base}${CODE_OPEN}${CODE}$CODE_CLOSE"
+        }
+        if bytes >= full.len() { return Snapshot { html: full, text: "K B x let <", links: 1u64, error: "" } }
+        if raw || bytes < empty.len() { return kept }
+        return Snapshot { html: empty, text: "K B x", links: 1u64 }
     }
     let start = if raw { "${base}<div>\n" } else { base }
     if bytes < start.len() { return kept }
@@ -100,7 +118,7 @@ priv fn check_page(doc: Doc, page: bdocs.compiler.CompiledPage, want: Snapshot, 
         if !page.headings.is_empty() && page.headings[0u64].span != title { return "heading-span" }
         headings.push(bdocs.compiler.Heading { level: 2u64, id: "k", text: "K", span: title })
         toc.push(bdocs.compiler.TocEntry { level: 2u64, id: "k", text: "K" })
-        if doc != .Paragraph && want.error.is_empty() {
+        if (doc == .Heading || doc == .Raw) && want.error.is_empty() {
             headings.push(bdocs.compiler.Heading { level: 3u64, id: "é", text: "é &", span })
             toc[0u64].children.push(bdocs.compiler.TocEntry { level: 3u64, id: "é", text: "é &" })
         }
@@ -156,15 +174,17 @@ pub fn main() -> u8 {
         let defaults = bdocs.compiler.CompileOptions.default()
         let clean = bdocs.compiler.compile_markdown("d/probe.md", probe, defaults)
         let count: u64 = 0u64
-        for doc in [Doc.Paragraph, Doc.Heading, Doc.Raw, Doc.Deferred] {
+        for doc in [Doc.Paragraph, Doc.Heading, Doc.Raw, Doc.Deferred, Doc.Code, Doc.RawCode] {
             let src = source(doc)
-            for bytes in 0u64..164u64 {
+            let highlight = doc == .Code || doc == .RawCode
+            for bytes in 0u64..(if highlight { 280u64 } else { 164u64 }) {
                 for h in 0u64..4u64 {
                     let want = expected(doc, bytes, h)
                     for l in 0u64..5u64 {
                         for d in 0u64..3u64 {
                             let opts = bdocs.compiler.CompileOptions {
-                                allow_raw_html: doc == .Raw || doc == .Deferred,
+                                allow_raw_html: doc == .Raw || doc == .Deferred || doc == .RawCode,
+                                syntax_highlight: highlight,
                                 limits: bdocs.compiler.CompileLimits {
                                     max_output_bytes: bytes, max_headings: h, max_links: l, max_diagnostics: d,
                                     max_deferred_md_bytes: if doc == .Deferred { 0u64 } else { 512u64 },

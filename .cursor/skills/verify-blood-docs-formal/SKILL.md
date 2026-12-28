@@ -17,11 +17,11 @@ python3 .cursor/skills/verify-blood-docs-formal/scripts/verify.py
 
 Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies every member of `workspace.blood` and the lockfile to a temporary directory through the end-to-end skill's `stage` command. It uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here.
 
-Expect `PASS 39360 cases`, six caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
+Expect `PASS 72960 cases`, eight caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
 
 ## What the bound means
 
-[The fixture](fixtures/rollback.blood) crosses every integer output limit from 0 through 163 bytes with heading limits 0–3, link limits 0–4 and diagnostic limits 0–2 for each row. All documents start with an H2 and an image. The largest unrestricted rendering is 162 bytes.
+[The fixture](fixtures/rollback.blood) crosses every integer output limit from 0 through 163 bytes, or 279 for the two highlighted documents, with heading limits 0–3, link limits 0–4 and diagnostic limits 0–2 for each row. All documents start with an H2 and an image. The largest unrestricted rendering is 162 bytes without highlighting and 257 with it.
 
 | Document | Mode and suffix | Required behavior |
 | --- | --- | --- |
@@ -29,6 +29,8 @@ Expect `PASS 39360 cases`, six caught mutations, then the same clean pass. Each 
 | Heading | The same content in an H3 | Drop an incomplete heading with all its metadata. |
 | Raw | An allowed raw div surrounding the H3 across blocks | Roll back to the last clean block until the div closes. |
 | Deferred | An allowed raw div containing an H3, a link, an image and an unresolved reference | With zero deferred bytes, reaching the reference at 142 output bytes restores the prefix before the div. |
+| Code | A highlighted `js` fence with a title, a keyword and an escaped operator | From 179 bytes keep the titled block with no code. Keep the code only when all of it fits, at 244 bytes. |
+| RawCode | The same fence inside an allowed raw div | Roll back to the prefix until the div closes. |
 
 The other rows allow 512 deferred bytes. Inputs use GFM at `d/index.md`, default TOC depths and one feed chunk. The UTF-8 label is `é` and the destination `go%2Emd#x` must resolve to `/d/go` with anchor `x`.
 
@@ -50,17 +52,20 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 | Skip resetting scratch before compilation | Paragraph, zero bytes and zero headings, recovery probe differs |
 | Skip reserving closing bytes in `open_tag` | Paragraph, 46 bytes, final HTML exceeds the budget |
 | Skip rollback after deferred overflow | Deferred, 142 bytes, unclosed div retained |
+| Skip the local rollback in `write_highlighted` | Code, 210 bytes, only the first token kept |
+| Let highlighted code use the bytes reserved for closing tags | Code, 221 bytes, final HTML exceeds the budget |
 | Shorten every nonempty `SourceSpan.new` result by one byte | Paragraph, 18 bytes, heading cap 1, link and diagnostic caps 0. `heading-span` fails because `K` has range `[3, 3)` instead of `[3, 4)`. |
 
 ## Keep in sync
 
-Last verified compiler commit `e6828e44fc8ba48456c73725b6ce7fe9fdcba1be`. Both sweeps and all six controls ran on this commit.
+Last verified compiler commit `bbe2e50a2cb2f1a2a8cae9d69da48ff32786d43e`. Both sweeps and all eight controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
-- `markdown.blood` owns `MarkdownCompiler.compile_page`, `compile_document`, `RenderScratch.reset`, `render_batch`, `open_tag`, `remaining_budget`, `unwind_open_tags`, `render_mark`, `restore_render_mark`, `trigger_output_limit`, `rollback_to_clean_boundary`, `append_page_text`, `record_link` and `finish_link_label`.
+- `markdown.blood` owns `MarkdownCompiler.compile_page`, `compile_document`, `RenderScratch.reset`, `render_batch`, `open_tag`, `remaining_budget`, `unwind_open_tags`, `render_mark`, `restore_render_mark`, `trigger_output_limit`, `open_highlighted_code`, `write_highlighted`, `render_highlighted_block`, `rollback_to_clean_boundary`, `append_page_text`, `record_link` and `finish_link_label`.
 - `compile_document` also serves `compile_with_candidates` and `compile_with_fences`. The collector in `scan.blood` lives for one call. Both use `CompiledPage.is_cacheable` after script checks. Component matching consumes the candidate result. The sweep exercises ordinary compilation only.
 - Check `scan_tests.blood`, `components_tests.blood` and `fences_tests.blood` separately for analysis completeness and reuse. For a fence offset control in a disposable copy, change `info: physical` to `info: physical.shift(1u64)` in the record in `fences.blood`. Run `blood test -k 'fences map raw info'`. The literal span comparison must fail, then pass again on clean sources.
+- `highlight.blood` writes the token spans and stops at `max_len`. `fence_meta.blood` reads fence settings. Their tests sweep every limit for a second document and compare code text across languages.
 - `ir.blood` defines the limits, page equality, `has_errors` and `is_cacheable`. `extract.blood` supplies `build_toc` and `classify_and_resolve_link`. Check `ids.blood` and `span.blood` when heading IDs or physical offsets change.
 
 Trace a failure through the real writes and checkpoints. Report a reachable violation with the tuple and page difference. Change the fixture only for a mistaken assumption or a documented contract change. Update moved mutation sites in [the runner](scripts/verify.py). Advance the sync commit only after reviewing the covered code, catching each compiled variant and passing clean again. Use `/maintain-formal-verification-skill` for changes that skipped this check.
