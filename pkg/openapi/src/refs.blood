@@ -100,6 +100,8 @@ priv fn directory_of(path: str) -> str {
 /// Whether a normalized `path` is below the normalized directory `dir`, and is not `dir` itself.
 priv fn is_below(dir: str, path: str) -> bool {
     if dir.is_empty() || dir == "." {
+        // `./C:/` and `a/../C:/` only show their drive once they are normalized.
+        if has_scheme(path) { return false }
         return !path.starts_with("/") && !path.is_empty() && !path.eq(".") && !path.eq("..") && !path.starts_with("../")
     }
     let base = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
@@ -107,10 +109,14 @@ priv fn is_below(dir: str, path: str) -> bool {
     path.starts_with(base) && path.len() > base.len() && !path[base.len()..].eq("..") && !path[base.len()..].starts_with("../")
 }
 
-/// Path of `file` written in `from`, or `.None` when it leaves the first file's directory.
+/// Path of `file` written in `from`, or `.None` when it leaves the first file's directory or names
+/// a folder.
 ///
 /// This compares names only. Whoever opens the file must also refuse a link that leads outside.
 priv fn resolve_path(root: str, from: str, file: str) -> Option<str> {
+    if file.is_empty() || file.ends_with("/") || file.eq(".") || file.eq("..") || file.ends_with("/.") || file.ends_with("/..") {
+        return .None
+    }
     let path = std.path.normalize_in(.Posix, std.path.join_in(.Posix, directory_of(from), file))
     if is_below(std.path.normalize_in(.Posix, directory_of(root)), path) { .Some(path) } else { .None }
 }
@@ -121,7 +127,8 @@ priv fn format_of(path: str, text: str) -> Format {
     let name = path.lower()
     if name.ends_with(".json") { return .Json }
     if name.ends_with(".yaml") || name.ends_with(".yml") { return .Yaml }
-    let start: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
-    let first = text[start..].trim()
-    if first.starts_with("{") || first.starts_with("[") { .Json } else { .Yaml }
+    let src: [u8] = text
+    let at: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while at < src.len() && src[at] is ' ' | '\t' | '\r' | '\n' { at += 1 }
+    if at < src.len() && src[at] is '{' | '[' { .Json } else { .Yaml }
 }

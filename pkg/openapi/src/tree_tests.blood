@@ -74,15 +74,35 @@ priv fn yaml_marks(text: str, n: u64) -> Vec<str> fails { TreeError } {
 test "YAML offsets come back for every kind of value" {
     assert yaml_marks("é: 1\n'b': {c: 2}\n\"d\": 3\n\"\\x65\": 4\n", 3)? == ["é:", "é:", "'b'", "c: ", "\"d\"", "\"\\x"]
     let servers = "servers:\n  - url: a\n    desc: first\n  - url: b\n  - [x, y]\n  - {}\n  - \"\\x41\"\n"
-    assert yaml_marks(servers, 6)? == ["server", "server", "url: a", "url: a", "desc: ", "url: b", "url: b", "[x, y]", "x, y]\n", "y]\n  -", "{}\n  -", "\"\\x41\""]
+    assert yaml_marks(servers, 6)? == ["server", "server", "url: a", "url: a", "desc: ", "url: b", "url: b", "x, y]\n", "x, y]\n", "y]\n  -", "{}\n  -", "\"\\x41\""]
     // The key after a block scalar, which has no span of its own.
     assert yaml_marks("d: |\n  one\n  two\n\"\\x61\": 2\n", 6)? == ["d: |\n ", "d: |\n ", "\"\\x61\""]
 }
 
-test "a collection starts at its bracket or at its first value" {
-    // A bracket in a comment is not the one that opens the list.
+test "a collection is found by its first value" {
     let nested = "- # [ note\n  k: [\n    [ { a: 1 }, [2]], {}, {\"\\x61\": 3}]\n"
-    assert yaml_marks(nested, 4)? == ["k: [", "k: [", "k: [", "[ { ", "{ a:", "a: 1", "[2]]", "2]],", "{}, ", "{\"\\x", "\"\\x6"]
+    assert yaml_marks(nested, 4)? == ["k: [", "k: [", "k: [", "a: 1", "a: 1", "a: 1", "2]],", "2]],", "{}, ", "{\"\\x", "\"\\x6"]
+    // Brackets in comments, and pairs written without braces, do not move it.
+    for (text, marks) in [
+        ("[\n  # note [\n  1\n]\n", "11"),
+        ("[\n  # outer {\n  [1]\n]\n", "111"),
+        ("# header {\n[a: 1]\n", "aaa"),
+        ("[[a: 1]]\n", "aaaa"),
+    ] {
+        let found = ""
+        for mark in yaml_marks(text, 1)? { found.push(mark) }
+        assert found == marks
+    }
+}
+
+test "blank space inside a list costs nothing to look past" {
+    let text = "a: &x [[${repeat(" \n", 2_000_000)} 1]]\nb: [${repeat("*x, ", 500)}*x]\n"
+    let y = yaml_tree(text, Limits {})?
+    let src: [u8] = text
+    for node in y.tree.nodes {
+        assert src[yaml_offset(y.doc, text, node.origin, mut y.reparse_left)] is 'a' | 'b' | '1' | '*'
+    }
+    assert y.reparse_left == REPARSE_BUDGET
 }
 
 test "asking for many positions costs no more than the budget" {
@@ -122,8 +142,9 @@ test "errors point at their cause in both formats" {
     assert error_at(repeat("[", 101), .Json) == "["
     assert error_at("${repeat("[", 101)}${repeat("]", 101)}", .Yaml) == "[${repeat("]", 101)}"
     assert error_at("a: 1\nb: 2\nc: *missing\n", .Yaml) == "*missing\n"
-    assert error_at("x: 1\n? [y, z]\n: 2\n", .Yaml) == "[y, z]\n: 2\n"
-    assert error_at("[   1, 2]: 3\n", .Yaml) == "[   1, 2]: 3\n"
+    assert error_at("x: 1\n? [y, z]\n: 2\n", .Yaml) == "y, z]\n: 2\n"
+    assert error_at("{\n  [a: 1]: 2,\n  x: 1\n}\n", .Yaml) == "a: 1]: 2,\n  x: 1\n}\n"
+    assert error_at("[   1, 2]: 3\n", .Yaml) == "1, 2]: 3\n"
     // The first repeat wins at every size.
     let more = "\"k\":0"
     for i in 0..20 { more.push(",\"k$i\":0") }
