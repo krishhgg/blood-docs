@@ -1,11 +1,11 @@
 ---
 name: verify-blood-docs
-description: End-to-end verification workflow for Blood Docs (`blood-docs` CLI and `bdocs-bench` benchmark CLI). Use before marking PRs ready or whenever adding, changing, or removing user-facing CLI or benchmark behavior to build isolated release binaries, run read-only health checks, drive mapped user journeys, capture proof artifacts, and clean up safely.
+description: End-to-end verification workflow for Blood Docs (`blood-docs` CLI, `bdocs-bench` benchmark, and compiler APIs). Use before marking PRs ready or whenever adding, changing, or removing user-facing CLI, benchmark, or compiler behavior to build isolated release binaries, run read-only health checks, drive mapped user journeys, capture proof artifacts, and clean up safely.
 ---
 
 # Verify Blood Docs
 
-This skill verifies real compiled release binaries of Blood Docs (`blood-docs` and `bdocs-bench`) from an isolated per-run temporary directory, captures reproducible proof artifacts outside the scratch directory, and cleans up scratch binaries without touching evidence or repository files.
+This skill verifies real compiled release binaries of Blood Docs (`blood-docs`, `bdocs-bench` and compiler API fixtures) from an isolated per-run temporary directory, captures reproducible proof artifacts outside the scratch directory, and cleans up scratch binaries without touching evidence or repository files.
 
 See [features/README.md](features/README.md) for the complete user-facing feature map.
 
@@ -52,6 +52,7 @@ Drive mapped journeys from [features/README.md](features/README.md) using the `d
 - Fails immediately if the observed exit code does not match the expected exit code (default `0`).
 
 Feature journeys currently mapped:
+- [features/jsx.md](features/jsx.md) — release JSX transformation and execution with Node and React.
 - [features/cli-basics.md](features/cli-basics.md)
 - [features/benchmark-cli.md](features/benchmark-cli.md)
 - [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, MDX candidate locations and opt-in component registry matching.
