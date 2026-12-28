@@ -54,7 +54,7 @@ Drive mapped journeys from [features/README.md](features/README.md) using the `d
 Feature journeys currently mapped:
 - [features/jsx.md](features/jsx.md) — release JSX transformation and execution with Node and React.
 - [features/cli-basics.md](features/cli-basics.md)
-- [features/typescript.md](features/typescript.md) — release fixture for TypeScript erasure before JSX lowering.
+- [features/typescript.md](features/typescript.md) — release TypeScript erasure, JSX lowering and React rendering.
 - [features/benchmark-cli.md](features/benchmark-cli.md)
 - [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, MDX candidate locations and opt-in component registry matching.
 
