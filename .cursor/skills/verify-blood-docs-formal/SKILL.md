@@ -15,7 +15,7 @@ A stale heading or link can send readers to missing content, and an unmarked inc
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify.py
 ```
 
-Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies the current workspace sources and lockfile to a temporary directory and uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here. The full check took 26 seconds on the synced revision.
+Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies the current workspace sources and lockfile to a temporary directory and uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here. The full check took 32 seconds on the synced revision.
 
 Expect `PASS 39360 cases`, five caught mutations, then the same clean pass. Each variant starts from the original source. A missing mutation site, build failure, crash, wrong failure or unexpected pass stops the run.
 
@@ -52,11 +52,12 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `287744767858c7db743e44937ba0522d5042df9e`.
+Last verified compiler commit `d10301fc1010fdbdeb89313ee79df6b11ec0037e`.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
-- `markdown.blood` owns `MarkdownCompiler.compile_page`, `RenderScratch.reset`, `render_batch`, `open_tag`, `remaining_budget`, `unwind_open_tags`, `render_mark`, `restore_render_mark`, `trigger_output_limit`, `rollback_to_clean_boundary`, `append_page_text`, `record_link` and `finish_link_label`.
+- `markdown.blood` owns `MarkdownCompiler.compile_page`, `compile_document`, `RenderScratch.reset`, `render_batch`, `open_tag`, `remaining_budget`, `unwind_open_tags`, `render_mark`, `restore_render_mark`, `trigger_output_limit`, `rollback_to_clean_boundary`, `append_page_text`, `record_link` and `finish_link_label`.
+- `compile_document` also serves `MarkdownCompiler.compile_with_candidates`. Its collector in `scan.blood` lives for one call. The sweep exercises ordinary compilation. See `scan_tests.blood` for candidate completeness and reuse after failure.
 - `ir.blood` defines the limits and page equality. `extract.blood` supplies `build_toc` and `classify_and_resolve_link`. Check `ids.blood` and `span.blood` when heading IDs or physical offsets change.
 
 Trace a failure through the real writes and checkpoints. Report a reachable violation with the tuple and page difference. Change the fixture only for a mistaken assumption or a documented contract change. Update moved mutation sites in [the runner](scripts/verify.py). Advance the sync commit only after reviewing the covered code, catching each compiled variant and passing clean again. Use `/maintain-formal-verification-skill` for changes that skipped this check.

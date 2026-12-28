@@ -7,7 +7,7 @@ priv enum ScanMode {
 }
 
 @derive(Copy, Eq, Show)
-priv enum CandidateKind {
+pub enum CandidateKind {
     Path,
     SelfClosing,
 }
@@ -15,10 +15,44 @@ priv enum CandidateKind {
 /// Physical UTF-8 ranges into the original source. Even an HTML name like
 /// `<DIV />` can match. Recognition grants no permission to expand or emit it.
 @derive(Copy, Eq, Show)
-priv struct ScanHit {
-    priv kind: CandidateKind,
-    priv syntax: SourceSpan,
-    priv name: SourceSpan,
+pub struct ScanHit {
+    pub kind: CandidateKind,
+    pub syntax: SourceSpan,
+    pub name: SourceSpan,
+}
+
+/// Candidate locations in source order alongside the unchanged compiled page.
+/// Only a complete result describes all matching leaves. Incomplete results
+/// have no candidates and must never drive expansion or caching.
+@derive(Eq, Show)
+pub struct CompiledPageWithCandidates {
+    pub page: CompiledPage,
+    pub candidates: Vec<ScanHit>,
+    pub complete: bool,
+}
+
+// Local to one compilation. Stop scanning on the first lost hit, including
+// at a zero limit. Reaching the limit alone does not imply a lost hit.
+priv struct CandidateCollector {
+    priv mode: ScanMode = .Disabled,
+    priv hits: Vec<ScanHit> = [],
+}
+
+priv fn observe_candidate(
+    mut scan: CandidateCollector,
+    batch: md.Batch,
+    index: u64,
+    src: str,
+    body_offset: u64,
+    options: CompileOptions,
+) {
+    if scan_leaf(options.dialect, scan.mode, batch, index, src, body_offset) is .Some(hit) {
+        if scan.hits.len() < options.limits.max_expanded_nodes {
+            scan.hits.push(hit)
+        } else {
+            scan.mode = .Disabled
+        }
+    }
 }
 
 // Each segment starts with an ASCII letter and continues with ASCII alphanumerics.

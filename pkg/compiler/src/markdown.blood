@@ -1517,6 +1517,7 @@ priv fn render_batch(
     batch: md.Batch,
     mut inlines: md.Inlines,
     mut s: RenderScratch,
+    mut scan: CandidateCollector,
     mut id_reg: IdRegistry,
     mut headings: Vec<Heading>,
     mut diags: Vec<bdocs.core.Diagnostic>,
@@ -1532,6 +1533,9 @@ priv fn render_batch(
     for i in 0u64..ev_len {
         if s.output_truncated {
             return
+        }
+        if scan.mode == .MdxCandidates {
+            observe_candidate(mut scan, batch, i, src, body_offset, options)
         }
         checkpoint_if_clean(mut s, headings.len())
         match events[i] {
@@ -1699,6 +1703,46 @@ pub fn MarkdownCompiler.compile_page(
     src: str,
     options: CompileOptions,
 ) -> CompiledPage {
+    let scan = CandidateCollector {}
+    compile_document(mut comp, source_path, src, options, mut scan)
+}
+
+/// Observe whole GFM paragraph paths and isolated self-closing raw tags during
+/// compilation. Only the explicit Mdx dialect enables analysis, regardless of
+/// filename. No registration, evaluation, or rendering changes are implied.
+/// Return no candidates and complete=false for Markdown, a lost hit beyond
+/// max_expanded_nodes, truncated links, or any page error (including rollback).
+pub fn MarkdownCompiler.compile_with_candidates(
+    mut comp: MarkdownCompiler,
+    source_path: str,
+    src: str,
+    options: CompileOptions,
+) -> CompiledPageWithCandidates {
+    let scan = CandidateCollector {}
+    if options.dialect == .Mdx {
+        scan.mode = .MdxCandidates
+    }
+    let page = compile_document(mut comp, source_path, src, options, mut scan)
+    // The page retains its first error even at zero diagnostic capacity.
+    // Check after script verification so the entire collection commits together.
+    let complete = scan.mode == .MdxCandidates && !page.links_truncated
+    for diag in page.diagnostics {
+        if diag.severity == .Error {
+            complete = false
+            break
+        }
+    }
+    let candidates = if complete { move scan.hits } else { [] }
+    CompiledPageWithCandidates { page, candidates, complete }
+}
+
+priv fn compile_document(
+    mut comp: MarkdownCompiler,
+    source_path: str,
+    src: str,
+    options: CompileOptions,
+    mut scan: CandidateCollector,
+) -> CompiledPage {
     comp.stream.reset()
     comp.scratch.reset()
 
@@ -1750,7 +1794,7 @@ pub fn MarkdownCompiler.compile_page(
     while pos < body_len && !scratch.output_truncated {
         let end = pos + std.num.min<u64>(body_len - pos, chunk_size)
         comp.stream.feed(body_bytes[pos..end]) { batch, mut inlines =>
-            render_batch(batch, mut inlines, mut scratch, mut id_reg, mut headings, mut diags, src, source_path, body_offset, options)
+            render_batch(batch, mut inlines, mut scratch, mut scan, mut id_reg, mut headings, mut diags, src, source_path, body_offset, options)
         }
         if scratch.output_truncated {
             break
@@ -1776,7 +1820,7 @@ pub fn MarkdownCompiler.compile_page(
 
     if !deferred_exceeded && !scratch.output_truncated {
         comp.stream.finish { batch, mut inlines =>
-            render_batch(batch, mut inlines, mut scratch, mut id_reg, mut headings, mut diags, src, source_path, body_offset, options)
+            render_batch(batch, mut inlines, mut scratch, mut scan, mut id_reg, mut headings, mut diags, src, source_path, body_offset, options)
         }
     }
 
