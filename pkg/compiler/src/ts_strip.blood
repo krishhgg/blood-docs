@@ -586,7 +586,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         key = members && (c == ',' || c == ';' || (key && (c == '*' || ts_modifier(name)
             || name == "static" || name == "get" || name == "set" || name == "async")))
         let of_op = for_header && name == "of" && !prefix && !named
-        s.tokens[k].named = named
+        if named { s.tokens[k].named = true }
         if close == ')' && c == ',' { parameter = k + 1u64 }
         if of_op || c == ';' { for_header = false }
         let type_start = assertion != 0u64 && assertion + 1u64 == k
@@ -602,7 +602,9 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         }
         // Classify restricted postfix productions once. A line terminator
         // always makes !, ++ and -- prefix operators.
-        s.tokens[k].postfix = !prefix && !newline && (s.at(k) == "!" || s.at(k) == "++" || s.at(k) == "--")
+        if !prefix && !newline && (s.at(k) == "!" || s.at(k) == "++" || s.at(k) == "--") {
+            s.tokens[k].postfix = true
+        }
         let name = s.at(k)
         let declares = !named && (name == "const" || name == "let" || name == "var")
             && !type_start && ts_binding_start(s.src, i)
@@ -709,7 +711,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
             // Record the boundary on the closing delimiter. The walker
             // may visit the group directly or skip an entire declaration.
             let last = s.tokens.len() - 1u64
-            s.tokens[last].statement_after = control || block || module_end || arrow
+            if control || block || module_end || arrow { s.tokens[last].statement_after = true }
             if owned { s.tokens[params].has_body = true }
             if body {
                 params = 0u64
