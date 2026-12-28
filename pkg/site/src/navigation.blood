@@ -8,6 +8,7 @@ pub struct NavNode {
     pub href: Option<str> = .None,
     pub page: Option<u64> = .None,
     pub badge: Option<str> = .None,
+    /// The link leaves this site's host.
     pub external: bool = false,
     pub is_group: bool = false,
     /// The configuration asked for this group to start closed.
@@ -39,11 +40,24 @@ pub struct Navigation {
     pub issues: Vec<Issue>,
 }
 
+pub fn Navigation.has_errors(nav: Navigation) -> bool {
+    for issue in nav.issues {
+        if issue.is_error() {
+            return true
+        }
+    }
+    false
+}
+
 @derive(Eq, Show)
 pub struct Crumb {
     pub label: str,
     pub href: Option<str> = .None,
 }
+
+/// Levels a sidebar may have. Browsers stop nesting elements at 512, and every level here takes
+/// two. The limit also keeps the functions that walk a tree by recursion within a worker's stack.
+priv const MAX_DEPTH: u64 = 64u64
 
 priv fn NavTree.new() -> NavTree {
     NavTree { nodes: [NavNode { label: "", is_group: true }] }
@@ -94,17 +108,35 @@ priv struct SortKey {
     priv name: str,
 }
 
+/// Finds or creates the folder at `path` and every folder above it.
 priv fn open_folder(mut folders: Vec<Folder>, mut ids: Map<str, u64>, path: str) -> u64 {
-    if ids.get_cloned(path) is .Some(id) {
-        return id
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while !ids.contains(at) {
+        let (above, _) = split_folder(at)
+        missing.push(at)
+        at = above
     }
-    let (above, name) = split_folder(path)
-    let parent = open_folder(mut folders, mut ids, above)
-    let id = folders.len()
-    folders.push(Folder { name, landing: .None, entries: [] })
-    folders[parent].entries.push(.Folder { index: id })
-    ids.insert(path.clone(), id)
+    let id = ids.get_cloned(at) ?? 0u64
+    for k in 0u64..missing.len() {
+        let folder = missing[missing.len() - 1u64 - k]
+        let (_, name) = split_folder(folder)
+        let child = folders.len()
+        folders.push(Folder { name, landing: .None, entries: [] })
+        folders[id].entries.push(.Folder { index: child })
+        ids.insert(folder.clone(), child)
+        id = child
+    }
     id
+}
+
+priv fn folder_depth(path: str) -> u64 {
+    let bytes: [u8] = path
+    let depth = if bytes.is_empty() { 0u64 } else { 1u64 }
+    for b in bytes {
+        if b == '/' { depth += 1u64 }
+    }
+    depth
 }
 
 priv fn add_folder(
@@ -151,7 +183,7 @@ priv fn add_folder(
 /// Builds a sidebar from folders. The home page comes first. Then entries follow
 /// `sidebar_position` and finally their names. A folder takes its label, link and position from
 /// its landing page.
-priv fn generated_tree(site: Site, pages: [PageSummary], members: [u64]) -> NavTree {
+priv fn generated_tree(site: Site, pages: [PageSummary], members: [u64], mut issues: Vec<Issue>) -> NavTree {
     let folders: Vec<Folder> = [Folder { name: "", landing: .None, entries: [] }]
     let ids = Map.new<str, u64>()
     ids.insert("", 0u64)
@@ -160,6 +192,15 @@ priv fn generated_tree(site: Site, pages: [PageSummary], members: [u64]) -> NavT
             continue
         }
         let (path, name) = split_folder(site.pages[i].scoped_path)
+        if folder_depth(path) > MAX_DEPTH {
+            issues.push(Issue {
+                diagnostic: bdocs.core.Diagnostic.error(
+                    "BD_SITE_NAV_DEPTH", "the page is more than $MAX_DEPTH folders deep, which is too deep for a sidebar",
+                ).with_location(site.pages[i].source_path, 1u64, 1u64),
+                page: .Some(i),
+            })
+            continue
+        }
         let id = open_folder(mut folders, mut ids, path)
         if !is_index_name(name) {
             folders[id].entries.push(.Page { index: i })
@@ -211,22 +252,64 @@ priv fn has_scheme(href: str) -> bool {
     false
 }
 
-/// Resolves a link from the configuration. Internal paths start at the content root and gain the
-/// base path. `external: true` lets a path point outside the site.
-priv fn config_href(site: Site, lookup: Lookup, href: str, external: bool) -> Option<str> {
+/// Whether browsers read this as `//host`. They treat `\\` as `/` and skip tabs and line breaks.
+priv fn names_host(target: str) -> bool {
+    let slashes = 0u64
+    let bytes: [u8] = target
+    for b in bytes {
+        if b == '\t' || b == '\n' || b == '\r' { continue }
+        if b != '/' && b != '\\' { return false }
+        slashes += 1u64
+        if slashes == 2u64 { return true }
+    }
+    false
+}
+
+priv struct ConfigLink {
+    priv href: str,
+    /// It leaves this site's host.
+    priv external: bool,
+}
+
+/// Resolves a link from the configuration for one scope, or says what is wrong with it. Internal
+/// paths start at the content root and gain the base path. `external: true` also allows a path
+/// from the host's root that this site does not own, such as `/blog` beside docs in `/docs`.
+priv fn config_href(site: Site, lookup: Lookup, scope: u64, href: str, external: bool) -> Result<ConfigLink, str> {
     let link = bdocs.compiler.classify_and_resolve_link("index.md", href, false)
+    let target = link.target
+    if target.is_empty() {
+        return .Err("is empty")
+    }
+    if names_host(target) {
+        if external {
+            return .Ok(ConfigLink { href: target.clone(), external: true })
+        }
+        return .Err("is another host's address, so it needs 'external = true'")
+    }
     if link.kind is .External | .Mailto {
-        return .Some(link.target.clone())
+        return .Ok(ConfigLink { href: target.clone(), external: true })
     }
-    if has_scheme(link.target) {
-        return .None
+    if has_scheme(target) {
+        return .Err("is not a kind of address a sidebar can open")
     }
-    if link.resolved_route is .Some(route) && lookup.find(site, route.path) is .Some(target) {
-        if site.href(target) is .Some(found) {
-            return .Some("$found${url_suffix(link.target)}")
+    if link.kind is .Anchor && external {
+        return .Ok(ConfigLink { href: target.clone(), external: false })
+    }
+    if target.starts_with("#") || target.starts_with("?") {
+        return .Err("means something else on every page")
+    }
+    if find_configured(lookup, site, scope, link) is .Some(found) {
+        if found is .Draft { index } {
+            return .Err("is the draft '${site.pages[index].source_path}'")
+        }
+        if site.href(found) is .Some(url) {
+            return .Ok(ConfigLink { href: "$url${url_suffix(target)}", external: false })
         }
     }
-    if external { .Some(link.target.clone()) } else { .None }
+    if external && target.starts_with("/") {
+        return .Ok(ConfigLink { href: target.clone(), external: false })
+    }
+    .Err("is not a page, an asset or a web address")
 }
 
 /// The `?query#fragment` part of a link, or nothing.
@@ -235,26 +318,14 @@ priv fn url_suffix(target: str) -> str {
     target[std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')..target.len()].clone()
 }
 
-/// A configured page path may leave out the scope's own folders or include them.
-priv fn find_nav_page(site: Site, lookup: Lookup, scoped: Map<str, u64>, scope: u64, path: str) -> Option<u64> {
-    let route = bdocs.core.source_path_to_route(path, bdocs.core.RouteOptions.default()).path
-    if scoped.get_cloned(route) is .Some(i) {
-        return .Some(i)
-    }
-    if lookup.by_source.get_cloned(route) is .Some(i) && site.pages[i].scope == scope {
-        return .Some(i)
-    }
-    .None
-}
-
 priv fn add_items(
-    mut tree: NavTree, parent: u64, items: [bdocs.core.NavItem], cx: NavContext,
-    site: Site, pages: [PageSummary], lookup: Lookup, scoped: Map<str, u64>, mut issues: Vec<Issue>,
+    mut tree: NavTree, parent: u64, items: [bdocs.core.NavItem], depth: u64, cx: NavContext,
+    site: Site, pages: [PageSummary], lookup: Lookup, mut issues: Vec<Issue>,
 ) {
     for item in items {
         match item {
             .Page { path, label, badge } => {
-                if find_nav_page(site, lookup, scoped, cx.scope, path) is .Some(i) {
+                if find_listed(lookup, site, cx.scope, path) is .Some(i) {
                     if in_navigation(site, i) {
                         let node = page_node(site, pages, i)
                         if non_blank(label) is .Some(text) { node.label = text }
@@ -266,29 +337,38 @@ priv fn add_items(
                 }
             },
             .Link { label, href, external } => {
-                if config_href(site, lookup, href, external) is .Some(url) {
-                    let _ = tree.add(parent, NavNode {
-                        label: label.clone(), external: !url.starts_with("/"), href: .Some(url),
-                    })
-                } else if cx.owned {
-                    issues.push(nav_issue(cx, "BD_SITE_NAV_LINK", "the sidebar links to '$href', which is not a page, an asset or a web address"))
+                match config_href(site, lookup, cx.scope, href, external) {
+                    .Ok(link) => {
+                        let _ = tree.add(parent, NavNode {
+                            label: label.clone(), external: link.external, href: .Some(link.href.clone()),
+                        })
+                    },
+                    .Err(problem) => if cx.owned {
+                        issues.push(nav_issue(cx, "BD_SITE_NAV_LINK", "the sidebar links to '$href', which $problem"))
+                    },
                 }
             },
-            .Group { group } => add_group(mut tree, parent, group, cx, site, pages, lookup, scoped, mut issues),
+            .Group { group } => add_group(mut tree, parent, group, depth + 1u64, cx, site, pages, lookup, mut issues),
         }
     }
 }
 
 priv fn add_group(
-    mut tree: NavTree, parent: u64, group: bdocs.core.NavGroup, cx: NavContext,
-    site: Site, pages: [PageSummary], lookup: Lookup, scoped: Map<str, u64>, mut issues: Vec<Issue>,
+    mut tree: NavTree, parent: u64, group: bdocs.core.NavGroup, depth: u64, cx: NavContext,
+    site: Site, pages: [PageSummary], lookup: Lookup, mut issues: Vec<Issue>,
 ) {
+    if depth > MAX_DEPTH {
+        if cx.owned {
+            issues.push(nav_issue(cx, "BD_SITE_NAV_DEPTH", "the sidebar group '${group.title}' is more than $MAX_DEPTH levels deep"))
+        }
+        return
+    }
     if group.title.trim().is_empty() {
-        add_items(mut tree, parent, group.items.view_of(), cx, site, pages, lookup, scoped, mut issues)
+        add_items(mut tree, parent, group.items.view_of(), depth, cx, site, pages, lookup, mut issues)
         return
     }
     let id = tree.add(parent, NavNode { label: group.title.trim(), is_group: true, collapsed: group.collapsed })
-    add_items(mut tree, id, group.items.view_of(), cx, site, pages, lookup, scoped, mut issues)
+    add_items(mut tree, id, group.items.view_of(), depth, cx, site, pages, lookup, mut issues)
     if tree.nodes[id].children.is_empty() {
         // Nothing in this group exists in this scope. It is the last node, so drop it.
         let _ = tree.nodes[parent].children.pop() ?? 0u64
@@ -345,24 +425,18 @@ pub fn plan_navigation(config: bdocs.core.SiteConfig, site: Site, pages: [PageSu
     for s in 0u64..site.scopes.len() {
         let (groups, owned) = configured_sidebar(config, site.scopes[s])
         let tree = NavTree.new()
-        if !groups.is_empty() && !members[s].is_empty() {
-            let scoped = Map.with_capacity<str, u64>(members[s].len())
-            for i in members[s] {
-                let route = bdocs.core.source_path_to_route(site.pages[i].scoped_path, bdocs.core.RouteOptions.default())
-                if site.pages[i].address.is_some() || !scoped.contains(route.path) {
-                    scoped.insert(route.path.clone(), i)
-                }
-            }
+        // A sidebar written for a scope is checked even before that scope has any pages.
+        if !groups.is_empty() && (owned || !members[s].is_empty()) {
             let cx = NavContext {
                 scope: s, owned, severity: if config.markdown.strict_links { .Error } else { .Warning },
             }
             for group in groups {
-                add_group(mut tree, 0u64, group, cx, site, pages, lookup, scoped, mut nav.issues)
+                add_group(mut tree, 0u64, group, 1u64, cx, site, pages, lookup, mut nav.issues)
             }
         }
         // A shared sidebar can match nothing here but its web links, which would strand every page.
         if !lists_pages(tree) && !owned && (config.nav.auto_sidebar || !groups.is_empty()) {
-            tree = generated_tree(site, pages, members[s].view_of())
+            tree = generated_tree(site, pages, members[s].view_of(), mut nav.issues)
         }
         let order: Vec<u64> = []
         reading_order(tree, 0u64, mut nav.places, mut order)
@@ -399,9 +473,10 @@ pub fn Navigation.breadcrumbs(nav: Navigation, site: Site, pages: [PageSummary],
     let outside = page.source_path.len() - page.scoped_path.len()
     while folder.len() > outside {
         let (above, last) = split_folder(folder)
-        let route = bdocs.core.source_path_to_route("$folder/index.md", bdocs.core.RouteOptions.default()).path
-        if lookup.by_source.get_cloned(route) is .Some(p) && site.pages[p].address.is_some() {
-            trail.push(Crumb { label: nav_label(pages[p]), href: site.href(.Page { index: p }) })
+        if landing_page(lookup, site, folder) is .Some(p) {
+            // A hidden landing page still names its folder, as it does in the sidebar.
+            let href: Option<str> = if site.pages[p].hidden { .None } else { site.href(.Page { index: p }) }
+            trail.push(Crumb { label: nav_label(pages[p]), href })
         } else {
             trail.push(Crumb { label: humanize(last) })
         }

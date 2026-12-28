@@ -20,6 +20,8 @@ Lay content out as `[locale/][version/]page.md`. The version folder is the versi
 
 Call `Lookup.new(site)` and `plan_navigation(config, site, summaries, lookup)` for the sidebars and each page's neighbours. A generated sidebar starts with the home page, then follows `sidebar_position` and then natural name order. A folder takes its label, link and position from its `index.md` or `README.md`. With `auto_sidebar` off, the configured groups are used instead. A listed page that does not exist fails the build when `strict_links` is on. Other locales and versions reuse the shared sidebar and leave out pages they do not have.
 
+A listed path or a configured link may name a file (`guide.md`), a folder (`guide/`) or a route (`/guide`). `guide.md` and `guide/index.md` are never mixed up. A link looks in its own locale and version first. An empty link, a draft, or an address of another host without `external = true` is refused. Sidebars stop at 64 levels, and a page below that is reported. Problems are in `nav.issues`, and `nav.has_errors()` says whether to stop.
+
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
 ## Driving it with verify-blood-docs.sh
@@ -42,6 +44,9 @@ diff "$SKILL/fixtures/site/expected/navigation.txt" "$EV/site-navigation.stdout"
 
 "$SCRIPT" drive --expect-exit 1 site-collisions -- site-driver routes "$SKILL/fixtures/broken-site"
 diff "$SKILL/fixtures/broken-site/expected/routes.txt" "$EV/site-collisions.stdout"
+
+"$SCRIPT" drive --expect-exit 1 site-broken-sidebar -- site-driver navigation "$SKILL/fixtures/broken-site"
+diff "$SKILL/fixtures/broken-site/expected/navigation.txt" "$EV/site-broken-sidebar.stdout"
 )
 ```
 

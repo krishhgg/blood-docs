@@ -86,7 +86,7 @@ test "a hidden landing page names its folder without being linked" {
     let nav = plan_navigation(config, site, pages, lookup)
     assert sidebar(nav, 0u64) == "+ Reference (no link)\n  - Calls /api/calls/\n- About /about/\n"
     assert trail(nav.breadcrumbs(site, pages, lookup, 1u64)) == "Reference > Calls (/api/calls/)"
-    assert trail(nav.breadcrumbs(site, pages, lookup, 3u64)) == "Reference (/api/) > Secret > Old (/api/secret/old/)"
+    assert trail(nav.breadcrumbs(site, pages, lookup, 3u64)) == "Reference > Secret > Old (/api/secret/old/)"
     assert trail(nav.breadcrumbs(site, pages, lookup, 2u64)) == "About (/about/)"
 }
 

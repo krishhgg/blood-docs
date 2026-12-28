@@ -9,58 +9,229 @@ pub enum Target {
     Draft { index: u64 },
 }
 
-/// Finds pages and assets by the content-root routes the compiler records in links.
+/// A destination as its author wrote it.
+priv struct Wanted {
+    /// The Markdown file it names, as a [[file_route]], when it has a document extension.
+    priv file: Option<str> = .None,
+    /// Its route without a document extension.
+    priv route: str,
+    /// It ends in `/` or names an index file, so a folder's landing page is the better match.
+    priv landing: bool = false,
+}
+
+/// Pages by the names their authors use. `guide.md` and `guide/index.md` are different files, and
+/// without clean URLs they are also different pages, so nothing here may merge them.
+@derive(Eq, Show)
+priv struct PageNames {
+    priv files: Map<str, u64>,
+    /// Source routes. A folder's landing page is filed under [[landing_key]].
+    priv routes: Map<str, u64>,
+}
+
+/// Finds pages and assets by source file, by source route and by public route.
 @derive(Eq, Show)
 pub struct Lookup {
-    /// `source_path_to_route(source_path)` for every page, drafts included.
-    priv by_source: Map<str, u64>,
+    priv pages: PageNames,
     /// Public routes, which differ from source routes for slugs and prefixes.
     priv by_route: Map<str, u64>,
     priv by_asset: Map<str, u64>,
+    /// The same names below each scope's own folders. Parallel to [[Site.scopes]].
+    priv scoped_pages: Vec<PageNames>,
+    priv scoped_assets: Vec<Map<str, u64>>,
+}
+
+priv fn landing_key(route: str) -> str {
+    if route == "/" { "/" } else { "$route/" }
+}
+
+priv fn PageNames.new() -> PageNames {
+    PageNames { files: Map.new<str, u64>(), routes: Map.new<str, u64>() }
+}
+
+priv fn PageNames.add(mut names: PageNames, site: Site, path: str, i: u64) {
+    names.files.insert(file_route(path), i)
+    let route = bdocs.core.source_path_to_route(path, bdocs.core.RouteOptions.default()).path
+    let (_, name) = split_folder(path)
+    let key = if is_index_name(name) { landing_key(route) } else { route }
+    // A draft must not hide a published page with the same route, such as index.md and README.md.
+    let taken = names.routes.get_cloned(key)
+    if taken.is_none() || (site.pages[i].address.is_some() && site.pages[taken ?? 0u64].address.is_none()) {
+        names.routes.insert(key, i)
+    }
+}
+
+/// The exact file wins. Otherwise published pages win over drafts, and then the page whose shape,
+/// file or folder, matches what was written.
+priv fn PageNames.find(names: PageNames, site: Site, want: Wanted) -> Option<u64> {
+    if want.file is .Some(file) && names.files.get_cloned(file) is .Some(i) {
+        return .Some(i)
+    }
+    let page = names.routes.get_cloned(want.route)
+    let landing = names.routes.get_cloned(landing_key(want.route))
+    let (first, second) = if want.landing { (landing, page) } else { (page, landing) }
+    if first is .Some(i) && site.pages[i].address.is_none() && second is .Some(j) && site.pages[j].address.is_some() {
+        return second
+    }
+    if first.is_some() { first } else { second }
+}
+
+/// A public route as links write it: `/guide.html` is also `/guide`, and `/guide/index.html` is
+/// also `/guide/`.
+priv fn clean_alias(address: Address) -> Option<str> {
+    // Clean URLs always end in `/`, and then `.html` is part of the name the author chose.
+    if address.href.ends_with("/") || !address.route.ends_with(".html") {
+        return .None
+    }
+    let bare = address.route[0u64..address.route.len() - 5u64].clone()
+    if bare.ends_with("/index") && address.output_path.ends_with("index.html") {
+        return .Some(bare[0u64..bare.len() - 5u64].clone())
+    }
+    .Some(bare)
 }
 
 pub fn Lookup.new(site: Site) -> Lookup {
     let found = Lookup {
-        by_source: Map.with_capacity<str, u64>(site.pages.len()),
+        pages: PageNames.new(),
         by_route: Map.with_capacity<str, u64>(site.pages.len()),
         by_asset: Map.with_capacity<str, u64>(site.assets.len()),
+        scoped_pages: [PageNames.new() for _ in site.scopes],
+        scoped_assets: [Map.new<str, u64>() for _ in site.scopes],
     }
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
-        let source = bdocs.core.source_path_to_route(page.source_path, bdocs.core.RouteOptions.default())
-        // A draft must not hide a published page with the same route, such as index.md and README.md.
-        let taken = found.by_source.get_cloned(source.path)
-        if taken.is_none() || (page.address.is_some() && site.pages[taken ?? 0u64].address.is_none()) {
-            found.by_source.insert(source.path.clone(), i)
-        }
+        found.pages.add(site, page.source_path, i)
+        found.scoped_pages[page.scope].add(site, page.scoped_path, i)
         if page.address is .Some(address) && !found.by_route.contains(address.route) {
             found.by_route.insert(address.route.clone(), i)
         }
     }
+    // Real routes and source files first, so that an alias never replaces one.
+    for i in 0u64..site.pages.len() {
+        if site.pages[i].address is .Some(address) && clean_alias(address) is .Some(alias) {
+            if !found.by_route.contains(alias) {
+                found.by_route.insert(alias, i)
+            }
+        }
+    }
     for i in 0u64..site.assets.len() {
-        found.by_asset.insert(file_route(site.assets[i].source_path), i)
+        let asset = site.assets[i]
+        found.by_asset.insert(file_route(asset.source_path), i)
+        found.scoped_assets[asset.scope].insert(file_route(asset.scoped_path), i)
+    }
+    for i in 0u64..site.assets.len() {
+        let route = site.assets[i].address.route
+        if !found.by_asset.contains(route) {
+            found.by_asset.insert(route.clone(), i)
+        }
     }
     found
 }
 
-/// Looks up a canonical route. Source files win over public routes, because that is how the
-/// compiler resolves relative links. Assets come last, for extensions it treats as pages.
-pub fn Lookup.find(lookup: Lookup, site: Site, route: str) -> Option<Target> {
-    let source = lookup.by_source.get_cloned(route)
-    if source is .Some(i) && site.pages[i].address.is_some() {
+/// A page path from the configuration, such as `guide/setup`, `/guide/setup.md` or `guide/index`.
+priv fn wanted_path(path: str) -> Wanted {
+    let (_, name) = split_folder(path)
+    Wanted {
+        file: if file_stem(name) != name { .Some(file_route(path)) } else { .None },
+        route: bdocs.core.source_path_to_route(path, bdocs.core.RouteOptions.default()).path.clone(),
+        landing: name.is_empty() || is_index_name(name),
+    }
+}
+
+/// A link target as the compiler recorded it in the page `from`, with the route it resolved to.
+/// That route no longer says whether the author named a file or a folder, so read the target again.
+priv fn wanted_link(from: str, target: str, route: str) -> Wanted {
+    let bytes: [u8] = target
+    let end = std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')
+    let path = target[0u64..end].clone().replace("\\", "/")
+    if path.is_empty() {
+        // `?tab=2` stays on the same page.
+        return Wanted { file: .Some(file_route(from)), route: route.clone() }
+    }
+    let (_, last) = split_folder(path)
+    let landing = last.is_empty() || last == "." || last == ".."
+    let name = bdocs.core.normalize_route_path(last)
+    if file_stem(name) == name {
+        return Wanted { route: route.clone(), landing }
+    }
+    let file = if path.starts_with("/") {
+        bdocs.core.normalize_route_path(path)
+    } else {
+        // The folder is a literal path and the target is a URL, so only the folder needs escaping.
+        let (folder, _) = split_folder(from)
+        bdocs.core.normalize_route_path("${file_route(folder)}/$path")
+    }
+    Wanted { file: .Some(file), route: route.clone(), landing: is_index_name(name[1u64..name.len()].clone()) }
+}
+
+priv fn find_wanted(lookup: Lookup, site: Site, want: Wanted) -> Option<Target> {
+    let source = lookup.pages.find(site, want)
+    if source is .Some(i) {
+        if site.pages[i].address.is_some() {
+            return .Some(.Page { index: i })
+        }
+        if want.file.is_some() {
+            return .Some(.Draft { index: i })
+        }
+    }
+    let page = lookup.by_route.get_cloned(want.route)
+    let landing = lookup.by_route.get_cloned(landing_key(want.route))
+    let public = if want.landing && landing.is_some() || page.is_none() { landing } else { page }
+    if public is .Some(i) {
         return .Some(.Page { index: i })
     }
-    if lookup.by_route.get_cloned(route) is .Some(i) {
-        return .Some(.Page { index: i })
-    }
-    if lookup.by_asset.get_cloned(route) is .Some(i) {
+    // Assets come last, for extensions the compiler treats as pages.
+    if lookup.by_asset.get_cloned(want.route) is .Some(i) {
         return .Some(.Asset { index: i })
     }
     if source is .Some(i) { .Some(.Draft { index: i }) } else { .None }
 }
 
+/// Looks up a canonical route. Source files win over public routes, because that is how the
+/// compiler resolves relative links.
+pub fn Lookup.find(lookup: Lookup, site: Site, route: str) -> Option<Target> {
+    find_wanted(lookup, site, Wanted { route: route.clone() })
+}
+
 pub fn Lookup.find_asset(lookup: Lookup, route: str) -> Option<u64> {
     lookup.by_asset.get_cloned(route)
+}
+
+/// The page a sidebar entry names. Its path may leave out the scope's own folders or include them.
+priv fn find_listed(lookup: Lookup, site: Site, scope: u64, path: str) -> Option<u64> {
+    let want = wanted_path(path)
+    if lookup.scoped_pages[scope].find(site, want) is .Some(i) {
+        return .Some(i)
+    }
+    if lookup.pages.find(site, want) is .Some(i) && site.pages[i].scope == scope {
+        return .Some(i)
+    }
+    .None
+}
+
+/// Resolves a configured link for one scope. The scope's own pages and assets come first, so a
+/// French sidebar that links to `/setup` opens the French page when there is one.
+priv fn find_configured(lookup: Lookup, site: Site, scope: u64, link: bdocs.compiler.LinkResolution) -> Option<Target> {
+    let .Some(route) = link.resolved_route else { return .None }
+    if link.kind is .Asset {
+        if lookup.scoped_assets[scope].get_cloned(route.path) is .Some(i) {
+            return .Some(.Asset { index: i })
+        }
+        if lookup.find_asset(route.path) is .Some(i) {
+            return .Some(.Asset { index: i })
+        }
+    }
+    let want = wanted_link("index.md", link.target, route.path)
+    if lookup.scoped_pages[scope].find(site, want) is .Some(i) && site.pages[i].address.is_some() {
+        return .Some(.Page { index: i })
+    }
+    find_wanted(lookup, site, want)
+}
+
+/// The published landing page of a folder, given by its full source path.
+priv fn landing_page(lookup: Lookup, site: Site, folder: str) -> Option<u64> {
+    let route = bdocs.core.source_path_to_route("$folder/index.md", bdocs.core.RouteOptions.default()).path
+    let found = lookup.pages.routes.get_cloned(landing_key(route))
+    if found is .Some(i) && site.pages[i].address.is_some() { found } else { .None }
 }
 
 /// The URL to link to, or `.None` for a draft.

@@ -29,6 +29,10 @@ pub struct Page {
 @derive(Eq, Show)
 pub struct Asset {
     pub source_path: str,
+    /// Index into [[Site.scopes]].
+    pub scope: u64,
+    /// The source path below its locale and version folders.
+    pub scoped_path: str,
     pub address: Address,
 }
 
@@ -261,8 +265,9 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
             site.issues.push(path_issue(asset, problem, .None))
             continue
         }
-        let address = asset_address(base, scope_path(config, path))
-        site.assets.push(Asset { source_path: path, address })
+        let scoped = scope_path(config, path)
+        let address = asset_address(base, scoped)
+        site.assets.push(Asset { source_path: path, scope: scoped.scope, scoped_path: move scoped.rest, address })
     }
     find_collisions(mut site, pages)
     site

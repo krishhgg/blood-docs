@@ -91,8 +91,8 @@ priv fn print_navigation(
     }
 }
 
-priv fn print_issues(input: Input, site: bdocs.site.Site, mut out: std.text.Builder) {
-    for issue in site.issues {
+priv fn print_issues(input: Input, issues: [bdocs.site.Issue], mut out: std.text.Builder) {
+    for issue in issues {
         let src = if issue.page is .Some(p) { input.sources[p].clone() } else { "" }
         out.push_str(bdocs.core.format_diagnostic(issue.locate(src)))
         out.push_str("\n")
@@ -123,8 +123,13 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, bdocs.core.ConfigErr
         } else {
             print_navigation(input, site, nav, lookup, pages.view_of(), compiled.view_of(), mut out)
         }
-        print_issues(input, site, mut out)
+        let failed = site.has_errors()
+        print_issues(input, site.issues.view_of(), mut out)
+        if args[0u64] == "navigation" {
+            failed = failed || nav.has_errors()
+            print_issues(input, nav.issues.view_of(), mut out)
+        }
         std.sys.Stdio.write_out(out.finish())?
-        if site.has_errors() { 1u8 } else { 0u8 }
+        if failed { 1u8 } else { 0u8 }
     }
 }
