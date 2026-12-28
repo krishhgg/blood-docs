@@ -26,6 +26,7 @@ priv struct TsToken {
     priv prefix: bool = false,
     priv boundary: bool = false,
     priv binds: bool = false,
+    priv named: bool = false,
     priv postfix: bool = false,
     priv statement_after: bool = false,
     priv arguments: bool = false,
@@ -35,6 +36,7 @@ priv struct TsToken {
 priv struct TsTokens {
     priv src: str,
     priv jsx: bool,
+    priv probing: bool = false,
     priv tokens: Vec<TsToken> = [],
     priv overflow: Option<u64> = .None,
 }
@@ -43,6 +45,13 @@ priv fn TsTokens.at(s: TsTokens, i: u64) -> view str {
     if i >= s.tokens.len() { return s.src[0u64..0u64] }
     let t = s.tokens[i]
     s.src[t.start..t.end]
+}
+
+// A member key, qualified name or binding cannot introduce a grammar
+// production. Keep its spelling for emission and type parsing only.
+priv fn TsTokens.syntax(s: TsTokens, i: u64) -> view str {
+    if i < s.tokens.len() && s.tokens[i].named { return s.src[0u64..0u64] }
+    s.at(i)
 }
 
 priv fn TsTokens.next(s: TsTokens, i: u64) -> u64 {
@@ -197,42 +206,42 @@ priv fn ts_number(src: str, start: u64) -> u64 {
 }
 
 // TSX requires disambiguation of a generic arrow, e.g. <T,> or <T extends U>.
-priv fn ts_jsx_start(src: str, a: u64) -> bool {
+priv fn TsTokens.jsx_start(mut s: TsTokens, a: u64, depth: u64) -> bool {
     let i = a + 1u64
-    if ts_byte(src, i) == '>' { return true }
-    if !ts_name(ts_byte(src, i)) { return false }
-    while ts_name(ts_byte(src, i)) || ts_digit(ts_byte(src, i)) { i += 1u64 }
-    let const_param = i == a + 6u64 && src[a + 1u64..i] == "const"
-    i = ts_significant(src, i)
-    if const_param && ts_name(ts_byte(src, i)) {
-        while ts_name(ts_byte(src, i)) || ts_digit(ts_byte(src, i)) { i += 1u64 }
-        i = ts_significant(src, i)
+    if ts_byte(s.src, i) == '>' { return true }
+    if !ts_name(ts_byte(s.src, i)) { return false }
+    while ts_name(ts_byte(s.src, i)) || ts_digit(ts_byte(s.src, i)) { i += 1u64 }
+    let const_param = i == a + 6u64 && s.src[a + 1u64..i] == "const"
+    i = ts_significant(s.src, i)
+    if const_param && ts_name(ts_byte(s.src, i)) {
+        while ts_name(ts_byte(s.src, i)) || ts_digit(ts_byte(s.src, i)) { i += 1u64 }
+        i = ts_significant(s.src, i)
     }
-    if ts_byte(src, i) == ',' || ts_byte(src, i) == '=' { return false }
-    if i + 7u64 <= src.len() && src[i..src.len()].starts_with("extends")
-        && !ts_name(ts_byte(src, i + 7u64)) && !ts_digit(ts_byte(src, i + 7u64)) {
-        let next = ts_byte(src, ts_significant(src, i + 7u64))
+    if ts_byte(s.src, i) == ',' || ts_byte(s.src, i) == '=' { return false }
+    if i + 7u64 <= s.src.len() && s.src[i..s.src.len()].starts_with("extends")
+        && !ts_name(ts_byte(s.src, i + 7u64)) && !ts_digit(ts_byte(s.src, i + 7u64)) {
+        let next = ts_byte(s.src, ts_significant(s.src, i + 7u64))
         return next == '=' || next == '>' || next == '/'
     }
-    // A generic function type can occur in TSX without a trailing comma.
-    if ts_byte(src, i) == '>' {
-        i += 1u64
-        while ts_space(src, i) > 0u64 { i += ts_space(src, i) }
-        if ts_byte(src, i) == '(' {
-            let level = 1u64
-            i += 1u64
-            while i < src.len() && level > 0u64 {
-                let c = src.byte(i)
-                if c == '<' || c == ';' { return true }
-                if c == '(' { level += 1u64 }
-                if c == ')' { level -= 1u64 }
-                i += 1u64
-            }
-            while ts_space(src, i) > 0u64 { i += ts_space(src, i) }
-            if ts_byte(src, i) == '=' && ts_byte(src, i + 1u64) == '>' { return false }
-        }
-    }
-    true
+    if ts_byte(s.src, i) != '>' { return true }
+    i = ts_significant(s.src, i + 1u64)
+    if ts_byte(s.src, i) != '(' { return true }
+    // Generic function types need no trailing comma. In ambiguous contexts
+    // recognize their parameters with the ordinary lexer and type grammar.
+    // A failed probe must leave JSX text and the depth budget untouched.
+    let mark = s.tokens.len()
+    s.add(i, i + 1u64, false, true)
+    s.probing = true
+    let end = s.lex(i + 1u64, ')', depth + 1u64, false, false)
+    let arrow = ts_significant(s.src, end)
+    let last = s.tokens.len() - 1u64
+    let signature = s.overflow.is_none() && s.at(last) == ")"
+        && ts_byte(s.src, arrow) == '=' && ts_byte(s.src, arrow + 1u64) == '>'
+        && s.type_items(mark + 1u64, last, .Params, depth + 1u64)
+    s.tokens.truncate(mark)
+    s.overflow = .None
+    s.probing = false
+    !signature
 }
 
 priv fn ts_prefix(w: str) -> bool {
@@ -305,7 +314,7 @@ priv fn TsTokens.literal_end(mut s: TsTokens, start: u64, depth: u64, jsx: bool)
         let hole = s.tokens.len()
         s.add(i, i + 1u64, false, true)
         let close = if c == '<' { '>' } else { '}' }
-        i = s.lex(i + 1u64, close, depth + 1u64, false)
+        i = s.lex(i + 1u64, close, depth + 1u64, false, false)
         s.close_group(hole, depth + 1u64, false)
     }
     s.add(i, i, false, false)
@@ -327,7 +336,7 @@ priv fn ts_binding_start(src: str, i: u64) -> bool {
 priv fn TsTokens.starts_expression_statement(s: TsTokens, k: u64) -> bool {
     if !s.line_break(k) || s.tokens[k].prefix { return false }
     let w = s.at(k)
-    let prev = s.at(k - 1u64)
+    let prev = s.syntax(k - 1u64)
     if prev == "." || prev == "?." || prev == "extends"
         || w == "extends" || w == "in" || w == "instanceof" { return false }
     ts_expression_start(w)
@@ -379,7 +388,7 @@ priv fn TsTokens.goal(s: TsTokens, c: u8, newline: bool, operand: bool, jump: bo
     TsGoal { operand: operand && !complete }
 }
 
-priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, statements: bool) -> u64 {
+priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, statements: bool, members: bool) -> u64 {
     if depth > MAX_TS_DEPTH {
         s.overflow = .Some(start - 1u64)
         return s.src.len()
@@ -390,8 +399,9 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
     let closed_angle = 0u64
     let assertion = 0u64
     let first = s.tokens.len()
-    let for_header = close == ')' && first > 1u64 && (s.at(first - 2u64) == "for"
-        || (first > 2u64 && s.at(first - 2u64) == "await" && s.at(first - 3u64) == "for"))
+    let key = members
+    let for_header = close == ')' && first > 1u64 && (s.syntax(first - 2u64) == "for"
+        || (first > 2u64 && s.syntax(first - 2u64) == "await" && s.syntax(first - 3u64) == "for"))
     let declaration = 0u64
     let variable = 0u64
     // A statement block can be followed by a regex. An object value can
@@ -412,7 +422,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
         let c = s.src.byte(i)
         let d = ts_byte(s.src, i + 1u64)
         let k = s.tokens.len()
-        let prev = s.at(k - 1u64)
+        if s.probing && c == '<' && d == '/' { return i }
         let goal = s.goal(c, newline, prefix, jump, closed_angle, assertion, declaration, variable)
         prefix = goal.operand
         if goal.boundary {
@@ -422,10 +432,17 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
             variable = 0u64
             declaration = 0u64
         }
-        if c == 0x60u8 || (s.jsx && c == '<' && prefix && prev != "<"
-            && close != '>' && ts_jsx_start(s.src, i)) {
+        let element = false
+        if s.jsx && !s.probing && c == '<' && prefix && close != '>' && s.at(k - 1u64) != "<" {
+            let type_position = (s.at(k - 1u64) == "=" && s.at(declaration) == "type"
+                && s.same_line_word(declaration)) || (variable > 0u64 && variable + 2u64 == k
+                && s.at(variable + 1u64) == ":")
+            element = !type_position && s.jsx_start(i, depth)
+        }
+        if c == 0x60u8 || element {
             i = s.literal_end(i, depth + 1u64, c == '<')
             if s.overflow.is_some() { break }
+            key = false
             s.tokens[k].newline = newline
             s.tokens[k].boundary = goal.boundary
             statement = false
@@ -450,11 +467,23 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
             i += 1u64
         }
         s.add(a, i, newline, prefix)
-        let of_op = for_header && s.at(k) == "of" && !prefix && s.at(k - 1u64) != "."
-            && s.at(k - 1u64) != "?." && s.at(k - 1u64) != "const" && s.at(k - 1u64) != "let"
-            && s.at(k - 1u64) != "var"
+        let name = s.at(k)
+        let before = s.syntax(k - 1u64)
+        let qualified = before == "." || before == "?." || before == "#"
+        let starts = s.starts_expression_statement(k)
+        if members && starts { key = true }
+        let static_block = key && name == "static" && ts_byte(s.src, ts_significant(s.src, i)) == '{'
+        let named = ts_name(c) && (qualified || (key && !static_block)
+            || (s.tokens[k - 1u64].binds && name != "enum"))
+        // Object and class members can use even reserved words as names.
+        // An initializer, spread or colon switches back to expression goals.
+        key = members && (c == ',' || c == ';' || (key && (c == '*' || ts_modifier(name)
+            || name == "static" || name == "get" || name == "set" || name == "async")))
+        let of_op = for_header && name == "of" && !prefix && !named
+        s.tokens[k].named = named
         if of_op || c == ';' { for_header = false }
-        if goal.boundary || (!of_op && variable != k && s.starts_expression_statement(k)) {
+        let type_start = assertion != 0u64 && assertion + 1u64 == k
+        if goal.boundary || (!of_op && !type_start && variable != k && starts) {
             angles.clear()
             assertion = 0u64
             declaration = 0u64
@@ -466,31 +495,28 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
         // always makes !, ++ and -- prefix operators.
         s.tokens[k].postfix = !prefix && !newline && (s.at(k) == "!" || s.at(k) == "++" || s.at(k) == "--")
         let name = s.at(k)
-        let prior = s.at(k - 1u64)
-        let declares = (name == "const" || name == "let" || name == "var")
-            && prior != "." && prior != "?." && prior != "#" && prior != "as"
-            && prior != "satisfies" && ts_binding_start(s.src, i)
+        let declares = !named && (name == "const" || name == "let" || name == "var")
+            && !type_start && ts_binding_start(s.src, i)
         if declares || (name == "," && variable != 0u64) {
             variable = k + 1u64
             s.tokens[k].binds = true
         }
-        let word = s.at(k)
+        let word = s.syntax(k)
+        let before = s.syntax(k - 1u64)
         let at_statement = statement
-        let before = s.at(k - 1u64)
-        let property = before == "." || before == "?."
-        if !property && !newline && (!prefix || before == ">")
+        if !newline && (!prefix || before == ">")
             && (word == "as" || word == "satisfies") { assertion = k }
         if word == ";" { variable = 0u64 }
         let module_end = (ts_string(word) && (before == "from" || before == "import"))
             || (c == '{' && (before == "export" || before == "with" || before == "assert"))
-        jump = !property && (word == "break" || word == "continue" || word == "debugger"
+        jump = word == "break" || word == "continue" || word == "debugger"
             || word == "return" || word == "yield"
-            || (jump && !newline && (before == "continue" || before == "break") && ts_word(word)))
+            || (jump && !newline && (before == "continue" || before == "break") && ts_word(word))
         if at_statement && (word == "case" || word == "default") {
             clause = true
             questions = 0u64
         }
-        statement = word == ";" || (!property && (word == "else" || word == "do"))
+        statement = word == ";" || word == "else" || word == "do"
         if word == "?" && clause { questions += 1u64 }
         if word == ":" {
             if questions > 0u64 { questions -= 1u64 }
@@ -500,19 +526,12 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
             }
         }
         label = at_statement && ts_word(word)
-        if word == "function" && !property { function_head = k }
-        if word == "class" && !property { class_head = k }
-        // A property named class may also have generic method parameters.
-        // Once a colon or parameter list wins, no class body is pending.
-        if class_head != 0u64 && ((k == class_head + 1u64 && (c == ':' || c == '(' || c == '='))
-            || (c == '(' && s.angles(class_head + 1u64) && s.next(class_head + 1u64) == k)) {
-            if declaration == class_head { declaration = 0u64 }
-            class_head = 0u64
-        }
+        if word == "function" { function_head = k }
+        if word == "class" { class_head = k }
         if word == "class" || word == "function" || word == "interface" || word == "declare" || word == "type" {
             let head = k
             if head > first && !newline && (s.at(head - 1u64) == "async" || s.at(head - 1u64) == "abstract") { head -= 1u64 }
-            let before = s.at(head - 1u64)
+            let before = s.syntax(head - 1u64)
             if (head == first && (close == 0u8 || close == '}')) || before == ";" || before == "}" || before == "export"
                 || before == "default" || (s.line_break(head) && !s.tokens[head].prefix) {
                 declaration = k
@@ -526,9 +545,8 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
         if c == close && close != 0u8 && (c != '>' || angles.is_empty()) { return i }
         if c == '(' || c == '[' || c == '{' {
             let stop = if c == '(' { ')' } else if c == '[' { ']' } else { '}' }
-            let qualified = k > first && (s.at(k - 2u64) == "." || s.at(k - 2u64) == "?.")
-            let control = c == '(' && statements && !qualified && (ts_control(before)
-                || (before == "await" && k > first && s.at(k - 2u64) == "for"))
+            let control = c == '(' && statements && (ts_control(before)
+                || (before == "await" && k > first && s.syntax(k - 2u64) == "for"))
             let kind = s.at(declaration)
             let class_body = c == '{' && class_head != 0u64 && angles.is_empty() && before != "extends"
             let declared = c == '{' && ((kind == "class" || kind == "interface") && angles.is_empty() && before != "extends"
@@ -559,7 +577,8 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
                 assertion = 0u64
                 angles.clear()
             }
-            i = s.lex(i, stop, depth + 1u64, body)
+            i = s.lex(i, stop, depth + 1u64, body, c == '{' && !body)
+            if members && (method || block) { key = true }
             s.close_group(k, depth + 1u64, false)
             // Record the boundary on the closing delimiter. The walker
             // may visit the group directly or skip an entire declaration.
@@ -591,13 +610,12 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
         } else if c == ';' || s.at(k) == "&&" || s.at(k) == "||" {
             angles.clear()
         }
-        let word = s.at(k)
+        let word = s.syntax(k)
         if ts_name(c) {
-            let prev = s.at(k - 1u64)
             let type_op = word == "keyof" && (assertion != 0u64 || s.at(declaration) == "type"
                 || s.at(declaration) == "declare" || (variable > 0u64 && s.at(variable + 1u64) == ":"
                     && s.annotation(variable + 1u64) > k))
-            prefix = (ts_prefix(word) || of_op || type_op) && prev != "." && prev != "?."
+            prefix = ts_prefix(word) || of_op || type_op
         } else if word == "!" || word == "++" || word == "--" {
             prefix = !s.tokens[k].postfix
         } else {
@@ -1090,7 +1108,7 @@ priv fn TsTokens.class_body(s: TsTokens, mut e: TsEdits, start: u64) -> u64 {
             s.walk(mut e, i + 1u64, s.next(i) - 1u64, .Code)
             i = s.next(i)
         }
-        while i < s.tokens.len() && s.at(i) != "implements" && s.at(i) != "{"
+        while i < s.tokens.len() && s.syntax(i) != "implements" && s.at(i) != "{"
             && s.at(i) != ";" && s.at(i) != "}" {
             if s.angles(i) { e.erase(s, i, s.next(i)) }
             if s.at(i) == "(" || s.at(i) == "[" {
@@ -1278,6 +1296,7 @@ priv fn TsTokens.type_expr(s: TsTokens, start: u64, depth: u64) -> u64 {
             if s.at(i) != "(" || s.at(s.next(i)) != "=>"
                 || !s.type_items(i + 1u64, s.next(i) - 1u64, .Params, depth + 1u64) { return 0u64 }
             i = s.next(i) + 1u64
+            if s.at(i) == "asserts" && s.same_line_word(i) { i += 1u64 }
             continue
         }
         if w == "-" {
@@ -1351,14 +1370,14 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
         let w = s.at(i)
         let prev = s.at(i - 1u64)
         let next = s.at(i + 1u64)
-        let property = prev == "." || prev == "?." || prev == "#"
+        let named = s.tokens[i].named
         // An assertion binds below additive and shift operators. Keep the
         // entire left side, stopping at lower precedence or a statement.
         if i > start && (s.tokens[i].boundary || s.tokens[i - 1u64].statement_after) {
             operand = i
             if s.tokens[i].boundary { ternaries = 0u64 }
         }
-        if !property && (w == "=" || w == "=>" || w == "return" || w == "throw" || w == "yield"
+        if !named && (w == "=" || w == "=>" || w == "return" || w == "throw" || w == "yield"
             || w == "," || w == ";" || w == ":" || w == "?" || w == "!=" || w == "&&" || w == "||" || w == "..."
             || w == "??" || w == "|" || w == "&" || w == "^" || w == "case" || w == "default" || w == "else" || w == "do") {
             operand = i + 1u64
@@ -1373,7 +1392,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
         // In a field initializer a new line can still be a subscript,
         // multiplication or a relational expression. Only start a new
         // member where the previous expression can actually end.
-        if scope == .Class && !property && w != ";" && w != "{" && (member
+        if scope == .Class && prev != "." && prev != "?." && prev != "#" && w != ";" && w != "{" && (member
             || s.tokens[i].boundary || (s.line_break(i) && !s.tokens[i].prefix
                 && (!initializer || w == "#" || w == "of" || s.tokens[i - 1u64].statement_after))) {
             member = false
@@ -1395,7 +1414,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
                 continue
             }
         }
-        if !property && ts_decl_word(w) && next != ":" && scope != .Literal {
+        if !named && ts_decl_word(w) && next != ":" && scope != .Literal {
             let end = s.declaration(mut e, i)
             if end > i {
                 i = end
@@ -1408,9 +1427,9 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
             i = s.next(i)
             continue
         }
-        if !property && w == "abstract" && next == "class" && !s.line_break(i + 1u64) {
+        if !named && w == "abstract" && next == "class" && !s.line_break(i + 1u64) {
             e.erase(s, i, i + 1u64)
-        } else if !property && w == "class" && next != ":" && next != "(" {
+        } else if !named && w == "class" && next != ":" && next != "(" {
             i = s.class_body(mut e, i)
             continue
         } else if w == "(" {
@@ -1470,7 +1489,7 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
                 e.comparison(s, comparison_left, e.last_erased, comparison)
             }
             comparison = 0u64
-        } else if !property && (w == "as" || w == "satisfies") && (!s.tokens[i].prefix || instantiated == i)
+        } else if !named && (w == "as" || w == "satisfies") && (!s.tokens[i].prefix || instantiated == i)
             && !s.line_break(i) && next != ":" && prev != "function" && prev != "class"
             && !((prev == "get" || prev == "set" || prev == "async") && (next == "(" || next == "<")) {
             let end = s.scan_type(i + 1u64, true)
@@ -1532,7 +1551,7 @@ pub fn strip_typescript(source_path: str, src: str, options: TsStripOptions) -> 
     }
     let s = TsTokens { src: src.clone(), jsx: options.allow_jsx }
     s.add(0u64, 0u64, false, false)
-    let _end = s.lex(0u64, 0u8, 0u64, true)
+    let _end = s.lex(0u64, 0u8, 0u64, true, false)
     if s.overflow is .Some(pos) { return ts_depth_error(src, source_path, pos, limit) }
     if source_path.ends_with(".js") || source_path.ends_with(".jsx")
         || source_path.ends_with(".mjs") || source_path.ends_with(".cjs") {

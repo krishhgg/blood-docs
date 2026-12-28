@@ -1097,3 +1097,82 @@ test "strip_typescript: class property names do not own the next method body" {
     ts_fixture("const o={class«<T>»(x«:T»){if(true)/foo!/.test(s);return x}};", true)
     ts_fixture("const C=class«<T>» { m(x«:T»){if(true)/foo!/.test(s);return x} };", true)
 }
+
+test "strip_typescript: contextual property names end expressions" {
+    for get in ["o.extends", "o?.extends", "o. /*c*/ extends"] {
+        for gap in ["\n", " /*\r\n*/ ", ";\n"] {
+            ts_fixture("const x=$get$gap{if(x) /foo!/.test(s)} /foo!/.test(s);", false)
+            ts_fixture("const x=$get$gap{if(x) <div>Hi! x as T</div>;} /foo!/.test(s);", true)
+            ts_fixture("const x=$get${gap}log(1), x ? log(2) : log(3);", true)
+        }
+    }
+    ts_fixture("class C«<T extends A>» extends\nBase«<T>» { x«: T» }", true)
+    ts_fixture("class C extends o.extends { x«: number» } /foo!/.test(s);", false)
+}
+
+test "strip_typescript: contextual names before declarations" {
+    for name in ["as", "satisfies", "o.as", "o.satisfies", "o?.as", "o?.satisfies"] {
+        for jsx in [false, true] {
+            ts_fixture("const x=$name\nconst y«:number»=2; console.log(x,y);", jsx)
+            ts_fixture("const x=$name /*\n*/ let v«:number»\n/foo!/.test(s);", jsx)
+            ts_fixture("const x=$name;\nvar v«:number»=1;", jsx)
+        }
+    }
+    ts_fixture("const as=1; const x=as «as const»; const y=x «satisfies number»;", true)
+    ts_fixture("const x=1 «as»\n«const»\nconst y«:number»=2;", false)
+}
+
+test "strip_typescript: contextual for targets" {
+    for key in ["let", "const", "var", "of", "as"] {
+        ts_fixture("for(o.$key of /foo!/.exec(s)||[]) log(o.$key);", false)
+        ts_fixture("for(o.$key of [<div>Hi! x as T</div>]) log(o.$key);", true)
+    }
+    ts_fixture("for(const of of /foo!/.exec(s)||[]) log(of);", false)
+}
+
+test "strip_typescript: contextual method keys before generic parameters" {
+    for name in ["return", "default", "throw", "typeof", "delete", "case", "await", "in", "void", "yield"] {
+        ts_fixture("const o={$name«<T>»(x«:T»)\n{if(true)/foo!/.test(s);return x}};", true)
+        ts_fixture("class C { static $name«<T>»(x«:T»){return <div>Hi! {x}</div>} }", true)
+    }
+    ts_fixture("function f(){return <T>(x)!</T>;} export default <T>Hi!</T>;", true)
+}
+
+test "strip_typescript: generic function types in TSX keep following statements" {
+    for arg in ["Array<T>", "Map<string,T>", "{x:T; y:T}", "T» /* ) ; < */«", "T | ')'", "(x:T)=>T"] {
+        let fn_type = "<T>» /*c*/ «(v:$arg)» /*c*/ «=>T"
+        ts_fixture("«type X=$fn_type;» const x«:number»=1; console.log(x);", true)
+        ts_fixture("const first«: $fn_type»=v=>v; console.log(42);", true)
+        ts_fixture("«type X=<T>(v:$arg)=>T»\nconsole.log(42);", true)
+    }
+    ts_fixture("const el=<T>(value) <b>Hi! x as T</b></T>; const y«:number»=2;", true)
+    ts_fixture("const el=<T>(value) {x «as T»}!</T>; const y«:number»=2;", true)
+}
+
+test "strip_typescript: contextual regex guards preserve rendered children" {
+    ts_fixture("const x=o.extends\n{ if(x) /foo!/.test(s) && (view=<div>Hit!</div>); }", true)
+    for key in ["as", "satisfies"] {
+        ts_fixture("const x=o.$key\nlet y\n/foo!/.test(s) && (view=<div>Hit!</div>);", true)
+    }
+}
+
+test "strip_typescript: method declarations after fields and function type arguments" {
+    ts_fixture("«type F=<T>(v:Array<T>)=>T;» console.log(42);", true)
+    ts_fixture("«type F=<T>(v:T)» /* note */ «=>T;» console.log(42);", true)
+    for key in ["return", "default", "delete"] {
+        ts_fixture("class C { x=1\n$key«<T>»(){console.log(1)} } new C().$key();", true)
+        ts_fixture("const o={$key«<T>»(){console.log(1)}}; o.$key();", true)
+    }
+    for jsx in [false, true] {
+        ts_fixture("foo«<(x:unknown)=>asserts x is number>»()\n{console.log(2)}", jsx)
+        ts_fixture("foo?.«<(x:unknown)=>asserts x>»(); foo«<(x:unknown)=>asserts x is number>»?.();", jsx)
+    }
+}
+
+test "strip_typescript: speculative generic parameters cannot consume JSX" {
+    ts_fixture("const o={f:(x«: <T>(v: Array<T>) => T») => x}; log(42);", true)
+    ts_fixture("function f«<U>»(x«: <T>(v: {p:T; q:T}) => T»){return x}", true)
+    ts_fixture("const o={x:<T>(hello) {v «as string»}!</T>}; log(42);", true)
+    let text = ts_repeat("(", 150u64)
+    ts_fixture("const el=<T>${text}Hi! x as T</T>; const n«:number»=1;", true)
+}
