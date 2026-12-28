@@ -1,9 +1,18 @@
 namespace bdocs.site
 
+/// Whether a target has no path, only a query or a fragment. Its route is then the page's own, and
+/// an asset can have the same one.
+priv fn names_no_file(target: str) -> bool {
+    target.is_empty() || target.starts_with("?") || target.starts_with("#")
+}
+
 /// What a link in the page `from` points at. An image only ever points at an asset.
 priv fn resolve_link(
     site: Site, lookup: Lookup, from: str, target: str, kind: bdocs.compiler.LinkKind, is_image: bool, route: str,
 ) -> Option<Target> {
+    if is_image && names_no_file(target) {
+        return .None
+    }
     if kind == .Asset {
         if lookup.find_asset(route) is .Some(i) {
             return .Some(.Asset { index: i })
@@ -76,17 +85,17 @@ pub fn check_page_links(
         let code = ""
         let message = ""
         let hint: Option<str> = .None
-        let landing: Option<u64> = if link.kind == .Anchor { .Some(i) } else { .None }
-        if link.route is .Some(route) {
+        let landing: Option<u64> = if link.kind == .Anchor && !link.is_image { .Some(i) } else { .None }
+        if link.is_image && names_no_file(link.target) {
+            code = "BD_SITE_MISSING_ASSET"
+            message = if link.target.is_empty() { "the image has no address" } else { "'${link.target}' does not name an image file" }
+        } else if link.route is .Some(route) {
             let found = resolve_link(site, lookup, pages[i].source_path, link.target, link.kind, link.is_image, route)
             if found is .Some(.Page { index }) {
                 landing = .Some(index)
             } else if found is .Some(.Draft { index }) {
                 code = "BD_SITE_BROKEN_LINK"
                 message = "'${link.target}' links to '${pages[index].source_path}', which is a draft"
-            } else if found.is_none() && link.target.is_empty() {
-                code = "BD_SITE_MISSING_ASSET"
-                message = "the image has no address"
             } else if found.is_none() && link.kind == .Asset {
                 code = "BD_SITE_MISSING_ASSET"
                 message = "'${link.target}' does not match any file (looked for '$route')"
