@@ -361,3 +361,52 @@ test "jsx checks dangling operators at nested expression boundaries" {
     assert jsx_case("<X n={f(x++,)} list={[1,2,]}/>", "_jsx(X, { n: f(x++,), list: [1,2,] })")
     assert jsx_case("<X onClick={() => { x++; }}/>", "_jsx(X, { onClick: () => { x++; } })")
 }
+
+test "jsx retains regexp statements after blocks, jumps and loop headers" {
+    let re = r#"/[<x/>]/.test("j") && (matched=true);"#
+    let bodies: Vec<str> = [
+        "label: {} $re", "switch (1) {case 1: {} $re }", "switch(1){case true ? 1 : 2: {} $re }",
+        "switch(1){default: {} $re }", "if(true) label: {} $re", "for(const x of [1]) $re",
+        "for await(const x of [1]) $re", "for(let i=0;i<1;i++) { if(false) continue\n$re }",
+        "for(let i=0;i<1;i++) { if(false) break\n$re }", "debugger\n$re", "const n=0\n{} $re",
+        "outer: for(let i=0;i<1;i++){if(false) continue outer /*\n*/ $re }",
+        "function f(){ return\n{} $re } f();", "class X { static { {} $re } }", "try {} catch {} $re",
+    ]
+    for body in bodies { assert js_identity("let matched=false; $body export default matched;") }
+    let prefix = "let matched=false; switch(1){case 1: {} $re } export default "
+    assert jsx_case("${prefix}<X value={matched}/>;", "${prefix}_jsx(X, { value: matched });")
+}
+
+test "jsx lowers loop statements and class heritage without swallowing division" {
+    assert jsx_case("for await (const x of [1]) <div/>;", "for await (const x of [1]) _jsx(\"div\", {});")
+    assert jsx_case("class Y extends <X/>.type {}", "class Y extends _jsx(X, {}).type {}")
+    assert jsx_case("const Y = class extends <X/>.type {} / 2;", "const Y = class extends _jsx(X, {}).type {} / 2;")
+    assert jsx_case("<X n={a / <X n={2}/>.props.n}/>", "_jsx(X, { n: a / _jsx(X, { n: 2 }).props.n })")
+    assert js_identity("const y = false ? 2 : {} / 2; const z = {n:{} / 2}; const v = 8\n / 2;")
+}
+
+test "jsx checks operands and conditionals within expression delimiters" {
+    let invalid: Vec<str> = [
+        "<p>{()}</p>", "<p>{a; b}</p>", "<p>{a b}</p>", "<X value={foo ? 1}/>", "<X v={foo ? : 1}/>",
+        "<p>{('a' 'b')}</p>", "<p>{f(a b)}</p>", "<p>{[foo ? 1]}</p>", "<p>{ok ? (x ? y) : z}</p>",
+        "<p>{(a; b)}</p>", "<X v={(/* empty */)}/>",
+    ]
+    for src in invalid { assert jsx_error(src, "BD_JSX_INVALID_SYNTAX") }
+    let valid: Vec<str> = [
+        "({return(){return 1}}).return()", "foo()", "(() => 42)()", "foo instanceof Function ? a : b", "'x' in obj ? 1 : 0", "a ?? b",
+        "foo?.bar", "true ? false ? 2 : 1 : 3", "false ? .5 : .25", "false ? 2 : {} / 2",
+        "await (async () => {for(let i=0;i<1;i++){return 3;}})()", r#"x\u{61}y"#,
+    ]
+    for expr in valid { assert jsx_case("<X value={$expr}/>", "_jsx(X, { value: $expr })") }
+}
+
+test "jsx normalizes member separators and checks Unicode name characters" {
+    assert jsx_case("<UI . Card/>", "_jsx(UI.Card, {})")
+    assert jsx_case("<UI. Card/>", "_jsx(UI.Card, {})")
+    assert jsx_case("<UI /*a*/ . /*b*/ Card>ok</UI. Card>", "_jsx(UI.Card, { children: \"ok\" })")
+    assert jsx_case("<Δ . 名/>", "_jsx(Δ.名, {})")
+    let names: Vec<str> = ["Été", "变量", "É", "℘", "X٣"]
+    for name in names { assert jsx_case("<$name/>", "_jsx($name, {})") }
+    let invalid: Vec<str> = ["<🚀/>", "<UI.🚀/>", "<X 🚀/>", "<X🚀/>", "<X²/>", "<X①/>", "<Ⓐ/>"]
+    for src in invalid { assert jsx_error(src, "BD_JSX_INVALID_SYNTAX") }
+}
