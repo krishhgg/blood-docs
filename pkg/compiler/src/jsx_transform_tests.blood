@@ -249,6 +249,24 @@ test "jsx repeated keys account for renamed helpers in the output budget" {
     assert short.diagnostics[0u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
 }
 
+test "jsx bounds createElement arguments without dropping wide sibling lists" {
+    let siblings = std.text.repeat("{1}", 128u64)
+    let args = std.text.repeat("1, ", 127u64)
+    assert jsx_case("<X key='a' key='b'>$siblings</X>",
+        "_createElement(X, { key: \"a\", key: \"b\" }, ${args}1)")
+    let wide = "$siblings{last()}"
+    assert jsx_case("<X {...p} key='b'>$wide</X>",
+        "_createElement(X, { ...p, key: \"b\", children: [${args}1, last()] })")
+    let src = "<X key={a()} children={fallback()} key={b()}>$wide</X>"
+    let full = transform_jsx("limits.jsx", src, JsxTransformOptions {})
+    assert full.diagnostics.is_empty() && full.used_create_element && !full.used_jsx && !full.used_jsxs
+    assert full.code.ends_with("_createElement(X, { key: a(), children: fallback(), key: b(), children: [${args}1, last()] })")
+    assert jsx_limited(src, src.len(), full.code.len(), 1u64) == full
+    let short = jsx_limited(src, src.len(), full.code.len() - 1u64, 1u64)
+    assert short.code.is_empty() && short.diagnostics.len() == 1u64
+    assert short.diagnostics[0u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
+}
+
 test "jsx scalar references, trivia and unusual text stay well formed" {
     assert jsx_case(r#"<i>&amp &unknown; &lt; &copy;</i>"#, r#"_jsx("i", { children: "&amp &unknown; < ©" })"#)
     assert jsx_case("<p>&#999999999999999999999999; &#xD800;</p>", "_jsx(\"p\", { children: \"� �\" })")

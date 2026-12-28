@@ -7,6 +7,7 @@ Compile JSX into JavaScript that imports React’s automatic runtime, then rende
 - Preserve JavaScript comparisons, division and regular expressions inside methods named `class`.
 - Distinguish prefix updates on a new line from postfix updates followed by division.
 - Keep directives ahead of imports and select helpers for elements, fragments, repeated keys and keys after a spread.
+- Pass up to 128 children positionally to `createElement`. Put wider sibling lists in a final `children` array so JavaScript calls stay small. Earlier `children` attributes still run before the array overrides them.
 - Report mismatched closing tags with their source location and return no partial module.
 
 ## How to get to it (user POV)
@@ -62,7 +63,19 @@ export const cases = [
 export const ordered = <i key={mark("first", "a")} title={mark("prop", "ok")}
   key={mark("last", "b")} {...mark("spread", empty)}>{mark("child", "text")}<b>!</b></i>;
 const view = {class(name,props){return <><b key="label">{name}</b><i {...props} key="note">!</i></>}};"#
-    let src = "'use client';\n$plain\n$body\nexport default view.class(\"Ada\", {title:\"ok\"});"
+    let helpers = r#"import { Component } from "react";
+class C extends Component {
+  static defaultProps = {children: "fallback"};
+  render() { return this.props.children; }
+}
+const meta = {__self: "self", __source: "source"};
+export const automatic = [<C {...meta}/>, <C key="same" {...meta}/>];
+export const classic = [<C key="same" key="same" {...meta}/>, <C {...meta} key="same"/>];
+export const steps = [];
+function step(value) { steps.push(value); return value; }"#
+    let ones = std.text.repeat("{1}", 65_532u64)
+    let wide = "export const wide = <i key='b' children={step(0)} key='b'>{step(1)}$ones{step(2)}</i>;"
+    let src = "'use client';\n$plain\n$body\n$helpers\n$wide\nexport default view.class(\"Ada\", {title:\"ok\"});"
     let out = bdocs.compiler.transform_jsx(path, src, opts)
     if !out.diagnostics.is_empty() || !out.used_jsx || !out.used_jsxs
         || !out.used_fragment || !out.used_create_element { return 2u8 }
@@ -87,7 +100,8 @@ cat > "$stage/check.mjs" <<'JS'
 import assert from 'node:assert/strict';
 import { Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import view, { matched, smaller, half, box, cases, ordered, trace } from './view.mjs';
+import view, { matched, smaller, half, box, cases, ordered, trace,
+  automatic, classic, steps, wide } from './view.mjs';
 
 assert.equal(matched, false);
 assert.equal(smaller, true);
@@ -97,6 +111,18 @@ for (const [element, expected] of cases) assert.equal(element.key, expected);
 assert.equal(ordered.key, 'b');
 assert.deepEqual(trace, ['first', 'prop', 'last', 'spread', 'child']);
 assert.equal(renderToStaticMarkup(ordered), '<i title="ok">text<b>!</b></i>');
+for (const element of automatic) {
+  assert.deepEqual(element.props, {__self: 'self', __source: 'source'});
+  assert.equal(renderToStaticMarkup(element), 'fallback');
+}
+for (const element of classic) {
+  assert.deepEqual(element.props, {children: 'fallback'});
+  assert.equal(renderToStaticMarkup(element), 'fallback');
+}
+assert.deepEqual(steps, [0, 1, 2]);
+assert.equal(wide.key, 'b');
+assert.equal(wide.props.children.length, 65534);
+assert.ok(wide.props.children.every((v, i) => v === (i === 65533 ? 2 : 1)));
 assert.equal(view.type, Fragment);
 assert.deepEqual(view.props.children.map(child => child.key), ['label', 'note']);
 const html = renderToStaticMarkup(view);
@@ -113,5 +139,7 @@ Expect both exits to be zero. Inspect `jsx-transform.stdout` for the complete mo
 ## Gotchas
 
 - Inspect `element.key` directly because server-rendered HTML omits keys. Transpilers differ on duplicates. Bun 1.5.0 can drop earlier key expressions and TypeScript 5.9.3 can reorder them. TypeScript checking can also reject duplicates with TS17001.
+- In React 19, `createElement` applies class `defaultProps` at element construction and filters `__self` and `__source`. The automatic runtime retains those fields and leaves missing defaults for the class renderer. Both render the same fallback here.
+- React 19 development builds treat a wide `createElement` array as a list. They leave the array unfrozen and can warn about unkeyed elements. Give list items stable keys and treat all children as immutable.
 - Pass JavaScript with JSX after stripping any TypeScript syntax. The transformer scans JavaScript context and does not validate the entire JavaScript grammar.
 - Execute only trusted fixtures. The compiler emits source without running it.
