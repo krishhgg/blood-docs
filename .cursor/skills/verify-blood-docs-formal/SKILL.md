@@ -54,12 +54,13 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `d10301fc1010fdbdeb89313ee79df6b11ec0037e`. The six controls were checked against `a449e57b81475eecb305aa8d4e86449035cea62d`, which has the same compiler sources and dependency lock.
+Last verified compiler commit `a3ba4349d30a3e73e90fd63a82495eb775db2619`. Both sweeps and all six controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
 - `markdown.blood` owns `MarkdownCompiler.compile_page`, `compile_document`, `RenderScratch.reset`, `render_batch`, `open_tag`, `remaining_budget`, `unwind_open_tags`, `render_mark`, `restore_render_mark`, `trigger_output_limit`, `rollback_to_clean_boundary`, `append_page_text`, `record_link` and `finish_link_label`.
-- `compile_document` also serves `MarkdownCompiler.compile_with_candidates`. Its collector in `scan.blood` lives for one call. The sweep exercises ordinary compilation. See `scan_tests.blood` for candidate completeness and reuse after failure.
+- `compile_document` also serves `compile_with_candidates` and `compile_with_fences`. The collector in `scan.blood` lives for one call. Both use `analysis_complete` after script checks. Component matching consumes the candidate result. The sweep exercises ordinary compilation only.
+- Check `scan_tests.blood`, `components_tests.blood` and `fences_tests.blood` separately for analysis completeness and reuse. For a fence offset control in a disposable copy, change `info: physical` to `info: physical.shift(1u64)` in the record in `fences.blood`. Run `blood test -k 'fences map raw info'`. The literal span comparison must fail, then pass again on clean sources.
 - `ir.blood` defines the limits and page equality. `extract.blood` supplies `build_toc` and `classify_and_resolve_link`. Check `ids.blood` and `span.blood` when heading IDs or physical offsets change.
 
 Trace a failure through the real writes and checkpoints. Report a reachable violation with the tuple and page difference. Change the fixture only for a mistaken assumption or a documented contract change. Update moved mutation sites in [the runner](scripts/verify.py). Advance the sync commit only after reviewing the covered code, catching each compiled variant and passing clean again. Use `/maintain-formal-verification-skill` for changes that skipped this check.

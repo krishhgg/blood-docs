@@ -56,7 +56,7 @@ Feature journeys currently mapped:
 - [features/cli-basics.md](features/cli-basics.md)
 - [features/typescript.md](features/typescript.md) — release TypeScript erasure, JSX lowering and React rendering.
 - [features/benchmark-cli.md](features/benchmark-cli.md)
-- [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, MDX candidate locations and opt-in component registry matching.
+- [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, MDX candidate locations, opt-in component registry matching and fenced code inventories.
 
 ## Evidence
 
