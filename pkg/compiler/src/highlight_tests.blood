@@ -66,15 +66,27 @@ test "a malformed fence setting is skipped whole" {
         "js foo=bar{2}", "js highlight=bar{2}", "js showLineNumbers=1{2}", "js foo=bar{1, showLineNumbers }",
         "js highlight={1,{2}}", "js highlight=\"{2}\"", "js foo{2}", "js \"a {2} showLineNumbers\"", "js title={2}",
         "js foo={1, showLineNumbers }", "js {1, \\} showLineNumbers }", "js title=\"a\\\" {2}", "js ={2}",
+        // A quote inside a word starts quoted text, closed or not.
+        "js title\"open {2} showLineNumbers", "js foo'open {2} title=\"x\"", "js foo\"bar {2} showLineNumbers \"",
+        "js showLineNumbers\"open {2}", "js title=\"x\"\"open {2}",
+        // Anything glued to a bad setting belongs to it.
+        "js foo=\"bar\"{2}", "js foo={1}{2}", "js showLineNumbers=\"false\"{2}", "js {1,bad}showLineNumbers",
+        "js showLineNumbers=\"false\"title=\"x\"", "js {1,bad}{2}", "js {2}showLineNumbers", "js title=\"x\"y{2}",
+        "js highlight={2}y", "js highlight={}{2}", "js{1,bad}{2}", "js{2}title=\"x\"",
     ] {
         assert "$bad ${meta_of(bad)}" == "$bad ${FenceMeta { language: "js" }}"
     }
-    for bad in ["={1}", "=js", "foo={1}", "foo=bar", "{1", "{x}", "title=\"open"] {
+    for bad in ["={1}", "=js", "foo={1}", "foo=bar", "{1", "{x}", "title=\"open",
+        "\"open {2} showLineNumbers", "\"js {2}", "\"a b\"{2}", "\"js\"=1", "'js'", "js\"open {2} showLineNumbers",
+        "js\"\"", "={1}{2}", "js=\"x\"{2}",
+    ] {
         assert meta_of(bad) == FenceMeta {}
     }
     // The next setting still counts.
     let two: Vec<LineRange> = [LineRange { first: 2u64, last: 2u64 }]
-    for good in ["js {1,{3}} {2}", "js foo=bar{3} {2}", "js {0, \"}\"} highlight={2}", "js title=\"\"{2}"] {
+    for good in ["js {1,{3}} {2}", "js foo=bar{3} {2}", "js {0, \"}\"} highlight={2}", "js title=\"\"{2}",
+        "js{2}", "js {2}{2}", "js \"a b\" {2}", "js foo=\"{1} b\"{3} {2}",
+    ] {
         assert meta_of(good) == FenceMeta { language: "js", lines: two.clone() }
     }
     for blank in ["title=\"\"", "title=\"  \t\"", "title=\"&#32;\"", "title='&#xA0;'"] {

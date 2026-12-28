@@ -14,7 +14,7 @@ Color fenced code at build time, with titles, highlighted lines and line numbers
   - `json`, `jsonc`, `json5`, `yaml`, `yml`, `toml`, `diff`, `patch`, `udiff`
   - `generic`, for simple coloring of anything else
 - Any other language, including `html`, `css`, `go` and `java`, stays plain escaped code with its `language-` class.
-- Fence settings after the language, in any order: `title="x.js"` or `filename="x.js"`, `{2}` or `{1,3-5}`, `highlight={2}`, and `showLineNumbers`. An unknown or malformed setting is skipped whole, so nothing inside it takes effect. An unclosed quote or brace takes the rest of the line with it. A blank title is ignored.
+- Fence settings after the language, in any order: `title="x.js"` or `filename="x.js"`, `{2}` or `{1,3-5}`, `highlight={2}`, and `showLineNumbers`. Only `{…}` can follow a word without a space, as in `js{2}`. An unknown or malformed setting is skipped with all that is glued after it, so nothing inside it takes effect. An unclosed quote or brace takes the rest of the line with it. A blank title is ignored.
 - `line_numbers` numbers every block on the page.
 - Removing the tags gives back exactly the escaped code, for every language and fence style.
 - An output limit reached inside a block never leaves part of its code on the page.
