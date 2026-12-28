@@ -70,6 +70,7 @@ Proof standards:
 - Always run real compiled release binaries built from the current tree — never mock CLI dispatch or substitute unit tests for end-to-end binary evidence.
 - Capture both the action (`<label>.cmd`) and the resulting state (`<label>.exit`, `<label>.stdout`, `<label>.stderr`).
 - Verify real side effects and invariants (e.g., identical checksums across `--workers 1` and `--workers 4`, clean exit status `2` on invalid/out-of-bounds arguments, zero errors).
+- For `bdocs-bench`, verify the default parser checksum separately from `--compiler`. Compare every compiler pass across worker counts and warmup settings, and retain individual elapsed times, byte counts, errors, checksum, and process peak RSS with the command.
 - Never weaken assertions, bounds, or journey steps to make verification pass. If a step fails, determine whether the application or the skill drifted and fix the root cause.
 
 ## Cleanup

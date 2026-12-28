@@ -1,0 +1,175 @@
+namespace bdocs.bench
+
+priv fn push_span(mut buf: std.bytes.Bytes, span: bdocs.compiler.SourceSpan) {
+    let bdocs.compiler.SourceSpan { start, end } = span
+    buf.push_u64_le(start)
+    buf.push_u64_le(end)
+}
+
+priv fn push_hash(mut buf: std.bytes.Bytes, hash: bdocs.core.ContentHash) {
+    let bdocs.core.ContentHash { value } = hash
+    buf.push_u64_le(value)
+}
+
+priv fn push_toc(mut buf: std.bytes.Bytes, entries: [bdocs.compiler.TocEntry]) {
+    buf.push_u64_le(entries.len())
+    for entry in entries {
+        let bdocs.compiler.TocEntry { level, id, text, children } = entry
+        buf.push_u64_le(level)
+        push_len_str(mut buf, id)
+        push_len_str(mut buf, text)
+        push_toc(mut buf, children.view_of())
+    }
+}
+
+/// Encode a borrowed page in declaration order. Exhaustive patterns keep the
+/// checksum in sync with the IR. Frame strings and sequences by byte/element
+/// count, and distinguish absent values and enum variants with byte tags.
+priv fn compiled_page_hash(mut buf: std.bytes.Bytes, page: bdocs.compiler.CompiledPage) -> u64 {
+    let bdocs.compiler.CompiledPage {
+        source_path, dialect, frontmatter, body_offset, html, plain_text,
+        headings, toc, links, links_truncated, dependencies, requires_js, script_policy,
+        diagnostics, source_hash, output_hash, options_hash,
+    } = page
+
+    buf.clear()
+    buf.push_bytes(b"bdocs.bench.compiled-page.v1\0")
+    push_len_str(mut buf, source_path)
+    buf.push_byte(match dialect {
+        .Markdown => 0u8,
+        .Mdx => 1u8,
+    })
+    push_frontmatter(mut buf, frontmatter)
+    buf.push_u64_le(body_offset)
+    push_len_str(mut buf, html)
+    push_len_str(mut buf, plain_text)
+    buf.push_u64_le(headings.len())
+    for heading in headings {
+        let bdocs.compiler.Heading { level, id, text, span } = heading
+        buf.push_u64_le(level)
+        push_len_str(mut buf, id)
+        push_len_str(mut buf, text)
+        push_span(mut buf, span)
+    }
+    push_toc(mut buf, toc.view_of())
+    buf.push_u64_le(links.len())
+    for link in links {
+        let bdocs.compiler.ExtractedLink { target, resolved_route, anchor, kind, text, span } = link
+        push_len_str(mut buf, target)
+        if resolved_route is .Some(route) {
+            let bdocs.core.RoutePath { path } = route
+            buf.push_byte(1u8)
+            push_len_str(mut buf, path)
+        } else {
+            buf.push_byte(0u8)
+        }
+        push_opt_str(mut buf, anchor)
+        buf.push_byte(match kind {
+            .InternalPage => 0u8,
+            .Anchor => 1u8,
+            .External => 2u8,
+            .Mailto => 3u8,
+            .Asset => 4u8,
+        })
+        push_len_str(mut buf, text)
+        push_span(mut buf, span)
+    }
+    buf.push_byte(if links_truncated { 1u8 } else { 0u8 })
+    buf.push_u64_le(dependencies.len())
+    for dep in dependencies {
+        let bdocs.compiler.PageDependency { path, kind, span } = dep
+        push_len_str(mut buf, path)
+        buf.push_byte(match kind {
+            .Import => 0u8,
+            .Partial => 1u8,
+            .Asset => 2u8,
+            .OpenApiSpec => 3u8,
+        })
+        push_span(mut buf, span)
+    }
+    buf.push_byte(if requires_js { 1u8 } else { 0u8 })
+    buf.push_byte(match script_policy {
+        .NoScripts => 0u8,
+        .DataOnly => 1u8,
+        .Interactive => 2u8,
+    })
+    buf.push_u64_le(diagnostics.len())
+    for diag in diagnostics {
+        let bdocs.core.Diagnostic { severity, code, file, line, col, message, hint } = diag
+        buf.push_byte(match severity {
+            .Error => 0u8,
+            .Warning => 1u8,
+            .Info => 2u8,
+        })
+        push_len_str(mut buf, code)
+        push_len_str(mut buf, file)
+        buf.push_u64_le(line)
+        buf.push_u64_le(col)
+        push_len_str(mut buf, message)
+        push_opt_str(mut buf, hint)
+    }
+    push_hash(mut buf, source_hash)
+    push_hash(mut buf, output_hash)
+    push_hash(mut buf, options_hash)
+    bdocs.core.hash_bytes(buf.view_of())
+}
+
+priv struct CompiledChunk {
+    priv pages: Vec<bdocs.compiler.CompiledPage>,
+    priv input_bytes: u64,
+}
+
+priv fn compile_chunk(corpus: [str], start: u64, end: u64) -> CompiledChunk {
+    let compiler = bdocs.compiler.MarkdownCompiler.new()
+    let options = bdocs.compiler.CompileOptions.default()
+    let pages = Vec.with_capacity<bdocs.compiler.CompiledPage>(end - start)
+    let input_bytes = 0u64
+    for i in start..end {
+        input_bytes += corpus[i].len()
+        let path = "${section_name(i)}/page-${i + 1u64}.md"
+        let page = compiler.compile_page(path, corpus[i], options)
+        pages.push(move page)
+    }
+    CompiledChunk { pages, input_bytes }
+}
+
+/// All worker results stay alive through this ordered fold, including pages
+/// with diagnostics. Reuse one encoding buffer regardless of corpus size.
+priv fn fold_compiled(chunks: [CompiledChunk], total: u64) -> RunMetrics {
+    let hashes = std.bytes.Bytes.with_capacity(total * 8u64)
+    let buf = std.bytes.Bytes.new()
+    let pages = 0u64
+    let input_bytes = 0u64
+    let output_bytes = 0u64
+    let error_count = 0u64
+    for chunk in chunks {
+        input_bytes += chunk.input_bytes
+        pages += chunk.pages.len()
+        for page in chunk.pages {
+            output_bytes += page.html.len()
+            for diag in page.diagnostics {
+                if diag.severity == .Error {
+                    error_count += 1u64
+                }
+            }
+            hashes.push_u64_le(compiled_page_hash(mut buf, page))
+        }
+    }
+    RunMetrics {
+        pages, elapsed_ns: 0u64, input_bytes, output_bytes, error_count,
+        checksum: bdocs.core.hash_bytes(hashes.view_of()),
+    }
+}
+
+priv fn compile_pass(corpus: [str], workers: u64) -> RunMetrics needs { std.tasks.Tasks } {
+    let total = corpus.len()
+    if workers == 1u64 {
+        let chunks: Vec<CompiledChunk> = [compile_chunk(corpus, 0u64, total)]
+        return fold_compiled(chunks.view_of(), total)
+    }
+    let chunks = std.tasks.run_workers<CompiledChunk>(workers) { w =>
+        let (start, end) = worker_chunk_range(total, workers, w)
+        compile_chunk(corpus, start, end)
+    }
+    fold_compiled(chunks.view_of(), total)
+}
