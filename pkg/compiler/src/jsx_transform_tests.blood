@@ -235,3 +235,77 @@ test "jsx scalar references, trivia and unusual text stay well formed" {
     assert transformed.diagnostics.is_empty()
     assert transformed.code == deep.replace("<Leaf />", "_jsx(Leaf, {})")
 }
+
+test "jsx distinguishes expression bodies from declarations before comparison, division and regexp" {
+    assert js_identity("const x = function(){} <limit;")
+    assert js_identity("class X {} /<tag>/.test(\"\");")
+    assert js_identity("const x = 1\nclass X extends mixin(Base) {} /<tag>/.test(s);")
+    assert js_identity("export default async function f(){} /<tag>/.test(s);")
+    assert js_identity("const f = async function named(x = () => {}){} <limit;")
+    assert js_identity("const f = function* g(){} <limit; const x = class X {} <limit;")
+    assert jsx_case("const n=function(){} / 2; export default <i/>;",
+        "const n=function(){} / 2; export default _jsx(\"i\", {});")
+    assert jsx_case("const n = function() {} / 2; const el = <X/>;",
+        "const n = function() {} / 2; const el = _jsx(X, {});")
+    assert jsx_case("const n = class extends mixin(Base) {} / 2; const el = <X/>;",
+        "const n = class extends mixin(Base) {} / 2; const el = _jsx(X, {});")
+    assert jsx_case("<X value={function(){} <limit ? <A/> : <B/>}/>",
+        "_jsx(X, { value: function(){} <limit ? _jsx(A, {}) : _jsx(B, {}) })")
+}
+
+test "jsx avoids escaped bindings while preserving the original source spelling" {
+    let src = r#"const \u005fjsx = 1; export default <div/>;"#
+    let r = transform_jsx("esc.jsx", src, JsxTransformOptions {})
+    assert r.diagnostics.is_empty()
+    assert r.code == "import { jsx as _jsx2 } from \"react/jsx-runtime\";\nconst \\u005fjsx = 1; export default _jsx2(\"div\", {});"
+    let names = r#"const _j\u0073x=0, _jsx\u{32}=1, \u{5F}jsxs=2, _Fragm\u0065nt=3, _create\u0045lement=4;"#
+    let mixed = transform_jsx("esc.jsx", "$names <><X/><X {...p} key={k}/></>", JsxTransformOptions {})
+    assert mixed.code.starts_with("import { jsx as _jsx3, jsxs as _jsxs2, Fragment as _Fragment2 }")
+    assert mixed.code.contains("import { createElement as _createElement2 }")
+    assert mixed.code.ends_with("$names _jsxs2(_Fragment2, { children: [_jsx3(X, {}), _createElement2(X, { ...p, key: k })] })")
+}
+
+test "jsx imports never split continued expressions or precede semicolonless directives" {
+    let continuations: Vec<str> = [
+        "* 3", "** 2", "% 2", "/ 2", "=== '2'", "!= 3", "> 1", ">> 1", "^ 1", ", 3",
+        "in obj", "instanceof String", "+ 2", "- 2", "?.length", "[0]", "&& 2", "?? 3",
+    ]
+    let preamble = "import { jsx as _jsx } from \"react/jsx-runtime\";\n"
+    for op in continuations {
+        let expr = "\"2\"\n$op; export default "
+        let r = transform_jsx("expr.jsx", "${expr}<i/>;", JsxTransformOptions {})
+        assert r.code == "$preamble${expr}_jsx(\"i\", {});"
+    }
+    let prefix = "\"use client\"\n"
+    let inc = transform_jsx("client.jsx", "${prefix}++globalThis.count; export default <i/>;", JsxTransformOptions {})
+    assert inc.code == "$prefix${preamble}++globalThis.count; export default _jsx(\"i\", {});"
+    let dec = transform_jsx("client.jsx", "'use strict'/*\n*/--n; <X/>", JsxTransformOptions {})
+    assert dec.code == "'use strict'/*\n*/${preamble}--n; _jsx(X, {})"
+}
+
+test "jsx preserves constructor target grouping" {
+    assert jsx_case("new <X/>.type()", "new (_jsx(X, {})).type()")
+    assert jsx_case("new /* target */ <X a={1}/>.type(n)", "new /* target */ (_jsx(X, { a: 1 })).type(n)")
+    assert jsx_case("new <X {...p} key={k}/>.type()", "new (_createElement(X, { ...p, key: k })).type()")
+    assert jsx_case("new Box(<X/>)", "new Box(_jsx(X, {}))")
+}
+
+test "jsx rejects unsupported spreads, unbalanced delimiters and adjacent roots" {
+    let invalid: Vec<str> = [
+        "<p>{...xs}</p>", "<p>{/* comment */ ...xs}</p>", "<X a={...xs}/>",
+        "<p>{(1}</p>", "<i a={f(} />", "<p>{[1}</p>", "<p>{a +}</p>",
+        "<p>{([)]}</p>", "<p>{a]}</p>", r#"<p>{`${(a}`}</p>"#,
+        "<i/><b/>", "<i/> /* gap */ <b x={1}/>", "<i/><b><em/></b>", "<><X/></><></>",
+    ]
+    for src in invalid { assert jsx_error(src, "BD_JSX_INVALID_SYNTAX") }
+    let bad = jsx_bare("<i/>\n  <b/>")
+    assert bad.diagnostics[0u64].line == 2u64 && bad.diagnostics[0u64].col == 3u64
+    assert jsx_case("<X/> <limit", "_jsx(X, {}) <limit")
+    assert jsx_case("<X/> <limit > n ? <Y/> : null", "_jsx(X, {}) <limit > n ? _jsx(Y, {}) : null")
+    assert jsx_case("<X/> <a> <Y/>", "_jsx(X, {}) <a> _jsx(Y, {})")
+    assert jsx_case("function* f(){return <X n={1.}>{yield}</X>}",
+        "function* f(){return _jsx(X, { n: 1., children: yield })}")
+    assert jsx_case("<X/> < a && b > d", "_jsx(X, {}) < a && b > d")
+    assert jsx_case("<p>{[...xs]}</p>", "_jsx(\"p\", { children: [...xs] })")
+    assert jsx_case("<p>{fn(...xs)}</p>", "_jsx(\"p\", { children: fn(...xs) })")
+}

@@ -58,6 +58,34 @@ priv fn js_name_byte(c: u8) -> bool {
     js_name_start(c) || (c >= '0' && c <= '9')
 }
 
+// Only the collision scan needs the decoded spelling. Preserve all source
+// bytes, including escapes inside comments, strings and identifiers.
+priv fn js_binding_spellings(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '\\' && js_at(b, i + 1u64) == 'u' {
+            let braced = js_at(b, i + 2u64) == '{'
+            let start = i + if braced { 3u64 } else { 2u64 }
+            let j = start
+            let value = 0u64
+            while j < b.len() && (braced || j - start < 4u64) && hex_digit_val(b[j]) < 16u64 {
+                if value < 128u64 { value = 16u64 * value + hex_digit_val(b[j]) }
+                j += 1u64
+            }
+            let complete = if braced { j > start && js_at(b, j) == '}' } else { j - start == 4u64 }
+            if complete && value < 128u64 && js_name_byte(value.to_u8()) {
+                out.push_byte(value.to_u8())
+                i = if braced { j + 1u64 } else { j }
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
 // Reserve helper-shaped identifiers even in nested scopes.
 priv fn jsx_alias(src: str, base: str) -> str {
     if !src.contains(base) { return base.clone() }
@@ -178,6 +206,21 @@ priv fn js_header(b: [u8]) -> u64 {
     i
 }
 
+// A line break ends a directive only if the following token cannot continue
+// the string expression. Postfix ++ and -- cannot cross a line break.
+priv fn js_continues_string(b: [u8], i: u64) -> bool {
+    let c = js_at(b, i)
+    let next = js_at(b, i + 1u64)
+    if c == '+' || c == '-' { return next != c }
+    if c == '!' { return next == '=' }
+    if c == 'i' {
+        return js_keyword_at(b, i, "in") || js_keyword_at(b, i, "instanceof")
+    }
+    c == '(' || c == '[' || c == '.' || c == '`' || c == '/' || c == '<'
+        || c == '>' || c == '?' || c == '&' || c == '|' || c == '*' || c == '%'
+        || c == '^' || c == '=' || c == ','
+}
+
 priv fn js_import_offset(b: [u8]) -> u64 {
     let i = js_trivia(b, js_header(b))
     while js_at(b, i) == '"' || js_at(b, i) == '\'' {
@@ -185,12 +228,7 @@ priv fn js_import_offset(b: [u8]) -> u64 {
         let next = js_trivia(b, end)
         if js_at(b, next) == ';' {
             i = js_trivia(b, next + 1u64)
-        } else if js_line_end(b, end) < next {
-            let c = js_at(b, next)
-            if c == '(' || c == '[' || c == '.' || c == '`' || c == '/' || c == '<'
-                || c == '+' || c == '-' || c == '?' || c == '&' || c == '|' {
-                break
-            }
+        } else if js_line_end(b, end) < next && !js_continues_string(b, next) {
             i = next
         } else {
             break
@@ -304,9 +342,58 @@ priv fn js_prefix(word: str) -> bool {
         || word == "in" || word == "instanceof"
 }
 
+@derive(Copy, Eq)
+priv enum JsHead { None, FunctionValue, ClassValue, ClassDeclaration }
+
+// The closing delimiter determines whether / and < can begin an operand.
+// Save pending class heads across nested expressions in an extends clause.
+@derive(Copy)
+priv struct JsGroup {
+    priv close: u8,
+    priv resume: JsHead = .None,
+    priv statement_after: bool = false,
+    priv function_params: bool = false,
+    priv template: bool = false,
+}
+
+priv fn js_keyword_at(b: [u8], i: u64, word: str) -> bool {
+    let end = i + word.len()
+    std.bytes.starts_with(b[i..b.len()], word)
+        && (!js_name_byte(js_at(b, end)) || js_space_end(b, end) > end)
+}
+
+// After an element, '<' may still be a comparison. Reject a second root
+// only when its tag syntax distinguishes it from a comparison operand.
+priv fn jsx_adjacent(b: [u8], i: u64) -> bool {
+    let j = i + 1u64
+    if js_at(b, j) == '>' { return true }
+    // A nested self-closing child can be the first unambiguous sign that
+    // the surrounding <name> was a tag and not two comparisons.
+    if js_at(b, j) == '/' {
+        j += 1u64
+        while j < b.len() && (js_name_byte(b[j]) || b[j] == '.' || b[j] == ':' || b[j] == '-') {
+            j += 1u64
+        }
+        return js_at(b, j) == '>' && js_at(b, j + 1u64) != '/'
+    }
+    if !js_name_start(js_at(b, j)) || js_space_end(b, j) != j { return false }
+    while j < b.len() && (js_name_byte(b[j]) || b[j] == '.' || b[j] == ':' || b[j] == '-') {
+        if b[j] >= 128u8 && js_space_end(b, j) != j { break }
+        j += 1u64
+    }
+    j = js_trivia(b, j)
+    let c = js_at(b, j)
+    if c == '/' { return js_at(b, j + 1u64) == '>' }
+    if c == '{' { return true }
+    if js_name_start(c) { return !js_keyword_at(b, j, "in") && !js_keyword_at(b, j, "instanceof") }
+    if c != '>' { return false }
+    j += 1u64
+    while j < b.len() && b[j] != '<' && b[j] != ';' { j += 1u64 }
+    j < b.len() && b[j] == '<' && js_at(b, j + 1u64) == '/'
+}
+
 // Copy JavaScript in contiguous runs. Only JSX consumes recursion depth.
-// Template substitutions share the scanner, with a stack of brace levels
-// telling us when to resume reading literal template text.
+// A single ordered stack checks nesting and resumes template literals.
 priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails { JsxError } {
     let out = std.bytes.Bytes.new()
     let segment = p.pos
@@ -314,11 +401,14 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
     let operand = true
     let member = false
     let control = false
-    let parens: Vec<bool> = []
-    let brackets = 0u64
-    let blocks: Vec<bool> = []
+    let groups: Vec<JsGroup> = []
+    let head: JsHead = .None
     let block_next = depth == 0u64
-    let templates: Vec<u64> = []
+    let declaration = false
+    let value_body = false
+    let constructor = false
+    let after_jsx = false
+    let bare_yield = false
     let literal = false
     let comma = false
     let empty = true
@@ -333,21 +423,41 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 operand = false
             } else if c == '$' && js_at(b, p.pos) == '{' {
                 p.pos += 1u64
-                templates.push(blocks.len())
-                blocks.push(false)
+                groups.push(JsGroup { close: '}', template: true, resume: head })
+                head = .None
                 literal = false
                 operand = true
             }
             continue
         }
+        let trivia = p.pos
         p.pos = js_trivia(b, p.pos)
         if p.pos == b.len() { break }
         let i = p.pos
         let c = b[i]
         let next = js_at(b, i + 1u64)
-        if c == '}' && blocks.is_empty() && depth > 0u64 { break }
+        if c == '}' && groups.is_empty() && depth > 0u64 {
+            if !empty && operand && !bare_yield {
+                fail JsxError { at: i, message: "Expected an operand in JSX expression" }
+            }
+            break
+        }
+        if depth > 0u64 && groups.is_empty() && std.bytes.starts_with(b[i..b.len()], "...") {
+            fail JsxError { at: i, message: "Spread is unsupported here in JSX" }
+        }
+        if after_jsx && c == '<' && jsx_adjacent(b, i) {
+            fail JsxError { at: i, message: "Wrap adjacent JSX elements in a fragment" }
+        }
+        after_jsx = false
+        bare_yield = false
         empty = false
         let statement = block_next
+        let declaring = statement || declaration
+        let expression_body = value_body
+        let construct = constructor
+        declaration = false
+        value_body = false
+        constructor = false
         block_next = false
         let after_dot = member
         let after_control = control
@@ -368,9 +478,12 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             }
             let element = jsx_element(mut p, b, depth)?
             p.check_size(out.len() + element.len())?
+            if construct { out.push_byte('(') }
             out.push_str(element)
+            if construct { out.push_byte(')') }
             segment = p.pos
             operand = false
+            after_jsx = true
         } else if js_name_byte(c) {
             p.pos += 1u64
             while p.pos < b.len() && js_name_byte(b[p.pos]) {
@@ -381,6 +494,18 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             operand = false
             if !after_dot && p.pos - i <= 10u64 && std.text.is_ascii_alpha(c) {
                 let word = std.text.from_utf8_lossy(b[i..p.pos])
+                constructor = word == "new"
+                bare_yield = word == "yield"
+                if after_value && (word == "class" || word == "function" || word == "async")
+                    && js_line_end(b[0u64..i], trivia) < i {
+                    declaring = true
+                }
+                declaration = word == "export" || (declaring && (word == "default" || word == "async"))
+                if word == "function" && !declaring {
+                    head = .FunctionValue
+                } else if word == "class" {
+                    head = if declaring { .ClassDeclaration } else { .ClassValue }
+                }
                 operand = js_prefix(word) || (after_value && word == "of")
                 block_next = word == "do" || word == "else" || word == "try" || word == "finally"
                 control = word == "if" || word == "while" || word == "for" || word == "with"
@@ -388,29 +513,37 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             }
         } else {
             p.pos += 1u64
-            if c == '(' {
-                parens.push(after_control)
+            if c == '(' || c == '[' {
+                let params = c == '(' && head == .FunctionValue
+                let resume = if params { JsHead.None } else { head }
+                groups.push(JsGroup {
+                    close: if c == '(' { ')' } else { ']' },
+                    statement_after: c == '(' && after_control,
+                    function_params: params, resume,
+                })
+                head = .None
                 operand = true
-            } else if c == ')' {
-                operand = parens.try_pop() ?? false
-                block_next = true
-            } else if c == '[' {
-                brackets += 1u64
-                operand = true
-            } else if c == ']' {
-                if brackets > 0u64 { brackets -= 1u64 }
-                operand = false
             } else if c == '{' {
-                blocks.push(statement)
-                block_next = statement
+                let class_body = head == .ClassDeclaration || head == .ClassValue
+                let block = if class_body { head == .ClassDeclaration } else { statement && !expression_body }
+                groups.push(JsGroup { close: '}', statement_after: block })
+                head = .None
+                block_next = statement || expression_body || class_body
                 operand = true
-            } else if c == '}' {
-                operand = blocks.try_pop() ?? false
-                block_next = operand
-                if !templates.is_empty() && templates[templates.len() - 1u64] == blocks.len() {
-                    let _ = templates.try_pop()
-                    literal = true
+            } else if c == ')' || c == ']' || c == '}' {
+                let group = groups.try_pop() ?? JsGroup { close: 0u8 }
+                if group.close != c && depth > 0u64 {
+                    fail JsxError { at: i, message: "Mismatched delimiter in JSX expression" }
                 }
+                head = group.resume
+                operand = group.statement_after
+                block_next = c == ')' || operand
+                value_body = group.function_params
+                literal = group.template
+            } else if c == '=' && next == '>' {
+                p.pos += 1u64
+                value_body = true
+                operand = true
             } else if c == '<' && next == '<' {
                 p.pos += 1u64
                 operand = true
@@ -421,9 +554,10 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             } else if (c == '+' || c == '-') && next == c {
                 p.pos += 1u64
             } else {
-                if c == ',' && blocks.is_empty() && parens.is_empty() && brackets == 0u64 {
+                if c == ',' && groups.is_empty() {
                     comma = true
                 }
+                if c == ':' || c == ';' || c == ',' || c == '=' { head = .None }
                 block_next = c == ';'
                 operand = true
             }
@@ -683,6 +817,16 @@ priv fn jsx_element(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxErr
     out.into_str_lossy()
 }
 
+priv fn JsxParser.new(names: str, limit: u64) -> JsxParser {
+    JsxParser {
+        limit,
+        jsx: jsx_alias(names, "_jsx"),
+        jsxs: jsx_alias(names, "_jsxs"),
+        fragment: jsx_alias(names, "_Fragment"),
+        create: jsx_alias(names, "_createElement"),
+    }
+}
+
 priv fn jsx_transform_impl(src: str, options: JsxTransformOptions) -> JsxTransformResult fails { JsxError } {
     if src.len() > options.limits.max_input_bytes {
         fail JsxError { at: 0u64, code: "BD_CMP_INPUT_TOO_LARGE", message: "JSX input exceeds the byte limit" }
@@ -690,12 +834,11 @@ priv fn jsx_transform_impl(src: str, options: JsxTransformOptions) -> JsxTransfo
     if src.len() <= options.limits.max_output_bytes && !src.contains("<") {
         return JsxTransformResult { code: src.clone() }
     }
-    let p = JsxParser {
-        limit: options.limits.max_output_bytes,
-        jsx: jsx_alias(src, "_jsx"),
-        jsxs: jsx_alias(src, "_jsxs"),
-        fragment: jsx_alias(src, "_Fragment"),
-        create: jsx_alias(src, "_createElement"),
+    let limit = options.limits.max_output_bytes
+    let p = if src.contains("\\u") {
+        JsxParser.new(js_binding_spellings(src), limit)
+    } else {
+        JsxParser.new(src, limit)
     }
     let body = jsx_js(mut p, src, 0u64, 0u64)?
     let code = if options.auto_import {
