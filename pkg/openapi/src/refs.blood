@@ -1,0 +1,134 @@
+/// Splits and resolves the text of `$ref`. Nothing here reads a file.
+namespace bdocs.openapi
+
+@derive(Eq, Show)
+priv struct RefParts {
+    /// Relative file, percent-decoded. Empty means the current file.
+    file: str,
+    tokens: Vec<str>,
+}
+
+@derive(Eq, Show)
+priv enum RefProblem { Remote, Anchor, Invalid(str) }
+
+priv fn has_scheme(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ':' { return i > 0 }
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !(is_digit(c) || c == '+' || c == '-' || c == '.')) { return false }
+    }
+    false
+}
+
+priv fn percent_decode(text: str) -> Option<str> {
+    let b: [u8] = text
+    if !text.contains("%") { return .Some(text.clone()) }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' {
+            if i + 2 >= b.len() { return .None }
+            let .Some(hi) = std.enc.hex_nibble(b[i + 1]) else { return .None }
+            let .Some(lo) = std.enc.hex_nibble(b[i + 2]) else { return .None }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+/// Decodes one JSON Pointer token: `~1` is `/` and `~0` is `~`.
+priv fn pointer_token(raw: str) -> Option<str> {
+    if !raw.contains("~") { return .Some(raw.clone()) }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '~' {
+            if i + 1 >= b.len() || (b[i + 1] != '0' && b[i + 1] != '1') { return .None }
+            out.push_byte(if b[i + 1] == '0' { '~' } else { '/' })
+            i += 2
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn parse_ref(text: str) -> RefParts fails { RefProblem } {
+    let hash = text.find("#") ?? text.len()
+    let file_text = text[0..hash].clone()
+    // `$ref` is a URI, which writes a space as `%20`. Trimming here could turn a path into a URL.
+    if !text.trim().eq(text) { fail RefProblem.Invalid("a reference cannot start or end with a space") }
+    if has_scheme(file_text) || file_text.starts_with("//") { fail RefProblem.Remote }
+    let .Some(file) = percent_decode(file_text) else { fail RefProblem.Invalid("bad percent escape") }
+    // Decoding can reveal `C:/`, which is an absolute path on Windows.
+    if has_scheme(file) { fail RefProblem.Invalid("a file path cannot start with a drive or a URL scheme") }
+    if file.starts_with("/") { fail RefProblem.Invalid("absolute file paths are not supported") }
+    if file.contains("?") || file.contains("\\") || file.contains("\0") {
+        fail RefProblem.Invalid("a file path cannot contain `?`, a backslash or NUL")
+    }
+    if hash + 1 >= text.len() { return RefParts { file, tokens: [] } }
+    if text[hash + 1..].contains("#") { fail RefProblem.Invalid("a second `#` must be written as `%23`") }
+    let .Some(pointer) = percent_decode(text[hash + 1..].clone()) else {
+        fail RefProblem.Invalid("bad percent escape")
+    }
+    if !pointer.starts_with("/") { fail RefProblem.Anchor }
+    let tokens: Vec<str> = []
+    for raw in pointer[1..].clone().split("/") {
+        let .Some(token) = pointer_token(raw) else {
+            fail RefProblem.Invalid("`~` must be followed by 0 or 1 in a JSON Pointer")
+        }
+        tokens.push(token)
+    }
+    RefParts { file, tokens }
+}
+
+priv fn directory_of(path: str) -> str {
+    match (try std.path.parent_in(.Posix, path)).ok() {
+        .Some(parent) => parent,
+        .None => "",
+    }
+}
+
+/// Whether a normalized `path` is below the normalized directory `dir`, and is not `dir` itself.
+priv fn is_below(dir: str, path: str) -> bool {
+    if dir.is_empty() || dir == "." {
+        // `./C:/` and `a/../C:/` only show their drive once they are normalized.
+        if has_scheme(path) { return false }
+        return !path.starts_with("/") && !path.is_empty() && !path.eq(".") && !path.eq("..") && !path.starts_with("../")
+    }
+    let base = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    // `../..` starts with `../` and is still above it.
+    path.starts_with(base) && path.len() > base.len() && !path[base.len()..].eq("..") && !path[base.len()..].starts_with("../")
+}
+
+/// Path of `file` written in `from`, or `.None` when it leaves the first file's directory or names
+/// a folder.
+///
+/// This compares names only. Whoever opens the file must also refuse a link that leads outside.
+priv fn resolve_path(root: str, from: str, file: str) -> Option<str> {
+    if file.is_empty() || file.ends_with("/") || file.eq(".") || file.eq("..") || file.ends_with("/.") || file.ends_with("/..") {
+        return .None
+    }
+    let path = std.path.normalize_in(.Posix, std.path.join_in(.Posix, directory_of(from), file))
+    if is_below(std.path.normalize_in(.Posix, directory_of(root)), path) { .Some(path) } else { .None }
+}
+
+/// Files named `.json` are JSON and `.yaml` or `.yml` are YAML, in any letter case. Anything else
+/// is JSON when it starts with `{` or `[`.
+priv fn format_of(path: str, text: str) -> Format {
+    let name = path.lower()
+    if name.ends_with(".json") { return .Json }
+    if name.ends_with(".yaml") || name.ends_with(".yml") { return .Yaml }
+    let src: [u8] = text
+    let at: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while at < src.len() && src[at] is ' ' | '\t' | '\r' | '\n' { at += 1 }
+    if at < src.len() && src[at] is '{' | '[' { .Json } else { .Yaml }
+}

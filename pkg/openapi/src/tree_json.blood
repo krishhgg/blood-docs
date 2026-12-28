@@ -1,0 +1,124 @@
+namespace bdocs.openapi
+
+/// Offset of the opening quote of a key whose value starts at `value_at`.
+priv fn json_key_offset(src: [u8], value_at: u64, raw_len: u64) -> u64 {
+    let i = value_at
+    while i > 0 && src[i - 1] != ':' { i -= 1 }
+    while i > 0 && src[i - 1] != '"' { i -= 1 }
+    if i >= raw_len + 2 { i - raw_len - 2 } else { 0 }
+}
+
+/// Parses JSON. Positions count from the start of `text`, including any byte order mark.
+priv fn json_tree(text: str, limits: Limits) -> Tree fails { TreeError } {
+    let src: [u8] = text
+    if src.len() > limits.max_file_bytes {
+        fail TreeError { code: "BD_OAS_LIMIT", at: 0, message: "the file is larger than ${limits.max_file_bytes} bytes" }
+    }
+    let start: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let tree = try {
+        json_values(src[start..], limits)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let e = std.json.Bad { at: at + start, field: field.clone(), expected: expected.clone(), found }
+            fail TreeError { code: "BD_OAS_SYNTAX", at: at + start, message: "invalid JSON: ${e.format()}" }
+        },
+        TreeError { code, at, message } => {
+            fail TreeError { code: code.clone(), at: at + start, message: message.clone() }
+        },
+    }
+    if start > 0 {
+        for n in mut tree.nodes { n.origin += start.to_u32() }
+    }
+    tree
+}
+
+/// Reads values with an explicit stack. `open` holds each unfinished container and its child count.
+priv fn json_values(src: [u8], limits: Limits) -> Tree fails { std.json.Bad, TreeError } {
+    let t = tree_new(src.len())
+    // YAML refuses half of a surrogate pair too. Replacing it could make two keys equal.
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    let scratch = std.bytes.Bytes.new()
+    let open: Vec<(u32, u64)> = []
+    let none: (u32, u32) = (0, 0)
+    let key = none
+    let kind = p.peek_kind()?
+    let origin = std.json.skip_ws(src, p.offset())
+    loop {
+        // Read the value that `kind`, `key` and `origin` describe.
+        if t.nodes.len() >= limits.max_nodes {
+            fail TreeError { code: "BD_OAS_LIMIT", at: origin, message: "more than ${limits.max_nodes} values" }
+        }
+        match kind {
+            .Null => {
+                p.read_null()?
+                tree_add(mut t, .Null, key, none, origin)
+            },
+            .Bool => {
+                let lit = if p.read_bool()? { "true" } else { "false" }
+                let body = tree_push_text(mut t, lit)
+                tree_add(mut t, .Bool, key, body, origin)
+            },
+            .Number => {
+                let body = tree_push_text(mut t, p.read_raw()?)
+                tree_add(mut t, .Number, key, body, origin)
+            },
+            .Str => {
+                let body = tree_push_text(mut t, p.read_str_bytes(mut scratch)?)
+                tree_add(mut t, .Str, key, body, origin)
+            },
+            .Array | .Object => {
+                if open.len() >= MAX_DEPTH {
+                    fail TreeError { code: "BD_OAS_LIMIT", at: origin, message: "nested more than $MAX_DEPTH levels deep" }
+                }
+                if kind == .Array { p.enter_array()? } else { p.enter_object()? }
+                let at = tree_add(mut t, if kind == .Array { .Array } else { .Object }, key, none, origin)
+                open.push((at, 0))
+            },
+        }
+        // Move to the next value, closing every container that has ended.
+        loop {
+            if open.is_empty() {
+                let end = std.json.skip_ws(src, p.offset())
+                if end < src.len() {
+                    fail TreeError { code: "BD_OAS_SYNTAX", at: end, message: "invalid JSON: text after the end of the document" }
+                }
+                return t
+            }
+            let top = open.len() - 1
+            let at = open[top].0
+            if t.nodes[at.to_u64()].kind == .Array {
+                if p.next_elem_kind()? is .Some(k) {
+                    key = none
+                    kind = k
+                    origin = std.json.skip_ws(src, p.offset())
+                    open[top].1 += 1
+                    break
+                }
+            } else if (p.next_field_key()?).map({ move k => k.len() }) is .Some(raw_len) {
+                let value_at = std.json.skip_ws(src, p.offset())
+                origin = json_key_offset(src, value_at, raw_len)
+                let raw = src[origin + 1..origin + 1 + raw_len]
+                key = if std.json.find_escape(raw, 0) < raw.len() {
+                    tree_push_text(mut t, std.json.key_str(raw)?)
+                } else {
+                    tree_push_text(mut t, raw)
+                }
+                kind = p.peek_kind()?
+                open[top].1 += 1
+                break
+            }
+            if tree_close(mut t, at, open[top].1) is .Some(twice) {
+                fail duplicate_key(t, twice, t.nodes[twice.to_u64()].origin.to_u64())
+            }
+            open.truncate(top)
+        }
+    }
+}
+
+priv fn duplicate_key(t: Tree, node: u32, at: u64) -> TreeError {
+    TreeError {
+        code: "BD_OAS_DUPLICATE_KEY",
+        at,
+        message: "duplicate key \"${owned(tree_key(t, node))}\"",
+    }
+}
