@@ -224,6 +224,31 @@ test "jsx handles keys between props and multiple spreads without reordering" {
     assert jsx_case(r#"<X key={k} a={1} {...p} b={2}/>"#, r#"_jsx(X, { a: 1, ...p, b: 2 }, k)"#)
 }
 
+test "jsx repeated keys keep every assignment in source order" {
+    let pair = transform_jsx("keys.jsx", r#"<i key="early" key="late"/>"#, JsxTransformOptions {})
+    assert pair.diagnostics.is_empty() && pair.used_create_element && !pair.used_jsx && !pair.used_jsxs
+    assert pair.code == "import { createElement as _createElement } from \"react\";\n_createElement(\"i\", { key: \"early\", key: \"late\" })"
+    assert jsx_case("<X key={a()} title={b()} key={c()} key={d()}>{e()}{f()}</X>",
+        "_createElement(X, { key: a(), title: b(), key: c(), key: d() }, e(), f())")
+    assert jsx_case("<X key key={k} {...p}/>", "_createElement(X, { key: true, key: k, ...p })")
+    assert jsx_case("<X {...p} key={a} {...q} key={b}/>", "_createElement(X, { ...p, key: a, ...q, key: b })")
+    assert jsx_case("<X key={a} key={b} {...{}}/>", "_createElement(X, { key: a, key: b, ...{} })")
+    assert jsx_case("<X key={a} {...p}>{x}{y}</X>", "_jsxs(X, { ...p, children: [x, y] }, a)")
+    assert jsx_case("<X {...p}/>", "_jsx(X, { ...p })")
+}
+
+test "jsx repeated keys account for renamed helpers in the output budget" {
+    let src = "const _createElement=0; <X key='' key='last'><i/></X>"
+    let full = transform_jsx("limits.jsx", src, JsxTransformOptions {})
+    assert full.diagnostics.is_empty() && full.used_jsx && full.used_create_element && !full.used_jsxs
+    assert full.code.contains("import { createElement as _createElement2 }")
+    assert full.code.ends_with(r#"_createElement2(X, { key: "", key: "last" }, _jsx("i", {}))"#)
+    assert jsx_limited(src, src.len(), full.code.len(), 1u64) == full
+    let short = jsx_limited(src, src.len(), full.code.len() - 1u64, 1u64)
+    assert short.code.is_empty() && short.diagnostics.len() == 1u64
+    assert short.diagnostics[0u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
+}
+
 test "jsx scalar references, trivia and unusual text stay well formed" {
     assert jsx_case(r#"<i>&amp &unknown; &lt; &copy;</i>"#, r#"_jsx("i", { children: "&amp &unknown; < ©" })"#)
     assert jsx_case("<p>&#999999999999999999999999; &#xD800;</p>", "_jsx(\"p\", { children: \"� �\" })")
