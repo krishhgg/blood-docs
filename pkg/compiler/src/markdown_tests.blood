@@ -940,6 +940,7 @@ test "extraction caps links and dependencies, warns once and continues rendering
         let opts = CompileOptions { limits: CompileLimits { max_links: limit } }
         let page = comp.compile_page("cap.md", doc, opts)
         assert page.links.len() == limit
+        assert page.links_truncated == (limit < 4u64)
         assert page.dependencies.len() == std.num.min<u64>(limit, 3u64)
         assert page.plain_text == "a b extra x@y.net"
         assert page.html.contains("mailto:x@y.net")
@@ -1127,5 +1128,63 @@ test "property: every raw-mode budget preserves the metadata of exactly the comp
             && page.plain_text == expected.plain_text && page.headings == expected.headings
             && page.toc == expected.toc && page.links == expected.links
             && page.dependencies == expected.dependencies
+    }
+}
+
+test "extraction regression: escaped document extensions use the source directory of index pages" {
+    let doc = "[next](next%2Emd?lang=en#top) [also](next.md?lang=en#top) [third](next.m%64)"
+    let page = compile_markdown("docs/sub/index.md", doc, CompileOptions.default())
+    assert page.links.len() == 3u64
+    assert page.links[0u64].target == "next%2Emd?lang=en#top"
+    assert page.links[0u64].anchor == .Some("top")
+    for link in page.links {
+        assert link.kind == .InternalPage
+        assert link.resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/sub/next" })
+    }
+    assert page.dependencies.is_empty()
+}
+
+test "extraction regression: escaped asset extensions preserve targets and deduplicate paths" {
+    let doc = "[report](report%2Epdf?v=1) [b](book.p%64f) [again](report.pdf) [literal](raw%252Epdf)"
+    let page = compile_markdown("docs/sub/index.md", doc, CompileOptions.default())
+    assert page.links.len() == 4u64
+    assert page.links[0u64].target == "report%2Epdf?v=1"
+    assert page.links[0u64].kind == .Asset
+    assert page.links[1u64].kind == .Asset
+    assert page.links[2u64].resolved_route == page.links[0u64].resolved_route
+    assert page.links[3u64].kind == .InternalPage
+    assert page.links[3u64].resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/raw%252Epdf" })
+    assert page.dependencies.len() == 2u64
+    assert page.dependencies[0u64].path == "docs/sub/report.pdf"
+    assert page.dependencies[1u64].path == "docs/sub/book.pdf"
+}
+
+test "extraction regression: suppressed warnings still mark incomplete links across worker reuse" {
+    let comp = MarkdownCompiler.new()
+    let opts = CompileOptions { limits: CompileLimits { max_links: 1u64, max_diagnostics: 0u64 } }
+    let page = comp.compile_page("p.md", "[first](page.md) ![Logo](logo.png)", opts)
+    assert page.html.contains("<img src=\"logo.png\"")
+    assert page.links.len() == 1u64
+    assert page.dependencies.is_empty()
+    assert page.diagnostics.is_empty()
+    assert page.links_truncated
+    let next = comp.compile_page("p.md", "![Logo](logo.png)", opts)
+    assert !next.links_truncated
+    assert next.dependencies.len() == 1u64
+}
+
+test "link truncation follows the retained prefix when an incomplete heading rolls back" {
+    let prefix = "[first](page.md)\n\n"
+    let doc = "${prefix}## ![Logo](logo.png) more\n"
+    let full = compile_markdown("p.md", doc, CompileOptions.default())
+    for raw in [false, true] {
+        let opts = CompileOptions {
+            allow_raw_html: raw,
+            limits: CompileLimits { max_links: 1u64, max_output_bytes: full.html.len() - 1u64 },
+        }
+        let page = compile_markdown("p.md", doc, opts)
+        assert count_diag_code(page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+        assert page.html == compile_markdown("p.md", prefix, opts).html
+        assert !page.links_truncated
     }
 }

@@ -85,6 +85,7 @@ priv struct RenderMark {
     priv html: html.Buffer.Mark,
     priv plain_len: u64 = 0u64,
     priv links_len: u64 = 0u64,
+    priv links_truncated: bool = false,
     priv deps_len: u64 = 0u64,
     priv open_depth: u64 = 0u64,
     priv close_bytes: u64 = 0u64,
@@ -97,7 +98,7 @@ priv struct RenderScratch {
     priv pending_space: bool,
     priv links: Vec<ExtractedLink>,
     priv label_start: Option<(u64, u64)>,
-    priv warned_links: bool,
+    priv links_truncated: bool,
     priv dependencies: Vec<PageDependency>,
     priv asset_paths: Set<str>,
     priv alt_buf: std.bytes.Bytes,
@@ -131,7 +132,7 @@ priv fn RenderScratch.new() -> RenderScratch {
         pending_space: false,
         links: [],
         label_start: .None,
-        warned_links: false,
+        links_truncated: false,
         dependencies: [],
         asset_paths: Set.new<str>(),
         alt_buf: std.bytes.Bytes.new(),
@@ -166,7 +167,7 @@ priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.pending_space = false
     s.links.clear()
     s.label_start = .None
-    s.warned_links = false
+    s.links_truncated = false
     s.dependencies.clear()
     s.asset_paths.clear()
     s.alt_buf.clear()
@@ -777,6 +778,7 @@ priv fn render_mark(s: RenderScratch) -> RenderMark {
         html: s.html_buf.mark(),
         plain_len: s.page_text.len(),
         links_len: s.links.len(),
+        links_truncated: s.links_truncated,
         deps_len: s.dependencies.len(),
         open_depth: s.open_tags.len(),
         close_bytes: s.pending_close_bytes,
@@ -801,6 +803,7 @@ priv fn restore_render_mark(mut s: RenderScratch, mark: RenderMark) {
     s.page_text.truncate(mark.plain_len)
     s.pending_space = false
     s.links.truncate(mark.links_len)
+    s.links_truncated = mark.links_truncated
     s.label_start = .None
     for i in mark.deps_len..s.dependencies.len() {
         let _ = s.asset_paths.remove(s.dependencies[i].path)
@@ -1160,8 +1163,8 @@ priv fn record_link(
     source_path: str,
 ) {
     if s.links.len() >= limits.max_links {
-        if !s.warned_links {
-            s.warned_links = true
+        if !s.links_truncated {
+            s.links_truncated = true
             emit_located_diag(
                 mut diags,
                 move bdocs.core.Diagnostic.warning("BD_CMP_LINKS_LIMIT", "link count exceeded CompileLimits.max_links"),
@@ -1831,6 +1834,7 @@ pub fn MarkdownCompiler.compile_page(
         headings,
         toc,
         links,
+        links_truncated: comp.scratch.links_truncated,
         dependencies,
         requires_js: false,
         script_policy,

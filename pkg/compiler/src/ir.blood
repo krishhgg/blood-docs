@@ -171,6 +171,9 @@ pub struct CompiledPage {
     pub headings: Vec<Heading>,
     pub toc: Vec<TocEntry>,
     pub links: Vec<ExtractedLink>,
+    /// True when max_links dropped a link, even if the warning was suppressed.
+    /// Dependencies may be incomplete. A page with this flag must not be cached.
+    pub links_truncated: bool = false,
     pub dependencies: Vec<PageDependency>,
     pub requires_js: bool,
     pub script_policy: ScriptPolicy,

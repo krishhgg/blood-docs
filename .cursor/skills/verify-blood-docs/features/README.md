@@ -38,3 +38,4 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 
 - [CLI Basics](cli-basics.md) — `blood-docs` version banner, help output, and unknown command handling.
 - [Benchmark CLI](benchmark-cli.md) — `bdocs-bench` Phase 1A baseline parser benchmark, multi-worker checksum determinism, zero-warmup summary clarity, and strict argument bounds.
+- [Markdown Extraction](markdown-extraction.md) — compiler API output, route resolution, dependency completeness and compiler reuse.

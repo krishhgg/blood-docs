@@ -109,7 +109,9 @@ pub fn classify_and_resolve_link(source_path: str, raw_target: str, is_image: bo
     }
 
     let path = target[0u64..end]
-    let suffix = lower[0u64..end]
+    // Classify the canonical suffix before choosing the base. Resolve the original spelling
+    // so leading parent segments survive and literal %25 escapes are never decoded twice.
+    let suffix = std.text.ascii_lower_str(bdocs.core.normalize_route_path(path))
     let asset = is_image || is_asset_path(suffix)
     let doc = suffix.ends_with(".md") || suffix.ends_with(".mdx") || suffix.ends_with(".markdown")
     let route = resolve_url_path(source_path, path, asset || doc)
