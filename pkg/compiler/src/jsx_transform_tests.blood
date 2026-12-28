@@ -410,3 +410,66 @@ test "jsx normalizes member separators and checks Unicode name characters" {
     let invalid: Vec<str> = ["<🚀/>", "<UI.🚀/>", "<X 🚀/>", "<X🚀/>", "<X²/>", "<X①/>", "<Ⓐ/>"]
     for src in invalid { assert jsx_error(src, "BD_JSX_INVALID_SYNTAX") }
 }
+
+test "jsx distinguishes completed declarations from continued initializers" {
+    let declarations: Vec<str> = [
+        "let x", "var x", "let x, y", "let x=1,y", "var a=foo(2,3), y", "let x = {n:1}, y",
+        "export let x", "export var y", "export {}", "const y=2; export {y}",
+        "export * from 'node:path'", "export * as path from 'node:path'", "export {join}\n from 'node:path'",
+        "import 'node:fs'", "import fs from 'node:fs'", "import * as path from 'node:path'",
+        "import fs,{stat as st} from 'node:fs'", "import {join}\n from\n 'node:path'",
+        "import json from 'data:application/json,%7B%7D' with {type:'json'}",
+        "export {default as data} from 'data:application/json,%7B%7D' with {type:'json'}",
+        "let async", "let of", "var from", "let \\u0078", "let 变量", "let\nx",
+    ]
+    let breaks: Vec<str> = ["\n", "/*\n*/"]
+    for decl in declarations {
+        for gap in breaks {
+            let prefix = "$decl$gap"
+            assert js_identity("${prefix}/[<x/>]/.test(\"j\") ? console.log(true) : console.log(false);")
+            assert jsx_case("${prefix}<div/>;", "${prefix}_jsx(\"div\", {});")
+        }
+    }
+    let continued: Vec<str> = [
+        "let x = 8\n/ 2", "var x = 3\n<4 && 5>1", "const x = foo\n(4)", "let x\n=8\n/2",
+        "let y\n, x=8\n/2", "export var x = 8/*\n*//2", "let x = [4]\n[0]", "let x = {v: 8}\n.v/2",
+        "let x = ({let:8}).let\n/2", "let x = ({import:8}).import\n/2", "export default {}\n/2",
+        "import.meta.url.length\n/2", "import('node:fs')\n instanceof Promise",
+        "const from=5; import 'node:fs'\nfrom < 2", "const assert=5; export {}\nassert < 2",
+    ]
+    for expr in continued {
+        assert jsx_case("$expr; <i/>;", "$expr; _jsx(\"i\", {});")
+    }
+    assert js_identity("let < 2;")
+}
+
+test "jsx treats private names as identifiers even when they contain keywords" {
+    let names: Vec<str> = ["in", "if", "return", "class", "for", "await", "extends", "new", "yield", "\\u0069n"]
+    for name in names {
+        let head = "class C { #$name=1; f(){return "
+        let prop = "this.#$name"
+        assert js_identity("$head$prop < 2} } console.log(new C().f())")
+        assert js_identity("$head#$name in this} }")
+        assert jsx_case("${head}<i>{#$name in this}</i>} }", "${head}_jsx(\"i\", { children: #$name in this })} }")
+        assert jsx_case("${head}<i>{$prop}</i>} }", "${head}_jsx(\"i\", { children: $prop })} }")
+        let prefix = "$head$prop / 2} } export default "
+        assert jsx_case("${prefix}<i>{new C().f()}</i>", "${prefix}_jsx(\"i\", { children: new C().f() })")
+    }
+}
+
+test "jsx distinguishes missing operands from array holes and trailing arguments" {
+    let bad: Vec<str> = [
+        "<p>{,1}</p>", "<p>{x + , 1}</p>", "<X value={f(1 + , 2)}/>", "<i>{foo[]}</i>",
+        "<i>{foo[/* empty */]}</i>", "<i>{foo?.[]}</i>", "<p>{f(,2)}</p>", "<p>{f(1,,2)}</p>",
+        "<p>{(x,)}</p>", "<p>{(,x)}</p>", "<p>{[x+,2]}</p>", "<p>{foo[x,]}</p>",
+        "<p>{foo[,x]}</p>", "<p>{x. ,2}</p>",
+    ]
+    for src in bad { assert jsx_error(src, "BD_JSX_INVALID_SYNTAX") }
+    assert jsx_bare("<p>{,1}</p>").diagnostics[0u64].col == 5u64
+    assert jsx_bare("<i>{foo[]}</i>").diagnostics[0u64].col == 9u64
+    let valid: Vec<str> = [
+        "[,,1,]", "[]", "[foo[0],,2]", "foo?.[0]", "f(1,)", "f()", "f?.()", "g()(1,)[0]",
+        "(x,1)", "(x, y,)=>x+y", "(() => [])()", "f(...[1,2],)", "()=>{for(const [] of [[]]){} }",
+    ]
+    for expr in valid { assert jsx_case("<p>{$expr}</p>", "_jsx(\"p\", { children: $expr })") }
+}
