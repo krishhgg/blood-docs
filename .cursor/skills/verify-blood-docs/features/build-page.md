@@ -6,6 +6,8 @@ Build one HTML document from a Markdown file. Read the Quickstart offline, follo
 
 - Native fragment links for duplicate and Unicode headings, optional nested contents and escaped page metadata.
 - Embedded light and dark styles, keyboard navigation and a script-free article.
+- Refusal of arguments that are not valid UTF-8, so a damaged name never selects a different file.
+- Specific messages for rejected arguments, sources and outputs.
 - Bounded UTF-8 input, file identity checks and atomic replacement in an existing directory.
 
 ## How to get to it (user POV)
@@ -14,7 +16,7 @@ Run `mkdir -p dist` followed by `./blood-docs build --page docs/quickstart.md --
 
 ## Driving it with verify-blood-docs.sh
 
-After launch and doctor, run from the repository root as an unprivileged user with Python 3.8+ on Linux or macOS. Use a fresh run ID. The final drive runs the release binary for each fixture and records commands, exit codes and diagnostics in `page-cases.stdout`.
+After launch and doctor, run from the repository root as an unprivileged user with Python 3.8+ on Linux or macOS. Use a fresh run ID. The `page-cases` and `page-names` drives run the release binary for each fixture and record commands, exit codes and diagnostics in their `.stdout` files.
 
 ```sh
 (
@@ -64,10 +66,23 @@ def build(status, source=src, target=dst):
     return run(status, "--page", source, "--out", target)
 
 src.write_bytes(b"# First")
-for args in [[], ["--page", src], ["--page", src, "--page", src],
-             ["--out", dst, "--out", dst], ["--page", "x.mdx", "--out", dst],
-             ["--site", src, "--out", dst], ["--page", src, "--out", "x.txt"]]:
-    run(2, *args)
+for args, reason in [
+    ([], b"missing --page"),
+    (["--page", src], b"missing --out"),
+    (["--page", src, "--out"], b"--out needs a path"),
+    (["--page", src, "--page", src], b"--page was given more than once"),
+    (["--out", dst, "--out", dst], b"--out was given more than once"),
+    (["--page", "x.mdx", "--out", dst], b"'x.mdx' must end in lowercase '.md'"),
+    (["--page", "x.markdown", "--out", dst], b"'x.markdown' must end in lowercase '.md'"),
+    (["--page", "x.MD", "--out", dst], b"'x.MD' must end in lowercase '.md'"),
+    (["--page", src, "--out", "x.htm"], b"'x.htm' must end in lowercase '.html'"),
+    (["--page", "-x.md", "--out", dst], b"Write it as './-x.md'"),
+    (["--page", src, "--out", "-x.html"], b"Write it as './-x.html'"),
+    (["--site", src, "--out", dst], b"unknown option '--site'"),
+    (["--page", src, "--out", dst, "extra"], b"unexpected argument 'extra'"),
+]:
+    error = run(2, *args)
+    assert reason in error and b"Usage: blood-docs build" in error
 assert not dst.exists()
 build(0, src.absolute(), dst.absolute())
 assert stat.S_IMODE(dst.stat().st_mode) == 0o600
@@ -117,11 +132,25 @@ os.mkfifo("pipe.md")
 os.mkfifo("pipe.html")
 Path("dir.md").mkdir()
 Path("dir.html").mkdir()
-for path in ["missing.md", "link.md", "dir.md", "pipe.md"]:
-    build(1, path)
+for path, reason in [
+    ("missing.md", "No such file"),
+    ("link.md", "the source is a symbolic link"),
+    ("dir.md", "the source is a directory"),
+    ("pipe.md", "the source is a pipe, socket or device"),
+]:
+    error = build(1, path).decode()
+    assert error.startswith(f"error: {path}: ") and reason in error
     assert dst.read_bytes() == old
-for path in ["sub/../alias.html", "link.html", "dangling.html", "pipe.html", "dir.html", "missing/out.html"]:
-    build(1, src, path)
+for path, reason in [
+    ("sub/../alias.html", "same file as the source"),
+    ("link.html", "the output is a symbolic link"),
+    ("dangling.html", "the output is a symbolic link"),
+    ("pipe.html", "the output is a pipe, socket or device"),
+    ("dir.html", "the output is a directory"),
+    ("missing/out.html", "cannot write the output"),
+]:
+    error = build(1, src, path).decode()
+    assert error.startswith(f"error: {path}: ") and reason in error
     assert src.read_bytes() == b"# Second" and dst.read_bytes() == old
 assert src.samefile("alias.html") and not Path("missing").exists()
 assert all(Path(p).is_symlink() for p in ["link.md", "link.html", "dangling.html"])
@@ -152,15 +181,84 @@ assert b"BD_MD_RAW_HTML" in build(0)
 html = dst.read_bytes()
 assert b"<nav" not in html and b"<script" not in html
 assert b"&lt;/title&gt; &amp; &quot;text&quot;" in html and b"&quot;&gt;&lt;script&gt;" in html
+src.write_bytes(b'---\ntitle: "a\\0b"\ndescription: "c\\0d"\n---\n## e\0f\n')
+build(0)
+html = dst.read_text(encoding="utf-8")
+assert "\0" not in html and "<title>a\ufffdb</title>" in html
+assert 'content="c\ufffdd"' in html and ">e\ufffdf</a>" in html
+src.write_bytes(b'---\ndescription: "   "\n---\nText')
+build(0)
+assert b'name="description"' not in dst.read_bytes()
 src.write_bytes(b"## Wide\n\n```sh\n" + b"x"*400 + b"\n```\n\n| A | B |\n| --- | --- |\n| " + b"W"*300 + b" | End |\n")
 build(0)
 (ev / "wide.html").write_bytes(dst.read_bytes())
 print("PASS replacement, recovery, limits, paths, escaping and wide fixture")
 PY
+"$SCRIPT" drive page-names -- python3 - <<'PY'
+import os, subprocess
+
+os.mkdir("names")
+os.chdir("names")
+exe = os.fsencode(os.environ["BDOCS_BIN"])
+good = "\ufffd".encode()
+
+def files():
+    return {
+        os.path.join(base, name): open(os.path.join(base, name), "rb").read()
+        for base, _, names in os.walk(b".") for name in names
+    }
+
+def run(status, *args):
+    result = subprocess.run([exe, *args], capture_output=True, timeout=15)
+    print(args, result.returncode, result.stderr, flush=True)
+    assert result.returncode == status and not result.stdout
+    return result.stderr
+
+def put(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+# Lookalikes hold U+FFFD, which is what a lossy decode of 0xff produces.
+put(b"note.md", b"# Note")
+os.mkdir(good)
+put(good + b".md", b"# Lookalike")
+put(good + b".html", b"KEEP")
+put(good + b"/in.md", b"# Lookalike")
+put(good + b"/out.html", b"KEEP")
+try:
+    put(b"\xff.md", b"# Real")
+except OSError as error:
+    print("filesystem refuses invalid UTF-8 names", error)
+before = files()
+failed = []
+for label, source, target, position in [
+    ("source", b"\xff.md", b"new.html", 3),
+    ("output", b"note.md", b"\xff.html", 5),
+    ("source directory", b"\xff/in.md", b"new.html", 3),
+    ("output directory", b"note.md", b"\xff/out.html", 5),
+]:
+    try:
+        error = run(2, b"build", b"--page", source, b"--out", target)
+        assert b"argument %d is not valid UTF-8" % position in error
+        assert files() == before
+    except AssertionError:
+        failed.append(label)
+        for path in files().keys() - before.keys():
+            os.unlink(path)
+        for path, data in before.items():
+            put(path, data)
+assert not failed, failed
+assert b"argument 1 is not valid UTF-8" in run(2, b"\xff")
+
+# A name that really contains U+FFFD is an ordinary file.
+run(0, b"build", b"--page", good + b"/in.md", b"--out", good + b".html")
+assert b"<title>Lookalike</title>" in files()[b"./" + good + b".html"]
+print("PASS invalid UTF-8 names refused, U+FFFD names accepted")
+PY
 )
 ```
 
-Open the saved `quickstart.html` and `wide.html` offline with JavaScript disabled. Reload with network recording enabled and check for zero subresource requests and zero script elements. Tab to the skip link, toggle the contents with the keyboard, follow both “Check the result” links and “Café notes”, and check the back-to-top link. Copy the build command and compare with the source. At 320 px, 375 px and desktop widths in both color schemes, check visible focus and readable text. Each field name in the guide table should fit on one line. Verify that long code wraps and the wide table can scroll to the last cell without page-wide horizontal scrolling.
+Open the saved `quickstart.html` and `wide.html` offline with JavaScript disabled. Reload with network recording enabled and check for zero subresource requests and zero script elements. Tab to the skip link, toggle the contents with the keyboard, follow both “Check the result” links and “Café notes”, and check the back-to-top link. Copy the build command and compare with the source. At 320 px, 375 px and desktop widths in both color schemes, check visible focus and readable text. At 320 px, build a page titled `# Troubleshooting` and check that the word stays on one line. Each field name in the guide table should fit on one line. Verify that long code wraps and the wide table can scroll to the last cell without page-wide horizontal scrolling.
 
 ## Gotchas
 

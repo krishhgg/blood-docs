@@ -58,14 +58,30 @@ test "page build preserves the old file or absence, cleans up and recovers after
     }
 }
 
+priv fn usage_error(args: [str]) -> str {
+    match try build_paths(args) {
+        .Ok(_) => "",
+        .Err(err) => err.message,
+    }
+}
+
 test "page build requires exactly one Markdown source and HTML destination" {
-    assert build_paths(["--out", "d/o.html", "--page", "./-in.md"]) is .Some(_)
-    assert build_paths(["--page", "p.md", "--out", "o.html"]) is .Some(_)
-    assert build_paths(["--page", "p.md"]) is .None
-    assert build_paths(["--out", "o.html", "--out", "q.html"]) is .None
-    assert build_paths(["--page", "p.md", "--page", "q.md"]) is .None
-    assert build_paths(["--page", "p.mdx", "--out", "o.html"]) is .None
-    assert build_paths(["--page", "--bad.md", "--out", "o.html"]) is .None
-    assert build_paths(["--page", "p.md", "--out", "o.htm"]) is .None
-    assert build_paths(["--page", "p.md", "--out", "o.html", "extra"]) is .None
+    let paths = build_paths(["--out", "d/o.html", "--page", "./-in.md"])?
+    assert paths.source == "./-in.md" && paths.target == "d/o.html"
+    assert build_paths(["--page", "p.md", "--out", "o.html"])?.source == "p.md"
+    assert usage_error([]) == "missing --page INPUT.md"
+    assert usage_error(["--page", "p.md"]) == "missing --out OUTPUT.html"
+    assert usage_error(["--out", "o.html"]) == "missing --page INPUT.md"
+    assert usage_error(["--page", "p.md", "--out"]) == "--out needs a path"
+    assert usage_error(["--page", "--out", "o.html"]) == "--page needs a path"
+    assert usage_error(["--out", "o.html", "--out", "q.html"]).contains("--out was given more than once")
+    assert usage_error(["--page", "p.md", "--page", "q.md"]).contains("--page was given more than once")
+    for bad in ["p.mdx", "p.markdown", "p.MD", ""] {
+        assert usage_error(["--page", bad.clone(), "--out", "o.html"]).contains("--page '$bad' must end in lowercase '.md'")
+    }
+    assert usage_error(["--page", "p.md", "--out", "o.htm"]).contains("--out 'o.htm' must end in lowercase '.html'")
+    assert usage_error(["--page", "-p.md", "--out", "o.html"]).contains("Write it as './-p.md'")
+    assert usage_error(["--page", "p.md", "--out", "--o.html"]).contains("Write it as './--o.html'")
+    assert usage_error(["--site", "p.md", "--out", "o.html"]).contains("unknown option '--site'")
+    assert usage_error(["--page", "p.md", "--out", "o.html", "extra"]).contains("unexpected argument 'extra'")
 }

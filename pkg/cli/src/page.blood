@@ -22,13 +22,15 @@ priv fn check_size(bytes: u64, limit: u64) fails { PageError } {
 }
 
 // Buffer.text escapes all five special characters for text and quoted attributes.
+// NUL is not valid in HTML, so match the article renderer and write U+FFFD.
 // Bound the expansion of even a multi-megabyte frontmatter scalar as we write it.
 priv fn escaped(mut out: html.Buffer, value: str, limit: u64) fails { PageError } {
     let start = 0u64
     while start < value.len() {
         let end = std.num.min<u64>(start + 4096u64, value.len())
         while !value.is_char_boundary(end) { end -= 1u64 }
-        out.text(value[start..end])
+        let chunk = value[start..end].clone()
+        out.text(chunk.replace("\x00", "\u{FFFD}"))
         check_size(out.len(), limit)?
         start = end
     }
@@ -83,9 +85,9 @@ pub fn render_page(page: bdocs.compiler.CompiledPage, max_bytes: u64 = std.u64.M
     out.raw_trusted("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
     escaped(mut out, page_title(page), limit)?
     out.raw_trusted("</title>")
-    if page.frontmatter.description is .Some(description) {
+    if page.frontmatter.description is .Some(description) && !description.trim().is_empty() {
         out.raw_trusted("<meta name=\"description\" content=\"")
-        escaped(mut out, description, limit)?
+        escaped(mut out, description.trim(), limit)?
         out.raw_trusted("\">")
     }
     out.raw_trusted("<style>")
@@ -205,7 +207,7 @@ h1, h2, h3, h4, h5, h6 {
   scroll-margin-top: 2rem;
 }
 h1, h2 { font-family: Georgia, "Times New Roman", serif; text-wrap: balance }
-h1 { font-size: clamp(2.65rem, 7vw, 4.5rem); letter-spacing: -.05em; line-height: 1.06 }
+h1 { font-size: clamp(2rem, 7vw, 4.5rem); letter-spacing: -.05em; line-height: 1.06 }
 h2 { font-size: clamp(1.85rem, 4vw, 2.35rem); padding-top: .9em; border-top: 1px solid var(--line) }
 h3 { font-size: 1.3rem }
 h4, h5, h6 { font-size: 1em }

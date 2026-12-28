@@ -20,3 +20,15 @@ test "dispatch unknown command returns exit 2" {
     assert code == 2u8
     assert out.contains("unknown command 'nonexistent'")
 }
+
+test "arguments that are not valid UTF-8 are refused and a real U+FFFD is kept" {
+    let good: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("build")), std.bytes.Bytes.from_vec(std.bytes.of_str("\u{FFFD}.md"))]
+    let args = utf8_args(good)?
+    assert args.len() == 2u64 && args[1] == "\u{FFFD}.md"
+    let bytes: Vec<u8> = [97u8, 255u8]
+    let bad: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("build")), std.bytes.Bytes.from_vec(move bytes)]
+    match try utf8_args(bad) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("argument 2 is not valid UTF-8 at byte 1"),
+    }
+}

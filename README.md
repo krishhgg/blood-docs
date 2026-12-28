@@ -40,7 +40,7 @@ mkdir -p dist
 
 Open `dist/quickstart.html` directly. This guide works offline and walks through editing a second page and recovering from a failed build.
 
-- Give `build` one UTF-8 `.md` file and one `.html` destination. Both paths may be relative or absolute. Prefix names beginning with a dash with `./`. The output directory must already exist.
+- Give `build` one UTF-8 `.md` file and one `.html` destination. Both paths may be relative or absolute. Paths must be valid UTF-8. Prefix names beginning with a dash with `./`. The output directory must already exist.
 - Raw HTML is escaped. Warnings go to stderr. Links and images keep their compiled URLs, so relative references resolve from the output location. Supply your own assets. External resources may require a network connection.
 - The default limits include 4 MiB of input, 8 MiB for the complete HTML document, 2,048 headings and 8,192 links. Drafts, compilation errors and incomplete link inventories prevent publication. Exit status is `0` on success, `1` on a build failure and `2` for invalid arguments.
 - Use stable directories you control. The OS follows symlinked parent directories. Final symlinks, non-regular files and output aliases of the input are rejected. The CLI stages a sibling and renames it over the destination after validation. New files request mode `0600`. Replacements keep only the previous owner read/write bits. The umask can restrict both further. Check permissions before sharing.

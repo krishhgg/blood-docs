@@ -16,6 +16,14 @@ test "reading page keeps the article verbatim and escapes metadata and nested na
     assert bdocs.compiler.is_strict_zero_js_html(doc)
 }
 
+test "reading page replaces NUL in metadata and contents and omits a blank description" {
+    let doc = render_page(markdown("---\ntitle: \"a\\0b\"\ndescription: \" c\\0d \"\n---\n## e\x00f"))?
+    assert !doc.contains("\x00")
+    assert doc.contains("<title>a\u{FFFD}b</title><meta name=\"description\" content=\"c\u{FFFD}d\">")
+    assert doc.contains(">e\u{FFFD}f</a>")
+    assert !render_page(markdown("---\ndescription: '   '\n---\nText"))?.contains("name=\"description\"")
+}
+
 test "reading page picks the first nonblank title and honors the author's TOC range" {
     let doc = render_page(markdown("---\ntitle: '  '\n---\n# A & B\n# C\n##### Deep"))?
     assert doc.contains("<title>A &amp; B</title>")
