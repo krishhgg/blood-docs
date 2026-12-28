@@ -31,6 +31,8 @@ test "CompileLimits and CompileOptions defaults match specification" {
     assert !options.allow_raw_html
     assert options.math_enabled
     assert options.mermaid_enabled
+    assert !options.syntax_highlight
+    assert !options.line_numbers
     assert options.toc_min_depth == 2u64
     assert options.toc_max_depth == 4u64
     assert options.limits == limits

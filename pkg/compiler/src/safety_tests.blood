@@ -399,3 +399,28 @@ test "verify_html_script_policy_bounded reports exact incremental UTF-8/CRLF lin
     assert capped[0u64] == all[0u64]
     assert capped[1u64] == all[1u64]
 }
+
+test "tag and URL attribute names match in any letter case and only at full length" {
+    let names: Vec<(str, str, str)> = [
+        ("<", "script", ">1</script>"), ("<iframe ", "srcdoc", "=x>"),
+        ("<a ", "src", "=javascript:x>"), ("<a ", "href", "=javascript:x>"), ("<a ", "data", "=javascript:x>"),
+        ("<a ", "ping", "=javascript:x>"), ("<a ", "action", "=javascript:x>"), ("<a ", "poster", "=javascript:x>"),
+        ("<a ", "formaction", "=javascript:x>"), ("<a ", "xlink:href", "=javascript:x>"),
+        ("<", "link", " rel=modulepreload>"),
+    ]
+    for (before, name, after) in names {
+        let len = name.len()
+        let mixed = "${name[0u64..1u64].upper()}${name[1u64..len - 1u64]}${name[len - 1u64..len].upper()}"
+        for shown in [name.clone(), name.upper(), mixed] {
+            assert !is_strict_zero_js_html("$before$shown$after")
+        }
+        for near in ["${name}x", "x$name", name[0u64..len - 1u64].clone()] {
+            assert is_strict_zero_js_html("$before$near$after")
+        }
+    }
+    // The text of these elements is not markup, so a tag inside it is harmless.
+    for name in ["style", "textarea", "title", "STYLE", "TextArea", "tITLE"] {
+        assert is_strict_zero_js_html("<$name><img onerror=1></$name>")
+        assert !is_strict_zero_js_html("<${name}x><img onerror=1></${name}x>")
+    }
+}

@@ -909,33 +909,15 @@ pub fn verify_html_script_policy_bounded(
         }
         let name_end = p
 
-        let is_script_tag = std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "script")
-        let is_style_tag = !is_script_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "style")
-        let is_textarea_tag = !is_script_tag
-            && !is_style_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "textarea")
-        let is_title_tag = !is_script_tag
-            && !is_style_tag
-            && !is_textarea_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "title")
-        let is_link_tag = !is_script_tag
-            && !is_style_tag
-            && !is_textarea_tag
-            && !is_title_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "link")
-        let is_font_tag = !is_script_tag
-            && !is_style_tag
-            && !is_textarea_tag
-            && !is_title_tag
-            && !is_link_tag
-            && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "font")
-        let is_annotation_xml = !is_script_tag
-            && !is_style_tag
-            && !is_textarea_tag
-            && !is_title_tag
-            && !is_link_tag
-            && !is_font_tag
+        // Check the length first. Highlighted pages carry thousands of `span` tags.
+        let name_len = name_end - name_start
+        let is_script_tag = name_len == 6u64 && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "script")
+        let is_style_tag = name_len == 5u64 && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "style")
+        let is_textarea_tag = name_len == 8u64 && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "textarea")
+        let is_title_tag = name_len == 5u64 && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "title")
+        let is_link_tag = name_len == 4u64 && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "link")
+        let is_font_tag = name_len == 4u64 && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "font")
+        let is_annotation_xml = name_len == 14u64
             && std.bytes.eq_ignore_ascii_case(bytes, name_start, name_end, "annotation-xml")
 
         let tag_loc = if is_script_tag || is_link_tag {
@@ -1027,7 +1009,7 @@ pub fn verify_html_script_policy_bounded(
                     return diags
                 }
             }
-            if std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "srcdoc") {
+            if attr_end - attr_start == 6u64 && std.bytes.eq_ignore_ascii_case(bytes, attr_start, attr_end, "srcdoc") {
                 let loc = cursor.advance_to(html_str, attr_start)
                 diags.push(make_safety_diag_at(
                     loc,
