@@ -78,12 +78,13 @@ priv fn resolve_url_path(source_path: str, path: str, use_source_dir: bool) -> b
 /// route once for filesystem use, including encoded separators, dot segments and literal percent.
 pub fn classify_and_resolve_link(source_path: str, raw_target: str, is_image: bool) -> LinkResolution {
     let raw: [u8] = raw_target
-    let target = std.text.from_utf8_lossy(trimmed_url_slice(raw))
+    // Match HTML's replacement of embedded NULs before route normalization drops controls.
+    let target = std.text.from_utf8_lossy(trimmed_url_slice(raw)).replace("\x00", "\u{FFFD}")
     let lower = std.text.ascii_lower_str(target)
     if lower.starts_with("mailto:") {
         return LinkResolution { kind: .Mailto, target }
     }
-    if lower.starts_with("http://") || lower.starts_with("https://")
+    if lower.starts_with("http:") || lower.starts_with("https:")
         || lower.starts_with("tel:") || lower.starts_with("//")
     {
         return LinkResolution { kind: .External, target }

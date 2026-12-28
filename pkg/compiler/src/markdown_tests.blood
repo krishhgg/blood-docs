@@ -933,6 +933,49 @@ title: Demo
     assert count_diag_code(page.diagnostics.view_of(), "BD_MD_UNSAFE_URL") == 2u64
 }
 
+test "extraction keeps HTTP destinations external without a double slash" {
+    let doc = "[a](http:example.test/report.pdf) ![b](HtTpS:/example.test/a.png) [bad](httpx:local.pdf)"
+    let page = compile_markdown("docs/sub/index.md", doc, CompileOptions.default())
+    assert page.html == "<p><a href=\"http:example.test/report.pdf\">a</a> <img src=\"HtTpS:/example.test/a.png\" alt=\"b\"> bad</p>\n"
+    assert count_diag_code(page.diagnostics.view_of(), "BD_MD_UNSAFE_URL") == 1u64
+    assert page.links.len() == 2u64
+    assert page.links[0u64].target == "http:example.test/report.pdf"
+    assert page.links[1u64].target == "HtTpS:/example.test/a.png"
+    for link in page.links {
+        assert link.kind == .External
+        assert link.resolved_route.is_none()
+    }
+    assert page.dependencies.is_empty()
+}
+
+test "extraction replaces embedded NULs like HTML and preserves percent escapes across reuse" {
+    let worker = MarkdownCompiler.new()
+    let path = "docs/sub/index.md"
+    let opts = CompileOptions.default()
+    let doc = "![y](p\x00ic.png) [x](b\x00ook.pdf)"
+    let page = worker.compile_page(path, doc, opts)
+    assert page.html == "<p><img src=\"p\u{FFFD}ic.png\" alt=\"y\"> <a href=\"b\u{FFFD}ook.pdf\">x</a></p>\n"
+    assert page.links.len() == 2u64
+    assert page.links[0u64].kind == .Asset && page.links[0u64].target == "p\u{FFFD}ic.png"
+    assert page.links[1u64].kind == .Asset && page.links[1u64].target == "b\u{FFFD}ook.pdf"
+    assert page.links[0u64].resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/sub/p%EF%BF%BDic.png" })
+    assert page.dependencies.len() == 2u64
+    assert page.dependencies[0u64].path == "docs/sub/p\u{FFFD}ic.png"
+    assert page.dependencies[1u64].path == "docs/sub/b\u{FFFD}ook.pdf"
+
+    let encoded = "![y](p%00ic.png) [x](b%2500ook.pdf)"
+    let next = worker.compile_page(path, encoded, opts)
+    assert next == compile_markdown(path, encoded, opts)
+    assert next.html == "<p><img src=\"p%00ic.png\" alt=\"y\"> <a href=\"b%2500ook.pdf\">x</a></p>\n"
+    assert next.links.len() == 2u64
+    assert next.links[0u64].target == "p%00ic.png"
+    assert next.links[1u64].target == "b%2500ook.pdf"
+    assert next.dependencies.len() == 2u64
+    assert next.dependencies[0u64].path == "docs/sub/pic.png"
+    assert next.dependencies[1u64].path == "docs/sub/b%00ook.pdf"
+    assert worker.compile_page(path, doc, opts) == page
+}
+
 test "extraction caps links and dependencies, warns once and continues rendering" {
     let doc = "[a](a.pdf)\n\n![b](b.png)\n\n[extra](c.json) <x@y.net>\n"
     let comp = MarkdownCompiler.new()
