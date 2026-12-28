@@ -1,0 +1,128 @@
+namespace bdocs.compiler
+
+@derive(Copy, Eq)
+priv enum ScanMode {
+    Disabled,
+    MdxCandidates,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CandidateKind {
+    Path,
+    SelfClosing,
+}
+
+/// Physical UTF-8 ranges into the original source. Even an HTML name like
+/// `<DIV />` can match. Recognition grants no permission to expand or emit it.
+@derive(Copy, Eq, Show)
+priv struct ScanHit {
+    priv kind: CandidateKind,
+    priv syntax: SourceSpan,
+    priv name: SourceSpan,
+}
+
+// Each segment starts with an ASCII letter and continues with ASCII alphanumerics.
+priv fn scan_segment(bytes: [u8], start: u64) -> u64 {
+    if start >= bytes.len() || !std.text.is_ascii_alpha(bytes[start]) {
+        return start
+    }
+    let end = start + 1u64
+    while end < bytes.len() && std.text.is_ascii_alnum(bytes[end]) {
+        end += 1u64
+    }
+    end
+}
+
+// Normalized spans can cover removed prefixes or different line endings.
+// Only accept a nonempty, contiguous, byte-identical spelling.
+priv fn scan_physical_span(
+    batch: md.Batch,
+    normalized: md.Span,
+    src: str,
+    body_offset: u64,
+) -> Option<SourceSpan> {
+    let raw = batch.source_span(normalized)
+    if body_offset > src.len() || raw.end > src.len() - body_offset
+        || raw.is_empty() || raw.len() != normalized.len()
+    {
+        return .None
+    }
+    let span = SourceSpan.new(raw.start, raw.end).shift(body_offset)
+    let bytes: [u8] = src
+    if !src.is_char_boundary(span.start) || !src.is_char_boundary(span.end)
+        || !std.bytes.eq(bytes[span.start..span.end], normalized.slice(batch.text))
+    {
+        return .None
+    }
+    .Some(span)
+}
+
+/// Observe a complete GFM leaf while its batch is borrowed. Only a paragraph
+/// like `{site.Title2}` or a single raw `<Card/>` or `<Card />` qualifies.
+/// No inline decoding, reference lookup, or second Markdown parse.
+priv fn scan_leaf(
+    dialect: DocDialect,
+    mode: ScanMode,
+    batch: md.Batch,
+    index: u64,
+    src: str,
+    body_offset: u64,
+) -> Option<ScanHit> {
+    if dialect != .Mdx || mode != .MdxCandidates || index >= batch.events.len() {
+        return .None
+    }
+    let (kind, text) = match batch.events[index] {
+        .Para { text, .. } => (CandidateKind.Path, text),
+        .Raw { text } => (CandidateKind.SelfClosing, text),
+        _ => return .None,
+    }
+    let bytes = text.slice(batch.text)
+    let len = bytes.len()
+    if len < 3u64 {
+        return .None
+    }
+    let name_end = 1u64
+    match kind {
+        .Path => {
+            if bytes[0] != '{' || bytes[len - 1u64] != '}' {
+                return .None
+            }
+            loop {
+                let end = scan_segment(bytes, name_end)
+                if end == name_end {
+                    return .None
+                }
+                name_end = end
+                if name_end == len - 1u64 {
+                    break
+                }
+                if bytes[name_end] != '.' {
+                    return .None
+                }
+                name_end += 1u64
+            }
+        },
+        .SelfClosing => {
+            // Raw text includes a normalized LF, even at unterminated EOF.
+            if bytes[len - 1u64] == '\n' {
+                len -= 1u64
+            }
+            if len < 4u64 || bytes[0] != '<' || bytes[1] < 'A' || bytes[1] > 'Z'
+                || bytes[len - 2u64] != '/' || bytes[len - 1u64] != '>'
+            {
+                return .None
+            }
+            name_end = scan_segment(bytes, 1u64)
+            let suffix = if bytes[name_end] == ' ' { name_end + 1u64 } else { name_end }
+            if suffix != len - 2u64 {
+                return .None
+            }
+        },
+    }
+
+    let whole = md.Span { start: text.start, end: text.start + len }
+    let inner = md.Span { start: text.start + 1u64, end: text.start + name_end }
+    let .Some(syntax) = scan_physical_span(batch, whole, src, body_offset) else { return .None }
+    let .Some(name) = scan_physical_span(batch, inner, src, body_offset) else { return .None }
+    .Some(ScanHit { kind, syntax, name })
+}
