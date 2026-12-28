@@ -27,10 +27,7 @@ SCRIPT=.cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh
 EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
 stage=$(mktemp -d "/tmp/blood-docs-verify-scratch-${RUN_ID}/jsx.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-mkdir -p "$stage/pkg/bench/src"
-cp workspace.blood package.lock "$stage/"
-cp -R pkg/core pkg/compiler pkg/cli "$stage/pkg/"
-cp pkg/bench/package.blood "$stage/pkg/bench/"
+"$SCRIPT" stage "$stage"
 cat > "$stage/pkg/bench/src/verify_jsx.blood" <<'BLOOD'
 namespace bdocs.bench
 

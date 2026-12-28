@@ -34,6 +34,7 @@ Commands:
   launch                                     Build release blood-docs and bdocs-bench into scratch dir
   doctor                                     Read-only health check on built binaries
   drive [--expect-exit N] <label> -- <cmd..> Run command from scratch dir and capture proof artifacts
+  stage <dir>                                Copy the workspace into <dir>, leaving bench sources out
   cleanup                                    Remove scratch dir while preserving evidence dir
 
 Environment:
@@ -71,6 +72,40 @@ EOF
   echo "ok: launched verify-blood-docs (RUN_ID=${RUN_ID})"
   echo "  bin_dir: ${BIN_DIR}"
   echo "  evidence_dir: ${EVIDENCE_DIR}"
+}
+
+# Copy every member listed in workspace.blood. Callers supply their own entry
+# point in pkg/bench/src, so only the bench manifest is copied.
+cmd_stage() {
+  if [[ $# -ne 1 || ! -d "${1:-}" ]]; then
+    echo "error: stage requires one existing directory" >&2
+    exit 2
+  fi
+
+  local dest="$1" members member
+  members="$(sed 's|//.*||' "${REPO_ROOT}/workspace.blood" | tr '\n' ' ' \
+    | sed -n 's/.*members:[[:space:]]*\[\([^]]*\)\].*/\1/p' \
+    | tr '"' '\n' | sed -n 'n;p')"
+  if [[ $'\n'"${members}"$'\n' != *$'\npkg/bench\n'* ]]; then
+    echo "error: no pkg/bench member found in workspace.blood" >&2
+    exit 1
+  fi
+
+  cp "${REPO_ROOT}/workspace.blood" "${REPO_ROOT}/package.lock" "${dest}/"
+  while IFS= read -r member; do
+    # A glob is not expanded. It fails here instead of being skipped.
+    if [[ "${member}" == /* || "${member}" == *..* || ! -f "${REPO_ROOT}/${member}/package.blood" ]]; then
+      echo "error: cannot stage workspace member '${member}'" >&2
+      exit 1
+    fi
+    mkdir -p "${dest}/${member}"
+    if [[ "${member}" == "pkg/bench" ]]; then
+      mkdir -p "${dest}/${member}/src"
+      cp "${REPO_ROOT}/${member}/package.blood" "${dest}/${member}/"
+    else
+      cp -R "${REPO_ROOT}/${member}/." "${dest}/${member}/"
+    fi
+  done <<<"${members}"
 }
 
 cmd_doctor() {
@@ -225,6 +260,9 @@ case "${subcmd}" in
     ;;
   drive)
     cmd_drive "$@"
+    ;;
+  stage)
+    cmd_stage "$@"
     ;;
   cleanup)
     cmd_cleanup "$@"

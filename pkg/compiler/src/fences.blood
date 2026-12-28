@@ -29,7 +29,7 @@ pub fn MarkdownCompiler.compile_with_fences(
 ) -> CompiledPageWithFences {
     let scan = ScanCollector { mode: .Fences }
     let page = compile_document(mut comp, source_path, src, options, mut scan)
-    let complete = scan.mode == .Fences && analysis_complete(page)
+    let complete = scan.mode == .Fences && page.is_cacheable()
     let fences = if complete { move scan.fences } else { [] }
     CompiledPageWithFences { page, fences, complete }
 }

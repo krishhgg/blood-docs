@@ -183,3 +183,17 @@ pub struct CompiledPage {
     pub output_hash: bdocs.core.ContentHash,
     pub options_hash: bdocs.core.ContentHash,
 }
+
+/// True when any diagnostic has error severity. The compiler retains the first
+/// error even when max_diagnostics is zero.
+pub fn CompiledPage.has_errors(page: CompiledPage) -> bool {
+    for diag in page.diagnostics {
+        if diag.severity == .Error { return true }
+    }
+    false
+}
+
+/// True when the page has no errors and max_links dropped no link.
+pub fn CompiledPage.is_cacheable(page: CompiledPage) -> bool {
+    !page.links_truncated && !page.has_errors()
+}

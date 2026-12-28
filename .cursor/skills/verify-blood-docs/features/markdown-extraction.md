@@ -11,10 +11,11 @@ Use the Blood compiler API to build navigation, index readable text and track lo
 - Exact component matches and misses against a reusable caller registry, with unchanged rendered output.
 - Ordered fenced code blocks, raw info strings and sanitized languages in Markdown and MDX.
 - Link truncation with suppressed warnings and reuse of the compiler.
+- Page checks for error diagnostics and cache eligibility.
 
 ## How to get to it (user POV)
 
-Call `bdocs.compiler.MarkdownCompiler.new()` and pass a site-relative source path, Markdown and compile options to `compile_page`. Inspect the returned `CompiledPage`.
+Call `bdocs.compiler.MarkdownCompiler.new()` and pass a site-relative source path, Markdown and compile options to `compile_page`. Inspect the returned `CompiledPage`. `page.has_errors()` reports any error diagnostic. `page.is_cacheable()` also requires complete links.
 
 For analysis, call `compile_with_candidates` with the same arguments and `dialect: .Mdx`. The result contains the same `page`, a `candidates` vector and a `complete` flag. Use `hit.syntax.slice_of(src)` and `hit.name.slice_of(src)` on the original document including any BOM and frontmatter. A whole paragraph such as `{site.Title2}` or an isolated raw block such as `<Card />` can match. This performs no lookup or evaluation. Even `<DIV />` can match.
 
@@ -38,10 +39,7 @@ BIN="/tmp/blood-docs-verify-scratch-${RUN_ID}/bin"
 EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
 stage=$(mktemp -d "$PWD/.verify-stage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-mkdir -p "$stage/pkg/bench/src"
-cp workspace.blood package.lock "$stage/"
-cp -R pkg/core pkg/compiler pkg/cli "$stage/pkg/"
-cp pkg/bench/package.blood "$stage/pkg/bench/"
+"$SCRIPT" stage "$stage"
 cat > "$stage/pkg/bench/src/verify_markdown.blood" <<'BLOOD'
 namespace bdocs.bench
 
@@ -53,9 +51,15 @@ pub fn main() -> u8 {
         limits: bdocs.compiler.CompileLimits { max_links: 1u64, max_diagnostics: 0u64 },
     })
     if !limited.links_truncated || !limited.diagnostics.is_empty() || !limited.dependencies.is_empty()
-        || limited.links.len() != 1u64 || !limited.html.contains("<img ") { return 1u8 }
+        || limited.links.len() != 1u64 || !limited.html.contains("<img ")
+        || limited.has_errors() || limited.is_cacheable() { return 1u8 }
+    let failed = worker.compile_page(path, doc, bdocs.compiler.CompileOptions {
+        limits: bdocs.compiler.CompileLimits { max_input_bytes: 1u64, max_diagnostics: 0u64 },
+    })
+    if failed.links_truncated || !failed.has_errors() || failed.is_cacheable() { return 23u8 }
     let page = worker.compile_page(path, doc, bdocs.compiler.CompileOptions.default())
-    if page.links_truncated || !page.diagnostics.is_empty() || page.links.len() != 3u64 { return 2u8 }
+    if page.links_truncated || !page.diagnostics.is_empty() || page.links.len() != 3u64
+        || page.has_errors() || !page.is_cacheable() { return 2u8 }
     if page.toc.len() != 1u64 || page.toc[0u64].id != "guide"
         || page.toc[0u64].children.len() != 1u64 || page.toc[0u64].children[0u64].id != "setup"
         || page.plain_text != "Guide Setup Next PDF cover" { return 3u8 }
@@ -155,5 +159,5 @@ grep -Fxq 'Info [33,42) [69,69)' "$EV/markdown-extraction.stdout"
 - Codes 14–19 check registry validation, page and range equality, ID lookup, raw HTML exclusion and case-sensitive reuse. With raw HTML enabled, component analysis always returns `complete=false` and no sites, even when candidate scanning finds tags.
 - Codes 20–22 check fence overflow, recovery at exact capacity, page equality, MDX opacity and physical spelling. Inline code, indented code and fence-like text inside raw blocks do not count. A page with no fences can be complete even at zero capacity.
 - Either dialect can produce a complete fence inventory. A lost record beyond `max_expanded_nodes`, an invalid mapping, truncated links or a page error returns `complete=false` and no fences.
-- Skip caching a page with `links_truncated` even when diagnostics are empty. Never publish or cache a page with an error diagnostic.
+- Cache a page only when `is_cacheable()` is true. It is false for truncated links even when diagnostics are empty. Never publish a page when `has_errors()` is true. Code 23 checks an oversized input at zero diagnostic capacity.
 - For MDX candidate and component analysis, Markdown, a lost hit beyond `max_expanded_nodes`, link truncation and page errors all return `complete=false` and an empty vector. Never use incomplete results for expansion or caching.

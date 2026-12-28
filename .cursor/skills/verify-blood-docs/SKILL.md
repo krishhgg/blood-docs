@@ -55,7 +55,7 @@ Feature journeys currently mapped:
 - [features/jsx.md](features/jsx.md) — release JSX transformation and execution with Node and React.
 - [features/cli-basics.md](features/cli-basics.md)
 - [features/benchmark-cli.md](features/benchmark-cli.md)
-- [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, MDX candidate locations, opt-in component registry matching and fenced code inventories.
+- [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, page error and cache checks, MDX candidate locations, opt-in component registry matching and fenced code inventories.
 
 ## Evidence
 
@@ -94,6 +94,7 @@ All lifecycle operations go through the single portable helper script:
   - `verify-blood-docs.sh launch` — build release binaries into `/tmp/blood-docs-verify-scratch-$RUN_ID/bin`
   - `verify-blood-docs.sh doctor` — read-only binary & banner health check
   - `verify-blood-docs.sh drive [--expect-exit N] <label> -- <cmd...>` — run isolated command and persist evidence in `/tmp/blood-docs-verify-evidence-$RUN_ID`
+  - `verify-blood-docs.sh stage <dir>` — copy every member of `workspace.blood` into an existing directory, with only the manifest for `pkg/bench` so a journey can add its own entry point
   - `verify-blood-docs.sh cleanup` — delete `/tmp/blood-docs-verify-scratch-$RUN_ID` while keeping `/tmp/blood-docs-verify-evidence-$RUN_ID`
 
 Environment variables:
