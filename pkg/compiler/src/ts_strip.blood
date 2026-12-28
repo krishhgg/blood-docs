@@ -1693,7 +1693,8 @@ pub fn strip_typescript(source_path: str, src: str, options: TsStripOptions) -> 
     let e = TsEdits { path: source_path.clone(), bytes: std.bytes.of_str(src), limit }
     s.walk(mut e, 1u64, s.tokens.len(), .Code)
     if e.overflow is .Some(pos) { return ts_depth_error(src, source_path, pos, limit) }
-    if e.blocked { return TsStripResult { code: "", changed: false, diagnostics: move e.diagnostics } }
+    // An uncertain type boundary invalidates earlier edits too. Keep source offsets intact.
+    if e.blocked { return TsStripResult { code: src.clone(), changed: false, diagnostics: move e.diagnostics } }
     e.resolve_boundaries(s)
     TsStripResult {
         code: e.finish(),

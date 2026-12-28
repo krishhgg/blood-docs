@@ -1252,9 +1252,15 @@ test "strip_typescript: class field annotations differ from conditional JSX" {
     ts_fixture("class C { «public» f«?: {fn:<T>({v}:{v:T})=>T}» } log(42);", true)
 }
 
-test "strip_typescript: uncertain JSX type boundaries block emission" {
-    let out = strip_typescript("broken.tsx", "let f: string | <T>runtime!</T>; log(42);", TsStripOptions {})
-    assert out.code.is_empty() && !out.changed && out.diagnostics.len() == 1u64
+test "strip_typescript: uncertain JSX type boundaries roll back all edits" {
+    let src = "let f: string | <T>runtime!</T>; log(42);"
+    let out = strip_typescript("broken.tsx", src, TsStripOptions {})
+    assert out.code == src && !out.changed && out.diagnostics.len() == 1u64
     assert out.diagnostics[0u64].code == "BD_TS_UNSUPPORTED_SYNTAX"
-    assert out.diagnostics[0u64].col == 17u64
+    assert out.diagnostics[0u64].severity == .Error
+    assert out.diagnostics[0u64].line == 1u64 && out.diagnostics[0u64].col == 17u64
+    let prefix = "const n:number=1; $src"
+    let rollback = strip_typescript("broken.tsx", prefix, TsStripOptions {})
+    assert rollback.code == prefix && !rollback.changed && rollback.diagnostics.len() == 1u64
+    assert rollback.diagnostics[0u64].code == "BD_TS_UNSUPPORTED_SYNTAX"
 }
