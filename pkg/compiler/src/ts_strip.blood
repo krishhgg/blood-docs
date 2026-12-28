@@ -170,7 +170,7 @@ priv fn ts_jsx_start(src: str, a: u64) -> bool {
 
 priv fn ts_prefix(w: str) -> bool {
     w == "return" || w == "throw" || w == "yield" || w == "case" || w == "typeof"
-        || w == "void" || w == "delete" || w == "await" || w == "in" || w == "of"
+        || w == "void" || w == "delete" || w == "await" || w == "in"
         || w == "instanceof" || w == "else" || w == "do" || w == "default"
 }
 
@@ -202,6 +202,13 @@ priv fn TsTokens.literal_end(mut s: TsTokens, start: u64, depth: u64, jsx: bool)
             continue
         } else if tag && (c == '"' || c == '\'') {
             i = ts_quoted(s.src, i, true)
+            continue
+        } else if tag && c == '=' {
+            // A JSX attribute may directly contain an element or fragment.
+            // Only a '<' attached to the tag name opens type arguments.
+            i += 1u64
+            while ts_space(s.src, i) != 0u64 { i += ts_space(s.src, i) }
+            if ts_byte(s.src, i) == '<' { i = s.literal_end(i, depth + 1u64, true) }
             continue
         } else if tag && c == '/' && d == '>' {
             i += 2u64
@@ -244,6 +251,14 @@ priv fn TsTokens.statement_start(s: TsTokens, k: u64) -> bool {
         || (!w.is_empty() && ts_digit(w.byte(0u64)))
 }
 
+// A comma after '<' can start another binding in 'let a = b < c, d'.
+// If the angle closes, restore the binding outside the type arguments.
+@derive(Copy)
+priv struct TsAngle {
+    priv open: u64,
+    priv binding: u64,
+}
+
 priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, statements: bool) -> u64 {
     if depth > MAX_TS_DEPTH {
         s.overflow = .Some(start - 1u64)
@@ -252,8 +267,11 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
     let i = start
     let prefix = true
     let newline = false
-    let angles: Vec<u64> = []
+    let angles: Vec<TsAngle> = []
+    let closed_angle = 0u64
     let first = s.tokens.len()
+    let for_header = close == ')' && first > 1u64 && (s.at(first - 2u64) == "for"
+        || (first > 2u64 && s.at(first - 2u64) == "await" && s.at(first - 3u64) == "for"))
     let declaration = 0u64
     let variable = 0u64
     // A statement block can be followed by a regex. An object value can
@@ -298,9 +316,16 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
             prefix = true
             statement = true
         }
+        // A completed instantiation ends an operand. Share this decision
+        // with statement_start, class fields and declaration erasure.
+        if (newline || c == '/') && closed_angle != 0u64 && s.next(closed_angle) == k
+            && !s.tokens[closed_angle].prefix && s.type_list(closed_angle + 1u64, k - 1u64, false) {
+            prefix = false
+        }
         // A module specifier or an uninitialized binding ends the statement.
         // An initializer, including one on a later line, can still be divided.
-        if newline && c == '/' && (s.at(declaration) == "type" || s.at(declaration) == "declare"
+        if newline && (c == '/' || (s.jsx && c == '<'))
+            && (s.at(declaration) == "type" || s.at(declaration) == "declare"
             || s.tokens[k - 1u64].statement_after || (variable > 0u64 && ts_word(s.at(variable))
                 && s.annotation(variable + 1u64) == k)) {
             prefix = true
@@ -394,7 +419,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
             let method = c == '{' && (before == ")" || (params_end > 0u64
                 && s.at(params_end) == ":" && s.type_end(params_end + 1u64) == k))
             let block = declared || c == '{' && (at_statement || (method && !function_expr)
-                || before == "catch" || before == "try" || before == "finally")
+                || before == "catch" || before == "try" || before == "finally" || before == "static")
             if c == '(' {
                 function_expr = function_head > 0u64 && function_head != declaration
                 function_head = 0u64
@@ -418,17 +443,22 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, stateme
                 s.overflow = .Some(a)
                 break
             }
-            angles.push(k)
+            angles.push(TsAngle { open: k, binding: variable })
         } else if c == '>' && !angles.is_empty() {
             let last = angles.len() - 1u64
-            let open = angles[last]
-            s.tokens[open].after = k + 1u64
+            let angle = angles[last]
+            s.tokens[angle.open].after = k + 1u64
+            closed_angle = angle.open
+            variable = angle.binding
             angles.truncate(last)
         } else if c == ';' || s.at(k) == "&&" || s.at(k) == "||" {
             angles.clear()
         }
         if ts_name(c) {
-            prefix = ts_prefix(s.at(k)) && s.at(k - 1u64) != "." && s.at(k - 1u64) != "?."
+            let prev = s.at(k - 1u64)
+            let of_op = for_header && s.at(k) == "of" && !s.tokens[k].prefix
+                && prev != "const" && prev != "let" && prev != "var"
+            prefix = (ts_prefix(s.at(k)) || of_op) && prev != "." && prev != "?."
         } else if s.at(k) != "!" && s.at(k) != "++" && s.at(k) != "--" {
             prefix = !ts_digit(c) && c != '"' && c != '\'' && !(c == '/' && i > a + 1u64)
                 && c != ')' && c != ']' && c != '}' && c != '.'
@@ -517,13 +547,20 @@ priv fn TsEdits.reserve(mut e: TsEdits, s: TsTokens, mut slots: Vec<u64>, first:
     slots.len() == goal
 }
 
+// A line break before a new expression can also make '<...>' a standalone
+// instantiation. Use the same boundary for recognition and grouping.
+priv fn TsTokens.angle_tail(s: TsTokens, i: u64) -> bool {
+    let w = s.at(i)
+    w == "(" || w == "\u{60}" || (s.line_break(i) && (ts_word(w) || ts_numeric(w) || ts_string(w)))
+}
+
 // After erasure "x < y > (z)" would become a call on the next pass.
 // Parenthesize just the relational expression, never a following argument
 // or the other side of a bitwise operator.
 priv fn TsEdits.comparison(mut e: TsEdits, s: TsTokens, left: u64, cast: u64, angle: u64) {
     if !s.angles(angle) { return }
     let after = s.next(angle)
-    if s.at(after) != "(" && s.at(after) != "\u{60}" { return }
+    if !s.angle_tail(after) { return }
     let right = angle + 1u64
     while right < after - 1u64 {
         let w = s.at(right)
@@ -1168,14 +1205,13 @@ priv fn TsTokens.walk(s: TsTokens, mut e: TsEdits, start: u64, stop: u64, scope:
             let tail = s.at(after)
             let signature = tail == "(" && (s.at(s.signature(after)) == "=>"
                 || s.at(s.signature(after)) == "{")
-            let call = tail == "(" || tail == "?." || tail == "\u{60}"
+            let call = s.angle_tail(after) || tail == "?."
             let standalone = tail.is_empty() || tail == ";" || tail == "," || tail == ")"
                 || tail == "]" || tail == "}" || tail == ":" || tail == "?" || tail == "as"
                 || tail == "!=" || (tail == "=" && s.at(after + 1u64) == "=")
                 || tail == "satisfies" || tail == "&&" || tail == "||" || tail == "??"
                 || tail == "instanceof" || tail == "in" || tail == "*" || tail == "/" || tail == "%"
                 || tail == "&" || tail == "|" || tail == "^" || tail == "."
-                || (s.line_break(after) && ts_word(tail))
             if scope == .Literal || ((call || standalone) && (!s.tokens[i].prefix || signature || prev == "?.")
                 && s.type_list(i + 1u64, after - 1u64, signature)) {
                 e.erase(s, i, after)

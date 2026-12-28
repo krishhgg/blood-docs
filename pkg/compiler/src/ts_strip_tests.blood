@@ -567,3 +567,94 @@ test "strip_typescript: semicolonless bindings and modules precede regex stateme
     ts_fixture("export default 24\n / (3 «as number») / 2;", true)
     ts_fixture("export default {}\n / (3 «as number») / 2;", true)
 }
+
+test "strip_typescript: commas inside type arguments do not end a binding before a regex" {
+    let bindings: Vec<str> = [
+        "let x«: Map<string, number>[]»", "let x«: Record<string, number> | null»",
+        "let x«: Map<string, number>»", "let x«: Map<string, Set<number>>[]»",
+        "let x«: Set<Map<string, number>> | null»", "let y«: number», x«: Map<string, number>[]»",
+        "let x«: Map<string, number>[]», y«: string»", "let x«: Set<number>[]»",
+        "let x«: [string, number]»", "let x«: {a: string, b: number}»",
+        "let x«: Map<string, number> & {}»", "let x«: Map<string, number>[][]»",
+        "let x = 1 < 2, z«: Map<string,number>[]»", "let x = 1 < 2, z",
+        "let x = 1 < 2, y = 4 > 3, z«: Map<string,number>[]»",
+        "var x«: Result<A, Pair<B, C>>[] | undefined»",
+        "let x«: Map<string, number>[]» = [], y«: Record<string, number> | null»",
+        "let x«: Map<string, number>[]» = [], y", "let x«: Map<string, number>[]» /*comment*/",
+        "let x«: Map<string, Map<string, number>[]>[][]»",
+    ]
+    let tails: Vec<str> = ["/x as T/.test(\"x as T\") && console.log(1);", "/foo!/.test(\"foo!\") && console.log(1);"]
+    for tail in tails {
+        for binding in bindings {
+            ts_fixture("$binding\n$tail", false)
+            ts_fixture("$binding\n$tail", true)
+        }
+        ts_relocated("let x: Map<string,\n number>[]\n$tail", "let x             \n          \n$tail")
+    }
+}
+
+test "strip_typescript: generic values and initialized comparisons can continue with division" {
+    let values: Vec<str> = [
+        "let x«: Map<string, number>[]» = 24", "let x«: Record<string, number> | null» = 24",
+        "let a = 1 < 2, x = 24", "let a«: Map<K,V>[]», x = 24", "let x = 1 < 24",
+        "let x = 1 < 2 && 24", "let x = 1 < 2, y = 5 > 24", "let x = (1 < 2 ? 24 : 0)",
+        "let x = Math.max«<number, number>»(24,12)", "const f=24; let x = f«<string,number>»",
+    ]
+    for value in values { ts_fixture("$value\n / (3 «as number») / 2; console.log(x);", true) }
+    ts_fixture("const f=24; let x = f«<Map<string,number>>» / (3 «as number») / 2; console.log(x);", false)
+    ts_fixture("let y=2, x=1 < -y > /foo!/.test(\"foo!\"); console.log(x);", false)
+}
+
+test "strip_typescript: generic boundaries separate statements and semicolonless fields" {
+    let head = "function f<T>(){console.log(\"called\")} const g=f"
+    let expected = "function f   (){console.log(\"called\")} const g=f"
+    ts_relocated("$head<number>\ntype A = number;\n(console.log(\"keep\"))",
+        "$expected        \n;               \n(console.log(\"keep\"))")
+    ts_relocated("$head<Map<string,number>>\ninterface A {}\n(console.log(\"keep\"))",
+        "$expected                    \n;             \n(console.log(\"keep\"))")
+    ts_fixture("class C { a«: Array<number>»\nb«: number» = 1 } console.log(new C().b);", false)
+    ts_fixture("class C { a«: Map<string, Array<number>>»\n«readonly» b«: number» = 1 } console.log(new C().b);", true)
+}
+
+test "strip_typescript: comparisons before a line break stay comparisons on the second pass" {
+    let head = "const x=1,y=2,z=0; const r="
+    let tails: Vec<str> = ["z", "0", "\"0\""]
+    for value in tails {
+        let tail = " >\n$value; console.log(r,typeof r);"
+        ts_relocated("${head}x as number < y$tail", "$head(x         < y)$tail")
+        ts_relocated("${head}x < y as number$tail", "$head(x < y        )$tail")
+        ts_relocated("${head}x < (y as number)$tail", "$head(x < (y        ))$tail")
+        ts_relocated("${head}x as number < y as number$tail", "$head(x         < y          )$tail")
+    }
+    ts_fixture("${head}x «< y >»\nz; console.log(r,typeof r);", false)
+}
+
+test "strip_typescript: static blocks and contextual of distinguish regex from division" {
+    ts_fixture("class C { static { if(true) /foo!/.test(\"foo!\") && console.log(1) } }", false)
+    ts_fixture("class C { static { if(true) /x as T/.test(\"x as T\") && console.log(1) } }", true)
+    ts_fixture("class C { static { for(const v of [1]) /foo!/.test(\"foo!\") && console.log(v) } }", true)
+    ts_fixture("const of=24; let x=of\n / (3 «as number») / 2; console.log(x);", true)
+    ts_fixture("const of=24; let x=of / (3 «as number») / 2; console.log(x);", false)
+    ts_fixture("for(const s of /foo!/.exec(\"foo!\")) console.log(s);", false)
+    ts_fixture("for(const of of /foo!/.exec(\"foo!\")) console.log(of);", false)
+    ts_fixture("const of=24; for(let x=of / (3 «as number») / 2; x>3; x--) console.log(x);", true)
+    ts_fixture("const f=24; let x=f«<number>»\n / (3 «as number») / 2; console.log(x);", false)
+}
+
+test "strip_typescript: JSX expression statements and direct element attributes preserve text" {
+    let prefixes: Vec<str> = [
+        "let x", "var x", "export {}", "import \"node:fs\"", "let x«: Map<A,B>[]»",
+        "let a=1 < 2, x«: Map<A,B>[]»", "export let x", "import { readFile } from \"node:fs\"",
+        "export { readFile } from \"node:fs\"",
+    ]
+    for prefix in prefixes {
+        ts_fixture("$prefix\n<div>Hi!</div>;", true)
+        ts_fixture("$prefix\n<div>Hi! x as T<A icon=<B/> /></div>;", true)
+    }
+    ts_fixture("const el=<A icon=<B/> />;", true)
+    ts_fixture("const el=<A icon= <B«<C>» p={x «as T»}/> />;", true)
+    ts_fixture("const el=<A icon= <><B/>Hi!</> />;", true)
+    ts_fixture("const el=<A icon=<B icon=<C value={x «as number»}/> /> />;", true)
+    ts_fixture("const el=<A«<T>» icon=<B>Hi! x as T</B> label=\"ok!\" />;", true)
+    ts_fixture("const el=<A icon=\n <B /> />;", true)
+}
