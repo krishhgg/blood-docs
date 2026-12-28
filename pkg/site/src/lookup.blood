@@ -221,10 +221,13 @@ priv fn find_configured(lookup: Lookup, site: Site, scope: u64, link: bdocs.comp
         }
     }
     let want = wanted_link("index.md", link.target, route.path)
-    if lookup.scoped_pages[scope].find(site, want) is .Some(i) && site.pages[i].address.is_some() {
+    let own = lookup.scoped_pages[scope].find(site, want)
+    if own is .Some(i) && site.pages[i].address.is_some() {
         return .Some(.Page { index: i })
     }
-    find_wanted(lookup, site, want)
+    let found = find_wanted(lookup, site, want)
+    // Say that the scope's own page is a draft, instead of that nothing is there.
+    if found.is_none() && own is .Some(i) { .Some(.Draft { index: i }) } else { found }
 }
 
 /// The published landing page of a folder, given by its full source path.
