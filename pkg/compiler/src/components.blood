@@ -1,0 +1,145 @@
+namespace bdocs.compiler
+
+/// A local component name and a caller-assigned symbolic ID. Aliases may share an ID.
+@derive(Eq, Show)
+pub struct ComponentBinding {
+    pub name: str,
+    pub id: str,
+}
+
+/// The zero-based index of the first rejected binding.
+@derive(Copy, Eq, Show)
+pub enum ComponentRegistryError {
+    InvalidName(u64),
+    ReservedName(u64),
+    InvalidId(u64),
+    DuplicateName(u64),
+}
+
+/// An owned, read-only index for reuse across pages.
+pub struct ComponentRegistry {
+    priv ids: Map<str, str>,
+}
+
+// Fixed reservation policy for names expressible by the scanner. Include legacy
+// elements as well as the HTML, SVG 2 and MathML Core element indexes. This is
+// a collision check, never an HTML parser or a decision about safe rendering.
+priv fn reserved_component_name(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        // HTML
+        "a" | "abbr" | "address" | "area" | "article" | "aside" | "audio"
+        | "b" | "base" | "bdi" | "bdo" | "blockquote" | "body" | "br" | "button"
+        | "canvas" | "caption" | "cite" | "code" | "col" | "colgroup" | "data" | "datalist"
+        | "dd" | "del" | "details" | "dfn" | "dialog" | "div" | "dl" | "dt" | "em" | "embed"
+        | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3"
+        | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html" | "i" | "iframe"
+        | "img" | "input" | "ins" | "kbd" | "label" | "legend" | "li" | "link" | "main"
+        | "map" | "mark" | "menu" | "meta" | "meter" | "nav" | "noscript" | "object"
+        | "ol" | "optgroup" | "option" | "output" | "p" | "picture" | "pre" | "progress"
+        | "q" | "rp" | "rt" | "ruby" | "s" | "samp" | "script" | "search" | "section"
+        | "select" | "selectedcontent" | "slot" | "small" | "source" | "span" | "strong"
+        | "style" | "sub" | "summary" | "sup" | "table" | "tbody" | "td" | "template"
+        | "textarea" | "tfoot" | "th" | "thead" | "time" | "title" | "tr" | "track"
+        | "u" | "ul" | "var" | "video" | "wbr" => true,
+        "acronym" | "applet" | "basefont" | "bgsound" | "big" | "blink" | "center"
+        | "content" | "dir" | "font" | "frame" | "frameset" | "isindex" | "keygen"
+        | "listing" | "marquee" | "menuitem" | "multicol" | "nextid" | "nobr" | "noembed"
+        | "noframes" | "param" | "plaintext" | "rb" | "rtc" | "shadow" | "spacer"
+        | "strike" | "tt" | "xmp" => true,
+        // SVG
+        "altglyph" | "altglyphdef" | "altglyphitem" | "animate" | "animatecolor"
+        | "animatemotion" | "animatetransform" | "circle" | "clippath" | "cursor"
+        | "defs" | "desc" | "ellipse" | "feblend" | "fecolormatrix" | "fecomponenttransfer"
+        | "fecomposite" | "feconvolvematrix" | "fediffuselighting" | "fedisplacementmap"
+        | "fedistantlight" | "fedropshadow" | "feflood" | "fefunca" | "fefuncb" | "fefuncg"
+        | "fefuncr" | "fegaussianblur" | "feimage" | "femerge" | "femergenode" | "femorphology"
+        | "feoffset" | "fepointlight" | "fespecularlighting" | "fespotlight" | "fetile"
+        | "feturbulence" | "filter" | "foreignobject" | "g" | "glyph" | "glyphref" | "hkern"
+        | "image" | "line" | "lineargradient" | "marker" | "mask" | "metadata" | "mpath"
+        | "path" | "pattern" | "polygon" | "polyline" | "radialgradient" | "rect" | "set"
+        | "stop" | "svg" | "switch" | "symbol" | "text" | "textpath" | "tref" | "tspan"
+        | "use" | "view" | "vkern" => true,
+        // MathML Core and presentation elements
+        "annotation" | "maction" | "maligngroup" | "malignmark" | "math" | "menclose"
+        | "merror" | "mfenced" | "mfrac" | "mglyph" | "mi" | "mlabeledtr" | "mlongdiv"
+        | "mmultiscripts" | "mn" | "mo" | "mover" | "mpadded" | "mphantom" | "mprescripts"
+        | "mroot" | "mrow" | "ms" | "mscarries" | "mscarry" | "msgroup" | "msline"
+        | "mspace" | "msqrt" | "msrow" | "mstack" | "mstyle" | "msub" | "msubsup" | "msup"
+        | "mtable" | "mtd" | "mtext" | "mtr" | "munder" | "munderover" | "none" | "semantics" => true,
+        _ => false,
+    }
+}
+
+priv fn valid_component_id(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.is_empty() || bytes.len() > 64u64 || !std.text.is_ascii_alpha(bytes[0]) {
+        return false
+    }
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Validate all bindings before returning a registry. Names must match
+/// [A-Z][A-Za-z0-9]* and be unique by exact spelling. Native element names
+/// are reserved under ASCII folding. IDs match [A-Za-z][A-Za-z0-9_-]{0,63}
+/// so each repeated use site copies at most 64 bytes.
+pub fn ComponentRegistry.new(entries: [ComponentBinding]) -> ComponentRegistry fails { ComponentRegistryError } {
+    let ids = Map.new<str, str>()
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let bytes: [u8] = entry.name
+        if bytes.is_empty() || bytes[0] < 'A' || bytes[0] > 'Z' || scan_segment(bytes, 0u64) != bytes.len() {
+            fail ComponentRegistryError.InvalidName(i)
+        }
+        if reserved_component_name(entry.name) { fail ComponentRegistryError.ReservedName(i) }
+        if !valid_component_id(entry.id) { fail ComponentRegistryError.InvalidId(i) }
+        if ids.contains(entry.name) { fail ComponentRegistryError.DuplicateName(i) }
+        ids.insert(entry.name.clone(), entry.id.clone())
+    }
+    ComponentRegistry { ids }
+}
+
+/// One self-closing candidate in the original source. None means an exact lookup miss.
+@derive(Eq, Show)
+pub struct ComponentSite {
+    pub syntax: SourceSpan,
+    pub name: SourceSpan,
+    pub id: Option<str>,
+}
+
+/// The ordinary page and all self-closing sites in source order, including repeats.
+/// Incomplete results have no sites. Registry decisions are outside the page hashes.
+@derive(Eq, Show)
+pub struct CompiledPageWithComponents {
+    pub page: CompiledPage,
+    pub sites: Vec<ComponentSite>,
+    pub complete: bool,
+}
+
+/// Analyze only explicit MDX with raw HTML disabled. Paths consume candidate
+/// capacity but never participate in lookup. No expansion or rendering occurs.
+pub fn MarkdownCompiler.compile_with_components(
+    mut comp: MarkdownCompiler,
+    source_path: str,
+    src: str,
+    options: CompileOptions,
+    registry: ComponentRegistry,
+) -> CompiledPageWithComponents {
+    if options.dialect != .Mdx || options.allow_raw_html {
+        let page = comp.compile_page(source_path, src, options)
+        return CompiledPageWithComponents { page, sites: [], complete: false }
+    }
+    let scan = comp.compile_with_candidates(source_path, src, options)
+    let sites: Vec<ComponentSite> = []
+    if scan.complete {
+        for hit in scan.candidates {
+            if hit.kind == .SelfClosing {
+                let id = registry.ids.get_cloned(src[hit.name.start..hit.name.end])
+                sites.push(ComponentSite { syntax: hit.syntax, name: hit.name, id })
+            }
+        }
+    }
+    CompiledPageWithComponents { page: move scan.page, sites, complete: scan.complete }
+}
