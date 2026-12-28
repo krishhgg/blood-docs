@@ -1364,8 +1364,8 @@ priv fn TsTokens.arrow_head(s: TsTokens, head: u64, open: u64) -> TsHead {
     let callable = !s.tokens[head].prefix
     if callable {
         if s.syntax(head - 1u64) != "async" || s.line_break(head) { return .Value }
-        if head != open && (!s.type_list(head + 1u64, open - 1u64, true)
-            || !ts_reference(s.at(head + 1u64))) { return .Value }
+        if head != open && s.tokens[head].arguments && (!ts_reference(s.at(head + 1u64))
+            || !s.type_list(head + 1u64, open - 1u64, true)) { return .Value }
     }
     // Empty or spread arguments can follow a callee named async. Once
     // type arguments disappear, pass two must still see the same call.

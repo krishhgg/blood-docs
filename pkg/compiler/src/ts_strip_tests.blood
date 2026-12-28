@@ -1533,3 +1533,10 @@ test "strip_typescript: conditional async calls and annotated async arrows" {
         ts_fixture("const f=a ? (x)«: T» => b ? async«<number>»() : y=>y : z;", jsx)
     }
 }
+
+test "strip_typescript: conditional async arrows with const type parameters" {
+    for jsx in [false, true] {
+        ts_fixture("const f=ok ? async «<const T extends number>»(x«:T»)«:Result» => x+1 : async x=>x;", jsx)
+        ts_fixture("const f=ok ? async «<const T,>»(x«:T»)«:Result» => 42 : async x=>x;", jsx)
+    }
+}
