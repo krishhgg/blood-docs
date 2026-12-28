@@ -160,3 +160,24 @@ test "CompiledPage owns structured IR with separate requires_js and ScriptPolicy
     assert page.dependencies[0u64].kind == .Partial
     assert page == page.clone()
 }
+
+test "CompiledPage reports errors and cache eligibility" {
+    let worker = MarkdownCompiler.new()
+    let page = worker.compile_page("docs/index.md", "Text", CompileOptions.default())
+    assert !page.has_errors() && page.is_cacheable()
+
+    page.diagnostics = [
+        bdocs.core.Diagnostic.info("BD_NOTE", "note"),
+        bdocs.core.Diagnostic.warning("BD_WARN", "warning"),
+    ]
+    assert !page.has_errors() && page.is_cacheable()
+
+    page.links_truncated = true
+    assert !page.has_errors() && !page.is_cacheable()
+
+    page.diagnostics.push(bdocs.core.Diagnostic.error("BD_FAIL", "error"))
+    assert page.has_errors() && !page.is_cacheable()
+
+    page.links_truncated = false
+    assert page.has_errors() && !page.is_cacheable()
+}

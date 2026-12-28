@@ -15,7 +15,7 @@ A stale heading or link can send readers to missing content, and an unmarked inc
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify.py
 ```
 
-Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies the current workspace sources and lockfile to a temporary directory and uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here.
+Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies every member of `workspace.blood` and the lockfile to a temporary directory through the end-to-end skill's `stage` command. It uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here.
 
 Expect `PASS 39360 cases`, six caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
 
@@ -54,13 +54,13 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `a3ba4349d30a3e73e90fd63a82495eb775db2619`. Both sweeps and all six controls ran on this commit.
+Last verified compiler commit `e6828e44fc8ba48456c73725b6ce7fe9fdcba1be`. Both sweeps and all six controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
 - `markdown.blood` owns `MarkdownCompiler.compile_page`, `compile_document`, `RenderScratch.reset`, `render_batch`, `open_tag`, `remaining_budget`, `unwind_open_tags`, `render_mark`, `restore_render_mark`, `trigger_output_limit`, `rollback_to_clean_boundary`, `append_page_text`, `record_link` and `finish_link_label`.
-- `compile_document` also serves `compile_with_candidates` and `compile_with_fences`. The collector in `scan.blood` lives for one call. Both use `analysis_complete` after script checks. Component matching consumes the candidate result. The sweep exercises ordinary compilation only.
+- `compile_document` also serves `compile_with_candidates` and `compile_with_fences`. The collector in `scan.blood` lives for one call. Both use `CompiledPage.is_cacheable` after script checks. Component matching consumes the candidate result. The sweep exercises ordinary compilation only.
 - Check `scan_tests.blood`, `components_tests.blood` and `fences_tests.blood` separately for analysis completeness and reuse. For a fence offset control in a disposable copy, change `info: physical` to `info: physical.shift(1u64)` in the record in `fences.blood`. Run `blood test -k 'fences map raw info'`. The literal span comparison must fail, then pass again on clean sources.
-- `ir.blood` defines the limits and page equality. `extract.blood` supplies `build_toc` and `classify_and_resolve_link`. Check `ids.blood` and `span.blood` when heading IDs or physical offsets change.
+- `ir.blood` defines the limits, page equality, `has_errors` and `is_cacheable`. `extract.blood` supplies `build_toc` and `classify_and_resolve_link`. Check `ids.blood` and `span.blood` when heading IDs or physical offsets change.
 
 Trace a failure through the real writes and checkpoints. Report a reachable violation with the tuple and page difference. Change the fixture only for a mistaken assumption or a documented contract change. Update moved mutation sites in [the runner](scripts/verify.py). Advance the sync commit only after reviewing the covered code, catching each compiled variant and passing clean again. Use `/maintain-formal-verification-skill` for changes that skipped this check.

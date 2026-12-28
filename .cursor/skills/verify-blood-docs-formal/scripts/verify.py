@@ -10,6 +10,7 @@ import time
 
 SKILL = Path(__file__).resolve().parents[1]
 ROOT = SKILL.parents[2]
+STAGER = SKILL.parent / "verify-blood-docs/scripts/verify-blood-docs.sh"
 BLOOD = os.environ.get("BLOOD_BIN", "blood")
 
 # Require the first counterexample, including all four limits.
@@ -41,18 +42,9 @@ SHORT_SPAN = SPAN_NEW.replace(
 
 
 def stage(work):
-    for name in ("workspace.blood", "package.lock"):
-        shutil.copyfile(ROOT / name, work / name)
-    for pkg in ("core", "compiler", "cli", "bench"):
-        path = Path("pkg") / pkg
-        (work / path).mkdir(parents=True)
-        shutil.copyfile(ROOT / path / "package.blood", work / path / "package.blood")
-        if pkg != "bench":
-            shutil.copytree(ROOT / path / "src", work / path / "src")
+    subprocess.run(["bash", STAGER, "stage", work], check=True)
     # The bench manifest already declares the compiler dependency and stdio.
-    driver = work / "pkg/bench/src"
-    driver.mkdir()
-    shutil.copyfile(SKILL / "fixtures/rollback.blood", driver / "main.blood")
+    shutil.copyfile(SKILL / "fixtures/rollback.blood", work / "pkg/bench/src/main.blood")
 
 
 def run(work, expected=None):

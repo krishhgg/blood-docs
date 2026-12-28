@@ -1727,19 +1727,10 @@ pub fn MarkdownCompiler.compile_with_candidates(
         scan.mode = .MdxCandidates
     }
     let page = compile_document(mut comp, source_path, src, options, mut scan)
-    let complete = scan.mode == .MdxCandidates && analysis_complete(page)
+    // Check after script verification so each collection commits together.
+    let complete = scan.mode == .MdxCandidates && page.is_cacheable()
     let candidates = if complete { move scan.hits } else { [] }
     CompiledPageWithCandidates { page, candidates, complete }
-}
-
-// Check after script verification so each collection commits together.
-// The page retains its first error even at zero diagnostic capacity.
-priv fn analysis_complete(page: CompiledPage) -> bool {
-    if page.links_truncated { return false }
-    for diag in page.diagnostics {
-        if diag.severity == .Error { return false }
-    }
-    true
 }
 
 priv fn compile_document(
