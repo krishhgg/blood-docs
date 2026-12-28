@@ -988,6 +988,26 @@ priv fn TsTokens.scan_type(s: TsTokens, start: u64, assertion: bool) -> u64 {
     end
 }
 
+// Literal types can appear inside a tuple or object that otherwise
+// resembles a binding pattern. Only a top-level parameter may bind this.
+priv fn ts_binding_name(w: str) -> bool {
+    ts_word(w) && w != "true" && w != "false" && w != "null" && w != "void" && w != "this"
+}
+
+// A parenthesized type may be followed by the enclosing runtime arrow.
+// Only a parameter list can claim it for a function type. Decide from
+// the first binding, without recursively parsing the return type again.
+priv fn TsTokens.type_arrow(s: TsTokens, open: u64) -> bool {
+    let after = s.next(open)
+    if s.at(after) != "=>" || s.at(after - 1u64) != ")" { return false }
+    let first = open + 1u64
+    let w = s.at(first)
+    if w == ")" || w == "..." { return true }
+    if w != "this" && !ts_binding_name(w) && !s.pattern(first, 1u64) { return false }
+    let tail = s.at(s.next(first))
+    tail == ")" || tail == "," || tail == ":" || tail == "?" || tail == "="
+}
+
 priv fn TsTokens.type_progress(s: TsTokens, start: u64, assertion: bool, mut cursor: TsTypeCursor) -> (u64, bool) {
     if cursor.start != start { cursor = TsTypeCursor { start, resume: start } }
     let i = cursor.resume
@@ -1010,13 +1030,13 @@ priv fn TsTokens.type_progress(s: TsTokens, start: u64, assertion: bool, mut cur
         if w.is_empty() || !(ts_word(w) || ts_numeric(w) || ts_string(w)
             || w == "(" || w == "[" || w == "{" || s.tokens[i].literal) { return (i, false) }
         let reference = ts_reference(w)
-        i = s.next(i)
-        if w == "import" && s.at(i) == "(" { i = s.next(i) }
-        if w == "(" && s.at(i) == "=>" {
-            i += 1u64
+        if w == "(" && s.type_arrow(i) {
+            i = s.next(i) + 1u64
             cursor.resume = i
             continue
         }
+        i = s.next(i)
+        if w == "import" && s.at(i) == "(" { i = s.next(i) }
         while i < s.tokens.len() {
             if s.at(i) == "." && ts_word(s.at(i + 1u64)) {
                 i += 2u64
@@ -1370,15 +1390,6 @@ priv fn TsEdits.arrow_close(mut e: TsEdits, s: TsTokens, close: u64, last: u64) 
 priv fn TsTokens.parens(s: TsTokens, mut e: TsEdits, i: u64, ctor: bool, ternaries: u64, member: bool) -> u64 {
     let after = s.next(i)
     let end = s.signature(i)
-    // In a real arrow, a grouped return type like ((x:T)=>T) cannot be
-    // the parameter list of a type arrow. A confirmed method or function
-    // instead owns the entire annotation up to its body.
-    if !s.tokens[i].has_body && end > after && s.at(after + 1u64) == "(" {
-        let tail = s.next(after + 1u64)
-        if s.at(tail) == "=>" && !s.type_items(after + 2u64, tail - 1u64, .Params, 0u64) {
-            end = tail
-        }
-    }
     let prev = s.at(i - 1u64)
     let method = s.tokens[i].has_body || s.at(end) == "{" && !s.tokens[end].boundary && (ts_word(prev) || prev == ">" || prev == "]"
         || prev == "*" || ts_string(prev) || ts_numeric(prev))
@@ -1452,6 +1463,8 @@ priv fn TsTokens.pattern(s: TsTokens, open: u64, depth: u64) -> bool {
         let target = array || rest
         if !target {
             if !ts_member_name(s.at(i)) { return false }
+            // An index signature cannot be a computed binding key.
+            if s.at(i) == "[" && ts_word(s.at(i + 1u64)) && s.at(i + 2u64) == ":" { return false }
             let name = ts_word(s.at(i))
             i = s.next(i)
             target = s.at(i) == ":"
@@ -1459,7 +1472,7 @@ priv fn TsTokens.pattern(s: TsTokens, open: u64, depth: u64) -> bool {
             else if !name { return false }
         }
         if target {
-            if !ts_word(s.at(i)) && !s.pattern(i, depth + 1u64) { return false }
+            if !ts_binding_name(s.at(i)) && !s.pattern(i, depth + 1u64) { return false }
             i = s.next(i)
         }
         if i == end { return true }
@@ -1559,7 +1572,7 @@ priv fn TsTokens.type_expr(s: TsTokens, start: u64, depth: u64) -> u64 {
             continue
         }
         if w == "new" || (w == "abstract" && s.constructor_type(i)) || s.angles(i)
-            || (w == "(" && s.at(s.next(i)) == "=>") {
+            || (w == "(" && s.type_arrow(i)) {
             if w == "abstract" { i += 1u64 }
             if s.at(i) == "new" { i += 1u64 }
             if s.angles(i) {

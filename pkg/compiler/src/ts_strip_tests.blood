@@ -1420,3 +1420,52 @@ test "strip_typescript: flat return unions retain the final body" {
     let union = ts_repeat("{} | ", 1000u64)
     ts_fixture("const f=function()«: ${union}number»\n{if(true) /hit!/.test(s);return 42;}", true)
 }
+
+test "strip_typescript: grouped returns preserve arrow effects across unions" {
+    for ty in ["number | ((x:number)=>number)", "((x:number)=>number) | number",
+        "(() => number) | ((x:number)=>number)", "{a:number} | ((x:number)=>number)",
+        "{[K in 'a']:number} | ((x:number)=>number)", "1 extends 2 ? never : ((x:number)=>number)"] {
+        for jsx in [false, true] {
+            ts_fixture("let n=0; const f=()«: $ty» => x => ++n; log(typeof f(),n);", jsx)
+            ts_fixture("const f=()«: $ty» => (x«:number») => x; log(f()(42));", jsx)
+        }
+        ts_fixture("let n=0; const f=()«: $ty» => (x) => ++n; export default <div>{n}</div>;", true)
+    }
+}
+
+test "strip_typescript: grouped returns end nested function types at the outer arrow" {
+    for jsx in [false, true] {
+        ts_fixture("const f = ()«: () => (()=>number)» => () => () => 42; log(f()()());", jsx)
+        ts_fixture("const f = ()«: (()=>number) | (string|number)» => 42;", jsx)
+        ts_fixture("const f = ()«: () => (x:number) => number» => () => x => x;", jsx)
+        ts_fixture("const f = ()«: (x:number) => ((y:number)=>number)» => x => y => x+y;", jsx)
+    }
+}
+
+test "strip_typescript: grouped returns participate in generic arrow lookahead" {
+    for jsx in [false, true] {
+        ts_fixture("const f = «<T,>»(v«:T»)«: (()=>T)» => ()=>v; log(f(42)());", jsx)
+        ts_fixture("const f = «<T,>»(v«:T»)«: ((x:T)=>T)» => x=>x;", jsx)
+        ts_fixture("const f = «<T,>»(v«:T»)«: () => (()=>T)» => () => ()=>v;", jsx)
+    }
+}
+
+test "strip_typescript: grouped returns distinguish type literals from binding patterns" {
+    for jsx in [false, true] {
+        for ty in ["null", "false", "true", "void", "{ [x:string]:number }", "{a:()=>number}", "[x:number]"] {
+            ts_fixture("const f=()«: ($ty)» => x;", jsx)
+        }
+        ts_fixture("const f=()«: ({x}:T)=>number» => ({x})=>x;", jsx)
+        ts_fixture("const f=()«: ([x]:T)=>number» => ([x])=>x;", jsx)
+    }
+}
+
+test "strip_typescript: grouped returns reject literal targets inside patterns" {
+    for jsx in [false, true] {
+        for ty in ["{ok:true}", "[false]", "{x:[null]}", "[{x:void}]", "[string,false]"] {
+            ts_fixture("const v«:any»=42; const f=()«: ($ty)» => v;", jsx)
+        }
+        ts_fixture("const f=()«: (this:void,x:number)=>number» => x=>x;", jsx)
+        ts_fixture("const f=()«: ({ok:[x]}:{ok:[true]})=>boolean» => ({ok:[x]})=>x;", jsx)
+    }
+}
