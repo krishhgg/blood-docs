@@ -1,0 +1,97 @@
+/// Reads the document root.
+namespace bdocs.openapi
+
+priv const ROOT: NodeRef = NodeRef { file: 0, node: 0 }
+
+/// Checks the version and returns whether the document can be read.
+priv fn read_version(mut st: State) -> bool {
+    if !expect_kind(mut st, ROOT, .Object) { return false }
+    let .Some(c) = child_of(st, ROOT, "openapi") else {
+        if child_of(st, ROOT, "swagger") is .Some(old) {
+            report(mut st, .Error, old, "BD_OAS_VERSION", "OpenAPI 2.0 (Swagger) is not supported", .Some("convert it to OpenAPI 3"))
+        } else {
+            report_error(mut st, ROOT, "BD_OAS_VERSION", "missing `openapi` version field")
+        }
+        return false
+    }
+    let text = text_of(mut st, c)
+    if kind_of(st, c) == .Str {
+        if text.starts_with("3.0.") {
+            st.v31 = false
+            return true
+        }
+        if text.starts_with("3.1.") { return true }
+    }
+    report(
+        mut st,
+        .Error,
+        c,
+        "BD_OAS_VERSION",
+        "OpenAPI version `$text` is not supported",
+        .Some("use a string such as \"3.0.3\" or \"3.1.0\""),
+    )
+    false
+}
+
+priv fn lower_info(mut st: State) -> Info {
+    let .Some(n) = child_of(st, ROOT, "info") else {
+        report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `info`")
+        return Info {}
+    }
+    if !expect_kind(mut st, n, .Object) { return Info {} }
+    let info = Info {
+        title: required_text(mut st, n, "title", "`info`"),
+        version: required_text(mut st, n, "version", "`info`"),
+        summary: text_field(mut st, n, "summary"),
+        description: text_field(mut st, n, "description"),
+        terms_of_service: text_field(mut st, n, "termsOfService"),
+        extras: extras_of(mut st, n, ["title", "version", "summary", "description", "termsOfService", "contact", "license"]),
+    }
+    if child_of(st, n, "contact") is .Some(c) {
+        if expect_kind(mut st, c, .Object) {
+            info.contact = .Some(Contact {
+                name: text_field(mut st, c, "name"),
+                url: text_field(mut st, c, "url"),
+                email: text_field(mut st, c, "email"),
+                extras: extras_of(mut st, c, ["name", "url", "email"]),
+            })
+        }
+    }
+    if child_of(st, n, "license") is .Some(c) {
+        if expect_kind(mut st, c, .Object) {
+            info.license = .Some(License {
+                name: required_text(mut st, c, "name", "a license"),
+                identifier: text_field(mut st, c, "identifier"),
+                url: text_field(mut st, c, "url"),
+                extras: extras_of(mut st, c, ["name", "identifier", "url"]),
+            })
+        }
+    }
+    info
+}
+
+priv fn lower_components(mut st: State, n: NodeRef, load: str -> Option<str>) -> Components {
+    let out = Components {}
+    for c in members(mut st, n, "schemas") {
+        let schema = schema_at(mut st, c, load)
+        if ref_of(st, c).is_none() || node_of(st, c).count > 1 {
+            // An alias keeps the name of the schema it points to.
+            let index = schema.index.to_u64()
+            if st.schemas[index].name.is_none() { st.schemas[index].name = .Some(key_of(mut st, c)) }
+        }
+        out.schemas.push(NamedSchema { name: key_of(mut st, c), schema })
+    }
+    out.extras = extras_of(mut st, n, ["schemas"])
+    out
+}
+
+priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
+    let spec = ApiSpec { version: if st.v31 { .V31 } else { .V30 }, info: lower_info(mut st) }
+    if child_of(st, ROOT, "components") is .Some(c) {
+        if expect_kind(mut st, c, .Object) { spec.components = lower_components(mut st, c, load) }
+    }
+    spec.extras = extras_of(mut st, ROOT, ["openapi", "info", "components"])
+    lower_schemas(mut st, load)
+    spec.schemas = std.mem.take(mut st.schemas)
+    spec
+}

@@ -1,0 +1,302 @@
+namespace bdocs.openapi
+
+priv fn add_schema(mut st: State, move schema: Schema, node: Option<NodeRef>) -> SchemaId {
+    let id = SchemaId { index: st.schemas.len().to_u32() }
+    st.schemas.push(schema)
+    st.schema_nodes.push(node)
+    id
+}
+
+/// Gives a schema an ID, following references that stand alone. The schema itself is read later by
+/// [[lower_schemas]], so neither deep nesting nor cycles use the call stack.
+priv fn schema_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> SchemaId {
+    let cur = n
+    let name: Option<str> = .None
+    let seen: Vec<NodeRef> = []
+    while ref_of(st, cur) is .Some(at) {
+        if st.v31 && node_of(st, cur).count > 1 { break }
+        let hop: Option<Hop> = .None
+        if memo_get(mut st, cur, MEMO_SCHEMA) is .Some(id) { return SchemaId { index: id } }
+        if step_allowed(mut st, at, mut seen) { hop = follow(mut st, at, load) }
+        let .Some(next) = hop else {
+            let id = add_schema(mut st, Schema { unresolved: .Some(text_of(mut st, at)) }, .None)
+            memo_set(mut st, cur, MEMO_SCHEMA, id.index)
+            return id
+        }
+        if node_of(st, cur).count > 1 {
+            for c in children_of(mut st, cur) {
+                if c != at {
+                    let key = key_of(mut st, c)
+                    warn_at(mut st, c, "BD_OAS_REF_SIBLING", "OpenAPI 3.0 ignores `$key` beside `$$ref`")
+                }
+            }
+        }
+        cur = next.target
+        name = next.name.clone()
+    }
+    if memo_get(mut st, cur, MEMO_SCHEMA) is .Some(id) {
+        let index = id.to_u64()
+        if st.schemas[index].name.is_none() { st.schemas[index].name = name }
+        return SchemaId { index: id }
+    }
+    let id = add_schema(mut st, Schema { name }, .Some(cur))
+    memo_set(mut st, cur, MEMO_SCHEMA, id.index)
+    id
+}
+
+priv fn schema_list(mut st: State, n: NodeRef, load: str -> Option<str>) -> Vec<SchemaId> {
+    if !expect_kind(mut st, n, .Array) { return [] }
+    [schema_at(mut st, c, load) for c in children_of(mut st, n)]
+}
+
+/// Reads every schema that has an ID. Reading one can add more.
+priv fn lower_schemas(mut st: State, load: str -> Option<str>) {
+    let i: u64 = 0
+    while i < st.schemas.len() && !st.stopped {
+        if st.schema_nodes[i] is .Some(n) {
+            let schema = lower_schema(mut st, n, load)
+            schema.name = std.mem.take(mut st.schemas[i].name)
+            st.schemas[i] = schema
+        }
+        i += 1
+    }
+    cut_reference_loops(mut st)
+}
+
+/// A schema whose `reference` chain never ends says nothing, and would hang a reader.
+priv fn cut_reference_loops(mut st: State) {
+    // 0 is unvisited; otherwise the walk that reached the schema.
+    let reached: Vec<u64> = Vec.filled<u64>(st.schemas.len(), 0)
+    for start in 0..st.schemas.len() {
+        let i = start
+        while reached[i] == 0 {
+            reached[i] = start + 1
+            let .Some(next) = st.schemas[i].reference else { break }
+            let j = next.index.to_u64()
+            if reached[j] == start + 1 {
+                st.schemas[i].reference = .None
+                st.schemas[i].unresolved = .Some("reference loop")
+                if st.schema_nodes[i] is .Some(n) {
+                    report_error(mut st, n, "BD_OAS_REF_CYCLE", "this schema's references only lead back to itself")
+                }
+                break
+            }
+            i = j
+        }
+    }
+}
+
+priv fn schema_type(name: str) -> Option<SchemaType> {
+    match name {
+        "null" => .Some(.Null),
+        "boolean" => .Some(.Boolean),
+        "integer" => .Some(.Integer),
+        "number" => .Some(.Number),
+        "string" => .Some(.String),
+        "array" => .Some(.Array),
+        "object" => .Some(.Object),
+        _ => .None,
+    }
+}
+
+priv fn add_type(mut st: State, n: NodeRef, mut types: Vec<SchemaType>) {
+    let .Some(name) = as_text(mut st, n) else { return }
+    let known = schema_type(name)
+    if known is .Some(t) && (st.v31 || t != .Null) {
+        if !types.contains(t) { types.push(t) }
+        return
+    }
+    let hint: Option<str> = if name == "null" { .Some("OpenAPI 3.0 uses `nullable: true`") } else { .None }
+    report(mut st, .Error, n, "BD_OAS_VALUE", "`$name` is not a schema type", hint)
+}
+
+/// Reads one schema's keywords. Subschemas get IDs and are read in their own turn.
+priv fn lower_schema(mut st: State, n: NodeRef, load: str -> Option<str>) -> Schema {
+    let s = Schema {}
+    if !charge(mut st, n, 512) { return s }
+    if kind_of(st, n) == .Bool && st.v31 {
+        s.always = as_bool(mut st, n)
+        return s
+    }
+    if !expect_kind(mut st, n, .Object) { return s }
+    let nullable: Option<NodeRef> = .None
+    let exclusive_min: Option<NodeRef> = .None
+    let exclusive_max: Option<NodeRef> = .None
+    for c in children_of(mut st, n) {
+        let key = key_of(mut st, c)
+        let handled = true
+        match key {
+            "type" => {
+                if kind_of(st, c) == .Array && st.v31 {
+                    for t in children_of(mut st, c) { add_type(mut st, t, mut s.types) }
+                } else {
+                    add_type(mut st, c, mut s.types)
+                }
+            },
+            "properties" => {
+                if expect_kind(mut st, c, .Object) {
+                    for p in children_of(mut st, c) {
+                        let name = key_of(mut st, p)
+                        s.properties.push(Property { name, schema: schema_at(mut st, p, load) })
+                    }
+                }
+            },
+            "description" => s.description = as_text(mut st, c),
+            "format" => s.format = as_text(mut st, c),
+            "title" => s.title = as_text(mut st, c),
+            "required" => {
+                if expect_kind(mut st, c, .Array) { s.required = text_list(mut st, children_of(mut st, c)) }
+            },
+            "enum" => {
+                if expect_kind(mut st, c, .Array) { s.enum_json = [json_at(mut st, v) for v in children_of(mut st, c)] }
+            },
+            "items" => s.items = .Some(schema_at(mut st, c, load)),
+            "example" => s.examples_json.push(json_at(mut st, c)),
+            "default" => s.default_json = .Some(json_at(mut st, c)),
+            "additionalProperties" => {
+                s.additional_properties = if kind_of(st, c) == .Bool {
+                    if as_bool(mut st, c) == .Some(true) { .Allowed } else { .Forbidden }
+                } else {
+                    AdditionalProperties.Schema(schema_at(mut st, c, load))
+                }
+            },
+            "allOf" => s.all_of = schema_list(mut st, c, load),
+            "anyOf" => s.any_of = schema_list(mut st, c, load),
+            "oneOf" => s.one_of = schema_list(mut st, c, load),
+            "not" => s.not_schema = .Some(schema_at(mut st, c, load)),
+            "deprecated" => s.deprecated = as_bool(mut st, c) ?? false,
+            "readOnly" => s.read_only = as_bool(mut st, c) ?? false,
+            "writeOnly" => s.write_only = as_bool(mut st, c) ?? false,
+            "minimum" => s.bounds.minimum = as_number(mut st, c),
+            "maximum" => s.bounds.maximum = as_number(mut st, c),
+            "multipleOf" => s.bounds.multiple_of = as_number(mut st, c),
+            "exclusiveMinimum" => {
+                if st.v31 { s.bounds.exclusive_minimum = as_number(mut st, c) }
+                else if as_bool(mut st, c) == .Some(true) { exclusive_min = .Some(c) }
+            },
+            "exclusiveMaximum" => {
+                if st.v31 { s.bounds.exclusive_maximum = as_number(mut st, c) }
+                else if as_bool(mut st, c) == .Some(true) { exclusive_max = .Some(c) }
+            },
+            "minLength" => s.bounds.min_length = as_count(mut st, c),
+            "maxLength" => s.bounds.max_length = as_count(mut st, c),
+            "pattern" => s.bounds.pattern = as_text(mut st, c),
+            "minItems" => s.bounds.min_items = as_count(mut st, c),
+            "maxItems" => s.bounds.max_items = as_count(mut st, c),
+            "uniqueItems" => s.bounds.unique_items = as_bool(mut st, c) ?? false,
+            "minProperties" => s.bounds.min_properties = as_count(mut st, c),
+            "maxProperties" => s.bounds.max_properties = as_count(mut st, c),
+            "discriminator" => s.discriminator = lower_discriminator(mut st, c, load),
+            "externalDocs" => s.external_docs = lower_external_docs(mut st, c),
+            _ => handled = false,
+        }
+        if !handled && !st.v31 && key == "nullable" {
+            if as_bool(mut st, c) == .Some(true) { nullable = .Some(c) }
+            handled = true
+        } else if !handled && st.v31 {
+            handled = true
+            match key {
+                "$$ref" => {
+                    if ref_of(st, n) is .Some(at) {
+                        match follow(mut st, at, load) {
+                            .Some(hop) => s.reference = .Some(schema_at(mut st, hop.target, load)),
+                            .None => s.unresolved = .Some(text_of(mut st, at)),
+                        }
+                    } else {
+                        wrong_type(mut st, c, "a string")
+                    }
+                },
+                "const" => s.const_json = .Some(json_at(mut st, c)),
+                "examples" => {
+                    if expect_kind(mut st, c, .Array) {
+                        for v in children_of(mut st, c) { s.examples_json.push(json_at(mut st, v)) }
+                    }
+                },
+                "prefixItems" => s.prefix_items = schema_list(mut st, c, load),
+                "contentMediaType" => s.content_media_type = as_text(mut st, c),
+                "contentEncoding" => s.content_encoding = as_text(mut st, c),
+                _ => handled = false,
+            }
+        }
+        if !handled { keep_extra(mut st, c, mut s.extras) }
+    }
+    if nullable is .Some(c) {
+        if s.types.is_empty() {
+            warn_at(mut st, c, "BD_OAS_VALUE", "`nullable` has no effect without `type` in the same schema")
+            s.extras.push(Extra { name: "nullable", json: "true" })
+        } else {
+            s.types.push(.Null)
+        }
+    }
+    if exclusive_min is .Some(c) {
+        if s.bounds.minimum.is_none() { warn_at(mut st, c, "BD_OAS_VALUE", "`exclusiveMinimum` has no effect without `minimum`") }
+        s.bounds.exclusive_minimum = std.mem.take(mut s.bounds.minimum)
+    }
+    if exclusive_max is .Some(c) {
+        if s.bounds.maximum.is_none() { warn_at(mut st, c, "BD_OAS_VALUE", "`exclusiveMaximum` has no effect without `maximum`") }
+        s.bounds.exclusive_maximum = std.mem.take(mut s.bounds.maximum)
+    }
+    mark_required(mut s)
+    s
+}
+
+/// Sorts the required names once, so wide schemas stay cheap.
+priv fn mark_required(mut s: Schema) {
+    if s.required.is_empty() || s.properties.is_empty() { return }
+    let names = s.required.clone()
+    names.sort()
+    for p in mut s.properties { p.required = sorted_contains(names, p.name) }
+}
+
+priv fn sorted_contains(names: Vec<str>, want: str) -> bool {
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare_bytes(names[mid], want) {
+            .Equal => return true,
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    false
+}
+
+priv fn lower_discriminator(mut st: State, n: NodeRef, load: str -> Option<str>) -> Option<Discriminator> {
+    if !expect_kind(mut st, n, .Object) { return .None }
+    let out = Discriminator { property: required_text(mut st, n, "propertyName", "a discriminator") }
+    for m in members(mut st, n, "mapping") {
+        let .Some(text) = as_text(mut st, m) else { continue }
+        // A value is a schema name in the first file, or else a reference.
+        let target = schema_named(st, text)
+        if target.is_none() {
+            if follow_text(mut st, m, text, load) is .Some(hop) { target = .Some(hop.target) }
+        }
+        if target is .Some(t) {
+            let value = key_of(mut st, m)
+            out.mapping.push(DiscriminatorMapping { value, schema: schema_at(mut st, t, load) })
+        }
+    }
+    out.extras = extras_of(mut st, n, ["propertyName", "mapping"])
+    .Some(out)
+}
+
+priv fn schema_named(st: State, name: str) -> Option<NodeRef> {
+    let .Some(components) = child_of(st, NodeRef { file: 0, node: 0 }, "components") else { return .None }
+    let .Some(schemas) = child_of(st, components, "schemas") else { return .None }
+    child_of(st, schemas, name)
+}
+
+priv fn lower_external_docs(mut st: State, n: NodeRef) -> Option<ExternalDocs> {
+    if !expect_kind(mut st, n, .Object) { return .None }
+    .Some(ExternalDocs {
+        url: required_text(mut st, n, "url", "external documentation"),
+        description: text_field(mut st, n, "description"),
+        extras: extras_of(mut st, n, ["url", "description"]),
+    })
+}
+
+priv fn external_docs_field(mut st: State, n: NodeRef) -> Option<ExternalDocs> {
+    let .Some(c) = child_of(st, n, "externalDocs") else { return .None }
+    lower_external_docs(mut st, c)
+}
