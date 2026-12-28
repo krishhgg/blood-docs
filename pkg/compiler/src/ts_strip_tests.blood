@@ -1343,3 +1343,80 @@ test "strip_typescript: function bodies stay attached across multiline return ty
         ts_fixture("function f(x«:unknown»)«:asserts x is number»\n{log(42)}", jsx)
     }
 }
+
+test "strip_typescript: nested type arrows belong to the enclosing signature" {
+    for jsx in [false, true] {
+        for head in ["function f", "const f=function", "const f=function g"] {
+            ts_fixture("$head()«: () => number» { return () => 42; }; log(f()());", jsx)
+            ts_fixture("$head()«: () => () => number»\n{ return () => () => 42; }; log(f()()());", jsx)
+            ts_fixture("$head()«: (number)»\n{ return 42; }; log(f());", jsx)
+            ts_fixture("$head()«: ReturnType<() => number>» /*\n*/ { return 42; }; log(f());", jsx)
+            ts_fixture("$head()«: keyof»\n«{a:number}»\n{ return 'a'; }; log(f());", jsx)
+        }
+        ts_fixture("const f = ()«: () => number» => () => 42; log(f()());", jsx)
+        ts_fixture("const f = ()«: (() => number)» => () => 42; log(f()());", jsx)
+        ts_fixture("const f = ()«: (() => number)» => () => {return 42}; log(f()());", jsx)
+        ts_fixture("«declare function f(): () => number;» log(42);", jsx)
+        ts_fixture("«function f(x:number):()=>number;» function f(x«:any»)«:()=>number» {return ()=>x}", jsx)
+        ts_fixture("const f=()=>42; f()\n{ log(42) }", jsx)
+    }
+}
+
+test "strip_typescript: nested return types keep the function body in statement context" {
+    for ty in ["number", "ReturnType<() => number>", "Array<(number)>", "(() => number)[]", "Array<()=>number>"] {
+        for jsx in [false, true] {
+            let body = "()«: $ty» { if(true) /hit!/.test(s) && /hi as T/.test(s); return x; }"
+            ts_fixture("function f$body", jsx)
+            ts_fixture("const f = function$body;", jsx)
+            ts_fixture("class C { f$body }", jsx)
+            ts_fixture("const o = { f$body };", jsx)
+            ts_fixture("const f = ()«: $ty» => { if(true) /hit!/.test(s); return x; };", jsx)
+        }
+        ts_fixture("let n=0; class C { f()«: $ty» { if(true) <div>View as {++n}</div>; return x; } }", true)
+        ts_fixture("const o={f()«: $ty» { if(true) <div>Hi! x as T{++n}</div>; return x; }};", true)
+    }
+}
+
+test "strip_typescript: JSX side effects survive nested member signatures" {
+    ts_fixture("class C { f()«: Array<()=>number>» { if(true) <div>View as {++n}</div>; return []; } }", true)
+    ts_fixture("function make()«: () => any» { return () => <div>Hi! {42 «as number»}</div>; }", true)
+    ts_fixture("const f=function()«: (()=>number)[]»\n{if(true) /hit!/.test(s) && (view=<div>Hi! x as T</div>);return [];};", true)
+}
+
+test "strip_typescript: object types inside generic return types do not start a body" {
+    for ty in ["ReturnType<()=>{a:number}>", "Array<()=>{x:number}>", "ReturnType<()=>{a:()=>number}>"] {
+        ts_fixture("const f=function()«: $ty»\n{ if(true) /hit!/.test(s); return x; }", true)
+        ts_fixture("class C { f()«: $ty» { if(true) /hi as T/.test(s); return x; } }", false)
+        ts_fixture("const o={f()«: $ty» { if(true) <div>View as {++n}</div>; return x; }};", true)
+    }
+}
+
+test "strip_typescript: method ownership survives comparisons and generic commas" {
+    for head in ["const o={ok:1<2, f", "const o={ok:1<2, async f", "class C { f«<T,U>»", "const o={f«<T,U>»"] {
+        ts_fixture("$head()«: Array<()=>number>» {if(true) /hit!/.test(s);return []}}", true)
+    }
+}
+
+test "strip_typescript: return types preserve outer arrows and enforce depth" {
+    for jsx in [false, true] {
+        ts_fixture("const f=()«: ((x:number)=>number)» => x=>x; log(f()(42));", jsx)
+        ts_fixture("const f=()«: (x:number)=>number» => x=>x; log(f()(42));", jsx)
+        ts_fixture("function f()«:()=>{x:number}» {return ()=>({x:42})}", jsx)
+        for depth in [125u64, 126u64, 1000u64] {
+            let ty = "${ts_repeat("(", depth)}Array<()=>number>${ts_repeat(")", depth)}"
+            if depth == 125u64 {
+                ts_fixture("class C { f()«: $ty» {if(true) /hit!/.test(s);return []} }", jsx)
+            } else {
+                let src = "class C { f(): $ty {if(true) /hit!/.test(s);return []} }"
+                let out = strip_typescript("fixture", src, TsStripOptions { allow_jsx: jsx })
+                assert out.code.is_empty() && !out.changed && out.diagnostics.len() == 1u64
+                assert out.diagnostics[0u64].code == "BD_TS_DEPTH_LIMIT"
+            }
+        }
+    }
+}
+
+test "strip_typescript: flat return unions retain the final body" {
+    let union = ts_repeat("{} | ", 1000u64)
+    ts_fixture("const f=function()«: ${union}number»\n{if(true) /hit!/.test(s);return 42;}", true)
+}

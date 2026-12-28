@@ -30,6 +30,7 @@ priv struct TsToken {
     priv postfix: bool = false,
     priv statement_after: bool = false,
     priv arguments: bool = false,
+    priv has_body: bool = false,
     priv depth: u64 = 0u64,
 }
 
@@ -359,6 +360,7 @@ priv struct TsAngle {
     priv open: u64,
     priv binding: u64,
     priv argument: u64,
+    priv member: u64,
 }
 
 // Structural decisions are made in source order, before a slash or angle
@@ -380,7 +382,8 @@ priv struct TsTypeCursor {
     priv branches: u64 = 0u64,
 }
 
-priv fn TsTokens.type_origin(s: TsTokens, assertion: u64, declaration: u64, binding: u64) -> u64 {
+priv fn TsTokens.type_origin(s: TsTokens, assertion: u64, declaration: u64, binding: u64, params: u64) -> u64 {
+    if params != 0u64 && s.at(s.next(params)) == ":" { return s.next(params) + 1u64 }
     if assertion != 0u64 { return assertion + 1u64 }
     if binding != 0u64 {
         let i = s.next(binding)
@@ -392,22 +395,18 @@ priv fn TsTokens.type_origin(s: TsTokens, assertion: u64, declaration: u64, bind
         if s.angles(i) { i = s.next(i) }
         if s.at(i) == "=" { return i + 1u64 }
     }
-    let head = if s.at(declaration) == "declare" { declaration + 1u64 } else { declaration }
-    if s.at(head) == "function" {
-        let after = s.after_parameters(head + 1u64)
-        if after > head + 1u64 && s.at(after) == ":" { return after + 1u64 }
-    }
     0u64
 }
 
 priv fn TsTokens.goal(s: TsTokens, c: u8, newline: bool, operand: bool, jump: bool,
-    angle: u64, assertion: u64, declaration: u64, binding: u64, argument: u64, mut cursor: TsTypeCursor) -> TsGoal {
+    angle: u64, assertion: u64, declaration: u64, binding: u64, argument: u64, params: u64,
+    mut cursor: TsTypeCursor) -> TsGoal {
     let k = s.tokens.len()
     if newline && jump { return TsGoal { operand: true, boundary: true } }
     if !newline && c != '/' { return TsGoal { operand } }
     // An open angle may still be a comparison. Only a confirmed outer
     // type can change how a slash or a following assertion is tokenized.
-    let start = s.type_origin(assertion, declaration, binding)
+    let start = s.type_origin(assertion, declaration, binding, params)
     let end = 0u64
     if start != 0u64 {
         let (stop, pending) = s.type_progress(start, assertion != 0u64, mut cursor)
@@ -425,7 +424,7 @@ priv fn TsTokens.goal(s: TsTokens, c: u8, newline: bool, operand: bool, jump: bo
     let annotated = assertion == 0u64 && end == k
     // Completing a return type leaves the function waiting for its body.
     // A binding in the same position would instead precede a new block.
-    if annotated && c == '{' && s.at(declaration) == "function" {
+    if annotated && c == '{' && params != 0u64 {
         return TsGoal { operand: false }
     }
     let bare = binding > 0u64 && ts_word(s.at(binding)) && binding + 1u64 == k
@@ -491,7 +490,9 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
     let function_expr = false
     let function_head = 0u64
     let class_head = 0u64
-    let params_end = 0u64
+    // Only a function or member head can own a body. Parentheses inside its
+    // return annotation must not replace the outer parameter list.
+    let params = 0u64
     while i < s.src.len() && s.overflow.is_none() {
         let (a, newline) = ts_trivia(s.src, i)
         i = a
@@ -501,11 +502,13 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         let k = s.tokens.len()
         if s.probing && c == '<' && d == '/' { return i }
         let argument = if angles.is_empty() { 0u64 } else { angles[angles.len() - 1u64].argument }
-        let goal = s.goal(c, newline, prefix, jump, closed_angle, assertion, declaration, variable, argument, mut cursor)
+        let goal = s.goal(c, newline, prefix, jump, closed_angle, assertion, declaration, variable, argument, params, mut cursor)
         prefix = goal.operand
         if goal.boundary {
             angles.clear()
             assertion = 0u64
+            params = 0u64
+            function_expr = false
             statement = statements
             variable = 0u64
             declaration = 0u64
@@ -518,8 +521,8 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
             let alias = s.at(declaration) == "type" && s.same_line_word(declaration)
             let annotation = s.at(prior) == ":" && (s.binding_colon(variable, prior)
                 || (close == ')' && s.binding_colon(parameter, prior))
-                || s.binding_colon(field, prior)
-                || (params_end == prior && (function_expr || s.at(declaration) == "function")))
+                || (scope == .Class && s.binding_colon(field, prior))
+                || (params != 0u64 && s.next(params) == prior))
             type_position = annotation || (assertion != 0u64 && assertion == prior)
                 || (alias && (s.at(prior) == "=" || s.at(prior) == "|" || s.at(prior) == "&"
                     || s.at(prior) == "=>" || s.at(prior) == "?" || s.at(prior) == ":"))
@@ -564,7 +567,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         let starts = s.starts_expression_statement(k)
         if starts || (newline && !prefix && c == '{') {
             let in_argument = argument > assertion
-            let origin = if in_argument { argument } else { s.type_origin(assertion, declaration, variable) }
+            let origin = if in_argument { argument } else { s.type_origin(assertion, declaration, variable, params) }
             if origin > 0u64 && origin < k {
                 let (end, _pending) = s.type_progress(origin, assertion != 0u64 && !in_argument, mut cursor)
                 if end > k {
@@ -574,7 +577,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
             }
         }
         if members && starts { key = true }
-        if scope == .Class && key { field = k }
+        if members && key { field = k }
         let static_block = key && name == "static" && ts_byte(s.src, ts_significant(s.src, i)) == '{'
         let named = ts_name(c) && (qualified || (key && !static_block)
             || (s.tokens[k - 1u64].binds && name != "enum"))
@@ -589,6 +592,8 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         let type_start = assertion != 0u64 && assertion + 1u64 == k
         if goal.boundary || (!of_op && !type_start && variable != k && starts) {
             angles.clear()
+            params = 0u64
+            function_expr = false
             assertion = 0u64
             declaration = 0u64
             variable = 0u64
@@ -643,6 +648,8 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         }
         if c == ';' {
             class_head = 0u64
+            params = 0u64
+            function_expr = false
             declaration = 0u64
             assertion = 0u64
         }
@@ -653,28 +660,41 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
                 || (before == "await" && k > first && s.syntax(k - 2u64) == "for"))
             let kind = s.at(declaration)
             let class_body = c == '{' && class_head != 0u64 && angles.is_empty() && before != "extends"
+            // The type scanner can skip a generic only once its closing
+            // angle exists. Until then its groups belong to the type.
+            let in_result_args = params != 0u64 && argument > params && s.at(s.next(params)) == ":"
+            let end = if c == '{' && params != 0u64 && !in_result_args {
+                s.return_end(s.next(params), mut cursor)
+            } else { 0u64 }
+            let owned = end == k
+            if in_result_args || end > k { type_position = true }
             let declared = c == '{' && ((kind == "class" || kind == "interface") && angles.is_empty() && before != "extends"
-                || (kind == "function" && s.signature(declaration + 1u64) == k))
+                || (kind == "function" && owned))
             if class_body { class_head = 0u64 }
             if declared { declaration = 0u64 }
             // A return annotation separates the parameter list from a body.
             // The body contains statements even for a function expression,
             // but only a declaration permits a regex after its closing brace.
-            let method = c == '{' && !class_body && (before == ")" || (params_end > 0u64
-                && s.at(params_end) == ":" && s.type_end(params_end + 1u64) == k))
+            let method = c == '{' && !class_body && !type_position && (before == ")" || owned)
             // A value followed by a block ends a statement. Record this on
             // the brace so a preceding call cannot become a method signature.
             let separate = c == '{' && statements && newline && !prefix && !declared && !class_body && !type_position
-                && !(method && function_expr) && assertion + 1u64 != k && before != "extends"
+                && !owned && assertion + 1u64 != k && before != "extends"
                 && !s.tokens[k - 1u64].binds
             let block = declared || separate || c == '{' && (at_statement || (method && !function_expr)
                 || before == "catch" || before == "try" || before == "finally" || before == "static")
-            if c == '(' {
-                function_expr = function_head > 0u64 && function_head != declaration
-                function_head = 0u64
+            if c == '(' && !type_position {
+                if function_head > 0u64 && s.after_parameters(function_head + 1u64) == k + 1u64 {
+                    params = k
+                    function_expr = function_head != declaration
+                    function_head = 0u64
+                } else if field > 0u64 && s.member_parameters(field) == k {
+                    params = k
+                    function_expr = false
+                }
             }
-            let arrow = c == '{' && before == "=>"
-            let body = arrow || (c == '{' && (block || method) && !class_body)
+            let arrow = c == '{' && before == "=>" && !type_position
+            let body = arrow || (c == '{' && (block || method) && !class_body && !type_position)
             if separate {
                 s.tokens[k].boundary = true
                 variable = 0u64
@@ -690,15 +710,18 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
             // may visit the group directly or skip an entire declaration.
             let last = s.tokens.len() - 1u64
             s.tokens[last].statement_after = control || block || module_end || arrow
-            if c == '(' { params_end = s.tokens.len() }
-            if body { params_end = 0u64 }
+            if owned { s.tokens[params].has_body = true }
+            if body {
+                params = 0u64
+                function_expr = false
+            }
             statement = control || block
             prefix = statement
             continue
         }
         if module_end { s.tokens[k].statement_after = true }
         if c == '<' && d != '=' {
-            angles.push(TsAngle { open: k, binding: variable, argument: k + 1u64 })
+            angles.push(TsAngle { open: k, binding: variable, argument: k + 1u64, member: field })
         } else if (c == ',' || s.at(k) == "=") && !angles.is_empty() {
             let top = angles.len() - 1u64
             angles[top].argument = k + 1u64
@@ -710,6 +733,11 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
             let valid = s.type_items(open + 1u64, k, .Arguments, 0u64)
             s.tokens[open].arguments = valid
             closed_angle = open
+            // A comma starts another member after a comparison. Restore
+            // the earlier key only when the angles belong to its signature.
+            if angle.member != 0u64 && s.member_parameters(angle.member) == k + 1u64 {
+                field = angle.member
+            }
             // A comma inside a confirmed binding annotation belongs to
             // that type. A failed comparison probe leaves the binding alone.
             if valid && angle.binding > 0u64 && variable != angle.binding
@@ -1069,10 +1097,29 @@ priv fn TsTokens.after_parameters(s: TsTokens, start: u64) -> u64 {
     s.next(i)
 }
 
+priv fn TsTokens.member_parameters(s: TsTokens, head: u64) -> u64 {
+    let i = head
+    if s.at(i) == "#" { i += 1u64 }
+    if !ts_member_name(s.at(i)) { return 0u64 }
+    i = s.next(i)
+    if s.at(i) == "?" { i += 1u64 }
+    if s.angles(i) { i = s.next(i) }
+    i
+}
+
 priv fn TsTokens.signature(s: TsTokens, start: u64) -> u64 {
     let after = s.after_parameters(start)
     if after == start { return start }
-    if s.at(after) == ":" { s.type_end(after + 1u64) } else { after }
+    let cursor = TsTypeCursor {}
+    s.return_end(after, mut cursor)
+}
+
+// Reuse the lexer's operator checkpoint when a long union contains
+// many object types. Each brace is a possible body until the type owns it.
+priv fn TsTokens.return_end(s: TsTokens, after: u64, mut cursor: TsTypeCursor) -> u64 {
+    if s.at(after) != ":" { return after }
+    let (end, _pending) = s.type_progress(after + 1u64, false, mut cursor)
+    end
 }
 
 // Returns start for a runtime declaration. No edits are made for speculative
@@ -1320,13 +1367,18 @@ priv fn TsEdits.arrow_close(mut e: TsEdits, s: TsTokens, close: u64, last: u64) 
 
 priv fn TsTokens.parens(s: TsTokens, mut e: TsEdits, i: u64, ctor: bool, ternaries: u64, member: bool) -> u64 {
     let after = s.next(i)
-    let end = if s.at(after) == ":" { s.type_end(after + 1u64) } else { after }
-    if end > after && s.at(end) != "=>" && s.at(after + 1u64) == "("
-        && s.at(s.next(after + 1u64)) == "=>" {
-        end = s.next(after + 1u64)
+    let end = s.signature(i)
+    // In a real arrow, a grouped return type like ((x:T)=>T) cannot be
+    // the parameter list of a type arrow. A confirmed method or function
+    // instead owns the entire annotation up to its body.
+    if !s.tokens[i].has_body && end > after && s.at(after + 1u64) == "(" {
+        let tail = s.next(after + 1u64)
+        if s.at(tail) == "=>" && !s.type_items(after + 2u64, tail - 1u64, .Params, 0u64) {
+            end = tail
+        }
     }
     let prev = s.at(i - 1u64)
-    let method = s.at(end) == "{" && !s.tokens[end].boundary && (ts_word(prev) || prev == ">" || prev == "]"
+    let method = s.tokens[i].has_body || s.at(end) == "{" && !s.tokens[end].boundary && (ts_word(prev) || prev == ">" || prev == "]"
         || prev == "*" || ts_string(prev) || ts_numeric(prev))
         && (member || !s.tokens[after - 1u64].statement_after || prev == "catch" || end > after)
     let arrow = s.at(end) == "=>" && (after == end || ternaries == 0u64
