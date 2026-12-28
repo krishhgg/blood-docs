@@ -1,0 +1,131 @@
+namespace bdocs.compiler
+
+/// Finish one subtree, moving it into its parent or the root list in source order.
+priv fn finish_toc_entry(mut stack: Vec<TocEntry>, mut roots: Vec<TocEntry>) {
+    let node = stack.pop() ?? return
+    let n = stack.len()
+    if n == 0u64 {
+        roots.push(move node)
+    } else {
+        stack[n - 1u64].children.push(move node)
+    }
+}
+
+/// Builds a forest in linear time. Only filtered headings participate in the ancestor stack.
+pub fn build_toc(headings: [Heading], min_depth: u64, max_depth: u64) -> Vec<TocEntry> {
+    if min_depth > max_depth {
+        return []
+    }
+    let roots: Vec<TocEntry> = []
+    let stack: Vec<TocEntry> = []
+    for h in headings {
+        if h.level < min_depth || h.level > max_depth {
+            continue
+        }
+        while !stack.is_empty() && stack[stack.len() - 1u64].level >= h.level {
+            finish_toc_entry(mut stack, mut roots)
+        }
+        stack.push(TocEntry { level: h.level, id: h.id.clone(), text: h.text.clone() })
+    }
+    while !stack.is_empty() {
+        finish_toc_entry(mut stack, mut roots)
+    }
+    roots
+}
+
+/// The emitted target and its optional local destinations for verification and invalidation.
+@derive(Eq, Show)
+pub struct LinkResolution {
+    pub kind: LinkKind,
+    pub target: str,
+    pub resolved_route: Option<bdocs.core.RoutePath> = .None,
+    pub anchor: Option<str> = .None,
+    pub asset_dep_path: Option<str> = .None,
+}
+
+priv fn is_asset_path(lower: str) -> bool {
+    let bytes: [u8] = lower
+    let dot = std.bytes.rfind_byte(bytes, '.') ?? return false
+    match lower[dot..lower.len()] {
+        ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".svg" | ".avif" | ".ico"
+        | ".pdf" | ".zip" | ".tar" | ".gz" | ".json" | ".yaml" | ".yml" | ".txt"
+        | ".csv" | ".xml" | ".wasm" | ".mp4" | ".webm" | ".mp3" | ".wav"
+        | ".woff" | ".woff2" | ".ttf" | ".otf" | ".css" | ".js" | ".mjs" => true,
+        _ => false,
+    }
+}
+
+priv fn resolve_url_path(source_path: str, path: str, use_source_dir: bool) -> bdocs.core.RoutePath {
+    if path.starts_with("/") || path.starts_with("\\") {
+        return bdocs.core.RoutePath.from_raw(path)
+    }
+    // A source directory can contain literal URL delimiters. Preserve them across URL parsing.
+    let base = if use_source_dir {
+        source_path.replace("\\", "/").replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    } else {
+        bdocs.core.source_path_to_route(source_path, bdocs.core.RouteOptions.default()).path
+    }
+    let bytes: [u8] = base
+    let end = match std.bytes.rfind_byte(bytes, '/') {
+        .Some(i) => i + 1u64,
+        .None => 0u64,
+    }
+    let prefix = base[0u64..end]
+    bdocs.core.RoutePath.from_raw("$prefix$path")
+}
+
+/// Classifies a safe Markdown destination. Normalize URL segments before decoding the canonical
+/// route once for filesystem use, including encoded separators, dot segments and literal percent.
+pub fn classify_and_resolve_link(source_path: str, raw_target: str, is_image: bool) -> LinkResolution {
+    let raw: [u8] = raw_target
+    let target = std.text.from_utf8_lossy(trimmed_url_slice(raw))
+    let lower = std.text.ascii_lower_str(target)
+    if lower.starts_with("mailto:") {
+        return LinkResolution { kind: .Mailto, target }
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://")
+        || lower.starts_with("tel:") || lower.starts_with("//")
+    {
+        return LinkResolution { kind: .External, target }
+    }
+
+    let bytes: [u8] = target
+    let hash = std.bytes.find_byte(bytes, 0u64, bytes.len(), '#')
+    let anchor: Option<str> = if hash + 1u64 < bytes.len() {
+        .Some(target[hash + 1u64..bytes.len()].clone())
+    } else {
+        .None
+    }
+    if target.starts_with("#") {
+        return LinkResolution { kind: .Anchor, target, anchor }
+    }
+    let end = std.bytes.find_byte(bytes, 0u64, hash, '?')
+    if end == 0u64 {
+        let current = bdocs.core.source_path_to_route(source_path, bdocs.core.RouteOptions.default())
+        return LinkResolution {
+            kind: if is_image { .Asset } else { .InternalPage },
+            target, anchor, resolved_route: .Some(move current),
+        }
+    }
+
+    let path = target[0u64..end]
+    let suffix = lower[0u64..end]
+    let asset = is_image || is_asset_path(suffix)
+    let doc = suffix.ends_with(".md") || suffix.ends_with(".mdx") || suffix.ends_with(".markdown")
+    let route = resolve_url_path(source_path, path, asset || doc)
+    let dep: Option<str> = .None
+    if asset || doc {
+        let rel = ""
+        let decoded = try std.url.decode_segment(route.path[1u64..route.path.len()], mut rel)
+        assert decoded is .Ok(_)
+        if asset {
+            dep = .Some(move rel)
+        } else {
+            route = bdocs.core.source_path_to_route(rel, bdocs.core.RouteOptions.default())
+        }
+    }
+    LinkResolution {
+        kind: if asset { .Asset } else { .InternalPage },
+        target, anchor, resolved_route: .Some(move route), asset_dep_path: dep,
+    }
+}

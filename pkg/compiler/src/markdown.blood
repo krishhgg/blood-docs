@@ -80,9 +80,26 @@ priv struct RawTagFrame {
     priv child_ns: NsKind,
 }
 
+// A single checkpoint for HTML and the metadata derived from that prefix.
+priv struct RenderMark {
+    priv html: html.Buffer.Mark,
+    priv plain_len: u64 = 0u64,
+    priv links_len: u64 = 0u64,
+    priv deps_len: u64 = 0u64,
+    priv open_depth: u64 = 0u64,
+    priv close_bytes: u64 = 0u64,
+}
+
 priv struct RenderScratch {
     priv html_buf: html.Buffer,
     priv plain_buf: std.bytes.Bytes,
+    priv page_text: std.bytes.Bytes,
+    priv pending_space: bool,
+    priv links: Vec<ExtractedLink>,
+    priv label_start: Option<(u64, u64)>,
+    priv warned_links: bool,
+    priv dependencies: Vec<PageDependency>,
+    priv asset_paths: Set<str>,
     priv alt_buf: std.bytes.Bytes,
     priv tmp_buf: std.bytes.Bytes,
     priv dec_buf: std.bytes.Bytes,
@@ -91,7 +108,9 @@ priv struct RenderScratch {
     priv link_stack: Vec<bool>,
     priv pending_close_bytes: u64,
     priv output_truncated: bool,
-    priv clean_block_mark: html.Buffer.Mark,
+    priv clean_block_mark: RenderMark,
+    priv heading_mark: Option<RenderMark>,
+    priv heading_limit: bool,
     priv clean_headings_len: u64,
     priv raw_open_tags: Vec<RawTagFrame>,
     priv raw_pending_raw_text: Option<str>,
@@ -108,6 +127,13 @@ priv fn RenderScratch.new() -> RenderScratch {
     RenderScratch {
         html_buf,
         plain_buf: std.bytes.Bytes.new(),
+        page_text: std.bytes.Bytes.new(),
+        pending_space: false,
+        links: [],
+        label_start: .None,
+        warned_links: false,
+        dependencies: [],
+        asset_paths: Set.new<str>(),
         alt_buf: std.bytes.Bytes.new(),
         tmp_buf: std.bytes.Bytes.new(),
         dec_buf: std.bytes.Bytes.new(),
@@ -116,7 +142,9 @@ priv fn RenderScratch.new() -> RenderScratch {
         link_stack: [],
         pending_close_bytes: 0u64,
         output_truncated: false,
-        clean_block_mark: init_mark,
+        clean_block_mark: RenderMark { html: init_mark },
+        heading_mark: .None,
+        heading_limit: false,
         clean_headings_len: 0u64,
         raw_open_tags: [],
         raw_pending_raw_text: .None,
@@ -130,8 +158,17 @@ priv fn RenderScratch.new() -> RenderScratch {
 
 priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.html_buf.clear()
-    s.clean_block_mark = s.html_buf.mark()
+    s.clean_block_mark = RenderMark { html: s.html_buf.mark() }
+    s.heading_mark = .None
+    s.heading_limit = false
     s.plain_buf.clear()
+    s.page_text.clear()
+    s.pending_space = false
+    s.links.clear()
+    s.label_start = .None
+    s.warned_links = false
+    s.dependencies.clear()
+    s.asset_paths.clear()
     s.alt_buf.clear()
     s.tmp_buf.clear()
     s.dec_buf.clear()
@@ -403,6 +440,7 @@ priv fn remaining_budget(s: RenderScratch, max_out: u64) -> u64 {
 }
 
 priv fn unwind_open_tags(mut s: RenderScratch) {
+    finish_link_label(mut s)
     while !s.open_tags.is_empty() {
         let popped = try s.open_tags.pop()
         if popped is .Ok(tag) {
@@ -734,6 +772,17 @@ priv fn update_raw_html_balance(
     }
 }
 
+priv fn render_mark(s: RenderScratch) -> RenderMark {
+    RenderMark {
+        html: s.html_buf.mark(),
+        plain_len: s.page_text.len(),
+        links_len: s.links.len(),
+        deps_len: s.dependencies.len(),
+        open_depth: s.open_tags.len(),
+        close_bytes: s.pending_close_bytes,
+    }
+}
+
 priv fn checkpoint_if_clean(mut s: RenderScratch, headings_len: u64) {
     if !s.output_truncated
         && s.open_tags.is_empty()
@@ -741,18 +790,35 @@ priv fn checkpoint_if_clean(mut s: RenderScratch, headings_len: u64) {
         && s.raw_pending_raw_text.is_none()
         && !s.raw_html_ambiguous
     {
-        s.clean_block_mark = s.html_buf.mark()
+        s.clean_block_mark = render_mark(s)
         s.clean_headings_len = headings_len
     }
 }
 
-priv fn rollback_to_clean_boundary(mut s: RenderScratch) {
-    let rolled = s.html_buf.rollback(s.clean_block_mark)
+priv fn restore_render_mark(mut s: RenderScratch, mark: RenderMark) {
+    let rolled = s.html_buf.rollback(mark.html)
     assert rolled
-    s.rolled_back_headings_len = .Some(s.clean_headings_len)
-    s.open_tags.clear()
+    s.page_text.truncate(mark.plain_len)
+    s.pending_space = false
+    s.links.truncate(mark.links_len)
+    s.label_start = .None
+    for i in mark.deps_len..s.dependencies.len() {
+        let _ = s.asset_paths.remove(s.dependencies[i].path)
+    }
+    s.dependencies.truncate(mark.deps_len)
+    s.open_tags.truncate(mark.open_depth)
     s.link_stack.clear()
-    s.pending_close_bytes = 0u64
+    s.pending_close_bytes = mark.close_bytes
+}
+
+priv fn rollback_to_clean_boundary(mut s: RenderScratch) {
+    restore_render_mark(mut s, s.clean_block_mark)
+    s.rolled_back_headings_len = .Some(s.clean_headings_len)
+}
+
+priv fn needs_clean_boundary(s: RenderScratch) -> bool {
+    s.rollback_on_limit || !s.raw_open_tags.is_empty()
+        || s.raw_pending_raw_text.is_some() || s.raw_html_ambiguous
 }
 
 priv fn trigger_output_limit(mut s: RenderScratch) {
@@ -761,13 +827,12 @@ priv fn trigger_output_limit(mut s: RenderScratch) {
     }
     s.output_truncated = true
     s.truncated_span = s.cur_span
-    if s.rollback_on_limit
-        || !s.raw_open_tags.is_empty()
-        || s.raw_pending_raw_text.is_some()
-        || s.raw_html_ambiguous
-    {
+    if needs_clean_boundary(s) {
         rollback_to_clean_boundary(mut s)
     } else {
+        if s.heading_mark is .Some(mark) {
+            restore_render_mark(mut s, mark)
+        }
         unwind_open_tags(mut s)
     }
 }
@@ -776,16 +841,11 @@ priv fn rollback_on_overflow(mut s: RenderScratch, local_mark: html.Buffer.Mark)
     if s.output_truncated {
         return
     }
-    if s.rollback_on_limit
-        || !s.raw_open_tags.is_empty()
-        || s.raw_pending_raw_text.is_some()
-        || s.raw_html_ambiguous
-    {
-        trigger_output_limit(mut s)
-    } else {
+    // Rolling back a write invalidates earlier html.Buffer marks, so choose exactly one.
+    if !needs_clean_boundary(s) && s.heading_mark.is_none() {
         let _ = s.html_buf.rollback(local_mark)
-        trigger_output_limit(mut s)
     }
+    trigger_output_limit(mut s)
 }
 
 priv fn open_tag(mut s: RenderScratch, open_str: str, close: CloseTag, max_out: u64) -> bool {
@@ -1031,6 +1091,105 @@ priv fn emit_located_diag(
     push_diagnostic(mut diags, move located, max_diagnostics)
 }
 
+priv fn plain_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// Called only after the corresponding HTML write succeeds. Delay spaces so checkpoints
+// and link labels never include trailing whitespace, even across inline event boundaries.
+priv fn append_page_text(mut s: RenderScratch, text: [u8], max_out: u64) {
+    let i: u64 = 0u64
+    while i < text.len() && s.page_text.len() < max_out {
+        if plain_space(text[i]) {
+            s.pending_space = true
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < text.len() && text[i] != 0u8 && !plain_space(text[i]) {
+            i += 1u64
+        }
+        let replacement: [u8] = "\u{FFFD}"
+        let run: [u8] = if i == start {
+            i += 1u64
+            replacement
+        } else {
+            text[start..i]
+        }
+        let space = s.pending_space && !s.page_text.is_empty()
+        let budget = max_out - s.page_text.len() - (if space { 1u64 } else { 0u64 })
+        let n = std.bytes.utf8_safe_prefix_len(run, budget)
+        if n == 0u64 {
+            return
+        }
+        if space {
+            s.page_text.push_byte(' ')
+        }
+        s.pending_space = false
+        s.page_text.push_bytes(run[0u64..n])
+        if n < run.len() {
+            return
+        }
+    }
+}
+
+priv fn label_since(s: RenderScratch, start: u64) -> str {
+    let bytes = s.page_text.view_of()
+    let at = if start < bytes.len() && bytes[start] == ' ' { start + 1u64 } else { start }
+    std.text.from_utf8_lossy(bytes[at..bytes.len()])
+}
+
+// Record anchors when opened to preserve source order for linked images. Fill their labels
+// after rendering children, including when an output limit closes the anchor early.
+priv fn finish_link_label(mut s: RenderScratch) {
+    if s.label_start is .Some((idx, start)) {
+        let label = label_since(s, start)
+        s.links[idx].text = move label
+        s.label_start = .None
+    }
+}
+
+priv fn record_link(
+    mut s: RenderScratch,
+    target: str,
+    is_image: bool,
+    label_at: Option<u64>,
+    limits: CompileLimits,
+    mut diags: Vec<bdocs.core.Diagnostic>,
+    src: str,
+    source_path: str,
+) {
+    if s.links.len() >= limits.max_links {
+        if !s.warned_links {
+            s.warned_links = true
+            emit_located_diag(
+                mut diags,
+                move bdocs.core.Diagnostic.warning("BD_CMP_LINKS_LIMIT", "link count exceeded CompileLimits.max_links"),
+                src, source_path, s.cur_span, limits.max_diagnostics,
+            )
+        }
+        return
+    }
+    let resolved = classify_and_resolve_link(source_path, target, is_image)
+    if resolved.asset_dep_path is .Some(path) && s.asset_paths.insert(path.clone()) {
+        s.dependencies.push(PageDependency { path: path.clone(), kind: .Asset, span: s.cur_span })
+    }
+    let text = if label_at is .Some(start) {
+        label_since(s, start)
+    } else {
+        s.label_start = .Some((s.links.len(), s.page_text.len()))
+        ""
+    }
+    s.links.push(ExtractedLink {
+        target: move resolved.target,
+        resolved_route: move resolved.resolved_route,
+        anchor: move resolved.anchor,
+        kind: resolved.kind,
+        text,
+        span: s.cur_span,
+    })
+}
+
 priv fn collect_plain_inline_text(
     text_bytes: [u8],
     mut inlines: md.Inlines,
@@ -1074,7 +1233,11 @@ priv fn handle_inline_event(
                 image_depth -= 1u64
                 if image_depth == 0u64 {
                     if img_safe {
-                        let _ = write_image_tag(mut s, img_dest, s.alt_buf.view_of(), img_title, max_out)
+                        if write_image_tag(mut s, img_dest, s.alt_buf.view_of(), img_title, max_out) {
+                            let start = s.page_text.len()
+                            append_page_text(mut s, s.alt_buf.view_of(), max_out)
+                            record_link(mut s, img_dest, true, .Some(start), options.limits, mut diags, src, source_path)
+                        }
                     } else {
                         emit_located_diag(
                             mut diags,
@@ -1086,7 +1249,9 @@ priv fn handle_inline_event(
                         )
                         let alt_owned = std.text.from_utf8_lossy(s.alt_buf.view_of())
                         let alt_bytes: [u8] = alt_owned
-                        let _ = write_escaped(mut s, alt_bytes, max_out)
+                        if write_escaped(mut s, alt_bytes, max_out) {
+                            append_page_text(mut s, alt_bytes, max_out)
+                        }
                     }
                     s.alt_buf.clear()
                     img_dest = ""
@@ -1100,9 +1265,14 @@ priv fn handle_inline_event(
     }
 
     match ev {
-        .Text { text } => { let _ = write_escaped(mut s, text, max_out) },
+        .Text { text } => {
+            if write_escaped(mut s, text, max_out) {
+                append_page_text(mut s, text, max_out)
+            }
+        },
         .Code { text } => {
             if open_tag(mut s, "<code>", .Code, max_out) && write_escaped(mut s, text, max_out) {
+                append_page_text(mut s, text, max_out)
                 close_tag(mut s)
             }
         },
@@ -1144,11 +1314,13 @@ priv fn handle_inline_event(
                 s.link_stack.push(false)
             } else if open_anchor_tag(mut s, dest, title, max_out) {
                 s.link_stack.push(true)
+                record_link(mut s, std.text.from_utf8_lossy(dest), false, .None, options.limits, mut diags, src, source_path)
             }
         },
         .EndLink => {
             let popped = try s.link_stack.pop()
             if popped is .Ok(emitted) && emitted {
+                finish_link_label(mut s)
                 close_tag(mut s)
             }
         },
@@ -1161,31 +1333,32 @@ priv fn handle_inline_event(
         },
         .EndImage => {},
         .Autolink { kind, text, safe } => {
-            if has_active_link(s.link_stack.view_of()) {
-                let _ = write_escaped(mut s, text, max_out)
-            } else {
-                match kind {
-                    .Email => { let _ = write_autolink(mut s, "mailto:", text, max_out) },
-                    .Www => { let _ = write_autolink(mut s, "https://", text, max_out) },
-                    .Uri | .Address => {
-                        if safe && is_safe_markdown_url(text) {
-                            let _ = write_autolink(mut s, "", text, max_out)
-                        } else {
-                            emit_located_diag(
-                                mut diags,
-                                move bdocs.core.Diagnostic.warning("BD_MD_UNSAFE_URL", "rejected unsafe URL scheme in Markdown autolink"),
-                                src,
-                                source_path,
-                                s.cur_span,
-                                max_diags,
-                            )
-                            let _ = write_escaped(mut s, text, max_out)
-                        }
-                    },
+            let prefix = match kind {
+                .Email => "mailto:",
+                .Www => "https://",
+                .Uri | .Address => "",
+            }
+            let nested = has_active_link(s.link_stack.view_of())
+            if nested || (prefix.is_empty() && (!safe || !is_safe_markdown_url(text))) {
+                if !nested {
+                    emit_located_diag(
+                        mut diags,
+                        move bdocs.core.Diagnostic.warning("BD_MD_UNSAFE_URL", "rejected unsafe URL scheme in Markdown autolink"),
+                        src, source_path, s.cur_span, max_diags,
+                    )
                 }
+                if write_escaped(mut s, text, max_out) {
+                    append_page_text(mut s, text, max_out)
+                }
+            } else if write_autolink(mut s, prefix, text, max_out) {
+                let start = s.page_text.len()
+                append_page_text(mut s, text, max_out)
+                let href = std.text.from_utf8_lossy(trimmed_url_slice(text))
+                record_link(mut s, "$prefix$href", false, .Some(start), options.limits, mut diags, src, source_path)
             }
         },
         .Break { kind } => {
+            s.pending_space = true
             let _ = write_literal(mut s, if kind is .Hard { "<br>" } else { "\n" }, max_out)
         },
     }
@@ -1204,6 +1377,7 @@ priv fn render_inlines(
     if s.output_truncated || bytes.len() == 0u64 {
         return
     }
+    s.pending_space = true
     let image_depth: u64 = 0u64
     let img_dest: str = ""
     let img_title: Option<str> = .None
@@ -1402,17 +1576,25 @@ priv fn render_batch(
                 let lvl = std.num.clamp<u64>(level, 1u64, 6u64)
                 let span = physical_block_span(batch, i, text, body_offset)
                 s.cur_span = span
+                if headings.len() >= options.limits.max_headings {
+                    s.heading_limit = true
+                    trigger_output_limit(mut s)
+                    return
+                }
+                s.heading_mark = .Some(render_mark(s))
                 let heading_bytes = text.slice(batch.text)
                 let plain_heading = collect_plain_inline_text(heading_bytes, mut inlines, mut s.plain_buf)
                 let heading_id = id_reg.register_heading(plain_heading)
                 if !open_heading_tag(mut s, lvl, heading_id, max_out) {
                     return
                 }
-                if headings.len() < options.limits.max_headings {
-                    headings.push(Heading { level: lvl, id: heading_id, text: move plain_heading, span })
-                }
                 render_inlines(heading_bytes, false, mut inlines, mut s, options, mut diags, src, source_path)
+                if s.output_truncated {
+                    return
+                }
                 close_tag(mut s)
+                s.heading_mark = .None
+                headings.push(Heading { level: lvl, id: heading_id, text: move plain_heading, span })
             },
             .Para { text, .. } => {
                 s.cur_span = physical_block_span(batch, i, text, body_offset)
@@ -1439,6 +1621,8 @@ priv fn render_batch(
                     return
                 }
                 if write_escaped(mut s, text.slice(batch.text), max_out) {
+                    s.pending_space = true
+                    append_page_text(mut s, text.slice(batch.text), max_out)
                     close_tag(mut s)
                 }
             },
@@ -1598,12 +1782,14 @@ pub fn MarkdownCompiler.compile_page(
     }
 
     if scratch.output_truncated {
+        let diag = if scratch.heading_limit {
+            bdocs.core.Diagnostic.error("BD_CMP_HEADINGS_LIMIT", "heading count exceeded CompileLimits.max_headings")
+        } else {
+            bdocs.core.Diagnostic.error("BD_CMP_OUTPUT_TOO_LARGE", "rendered HTML exceeded CompileLimits.max_output_bytes")
+        }
         emit_located_diag(
             mut diags,
-            move bdocs.core.Diagnostic.error(
-                "BD_CMP_OUTPUT_TOO_LARGE",
-                "rendered HTML exceeded CompileLimits.max_output_bytes",
-            ),
+            move diag,
             src,
             source_path,
             scratch.truncated_span,
@@ -1613,6 +1799,10 @@ pub fn MarkdownCompiler.compile_page(
 
     unwind_open_tags(mut scratch)
     let html_out = scratch.html_buf.to_str()
+    let plain_text = std.text.from_utf8_lossy(scratch.page_text.view_of())
+    let links = std.mem.replace(mut scratch.links, [])
+    let dependencies = std.mem.replace(mut scratch.dependencies, [])
+    let toc = build_toc(headings.view_of(), options.toc_min_depth, options.toc_max_depth)
     comp.scratch = move scratch
     comp.stream.reset()
 
@@ -1637,11 +1827,11 @@ pub fn MarkdownCompiler.compile_page(
         frontmatter: split.frontmatter,
         body_offset,
         html: move html_out,
-        plain_text: "",
+        plain_text,
         headings,
-        toc: [],
-        links: [],
-        dependencies: [],
+        toc,
+        links,
+        dependencies,
         requires_js: false,
         script_policy,
         diagnostics: diags,
