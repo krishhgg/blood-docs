@@ -1,0 +1,154 @@
+namespace bdocs.compiler
+
+priv fn on() -> CompileOptions { CompileOptions { syntax_highlight: true } }
+
+priv fn meta_of(info: str) -> FenceMeta {
+    let tmp = std.bytes.Bytes.new()
+    let dec = std.bytes.Bytes.new()
+    parse_fence_meta(info, mut tmp, mut dec)
+}
+
+priv fn drop_tags(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    let bytes: [u8] = html
+    for b in bytes {
+        if b == '<' { inside = true } else if b == '>' { inside = false } else if !inside { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Compare against the plain renderer, which never sees the highlighter.
+priv fn checked(src: str, opts: CompileOptions) -> str {
+    let page = compile_markdown("docs/page.md", src, opts)
+    let plain = compile_markdown("docs/page.md", src, CompileOptions { syntax_highlight: false, ..opts.clone() })
+    assert page.diagnostics.is_empty() && plain.diagnostics.is_empty()
+    assert is_strict_zero_js_html(page.html)
+    assert drop_tags(page.html) == drop_tags(plain.html)
+    assert page.plain_text == plain.plain_text
+    page.html
+}
+
+test "fence metadata reads language, title, ranges and numbers in any order" {
+    let ranges: Vec<LineRange> = [LineRange { first: 1u64, last: 1u64 }, LineRange { first: 3u64, last: 5u64 }]
+    let two: Vec<LineRange> = [LineRange { first: 2u64, last: 2u64 }]
+    assert meta_of("js") == FenceMeta { language: "js" }
+    assert meta_of("js{2}") == FenceMeta { language: "js", lines: two.clone() }
+    assert meta_of("  js {1,3-5}") == FenceMeta { language: "js", lines: ranges.clone() }
+    assert meta_of("js { 3 - 5 , 1 }") == FenceMeta { language: "js", lines: ranges.clone() }
+    assert meta_of("js highlight={2} title=\"x.js\"") == FenceMeta { language: "js", title: "x.js", lines: two.clone() }
+    assert meta_of("js filename='x.js' {2} showLineNumbers")
+        == FenceMeta { language: "js", title: "x.js", lines: two.clone(), line_numbers: true }
+    assert meta_of("showLineNumbers{2}") == FenceMeta { lines: two.clone(), line_numbers: true }
+    assert meta_of("title=\"a b.js\"") == FenceMeta { title: "a b.js" }
+    assert meta_of("{2}") == FenceMeta { lines: two.clone() }
+    assert meta_of("c&#43;\\+ title=\"&lt;a \\\"b\\\"&gt;\"") == FenceMeta { language: "c++", title: "<a \"b\">" }
+    assert meta_of("js title=\"\" filename=\"b\" title=\"c\"") == FenceMeta { language: "js", title: "b" }
+}
+
+test "fence metadata merges ranges and ignores malformed or unknown settings" {
+    let merged: Vec<LineRange> = [LineRange { first: 1u64, last: 6u64 }, LineRange { first: 9u64, last: 9u64 }]
+    assert meta_of("js {9,4-6} {1-2,2-3}").lines == merged
+    for bad in [
+        "js {}", "js {0}", "js {3-1}", "js {1,}", "js {1", "js {1;2}", "js {-2}", "js {python}",
+        "js {99999999999999999999999}", "js { { {", "js foo={2}", "js title=\"open", "js title=bare", "js lineNumbers",
+        "js foo=\"bar showLineNumbers {2} title='x'\"", "js showLineNumbers=false",
+    ] {
+        assert meta_of(bad) == FenceMeta { language: "js" }
+    }
+    assert meta_of("js {1,x} {2}").lines == [LineRange { first: 2u64, last: 2u64 }]
+}
+
+test "highlighted blocks use the published classes and structure" {
+    assert checked("```js\nconst a = \"<b>\"; // é\n```", on())
+        == "<pre class=\"bdocs-code\"><code class=\"language-js\"><span class=\"tok-kw\">const</span> <span class=\"tok-var\">a</span> <span class=\"tok-op\">=</span> <span class=\"tok-str\">&quot;&lt;b&gt;&quot;</span><span class=\"tok-punc\">;</span> <span class=\"tok-cmt\">// é</span>\n</code></pre>\n"
+    // Unknown languages keep the block and the wrappers but have no token spans.
+    assert checked("```what?! {2}\na<\n\n```", on())
+        == "<pre class=\"bdocs-code\"><code class=\"language-what\"><span class=\"bdocs-line\">a&lt;\n</span><span class=\"bdocs-line bdocs-line-hl\">\n</span></code></pre>\n"
+    assert checked("    x < 1\n", on()) == "<pre class=\"bdocs-code\"><code>x &lt; 1\n</code></pre>\n"
+    let numbered = checked("```what showLineNumbers\na\n```", on())
+    assert numbered == "<pre class=\"bdocs-code bdocs-numbered\"><code class=\"language-what\"><span class=\"bdocs-line\">a\n</span></code></pre>\n"
+    assert checked("```what\na\n```", CompileOptions { line_numbers: true, ..on() }) == numbered
+
+    let titled = compile_markdown("p.md", "```what title=\"<x>.js\"\na\n```", on())
+    assert titled.html == "<figure class=\"bdocs-figure\"><figcaption>&lt;x&gt;.js</figcaption><pre class=\"bdocs-code\"><code class=\"language-what\">a\n</code></pre></figure>\n"
+    assert titled.plain_text == "<x>.js a"
+}
+
+test "every tone maps to its published class" {
+    let names: Vec<(syntax.Tone, str)> = [
+        (.Keyword, "kw"), (.StringLit, "str"), (.Comment, "cmt"), (.Number, "num"), (.Type, "ty"),
+        (.Function, "fn"), (.Property, "prop"), (.Parameter, "param"), (.Variable, "var"), (.Constant, "const"),
+        (.Operator, "op"), (.Punctuation, "punc"), (.Addition, "add"), (.Deletion, "del"), (.Info, "info"),
+    ]
+    for (tone, name) in names {
+        assert tone_open(tone) == "<span class=\"tok-$name\">"
+    }
+    assert tone_open(.Plain).is_empty() && tone_open(.Space).is_empty()
+}
+
+test "highlighting preserves escaped code across languages, containers, fences and long lines" {
+    let nasty = "/* a\n * <b> & \"c\" 'd'\n */ let s = `x $${1 +`</script><img onerror=1>`}\n`; // é 名 🩸\n\tif (a<b && c>d) { return /[<]/g }\n\n# x: 'y' <<EOF\n$$(echo hi)\nEOF\n--- a\n+++ b\n@@ -1,2 +1,2 @@\n-old\n+new\n\"\"\"open"
+    for lang in [
+        "js", "tsx", "blood", "rust", "swift", "kotlin", "python", "bash", "json", "c", "c++", "sql", "yaml", "toml",
+        "diff", "generic", "unknown", "",
+    ] {
+        for extra in ["", " {2,4-6}", " showLineNumbers"] {
+            let _ = checked("~~~$lang$extra\n$nasty\n~~~\n", on())
+            let _ = checked("~~~$lang$extra\n$nasty", on())
+        }
+        let quoted = nasty.replace("\n", "\n> ")
+        let listed = nasty.replace("\n", "\n  ")
+        let _ = checked("> ~~~$lang\n> $quoted\n> ~~~\n\n- ~~~$lang {1}\n  $listed\n  ~~~\n", on())
+        // Both sides of the switch from whole-line to token-by-token reading.
+        for pad in [16_380u64, 16_390u64, 40_000u64] {
+            let _ = checked("~~~$lang\n${std.text.repeat("a", pad)} \"b\" + </script> 1\nnext(1)\n~~~\n", on())
+        }
+        let _ = checked("~~~$lang\n${std.text.repeat("a+\"é\"; ", 6_000u64)}\n~~~\n", on())
+    }
+    let _ = checked("````js\n```js\nlet a\n```\n````\n", on())
+    let nul = checked("```js\n\"a\0b\"\r\nlet c\r\n```\r\n", on())
+    assert nul.contains("\u{FFFD}") && nul.contains("<span class=\"tok-kw\">let</span>")
+}
+
+test "highlighting on reports the metadata language and fences stay complete" {
+    let worker = MarkdownCompiler.new()
+    let result = worker.compile_with_fences("p.md", "```js{2}\na\n```\n\n~~~ts title=\"a b\"\n~~~\n", on())
+    assert result.complete && result.fences.len() == 2u64
+    assert result.fences[0].language == "js" && result.fences[1].language == "ts"
+}
+
+test "line numbers do nothing while highlighting is off" {
+    let src = "```js{2} title=\"x\" showLineNumbers\nlet a\n```\n"
+    let plain = compile_markdown("p.md", src, CompileOptions.default())
+    let numbers = compile_markdown("p.md", src, CompileOptions { line_numbers: true })
+    assert plain.html == "<pre><code class=\"language-js2\">let a\n</code></pre>\n"
+    assert numbers.html == plain.html && numbers.plain_text == plain.plain_text
+}
+
+test "every output limit rolls a highlighted block back whole and the worker recovers" {
+    let src = "# T\n\n```js title=\"x.js\" {2}\nlet a = 1;\nlet b = \"<&\";\n```\n\nend\n"
+    let worker = MarkdownCompiler.new()
+    let full = compile_markdown("p.md", src, on())
+    let head = "<h1 id=\"t\">T</h1>\n"
+    let empty = "$head<figure class=\"bdocs-figure\"><figcaption>x.js</figcaption><pre class=\"bdocs-code\"><code class=\"language-js\"></code></pre></figure>\n"
+    let end = full.html.len() - "<p>end</p>\n".len()
+    let block = full.html[0u64..end]
+    for raw in [false, true] {
+        for cap in head.len()..full.html.len() {
+            let opts = CompileOptions { allow_raw_html: raw, limits: CompileLimits { max_output_bytes: cap }, ..on() }
+            let page = worker.compile_page("p.md", src, opts)
+            assert page == compile_markdown("p.md", src, opts)
+            assert page.html.len() <= cap && is_strict_zero_js_html(page.html)
+            assert page.diagnostics.len() == 1u64 && page.diagnostics[0].code == "BD_CMP_OUTPUT_TOO_LARGE"
+            if cap < block.len() {
+                let kept = !raw && cap >= empty.len()
+                assert page.html == (if kept { empty } else { head })
+                assert page.plain_text == (if kept { "T x.js" } else { "T" })
+            } else {
+                assert page.html.starts_with(block)
+            }
+            assert worker.compile_page("p.md", src, on()).html == full.html
+        }
+    }
+}

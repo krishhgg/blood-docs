@@ -30,15 +30,25 @@ priv fn is_event_handler_attr(bytes: [u8], from: u64, to: u64) -> bool {
         && std.text.ascii_lower(bytes[from + 1u64]) == 'n'
 }
 
+// Compare by length first. Highlighted pages carry thousands of `class` attributes.
 priv fn is_url_bearing_attr(bytes: [u8], from: u64, to: u64) -> bool {
-    std.bytes.eq_ignore_ascii_case(bytes, from, to, "href")
-        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "src")
-        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "action")
-        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "formaction")
-        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "xlink:href")
-        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "poster")
-        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "data")
-        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ping")
+    match to - from {
+        3u64 => std.bytes.eq_ignore_ascii_case(bytes, from, to, "src"),
+        4u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "href")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "data")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ping")
+        },
+        6u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "action")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "poster")
+        },
+        10u64 => {
+            std.bytes.eq_ignore_ascii_case(bytes, from, to, "formaction")
+                || std.bytes.eq_ignore_ascii_case(bytes, from, to, "xlink:href")
+        },
+        _ => false,
+    }
 }
 
 priv fn lookup_ascii_named_entity(name: [u8], terminated: bool) -> Option<u8> {

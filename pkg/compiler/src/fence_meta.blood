@@ -1,0 +1,164 @@
+namespace bdocs.compiler
+
+/// Inclusive one-based lines. `last` is never smaller than `first`.
+@derive(Copy, Eq, Show)
+priv struct LineRange {
+    priv first: u64,
+    priv last: u64,
+}
+
+/// Display settings read from the text after an opening fence.
+@derive(Eq, Show)
+priv struct FenceMeta {
+    priv language: str = "",
+    priv title: str = "",
+    /// Sorted, disjoint and non-adjacent, so a renderer can walk it with one cursor.
+    priv lines: Vec<LineRange> = [],
+    priv line_numbers: bool = false,
+}
+
+priv fn is_info_space(b: u8) -> bool {
+    b <= 0x20u8
+}
+
+// Backslash escapes and entities belong to the value, so find its end in the raw text first.
+priv fn find_info_quote(info: [u8], from: u64, quote: u8) -> Option<u64> {
+    let i = from
+    while i < info.len() {
+        if info[i] == '\\' && i + 1u64 < info.len() && is_ascii_punct(info[i + 1u64]) {
+            i += 2u64
+        } else if info[i] == quote {
+            return .Some(i)
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+// None on overflow. Leaves `at` on the first byte that is not a digit.
+priv fn read_line_number(info: [u8], mut at: u64) -> Option<u64> {
+    let start = at
+    let value = 0u64
+    let fits = true
+    while at < info.len() && info[at] >= '0' && info[at] <= '9' {
+        if value > 100_000_000_000_000_000u64 {
+            fits = false
+        } else {
+            value = value * 10u64 + (info[at] - '0').to_u64()
+        }
+        at += 1u64
+    }
+    if at == start || !fits || value == 0u64 { .None } else { .Some(value) }
+}
+
+priv fn skip_line_blanks(info: [u8], mut at: u64) {
+    while at < info.len() && (info[at] == ' ' || info[at] == '\t') { at += 1u64 }
+}
+
+// Reads `{1,3-5}` with `at` on the brace. A malformed list selects nothing. `at` always
+// advances to where reading stopped, which keeps the whole info string linear.
+priv fn read_line_ranges(info: [u8], mut at: u64, mut out: Vec<LineRange>) {
+    let kept = out.len()
+    at += 1u64
+    while true {
+        skip_line_blanks(info, mut at)
+        let .Some(first) = read_line_number(info, mut at) else { break }
+        skip_line_blanks(info, mut at)
+        let last = first
+        if at < info.len() && info[at] == '-' {
+            at += 1u64
+            skip_line_blanks(info, mut at)
+            let .Some(end) = read_line_number(info, mut at) else { break }
+            if end < first { break }
+            last = end
+            skip_line_blanks(info, mut at)
+        }
+        out.push(LineRange { first, last })
+        if at < info.len() && info[at] == ',' {
+            at += 1u64
+            continue
+        }
+        if at < info.len() && info[at] == '}' {
+            at += 1u64
+            return
+        }
+        break
+    }
+    out.truncate(kept)
+}
+
+priv fn merge_line_ranges(mut ranges: Vec<LineRange>) {
+    if ranges.len() < 2u64 { return }
+    ranges.sort_by { a, b => a.first.cmp(b.first) }
+    let kept = 0u64
+    for i in 1u64..ranges.len() {
+        let next = ranges[i]
+        if next.first <= ranges[kept].last + 1u64 {
+            ranges[kept].last = std.num.max<u64>(ranges[kept].last, next.last)
+        } else {
+            kept += 1u64
+            ranges[kept] = next
+        }
+    }
+    ranges.truncate(kept + 1u64)
+}
+
+/// Reads `js title="x.js" {1,3-5} highlight={2} showLineNumbers`. The first bare word is
+/// the language and ends at a space or `{`. `filename` is another name for `title`, and
+/// the first nonempty one wins. Unknown words, unclosed quotes and malformed ranges are ignored.
+priv fn parse_fence_meta(info: [u8], mut tmp: std.bytes.Bytes, mut dec: std.bytes.Bytes) -> FenceMeta {
+    let meta = FenceMeta {}
+    let len = info.len()
+    let at = 0u64
+    let first_word = true
+    while at < len {
+        if is_info_space(info[at]) {
+            at += 1u64
+            continue
+        }
+        if info[at] == '{' {
+            read_line_ranges(info, mut at, mut meta.lines)
+            first_word = false
+            continue
+        }
+        let start = at
+        while at < len && !is_info_space(info[at]) && info[at] != '{' && info[at] != '=' {
+            at += if info[at] == '\\' && at + 1u64 < len && is_ascii_punct(info[at + 1u64]) { 2u64 } else { 1u64 }
+        }
+        let name_end = at
+        let name = info[start..name_end]
+        if at + 1u64 < len && info[at] == '=' {
+            let mark = info[at + 1u64]
+            if mark == '"' || mark == '\'' {
+                if find_info_quote(info, at + 2u64, mark) is .Some(close) {
+                    if meta.title.is_empty() && (name == b"title" || name == b"filename") {
+                        decode_info_text(info[at + 2u64..close], mut tmp, mut dec)
+                        meta.title = std.text.from_utf8_lossy(dec.view_of())
+                    }
+                    at = close + 1u64
+                    first_word = false
+                    continue
+                }
+            } else if mark == '{' && name == b"highlight" {
+                at += 1u64
+                read_line_ranges(info, mut at, mut meta.lines)
+                first_word = false
+                continue
+            }
+        }
+        if name == b"showLineNumbers" && (at == len || info[at] != '=') {
+            meta.line_numbers = true
+            first_word = false
+            continue
+        }
+        // Keep `=` inside a language or an unknown word.
+        while at < len && !is_info_space(info[at]) && (info[at] != '{' || info[at - 1u64] == '=') { at += 1u64 }
+        if first_word {
+            meta.language = extract_sanitized_code_lang(info[start..at], mut tmp, mut dec)
+            first_word = false
+        }
+    }
+    merge_line_ranges(mut meta.lines)
+    meta
+}
