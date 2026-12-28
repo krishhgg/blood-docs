@@ -164,3 +164,94 @@ test "scan_leaf declines invalid indices, offsets and mismatched physical spelli
     }
     assert calls == 1u64
 }
+
+priv fn checked_scan(mut worker: MarkdownCompiler, src: str, opts: CompileOptions) -> CompiledPageWithCandidates {
+    let result = worker.compile_with_candidates("docs/page.mdx", src, opts)
+    assert result.page == compile_markdown("docs/page.mdx", src, opts)
+    result
+}
+
+test "compile_with_candidates preserves the page and owns ordered physical ranges across reuse" {
+    let worker = MarkdownCompiler.new()
+    let src = "\u{FEFF}---\r\ntitle: \"{ignore}\"\r\n---\r\n> - {site.Title2}\r\n> - `{site.Title2}`\r\n\r\n<Card />\r\n\r\n[id]\r\n\r\n[id]: /path\r\n"
+    let disabled = checked_scan(mut worker, src, CompileOptions.default())
+    assert !disabled.complete && disabled.candidates.is_empty()
+    let result = checked_scan(mut worker, src, CompileOptions { dialect: .Mdx })
+    assert result.complete && result.page.links[0].target == "/path"
+    assert result.page.diagnostics[0].code == "BD_MD_RAW_HTML"
+    assert result.page.html.contains("&lt;Card /&gt;")
+    assert !result.page.requires_js && result.page.script_policy == .NoScripts
+
+    let raw = checked_scan(mut worker, "<DIV />", CompileOptions { dialect: .Mdx, allow_raw_html: true })
+    assert raw.complete && raw.page.html == "<DIV />\n"
+    assert raw.candidates.len() == 1u64 && raw.candidates[0] == expected_hit(.SelfClosing, 0u64, 7u64, 4u64)
+    assert result.candidates.len() == 2u64
+    assert result.candidates[0] == expected_hit(.Path, 36u64, 49u64, 48u64)
+    assert result.candidates[1] == expected_hit(.SelfClosing, 74u64, 82u64, 79u64)
+}
+
+test "compile_with_candidates sees feed and finish once and preserves deferred references" {
+    let buf = std.text.Builder.from_str("{x}\n\n")
+    for _ in 0u64..100u64 { buf.push_str("filler\n\n") }
+    buf.push_str("[go][id]\n\n> {x}\n\n[id]: /{hidden}\n\n<X/>")
+    let src = buf.finish()
+    let worker = MarkdownCompiler.new()
+    let opts = CompileOptions { dialect: .Mdx, limits: CompileLimits { max_deferred_md_bytes: 512u64 } }
+    let result = checked_scan(mut worker, src, opts)
+    assert result.complete && result.page.links.len() == 1u64
+    assert result.candidates.len() == 3u64
+    assert result.candidates[0] == expected_hit(.Path, 0u64, 3u64, 2u64)
+    assert result.candidates[1] == expected_hit(.Path, 817u64, 820u64, 819u64)
+    assert result.candidates[2] == expected_hit(.SelfClosing, src.len() - 4u64, src.len(), src.len() - 2u64)
+}
+
+test "compile_with_candidates distinguishes exact capacity from losing a hit even with warnings off" {
+    let worker = MarkdownCompiler.new()
+    let opaque = "`{x}`\n\n\\{x}\n\n[id]: /{x}\n\n~~~\n<Card/>\n~~~\n\n<Card/>\n{x}\n\n<div>\n{x}\n</div>"
+    let src = "{x}\n\n<Card />\n\n$opaque"
+    for cap in 0u64..4u64 {
+        let opts = CompileOptions {
+            dialect: .Mdx, limits: CompileLimits { max_expanded_nodes: cap, max_diagnostics: 0u64 },
+        }
+        let result = checked_scan(mut worker, src, opts)
+        assert result.page.diagnostics.is_empty()
+        assert result.complete == (cap >= 2u64)
+        if result.complete {
+            assert result.candidates.len() == 2u64
+            assert result.candidates[0].name.slice_of(src) == .Some("x")
+            assert result.candidates[1].name.slice_of(src) == .Some("Card")
+        } else {
+            assert result.candidates.is_empty()
+        }
+        let none = checked_scan(mut worker, opaque, opts)
+        assert none.complete && none.candidates.is_empty()
+    }
+}
+
+test "compile_with_candidates discards all hits on truncation or error and recovers on the next call" {
+    let worker = MarkdownCompiler.new()
+    let cases: Vec<(str, CompileLimits, str)> = [
+        ("{x}", CompileLimits { max_input_bytes: 2u64 }, "BD_CMP_INPUT_TOO_LARGE"),
+        ("---\ntitle: [unterminated\n", CompileLimits {}, "BD_FM_ERROR"),
+        ("{x}\n\n## H", CompileLimits { max_headings: 0u64 }, "BD_CMP_HEADINGS_LIMIT"),
+        ("<div>\n\n{x}\n\nmore text", CompileLimits { max_output_bytes: 20u64 }, "BD_CMP_OUTPUT_TOO_LARGE"),
+        ("<div>\n\n{x}\n\n[later]\n\n", CompileLimits { max_deferred_md_bytes: 0u64 }, "BD_CMP_DEFERRED_LIMIT"),
+        ("{x}\n\n<script>alert(1)</script>", CompileLimits {}, "BD_SAFE_SCRIPT_FORBIDDEN"),
+        ("{x}\n\n[a](a.pdf)", CompileLimits { max_links: 0u64 }, ""),
+    ]
+    for (src, limits, code) in cases {
+        let opts = CompileOptions {
+            dialect: .Mdx, allow_raw_html: true, limits: CompileLimits { max_diagnostics: 0u64, ..limits },
+        }
+        let failed = checked_scan(mut worker, src, opts)
+        assert !failed.complete && failed.candidates.is_empty()
+        if code.is_empty() {
+            assert failed.page.links_truncated && failed.page.diagnostics.is_empty()
+        } else {
+            assert failed.page.diagnostics.len() == 1u64 && failed.page.diagnostics[0].code == code
+        }
+        let next = checked_scan(mut worker, "{ok}", CompileOptions { dialect: .Mdx })
+        assert next.complete && next.candidates.len() == 1u64
+        assert next.candidates[0] == expected_hit(.Path, 0u64, 4u64, 3u64)
+    }
+}
