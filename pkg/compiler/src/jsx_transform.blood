@@ -177,7 +177,7 @@ priv fn js_trivia(b: [u8], start: u64) -> u64 {
 
 // Quotes and regexps both support escapes. Slashes inside a character
 // class do not end a regexp, and flags belong to the same operand.
-priv fn js_literal_end(b: [u8], start: u64) -> u64 {
+priv fn js_literal_end(b: [u8], start: u64) -> Option<u64> {
     let quote = b[start]
     let i = start + 1u64
     let in_class = false
@@ -190,14 +190,14 @@ priv fn js_literal_end(b: [u8], start: u64) -> u64 {
             if quote == '/' {
                 while i < b.len() && std.text.is_ascii_alpha(b[i]) { i += 1u64 }
             }
-            break
+            return .Some(i)
         } else if quote == '/' {
             if c == '[' { in_class = true }
             if c == ']' { in_class = false }
-            if c == '\n' || c == '\r' { break }
+            if c == '\n' || c == '\r' || js_line_separator(b, i - 1u64) { break }
         }
     }
-    i
+    .None
 }
 
 priv fn js_header(b: [u8]) -> u64 {
@@ -213,10 +213,11 @@ priv fn js_continues_string(b: [u8], i: u64) -> bool {
     let next = js_at(b, i + 1u64)
     if c == '+' || c == '-' { return next != c }
     if c == '!' { return next == '=' }
+    if c == '.' { return next < '0' || next > '9' }
     if c == 'i' {
         return js_keyword_at(b, i, "in") || js_keyword_at(b, i, "instanceof")
     }
-    c == '(' || c == '[' || c == '.' || c == '`' || c == '/' || c == '<'
+    c == '(' || c == '[' || c == '`' || c == '/' || c == '<'
         || c == '>' || c == '?' || c == '&' || c == '|' || c == '*' || c == '%'
         || c == '^' || c == '=' || c == ','
 }
@@ -224,7 +225,7 @@ priv fn js_continues_string(b: [u8], i: u64) -> bool {
 priv fn js_import_offset(b: [u8]) -> u64 {
     let i = js_trivia(b, js_header(b))
     while js_at(b, i) == '"' || js_at(b, i) == '\'' {
-        let end = js_literal_end(b, i)
+        let .Some(end) = js_literal_end(b, i) else { break }
         let next = js_trivia(b, end)
         if js_at(b, next) == ';' {
             i = js_trivia(b, next + 1u64)
@@ -362,34 +363,30 @@ priv fn js_keyword_at(b: [u8], i: u64, word: str) -> bool {
         && (!js_name_byte(js_at(b, end)) || js_space_end(b, end) > end)
 }
 
-// After an element, '<' may still be a comparison. Reject a second root
-// only when its tag syntax distinguishes it from a comparison operand.
-priv fn jsx_adjacent(b: [u8], i: u64) -> bool {
-    let j = i + 1u64
-    if js_at(b, j) == '>' { return true }
-    // A nested self-closing child can be the first unambiguous sign that
-    // the surrounding <name> was a tag and not two comparisons.
-    if js_at(b, j) == '/' {
-        j += 1u64
-        while j < b.len() && (js_name_byte(b[j]) || b[j] == '.' || b[j] == ':' || b[j] == '-') {
-            j += 1u64
+// In a chain like <X/> <limit > expr, a later </name> may be the
+// comparison operator followed by a regexp. Do not consume a subsequent
+// JSX slash or division sign as its terminator if the next token cannot
+// follow a regexp literal.
+priv fn js_regexp_tail(b: [u8], end: u64) -> bool {
+    let flag = end
+    while flag > 0u64 && std.text.is_ascii_alpha(b[flag - 1u64]) {
+        flag -= 1u64
+        let f = b[flag]
+        if f != 'd' && f != 'g' && f != 'i' && f != 'm' && f != 's' && f != 'u' && f != 'v' && f != 'y' {
+            return false
         }
-        return js_at(b, j) == '>' && js_at(b, j + 1u64) != '/'
     }
-    if !js_name_start(js_at(b, j)) || js_space_end(b, j) != j { return false }
-    while j < b.len() && (js_name_byte(b[j]) || b[j] == '.' || b[j] == ':' || b[j] == '-') {
-        if b[j] >= 128u8 && js_space_end(b, j) != j { break }
-        j += 1u64
+    let i = js_trivia(b, end)
+    let c = js_at(b, i)
+    if js_name_byte(c) {
+        return js_line_end(b[0u64..i], end) < i || js_keyword_at(b, i, "in")
+            || js_keyword_at(b, i, "instanceof")
     }
-    j = js_trivia(b, j)
-    let c = js_at(b, j)
-    if c == '/' { return js_at(b, j + 1u64) == '>' }
-    if c == '{' { return true }
-    if js_name_start(c) { return !js_keyword_at(b, j, "in") && !js_keyword_at(b, j, "instanceof") }
-    if c != '>' { return false }
-    j += 1u64
-    while j < b.len() && b[j] != '<' && b[j] != ';' { j += 1u64 }
-    j < b.len() && b[j] == '<' && js_at(b, j + 1u64) == '/'
+    if c == '>' {
+        let next = js_at(b, js_trivia(b, i + 1u64))
+        return next != 0u8 && next != ';' && next != ')' && next != ']' && next != '}' && next != ','
+    }
+    true
 }
 
 // Copy JavaScript in contiguous runs. Only JSX consumes recursion depth.
@@ -407,8 +404,9 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
     let declaration = false
     let value_body = false
     let constructor = false
-    let after_jsx = false
+    let adjacent_at = b.len()
     let bare_yield = false
+    let incomplete = false
     let literal = false
     let comma = false
     let empty = true
@@ -436,6 +434,10 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
         let i = p.pos
         let c = b[i]
         let next = js_at(b, i + 1u64)
+        if depth > 0u64 && incomplete && (c == ')' || c == ']' || c == '}') {
+            fail JsxError { at: i, message: "Incomplete expression before closing delimiter" }
+        }
+        incomplete = false
         if c == '}' && groups.is_empty() && depth > 0u64 {
             if !empty && operand && !bare_yield {
                 fail JsxError { at: i, message: "Expected an operand in JSX expression" }
@@ -445,10 +447,15 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
         if depth > 0u64 && groups.is_empty() && std.bytes.starts_with(b[i..b.len()], "...") {
             fail JsxError { at: i, message: "Spread is unsupported here in JSX" }
         }
-        if after_jsx && c == '<' && jsx_adjacent(b, i) {
-            fail JsxError { at: i, message: "Wrap adjacent JSX elements in a fragment" }
+        // A less-than sign after JSX may be a comparison. Keep scanning
+        // tokens instead of searching through arbitrary text for a close tag.
+        if c == '<' && trivia == segment && !out.is_empty() {
+            adjacent_at = i
         }
-        after_jsx = false
+        if adjacent_at < b.len() && !operand && (c == '/' || c == '<')
+            && js_at(b, js_trivia(b, i + 1u64)) == '>' {
+            fail JsxError { at: adjacent_at, message: "Wrap adjacent JSX elements in a fragment" }
+        }
         bare_yield = false
         empty = false
         let statement = block_next
@@ -467,9 +474,22 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             p.pos += 1u64
             literal = true
         } else if c == '"' || c == '\'' || (c == '/' && operand) {
-            p.pos = js_literal_end(b, i)
+            // A closing tag after a second, ambiguous root looks like a
+            // comparison followed by a regexp. Only accept a complete literal.
+            if js_literal_end(b, i) is .Some(end) {
+                if adjacent_at < i && c == '/' && b[i - 1u64] == '<' && !js_regexp_tail(b, end) {
+                    fail JsxError { at: adjacent_at, message: "Wrap adjacent JSX elements in a fragment" }
+                }
+                p.pos = end
+            } else if adjacent_at < b.len() {
+                fail JsxError { at: adjacent_at, message: "Wrap adjacent JSX elements in a fragment" }
+            } else if depth > 0u64 {
+                fail JsxError { at: i, message: "Expected a complete JavaScript literal" }
+            } else {
+                p.pos = b.len()
+            }
             operand = false
-        } else if c == '<' && operand && (next == '>' || js_name_start(next)) {
+        } else if c == '<' && operand {
             p.check_size(out.len() + i - segment)?
             out.push_bytes(b[segment..i])
             // A keyword can abut '<', but cannot abut the emitted identifier.
@@ -483,7 +503,6 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             if construct { out.push_byte(')') }
             segment = p.pos
             operand = false
-            after_jsx = true
         } else if js_name_byte(c) {
             p.pos += 1u64
             while p.pos < b.len() && js_name_byte(b[p.pos]) {
@@ -491,6 +510,11 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 p.pos += 1u64
             }
             let after_value = !operand
+            // A decimal point belongs to the number in e.g. {1.}. A dot
+            // following an identifier instead requires a property name.
+            if c >= '0' && c <= '9' && js_at(b, p.pos) == '.' {
+                p.pos += 1u64
+            }
             operand = false
             if !after_dot && p.pos - i <= 10u64 && std.text.is_ascii_alpha(c) {
                 let word = std.text.from_utf8_lossy(b[i..p.pos])
@@ -507,7 +531,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                     head = if declaring { .ClassDeclaration } else { .ClassValue }
                 }
                 operand = js_prefix(word) || (after_value && word == "of")
-                block_next = word == "do" || word == "else" || word == "try" || word == "finally"
+                block_next = word == "do" || word == "else" || word == "try" || word == "finally" || word == "catch"
                 control = word == "if" || word == "while" || word == "for" || word == "with"
                     || word == "switch" || word == "catch"
             }
@@ -544,15 +568,19 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 p.pos += 1u64
                 value_body = true
                 operand = true
+                incomplete = true
             } else if c == '<' && next == '<' {
                 p.pos += 1u64
                 operand = true
+                incomplete = true
             } else if c == '.' {
                 operand = next == '.' && js_at(b, i + 2u64) == '.'
                 if operand { p.pos += 2u64 }
                 member = !operand
+                incomplete = true
             } else if (c == '+' || c == '-') && next == c {
                 p.pos += 1u64
+                incomplete = operand
             } else {
                 if c == ',' && groups.is_empty() {
                     comma = true
@@ -560,6 +588,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 if c == ':' || c == ';' || c == ',' || c == '=' { head = .None }
                 block_next = c == ';'
                 operand = true
+                incomplete = c != ',' && c != ';'
             }
         }
     }
@@ -660,8 +689,10 @@ priv fn jsx_attributes(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> J
             p.pos += 1u64
             break
         }
-        if c == '/' && js_at(b, p.pos + 1u64) == '>' {
-            p.pos += 2u64
+        if c == '/' {
+            let end = js_trivia(b, p.pos + 1u64)
+            if js_at(b, end) != '>' { fail JsxError { at: end, message: "Expected > after /" } }
+            p.pos = end + 1u64
             props.closed = true
             break
         }
@@ -723,10 +754,11 @@ priv fn jsx_children(
     while p.pos < b.len() {
         let start = p.pos
         let c = b[start]
-        if c == '<' && js_at(b, start + 1u64) == '/' {
-            p.pos += 2u64
+        let slash = if c == '<' { js_trivia(b, start + 1u64) } else { start }
+        if c == '<' && js_at(b, slash) == '/' {
+            p.pos = js_trivia(b, slash + 1u64)
             let closing = if js_at(b, p.pos) == '>' { "" } else { jsx_name(mut p, b, true)? }
-            p.pos = js_space_end(b, p.pos)
+            p.pos = js_trivia(b, p.pos)
             if js_at(b, p.pos) != '>' {
                 fail JsxError { at: start, message: "Expected > after JSX closing tag" }
             }
@@ -762,7 +794,7 @@ priv fn jsx_element(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxErr
     if depth >= MAX_JSX_DEPTH {
         fail JsxError { at: opening, code: "BD_JSX_DEPTH_LIMIT", message: "JSX nesting limit exceeded" }
     }
-    p.pos += 1u64
+    p.pos = js_trivia(b, p.pos + 1u64)
     let fragment = js_at(b, p.pos) == '>'
     let tag = if fragment { "" } else { jsx_name(mut p, b, true)? }
     let kind = if fragment {
