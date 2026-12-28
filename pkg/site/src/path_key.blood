@@ -1,0 +1,114 @@
+namespace bdocs.site
+
+/// Turns output paths into keys that are equal when default macOS or Windows disks may treat the
+/// paths as one file: canonically decomposed as macOS does, then case-folded.
+priv struct PathKeys {
+    /// Range of each decomposition in `parts`. Filled when the first non-ASCII path arrives.
+    priv splits: Map<u32, (u64, u64)>,
+    priv parts: Vec<u32>,
+    priv classes: Map<u32, u32>,
+}
+
+priv fn new_path_keys() -> PathKeys {
+    PathKeys { splits: Map.new(), parts: [], classes: Map.new() }
+}
+
+@derive(Copy)
+priv struct TableRow {
+    priv first: u32,
+    priv last: u32,
+    /// Range of the numbers after `=` in the table's values.
+    priv values: (u64, u64),
+}
+
+/// Reads rows of hex numbers, `first=value,value` or `first,last=value`, split by white space.
+priv fn read_table(table: str) -> (Vec<TableRow>, Vec<u32>) {
+    let rows: Vec<TableRow> = []
+    let values: Vec<u32> = []
+    for entry in table.split_whitespace() {
+        let row = TableRow { first: 0u32, last: 0u32, values: (values.len(), values.len()) }
+        let number = 0u32
+        let seen = 0u64
+        let after = false
+        let bytes: [u8] = entry
+        for i in 0u64..=bytes.len() {
+            let b = if i < bytes.len() { bytes[i] } else { ',' }
+            if b != ',' && b != '=' {
+                number = number * 16u32 + (if b <= '9' { b - '0' } else { b - 'A' + 10u8 }).to_u32()
+                continue
+            }
+            if after {
+                values.push(number)
+            } else {
+                if seen == 0u64 { row.first = number }
+                row.last = number
+            }
+            seen += 1u64
+            number = 0u32
+            if b == '=' { after = true }
+        }
+        row.values.1 = values.len()
+        rows.push(row)
+    }
+    (rows, values)
+}
+
+priv fn PathKeys.load(mut keys: PathKeys) {
+    let (splits, parts) = read_table(DECOMPOSITIONS)
+    for row in splits {
+        keys.splits.insert(row.first, row.values)
+    }
+    keys.parts = parts
+    let (ranges, classes) = read_table(COMBINING_CLASSES)
+    for row in ranges {
+        for c in row.first..=row.last {
+            keys.classes.insert(c, classes[row.values.0])
+        }
+    }
+}
+
+priv fn PathKeys.push_split(keys: PathKeys, mut out: Vec<u32>, c: u32) {
+    if c >= 0xAC00u32 && c <= 0xD7A3u32 {
+        let index = c - 0xAC00u32
+        out.push(0x1100u32 + index / 588u32)
+        out.push(0x1161u32 + index % 588u32 / 28u32)
+        if index % 28u32 != 0u32 {
+            out.push(0x11A7u32 + index % 28u32)
+        }
+        return
+    }
+    if keys.splits.get_cloned(c) is .Some(range) {
+        for i in range.0..range.1 {
+            out.push(keys.parts[i])
+        }
+        return
+    }
+    out.push(c)
+}
+
+priv fn path_key(mut keys: PathKeys, path: str) -> str {
+    if path.is_ascii() {
+        return std.text.ascii_lower_str(path)
+    }
+    if keys.splits.is_empty() {
+        keys.load()
+    }
+    let chars: Vec<u32> = []
+    for c: u32 in path.chars() {
+        keys.push_split(mut chars, c)
+    }
+    // Marks on one letter have a fixed order, so `a` + dot below + circumflex has one key.
+    for i in 1u64..chars.len() {
+        let class = keys.classes.get_cloned(chars[i]) ?? 0u32
+        let at = i
+        while class > 0u32 && at > 0u64 && (keys.classes.get_cloned(chars[at - 1u64]) ?? 0u32) > class {
+            chars.swap(at, at - 1u64)
+            at -= 1u64
+        }
+    }
+    let out = std.text.Builder.new()
+    for c in chars {
+        out.push_char(std.text.fold_char(std.text.Char(c)))
+    }
+    out.finish()
+}

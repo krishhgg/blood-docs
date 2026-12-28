@@ -1,0 +1,87 @@
+namespace bdocs.site
+
+priv struct Output {
+    priv path: str,
+    priv source: str,
+    priv page: Option<u64>,
+}
+
+/// Blame the page whose slug chose the path, since that is the line to edit. Otherwise blame
+/// the later page.
+priv fn collision_issue(first: Output, second: Output, pages: [PageSummary], message: str) -> Issue {
+    let blamed = if second.page is .Some(_) { second } else { first }
+    if first.page is .Some(f) && pages[f].slug.is_some() {
+        if second.page is .Some(s) && pages[s].slug.is_some() {
+            // Both chose a slug: keep the later one.
+        } else {
+            blamed = first
+        }
+    }
+    let anchor: IssueAnchor = if blamed.page is .Some(p) && pages[p].slug.is_some() { .Slug } else { .Page }
+    let located = blamed.page.is_some()
+    Issue {
+        diagnostic: bdocs.core.Diagnostic {
+            severity: .Error,
+            code: "BD_SITE_OUTPUT_COLLISION",
+            file: blamed.source.clone(),
+            line: if located { 1u64 } else { 0u64 },
+            col: if located { 1u64 } else { 0u64 },
+            message: message.clone(),
+            hint: .Some("give one of them a different slug or file name"),
+        },
+        page: blamed.page,
+        anchor,
+    }
+}
+
+/// Reports files written twice and a file where another output needs a folder. Paths count as the
+/// same when they only differ in case or in how accents are encoded, because default macOS and
+/// Windows disks would lose one of them without a message.
+priv fn find_collisions(mut site: Site, pages: [PageSummary]) {
+    let outputs = Vec.with_capacity<Output>(site.pages.len() + site.assets.len())
+    for i in 0u64..site.pages.len() {
+        if site.pages[i].address is .Some(address) {
+            outputs.push(Output {
+                path: address.output_path.clone(), source: site.pages[i].source_path.clone(), page: .Some(i),
+            })
+        }
+    }
+    for asset in site.assets {
+        outputs.push(Output {
+            path: asset.address.output_path.clone(), source: asset.source_path.clone(), page: .None,
+        })
+    }
+
+    let keys = new_path_keys()
+    let folded = Vec.with_capacity<str>(outputs.len())
+    let owners = Map.with_capacity<str, u64>(outputs.len())
+    for i in 0u64..outputs.len() {
+        let out = outputs[i]
+        folded.push(path_key(mut keys, out.path))
+        let .Some(first) = owners.get_cloned(folded[i]) else {
+            owners.insert(folded[i].clone(), i)
+            continue
+        }
+        let other = outputs[first]
+        let message = if other.path == out.path {
+            "'${other.source}' and '${out.source}' both write '${out.path}'"
+        } else {
+            "'${other.source}' and '${out.source}' write '${other.path}' and '${out.path}', which are the same file on macOS or Windows"
+        }
+        site.issues.push(collision_issue(other, out, pages, message))
+    }
+
+    for i in 0u64..outputs.len() {
+        let out = outputs[i]
+        let bytes: [u8] = folded[i]
+        let at = std.bytes.find_byte(bytes, 0u64, bytes.len(), '/')
+        while at < bytes.len() {
+            if owners.lookup_bytes(bytes[0u64..at]) is .Some(file) {
+                let other = outputs[file]
+                site.issues.push(collision_issue(other, out, pages,
+                    "'${other.source}' writes the file '${other.path}', but '${out.source}' needs a folder with that name"))
+            }
+            at = std.bytes.find_byte(bytes, at + 1u64, bytes.len(), '/')
+        }
+    }
+}
