@@ -658,3 +658,101 @@ test "strip_typescript: JSX expression statements and direct element attributes 
     ts_fixture("const el=<A«<T>» icon=<B>Hi! x as T</B> label=\"ok!\" />;", true)
     ts_fixture("const el=<A icon=\n <B /> />;", true)
 }
+
+test "strip_typescript: contextual type needs an alias name on the same line" {
+    let breaks: Vec<str> = ["\n", " /*\n*/ ", " // alias?\n", "\r\n", "\u{2028}"]
+    for gap in breaks { ts_fixture("let type=0, x=0; type${gap}x=42; console.log(x);", false) }
+    ts_fixture("let x=0; const type=1; type\nx=42; console.log(x);", true)
+    ts_fixture("let type=0, x=0; const y=type\nx=42; console.log(x,y);", false)
+    ts_fixture("let type=24; type\n / (3 «as number») /2; console.log(type);", true)
+    ts_fixture("let type=24; type = 24\n / (3 «as number») /2; console.log(type);", false)
+    ts_fixture("let type=24; const x=type\n / (3 «as number») /2; console.log(x);", true)
+    ts_fixture("«type X = number;» const x«: X»=42; console.log(x);", false)
+    ts_relocated("type X\n= number; const x: X=42; console.log(x);", "      \n          const x   =42; console.log(x);")
+    ts_fixture("«type X<T> = T»\n/foo!/.test(\"foo!\") && console.log(1);", true)
+}
+
+test "strip_typescript: assertion comparisons take regex operands while generic values divide" {
+    let inputs: Vec<str> = [
+        "x as number < y", "x satisfies number < y", "x < y as number", "x < (y as number)",
+        "x as number < y as number", "x as Box<T> < y", "x as number[] < y", "x as (Foo) < y",
+        "x as number | null < y",
+    ]
+    let outputs: Vec<str> = [
+        "(x         < y)", "(x                < y)", "(x < y        )", "(x < (y        ))",
+        "(x         < y          )", "(x         < y)", "(x           < y)", "(x        < y)",
+        "(x                < y)",
+    ]
+    let regexes: Vec<str> = ["/foo!/.test(\"foo!\")", "/x as T/.test(\"x as T\")", "\n/foo!/.test(\"foo!\")"]
+    for i in 0u64..inputs.len() {
+        let input = inputs[i]
+        let expected = outputs[i]
+        for regex in regexes {
+            ts_relocated("const x=1,y=2; console.log($input > $regex);", "const x=1,y=2; console.log($expected > $regex);")
+        }
+    }
+    ts_fixture("const x=1,y=2; console.log(x < -y > /foo!/.test(\"foo!\"));", false)
+    ts_fixture("const f=24; console.log(f«<number>» / (3 «as number») / 2);", false)
+    ts_fixture("const f=24; console.log(f «< number >» / (3 «as number») / 2);", true)
+    ts_fixture("const f=x=>x; console.log(f«<number>»(24) / (3 «as number») / 2);", false)
+    ts_fixture("const f=24; console.log(f «as T<number>» / (3 «as number») / 2);", true)
+}
+
+test "strip_typescript: newline before unary not ends the binding" {
+    let bindings: Vec<str> = ["let x«: number»", "let x", "var x«: Map<string, number>[]»", "let a«: string», b«: number»"]
+    for binding in bindings { ts_fixture("$binding\n!false && console.log(1);", true) }
+    ts_fixture("let x«!: number»; x=42; console.log(x«!»);", false)
+}
+
+test "strip_typescript: numeric class members and semicolonless overload signatures" {
+    ts_fixture("class C { «readonly» 1«: string» = \"a\" } console.log(new C()[1]);", true)
+    ts_fixture("class C { «public» 0(x«:number»)«:number» {return x} } console.log(new C()[0](42));", false)
+    ts_fixture("class C { static «readonly» 12«: number» = 42 } console.log(C[12]);", false)
+    ts_fixture("class C { «a(x:string): string»\na(x«:string») {return x} } console.log(new C().a(\"ok\"));", true)
+    ts_fixture("class C { «a(x:string): void»\na(x«:string») {console.log(x)} } new C().a(\"ok\");", false)
+    ts_fixture("class C { a(x«:string»)«: string»\n{return x} } console.log(new C().a(\"ok\"));", true)
+    ts_fixture("class C { «a(x:string): string»\n«a(x:number): number»\na(x«:any») {return x} } console.log(new C().a(42));", false)
+}
+
+test "strip_typescript: computed class fields stay separate after erased declarations" {
+    let head = "const f={}; class C { a = f\n"
+    let tail = "\n[1] = 2 } const c=new C(); console.log(c.a===f,c[1],f[1]);"
+    // TypeScript emits a separate field. Joining it to f would write to f[1].
+    ts_relocated("${head}declare b: string;$tail", "$head;                 $tail")
+    ts_relocated("${head}declare b: string; declare c: number;$tail", "$head                   ;                 $tail")
+    ts_relocated("${head}declare b: string$tail", "$head;                $tail")
+}
+
+test "strip_typescript: block arrows and object literal base classes preserve regex statements" {
+    let prefixes: Vec<str> = [
+        "const f = () => {}\n", "const f = async () => {}\n", "const f = () => {} /*\n*/ ",
+        "class A extends {B: class {}}.B {} ", "class A extends {B: function(){}}.B {} ",
+        "class A extends ({B: class {}}).B {} ", "const f = (() => {})\n / 2 / 3; ",
+        "const f = function(){}\n / 2 / 3; ", "const f = class {}\n / 2 / 3; ",
+    ]
+    for prefix in prefixes {
+        ts_fixture("$prefix/foo!/.test(\"foo!\") ? console.log(true) : console.log(false);", true)
+        ts_fixture("$prefix/x as T/.test(\"x as T\") ? console.log(true) : console.log(false);", true)
+    }
+    ts_fixture("class A extends {B: class { x«: number» = 42 }}.B { y«: number» = 1 } console.log(new A().x);", false)
+    ts_fixture("class A extends {B: function(){}}.B { x«: number» = 42 } console.log(new A().x);", false)
+    ts_fixture("const f = (x«: number»)«: number» => {return x}\n/foo!/.test(\"foo!\") && console.log(f(42));", true)
+    let values: Vec<str> = ["(() => {})", "function(){}", "class {}"]
+    for value in values { ts_fixture("const f = $value\n / (2 «as number») / 3; console.log(f);", false) }
+}
+
+test "strip_typescript: JSX attribute names and comment trivia distinguish generics" {
+    ts_fixture("const el=<A extends = \"x\">Hi! x as T</A>;", true)
+    ts_fixture("const el=<A extends = {1 «as number»}>Hi! x as T</A>;", true)
+    ts_fixture("const el=<A extends >Hi! x as T</A>;", true)
+    ts_fixture("const el=<A extends /* ok */ = \"x\">Hi! x as T</A>;", true)
+    ts_fixture("const el=<A icon= /* hi */ <B/> />;", true)
+    ts_fixture("const el=<A icon= // hi\n <B/> />;", true)
+    ts_fixture("const el=<A icon= /* <C/> */ <B«<T>» value={1 «as number»}/> />;", true)
+    ts_fixture("const el=<A icon= /* hi */ <><B/>Hi!</> />;", true)
+    ts_fixture("const el=<A icon= /* hi */ <B icon= // hi\n <C/> /> />;", true)
+    ts_fixture("const f=«<T extends object>»(x«:T»)=>x; const el=<A value={f({})}/>;", true)
+    ts_fixture("const f=«<T extends» /* a */ «object>»(x«:T»)=>x; const el=<A value={f({})}/>;", true)
+    ts_fixture("const f=()=>{}\n<div>Hi! x as T</div>;", true)
+    ts_fixture("const x=1,y=2; const el=<A>{x «as number» < -y > /foo!/.test(\"foo!\")}</A>;", true)
+}
