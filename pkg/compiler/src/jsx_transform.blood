@@ -21,6 +21,8 @@ pub struct JsxTransformResult {
 }
 
 priv const MAX_JSX_DEPTH: u64 = 128u64
+// Keep createElement calls small regardless of engine argument and stack limits.
+priv const MAX_POSITIONAL_CHILDREN: u64 = 128u64
 
 priv struct JsxError {
     priv at: u64,
@@ -871,9 +873,9 @@ priv struct JsxProps {
     priv closed: bool = false,
 }
 
-// Defer extraction until the entire opening tag has been scanned. A later
-// key after a spread needs the original evaluation order, including any
-// earlier key. Compact the fields at most once, even with repeated keys.
+// Extract only a single key that precedes any spreads. React's automatic
+// runtime lets a key left in props override the separate key argument.
+// Keep repeated keys in the original object so the last assignment wins.
 priv fn JsxProps.extract_key(mut props: JsxProps) {
     let at = props.key_at
     let end = at + "key: ".len() + props.key.len()
@@ -928,7 +930,7 @@ priv fn jsx_attributes(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> J
                 value = jsx_value(mut p, b, depth)?
             }
             if name == "key" {
-                props.classic = spread
+                props.classic = spread || !props.key.is_empty()
                 props.key_at = props.fields.len()
                 props.key = value.clone()
             }
@@ -1038,7 +1040,10 @@ priv fn jsx_element(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxErr
         out.push_byte(' ')
         out.push_bytes(props.fields.view_of())
     }
-    if !props.classic && children.count > 0u64 {
+    // A final children field overrides earlier props and spreads without
+    // skipping their side effects or changing child evaluation order.
+    let positional = props.classic && children.count <= MAX_POSITIONAL_CHILDREN
+    if !positional && children.count > 0u64 {
         if !props.fields.is_empty() { out.push_byte(',') }
         out.push_str(" children: ")
         if children.count > 1u64 { out.push_byte('[') }
@@ -1047,7 +1052,7 @@ priv fn jsx_element(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxErr
     }
     if !props.fields.is_empty() || children.count > 0u64 { out.push_byte(' ') }
     out.push_byte('}')
-    if props.classic && children.count > 0u64 {
+    if positional && children.count > 0u64 {
         out.push_str(", ")
         out.push_bytes(children.args.view_of())
     } else if !props.key.is_empty() {
