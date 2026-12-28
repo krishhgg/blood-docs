@@ -15,16 +15,43 @@ test "references that cannot be used are classified" {
     assert problem("//example.com/a.json") == .Some(.Remote)
     assert problem("file:///etc/passwd") == .Some(.Remote)
     assert problem("#Pet") == .Some(.Anchor)
-    for bad in ["#/a~2", "#/a~", "#/%zz", "a%2", "/etc/passwd", "%2Fetc/passwd", "a\\b.yaml", "a.yaml?x=1"] {
+    for bad in ["#/a~2", "#/a~", "#/%zz", "a%2", "/etc/passwd", "%2Fetc/passwd", "a\\b.yaml", "a.yaml?x=1", " https://example.com/a", "#/a ", "#/a#b"] {
         assert problem(bad) is .Some(.Invalid(_))
     }
 }
 
 test "paths stay under the first file's directory" {
-    assert resolve_path("api/root.yaml", "api/root.yaml", "parts/pet.yaml") == .Some("api/parts/pet.yaml")
-    assert resolve_path("api/root.yaml", "api/parts/pet.yaml", "../common.yaml") == .Some("api/common.yaml")
-    assert resolve_path("root.yaml", "root.yaml", "./a.yaml") == .Some("a.yaml")
-    assert resolve_path("../api/root.yaml", "../api/root.yaml", "../b.yaml") == .Some("../b.yaml")
-    assert resolve_path("root.yaml", "root.yaml", "../secret.yaml") == .None
-    assert resolve_path("../root.yaml", "../root.yaml", "../secret.yaml") == .None
+    for (root, from, file, path) in [
+        ("api/root.yaml", "api/root.yaml", "parts/pet.yaml", "api/parts/pet.yaml"),
+        ("api/root.yaml", "api/parts/pet.yaml", "../common.yaml", "api/common.yaml"),
+        ("root.yaml", "root.yaml", "./a.yaml", "a.yaml"),
+        ("root.yaml", "root.yaml", "..a.yaml", "..a.yaml"),
+        ("../api/root.yaml", "../api/root.yaml", "x/../b.yaml", "../api/b.yaml"),
+        ("../root.yaml", "../root.yaml", "b.yaml", "../b.yaml"),
+        ("/srv/api/root.yaml", "/srv/api/root.yaml", "b.yaml", "/srv/api/b.yaml"),
+        ("/root.yaml", "/root.yaml", "../b.yaml", "/b.yaml"),
+    ] {
+        assert resolve_path(root, from, file) == .Some(path.clone())
+    }
+    for (root, file) in [
+        ("root.yaml", "../secret.yaml"),
+        ("root.yaml", "/etc/passwd"),
+        ("api/root.yaml", "../secret.yaml"),
+        ("api/root.yaml", "../api-secret/x.yaml"),
+        ("../api/root.yaml", "../b.yaml"),
+        ("../root.yaml", "../secret.yaml"),
+        ("../root.yaml", "../../secret.yaml"),
+        ("/srv/docs/api/root.yaml", "../../../../etc/passwd"),
+    ] {
+        assert resolve_path(root, root, file) == .None
+    }
+}
+
+test "the format comes from the name, then from the first character" {
+    for (path, text, format) in [
+        ("a.json", "a: 1", Format.Json), ("a.YAML", "{a: 1}", .Yaml), ("a.Yml", "[1]", .Yaml),
+        ("spec", " {\"a\": 1}", .Json), ("spec", "\u{FEFF}[1]", .Json), ("spec", "a: 1", .Yaml),
+    ] {
+        assert format_of(path, text) == format
+    }
 }

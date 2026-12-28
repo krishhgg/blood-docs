@@ -37,11 +37,82 @@ test "YAML scalars follow the 1.2 core schema and JSON spelling" {
     assert json_of(y.tree) == "{\"a\":[1,16,15,7,0.5,-0.5,\"3.1.0\",4,1.0,1e3,\"yes\",\"5\",\"6\",null,null,\"2020-01-01\",\".inf\",\".NaN\"],\"b\":{\"k\":\"v\"},\"c\":{\"k\":\"v\"},\"200\":\"hi\\n\",\"d\":null}"
 }
 
-test "YAML offsets come back for plain, quoted and escaped keys" {
-    let text = "é: 1\n'b': {c: 2}\n\"d\": 3\n\"\\x65\": 4\n"
+priv fn json_from_yaml(text: str) -> str fails { TreeError } { json_of((yaml_tree(text, Limits {})?).tree) }
+
+test "tagged and very large YAML numbers stay numbers" {
+    let text = "[!!int 42, !!int -5, !!int \"042\", !<tag:yaml.org,2002:int> 7, !!int 0x10, !!float 42, 0x10000000000000000, 0o2000000000000000000000, 18446744073709551616]"
+    assert json_from_yaml(text)? == "[42,-5,42,7,16,42,18446744073709551616,18446744073709551616,18446744073709551616]"
+    // These do not fit their tag or the grammar, so they keep their text.
+    assert json_from_yaml("[!!int 4.5, !!int x, !!float 0x10, '0x10', 0x1g, 0o8, +, !!str 0x10]")? == "[\"4.5\",\"x\",\"0x10\",\"0x10\",\"0x1g\",\"0o8\",\"+\",\"0x10\"]"
+    assert json_from_yaml("0x${repeat("f", 64)}")? == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    assert tree_code("0x${repeat("f", 65)}", .Yaml, Limits {}) == "BD_OAS_LIMIT"
+}
+
+test "YAML keys become JSON text before they are compared" {
+    assert json_from_yaml("{true: 1, ~: 2, 0x10: 3, 007: 4, 1.: 5, 3.1.0: 6, '0x11': 7}")? == "{\"true\":1,\"null\":2,\"16\":3,\"7\":4,\"1.0\":5,\"3.1.0\":6,\"0x11\":7}"
+    for text in ["true: 1\nTrue: 2\n", "null: 1\n~: 2\n", "0x10: 1\n16: 2\n", "'16': 1\n16: 2\n", "+1: 1\n1: 2\n"] {
+        assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_DUPLICATE_KEY"
+    }
+}
+
+test "only tags outside the core schema are noted, on keys too" {
+    let y = yaml_tree("[!!str a, !x b, !!binary c, {!y d: 1}, !!seq []]", Limits {})?
+    assert y.tagged.len() == 3
+}
+
+/// The text from each value's position, cut to `n` bytes.
+priv fn yaml_marks(text: str, n: u64) -> Vec<str> fails { TreeError } {
     let y = yaml_tree(text, Limits {})?
-    // An escaped key has no span of its own, so the last one points at the value before it.
-    assert [yaml_offset(y.doc, text, y.tree.nodes[i].origin) for i in 1..6] == [0, 6, 12, 18, 23]
+    let src: [u8] = text
+    [{
+        let at = yaml_offset(y.doc, text, node.origin)
+        owned(src[at..std.num.min<u64>(at + n, src.len())])
+    } for node in y.tree.nodes]
+}
+
+test "YAML offsets come back for every kind of value" {
+    assert yaml_marks("é: 1\n'b': {c: 2}\n\"d\": 3\n\"\\x65\": 4\n", 3)? == ["é:", "é:", "'b'", "c: ", "\"d\"", "\"\\x"]
+    let servers = "servers:\n  - url: a\n    desc: first\n  - url: b\n  - [x, y]\n  - {}\n  - \"\\x41\"\n"
+    assert yaml_marks(servers, 6)? == ["server", "server", "url: a", "url: a", "desc: ", "url: b", "url: b", "[x, y]", "x, y]\n", "y]\n  -", "{}\n  -", "\"\\x41\""]
+    // The key after a block scalar, which has no span of its own.
+    assert yaml_marks("d: |\n  one\n  two\n\"\\x61\": 2\n", 6)? == ["d: |\n ", "d: |\n ", "\"\\x61\""]
+}
+
+test "a large YAML file still gets a position near each value" {
+    let text = "a: 1\nlist:\n  - x: {}\n    y: 2\nz: \"${repeat("z", MAX_REPARSE_BYTES)}\"\n"
+    assert yaml_marks(text, 2)? == ["a:", "a:", "li", "x:", "x:", "y:", "z:"]
+}
+
+/// Where the error in `text` is, as the text from there on.
+priv fn error_at(text: str, format: Format) -> str {
+    let error = match format {
+        .Json => match (try json_tree(text, Limits {})) { .Err(e) => e.clone(), .Ok(_) => { assert false; return "" } },
+        .Yaml => match (try yaml_tree(text, Limits {})) { .Err(e) => e.clone(), .Ok(_) => { assert false; return "" } },
+    }
+    let src: [u8] = text
+    owned(src[error.at..])
+}
+
+test "errors point at their cause in both formats" {
+    assert error_at(repeat("[", 101), .Json) == "["
+    assert error_at("${repeat("[", 101)}${repeat("]", 101)}", .Yaml) == "[${repeat("]", 101)}"
+    assert error_at("a: 1\nb: 2\nc: *missing\n", .Yaml) == "*missing\n"
+    assert error_at("x: 1\n? [y, z]\n: 2\n", .Yaml) == "[y, z]\n: 2\n"
+    // The first repeat wins at every size.
+    let more = "\"k\":0"
+    for i in 0..20 { more.push(",\"k$i\":0") }
+    for rest in ["\"k\":0", more] {
+        assert error_at("{$rest,\"z\":1,\"a\":2,\"z\":3,\"a\":4}", .Json) == "\"z\":3,\"a\":4}"
+    }
+    assert (json_tree(" \n {}", Limits {})?).nodes[0].origin == 3
+    assert (json_tree("\u{FEFF}{\"a\":1}", Limits {})?).nodes[1].origin == 4
+}
+
+test "half of a surrogate pair is refused in both formats" {
+    for text in ["{\"k\":\"\\uD800\"}", "{\"\\uD800\":1,\"\\uD801\":2}"] {
+        for format in [Format.Json, .Yaml] { assert tree_code(text, format, Limits {}) == "BD_OAS_SYNTAX" }
+    }
+    assert json_of(json_tree("\"\\uD83D\\uDE00\"", Limits {})?) == "\"😀\""
 }
 
 test "lookup works on both sides of the index threshold" {
@@ -94,6 +165,14 @@ test "a YAML alias bomb stops at the alias limit" {
     let long = "x-a: &a ${repeat("y", 1_000_000)}\nx-b: [${repeat("*a, ", 50_000)}*a]\n"
     assert tree_code(long, .Yaml, Limits {}) == "BD_OAS_ALIAS_LIMIT"
     assert tree_code("x-a: &a {b: [*a]}\n", .Yaml, Limits {}) == "BD_OAS_ALIAS_LIMIT"
+    // Keys cost as much as values, both when a key is an alias and inside an aliased object.
+    let key = repeat("k", 6_400)
+    let direct = "- &k $key\n${repeat("- ? *k\n  : 1\n", 20)}"
+    assert tree_code(direct, .Yaml, Limits { max_alias_nodes: 20 * 101 }) == "ok"
+    assert tree_code(direct, .Yaml, Limits { max_alias_nodes: 20 * 101 - 1 }) == "BD_OAS_ALIAS_LIMIT"
+    let inside = "a: &m\n  ? $key\n  : 1\nb: [${repeat("*m, ", 20)}]\n"
+    assert tree_code(inside, .Yaml, Limits { max_alias_nodes: 20 * 103 }) == "ok"
+    assert tree_code(inside, .Yaml, Limits { max_alias_nodes: 20 * 103 - 1 }) == "BD_OAS_ALIAS_LIMIT"
 }
 
 @timeout(ms: 5000)

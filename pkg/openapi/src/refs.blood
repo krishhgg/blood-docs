@@ -64,6 +64,8 @@ priv fn pointer_token(raw: str) -> Option<str> {
 priv fn parse_ref(text: str) -> RefParts fails { RefProblem } {
     let hash = text.find("#") ?? text.len()
     let file_text = text[0..hash].clone()
+    // `$ref` is a URI, which writes a space as `%20`. Trimming here could turn a path into a URL.
+    if !text.trim().eq(text) { fail RefProblem.Invalid("a reference cannot start or end with a space") }
     if has_scheme(file_text) || file_text.starts_with("//") { fail RefProblem.Remote }
     let .Some(file) = percent_decode(file_text) else { fail RefProblem.Invalid("bad percent escape") }
     if file.starts_with("/") { fail RefProblem.Invalid("absolute file paths are not supported") }
@@ -71,6 +73,7 @@ priv fn parse_ref(text: str) -> RefParts fails { RefProblem } {
         fail RefProblem.Invalid("a file path cannot contain `?`, a backslash or NUL")
     }
     if hash + 1 >= text.len() { return RefParts { file, tokens: [] } }
+    if text[hash + 1..].contains("#") { fail RefProblem.Invalid("a second `#` must be written as `%23`") }
     let .Some(pointer) = percent_decode(text[hash + 1..].clone()) else {
         fail RefProblem.Invalid("bad percent escape")
     }
@@ -85,16 +88,6 @@ priv fn parse_ref(text: str) -> RefParts fails { RefProblem } {
     RefParts { file, tokens }
 }
 
-/// Counts leading `..` segments in a normalized path.
-priv fn parent_steps(path: str) -> u64 {
-    let n: u64 = 0
-    for part in path.split("/") {
-        if !part.eq("..") { break }
-        n += 1
-    }
-    n
-}
-
 priv fn directory_of(path: str) -> str {
     match (try std.path.parent_in(.Posix, path)).ok() {
         .Some(parent) => parent,
@@ -102,19 +95,31 @@ priv fn directory_of(path: str) -> str {
     }
 }
 
-/// Path of `file` written in `from`, or `.None` when it leaves the first file's directory through
-/// more `..` steps than that directory itself has.
-priv fn resolve_path(root: str, from: str, file: str) -> Option<str> {
-    let path = std.path.normalize_in(.Posix, std.path.join_in(.Posix, directory_of(from), file))
-    let allowed = parent_steps(std.path.normalize_in(.Posix, directory_of(root)))
-    if parent_steps(path) > allowed { .None } else { .Some(path) }
+/// Whether a normalized `path` is below the normalized directory `dir`.
+priv fn is_below(dir: str, path: str) -> bool {
+    if dir.is_empty() || dir == "." {
+        return !path.starts_with("/") && !path.eq("..") && !path.starts_with("../")
+    }
+    let base = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    // `../..` starts with `../` and is still above it.
+    path.starts_with(base) && !path[base.len()..].eq("..") && !path[base.len()..].starts_with("../")
 }
 
-/// Files named `.json` are JSON and `.yaml` or `.yml` are YAML. Anything else is JSON when it
-/// starts with `{` or `[`.
+/// Path of `file` written in `from`, or `.None` when it leaves the first file's directory.
+///
+/// This compares names only. Whoever opens the file must also refuse a link that leads outside.
+priv fn resolve_path(root: str, from: str, file: str) -> Option<str> {
+    let path = std.path.normalize_in(.Posix, std.path.join_in(.Posix, directory_of(from), file))
+    if is_below(std.path.normalize_in(.Posix, directory_of(root)), path) { .Some(path) } else { .None }
+}
+
+/// Files named `.json` are JSON and `.yaml` or `.yml` are YAML, in any letter case. Anything else
+/// is JSON when it starts with `{` or `[`.
 priv fn format_of(path: str, text: str) -> Format {
-    if path.ends_with(".json") { return .Json }
-    if path.ends_with(".yaml") || path.ends_with(".yml") { return .Yaml }
-    let first = text.trim()
+    let name = path.lower()
+    if name.ends_with(".json") { return .Json }
+    if name.ends_with(".yaml") || name.ends_with(".yml") { return .Yaml }
+    let start: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let first = text[start..].trim()
     if first.starts_with("{") || first.starts_with("[") { .Json } else { .Yaml }
 }

@@ -114,7 +114,7 @@ priv fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
     a.len().cmp(b.len())
 }
 
-/// Finishes a container once its children are in place. Returns the later of two equal keys.
+/// Finishes a container once its children are in place. Returns the first key that repeats one.
 priv fn tree_close(mut t: Tree, at: u32, count: u64) -> Option<u32> {
     let end = t.nodes.len().to_u32()
     t.nodes[at.to_u64()].end = end
@@ -137,8 +137,8 @@ priv fn tree_close(mut t: Tree, at: u32, count: u64) -> Option<u32> {
         }
         for i in 1..children.len() {
             if tree_key(t, children[i - 1]).eq(tree_key(t, children[i])) {
-                duplicate = .Some(children[i])
-                break
+                // Equal keys are in source order, so the earliest repeat is the lowest position.
+                duplicate = .Some(std.num.min<u32>(duplicate ?? children[i], children[i]))
             }
         }
     }
@@ -148,15 +148,14 @@ priv fn tree_close(mut t: Tree, at: u32, count: u64) -> Option<u32> {
 }
 
 priv fn duplicate_in_small(t: Tree, at: u32, end: u32) -> Option<u32> {
-    let a = at + 1
-    while a < end {
-        let next = t.nodes[a.to_u64()].end
-        let b = next
-        while b < end {
+    let b = at + 1
+    while b < end {
+        let a = at + 1
+        while a < b {
             if tree_key(t, a).eq(tree_key(t, b)) { return .Some(b) }
-            b = t.nodes[b.to_u64()].end
+            a = t.nodes[a.to_u64()].end
         }
-        a = next
+        b = t.nodes[b.to_u64()].end
     }
     .None
 }

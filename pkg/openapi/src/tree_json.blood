@@ -19,7 +19,7 @@ priv fn json_tree(text: str, limits: Limits) -> Tree fails { TreeError } {
         json_values(src[start..], limits)?
     } catch {
         std.json.Bad { at, field, expected, found } => {
-            let e = std.json.Bad { at, field: field.clone(), expected: expected.clone(), found }
+            let e = std.json.Bad { at: at + start, field: field.clone(), expected: expected.clone(), found }
             fail TreeError { code: "BD_OAS_SYNTAX", at: at + start, message: "invalid JSON: ${e.format()}" }
         },
         TreeError { code, at, message } => {
@@ -35,13 +35,14 @@ priv fn json_tree(text: str, limits: Limits) -> Tree fails { TreeError } {
 /// Reads values with an explicit stack. `open` holds each unfinished container and its child count.
 priv fn json_values(src: [u8], limits: Limits) -> Tree fails { std.json.Bad, TreeError } {
     let t = tree_new(src.len())
-    let p = std.json.Pull.new(src)
+    // YAML refuses half of a surrogate pair too. Replacing it could make two keys equal.
+    let p = std.json.Pull.with_surrogates(src, .Reject)
     let scratch = std.bytes.Bytes.new()
     let open: Vec<(u32, u64)> = []
     let none: (u32, u32) = (0, 0)
     let key = none
     let kind = p.peek_kind()?
-    let origin = p.offset()
+    let origin = std.json.skip_ws(src, p.offset())
     loop {
         // Read the value that `kind`, `key` and `origin` describe.
         if t.nodes.len() >= limits.max_nodes {
