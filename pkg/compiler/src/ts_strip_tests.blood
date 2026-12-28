@@ -399,3 +399,89 @@ test "strip_typescript: language selects calls and comparisons independently of 
     ts_relocated("const a = 1\ninterface A{}\ninterface B{}\n/ab!/.test(\"abc\");",
         "const a = 1\n             \n;            \n/ab!/.test(\"abc\");")
 }
+
+test "strip_typescript: generic lookahead never drops expression side effects" {
+    ts_fixture("let y=2; const x=n=>n,z=0; console.log(x < (y++) > (z),y);", false)
+    ts_fixture("x < (y = 3) > (z); x < (f()) > (z); x < (y,z) > (z);", false)
+    ts_fixture("x < [y++] > (z); x < [f(arg)] > (z); x < {a:f(y)} > (z);", false)
+    ts_fixture("fn«<(x: T) => number>»(f); fn«<(Foo | Bar)[]>»(xs); fn«<[T,U]>»(pair);", false)
+    ts_fixture("const f = «<T>»(x«:T») => x; console.log(f«<string>» === f);", false)
+    ts_fixture("f«<T>» == f; f«<T>» !== f; f«<T>» != g; a < b >= c;", false)
+    ts_fixture("class C { if(x«:number»)«:number» { return x; } }", false)
+    ts_fixture("class C { for(x«: T»)«: T» { return x; } while(n«: number») {} }", false)
+    ts_reject("const x=1; export = x;", 12u64)
+}
+
+test "strip_typescript: comparison grouping preserves argument and operator boundaries" {
+    ts_relocated("console.log(x as number < y, y > (z))", "console.log((x         < y), y > (z))")
+    ts_relocated("x as number < y | y > (z)", "(x         < y) | y > (z)")
+    ts_relocated("x as number < y & y > (z)", "(x         < y) & y > (z)")
+    ts_relocated("x < y as number > (z)", "(x < y        ) > (z)")
+    ts_relocated("x < (y as number) > (z)", "(x < (y        )) > (z)")
+    // Node comparison compatibility. TypeScript can diagnose this spelling as TS17019.
+    ts_relocated("x < y! > (z)", "(x< y) > (z)")
+    ts_relocated("x < (y!) > (z)", "(x< (y)) > (z)")
+    ts_relocated("x as number < y! > (z)", "(x         < y ) > (z)")
+    // There is only one erased byte and no room for two delimiters.
+    ts_reject("x<y!>(z)", 4u64)
+}
+
+test "strip_typescript: statement and physical line boundaries survive comparisons" {
+    let src = ts_repeat("check = a < b\n", 129u64)
+    let paths: Vec<str> = ["check.js", "check.ts", "check.jsx", "check.tsx"]
+    for path in paths {
+        let res = strip_typescript(path, src, TsStripOptions {})
+        assert res.diagnostics.is_empty() && res.code == src && !res.changed
+    }
+    ts_relocated("console.log(\"before\")\n1 as number < y > (z);", "console.log(\"before\")\n;(1        < y) > (z);")
+    ts_relocated("for(let i=0;i<2;i++) 1 as number < y > (z);", "for(let i=0;i<2;i++) (1         < y) > (z);")
+    ts_relocated("if (ok)\nx as number < y > (z);", "if (ok)\n(x         < y) > (z);")
+    ts_relocated("const v = x as number\n < y > (z);", "const v = (x         \n <y) > (z);")
+    ts_relocated("const v = x as number\r\n < y > (z);", "const v = (x         \r\n <y) > (z);")
+    ts_relocated("const v = a +\n x as number < y > (z);", "const v = (a+\n x          < y) > (z);")
+    ts_relocated("const v = a\n + x as number < y > (z);", "const v =(a\n + x          < y) > (z);")
+    ts_reject("x as number\n<y>(z)", 3u64)
+}
+
+test "strip_typescript: comparisons and instantiations in JSX children" {
+    ts_fixture("const v = <p>{f«<string>» === f}</p>;", true)
+    ts_fixture("const v = <p>{x < (y++) > (z)}</p>;", true)
+    let inputs: Vec<str> = [
+        "pair(x as number < y, y > (z))", "(x as number < y, y > (z))",
+        "x as number < y | y > (z)", "x < y as number > (z)", "x < y! > (z)",
+    ]
+    let outputs: Vec<str> = [
+        "pair((x         < y), y > (z))", "((x         < y), y > (z))",
+        "(x         < y) | y > (z)", "(x < y        ) > (z)", "(x< y) > (z)",
+    ]
+    for i in 0u64..inputs.len() {
+        let expr = inputs[i]
+        let expected = outputs[i]
+        let src = "const v = <p>{$expr}</p>;"
+        let one = strip_typescript("case.tsx", src, TsStripOptions {})
+        assert one.code == "const v = <p>{$expected}</p>;" && one.changed && one.diagnostics.is_empty()
+        ts_fixture(one.code, true)
+    }
+}
+
+test "strip_typescript: regex statements stay opaque while slash after a value divides" {
+    let contexts: Vec<str> = [
+        "try {} catch {} EXPR", "label: {} EXPR", "switch(1) { case 1: {} EXPR }",
+        "for (;;) { continue\nEXPR }", "for (;;) { break\nEXPR }", "debugger\nEXPR",
+        "class C {static {} } EXPR", "async function run(xs) { for await (const x of xs) EXPR }",
+        "if (true) {} EXPR", "const v = {} / 2; EXPR", "outer: for (;;) {break outer\nEXPR}",
+        "function f() {inner: {} EXPR}", "function f(){ {} EXPR }", "const f = () => { label: {} EXPR };",
+        "switch(a){ case b ? c : d: {} EXPR }", "switch(a){ default: {} EXPR }",
+        "try { } catch (e) { } finally { } EXPR",
+    ]
+    for context in contexts {
+        ts_fixture(context.replace("EXPR", "/x as T/.test(\"x as T\");"), true)
+        ts_fixture(context.replace("EXPR", "/foo!/.test(\"foo!\");"), true)
+    }
+    ts_fixture("const obj = { label: {} / (n «as number») / v };", true)
+    ts_fixture("const q = ok ? 1 : {} / (x «as number») / b;", true)
+    ts_fixture("obj.if() / (x «as number») / b;", true)
+    ts_fixture("const c = function() {} / (x «as number») / y;", true)
+    ts_fixture("const c = class C {} / (x «as number») / y;", true)
+    ts_fixture("const v = obj.break\n / (x «as number») / y;", true)
+}
