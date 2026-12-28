@@ -1,0 +1,164 @@
+namespace bdocs.site
+
+priv fn page_at(path: str, src: str) -> PageSummary {
+    PageSummary.from_page(bdocs.compiler.compile_markdown(path, src, bdocs.compiler.CompileOptions.default()))
+}
+
+priv fn plan_paths(config: bdocs.core.SiteConfig, paths: [str]) -> Site {
+    let pages = [page_at(p, "# Page") for p in paths]
+    plan_site(config, pages, [])
+}
+
+priv fn href_of(site: Site, i: u64) -> str {
+    if site.pages[i].address is .Some(a) { a.href.clone() } else { "(none)" }
+}
+
+priv fn output_of(site: Site, i: u64) -> str {
+    if site.pages[i].address is .Some(a) { a.output_path.clone() } else { "(none)" }
+}
+
+priv fn versioned() -> bdocs.core.SiteConfig {
+    bdocs.core.SiteConfig {
+        versions: bdocs.core.VersionsConfig {
+            enabled: true,
+            default_version: "v2",
+            versions: [
+                bdocs.core.VersionEntry { id: "v2", label: "2.0" },
+                bdocs.core.VersionEntry { id: "v1", label: "1.0", path: "/legacy/1" },
+                bdocs.core.VersionEntry { id: "next", label: "Next" },
+            ],
+        },
+        i18n: bdocs.core.I18nConfig {
+            default_locale: "en",
+            locales: [
+                bdocs.core.LocaleEntry { code: "en", label: "English" },
+                bdocs.core.LocaleEntry { code: "fr", label: "Français" },
+            ],
+        },
+    }
+}
+
+test "index and README files, nested folders and Unicode names get clean routes" {
+    let site = plan_paths(bdocs.core.SiteConfig.default(), [
+        "index.md", "guide/README.md", "guide/set up.md", "guide/café.mdx", "./api\\v1.md", "100%.md",
+    ])
+    assert site.issues.is_empty()
+    assert [href_of(site, i) for i in 0u64..6u64]
+        == ["/", "/guide/", "/guide/set%20up/", "/guide/caf%C3%A9/", "/api/v1/", "/100%25/"]
+    assert [output_of(site, i) for i in 0u64..6u64] == [
+        "index.html", "guide/index.html", "guide/set up/index.html", "guide/café/index.html",
+        "api/v1/index.html", "100%/index.html",
+    ]
+}
+
+test "the base path changes links but not files" {
+    let config = bdocs.core.SiteConfig { base_path: "/docs/", ..bdocs.core.SiteConfig.default() }
+    let pages = [page_at("index.md", "# Home"), page_at("a/b.md", "# B")]
+    let site = plan_site(config, pages, ["img/a b.png"])
+    assert href_of(site, 0u64) == "/docs/" && output_of(site, 0u64) == "index.html"
+    assert href_of(site, 1u64) == "/docs/a/b/" && output_of(site, 1u64) == "a/b/index.html"
+    assert site.assets[0u64].address == Address {
+        route: "/img/a%20b.png", href: "/docs/img/a%20b.png", output_path: "img/a b.png",
+    }
+}
+
+test "file-style URLs keep the .html suffix" {
+    let config = bdocs.core.SiteConfig { base_path: "/docs", clean_urls: false, ..bdocs.core.SiteConfig.default() }
+    let site = plan_paths(config, ["index.md", "guide/index.md", "guide/setup.md"])
+    assert [href_of(site, i) for i in 0u64..3u64]
+        == ["/docs/index.html", "/docs/guide/index.html", "/docs/guide/setup.html"]
+    assert [output_of(site, i) for i in 0u64..3u64] == ["index.html", "guide/index.html", "guide/setup.html"]
+}
+
+test "locale and version folders become prefixes, and defaults have none" {
+    let site = plan_paths(versioned(), [
+        "guide.md", "en/v2/setup.md", "v1/guide.md", "fr/guide.md", "fr/v1/guide.md", "fr/next/index.md", "v10/x.md",
+    ])
+    assert site.issues.is_empty()
+    assert [href_of(site, i) for i in 0u64..7u64] == [
+        "/guide/", "/setup/", "/legacy/1/guide/", "/fr/guide/", "/fr/legacy/1/guide/", "/fr/next/", "/v10/x/",
+    ]
+    assert [p.scope for p in site.pages] == [0u64, 0u64, 1u64, 3u64, 4u64, 5u64, 0u64]
+    assert site.scopes.len() == 6u64 && site.scopes[4u64] == Scope { locale: .Some(1u64), version: .Some(1u64) }
+}
+
+test "assets move with their locale and version folder" {
+    let site = plan_site(versioned(), [], ["logo.svg", "en/v2/a.png", "fr/v1/img/a#1.png"])
+    assert [a.address.output_path.clone() for a in site.assets] == ["logo.svg", "a.png", "fr/legacy/1/img/a#1.png"]
+    assert site.assets[2u64].address.href == "/fr/legacy/1/img/a%231.png"
+}
+
+test "a slug replaces the path below the prefixes" {
+    let src = "---\nslug: /start here\n---\n# Setup"
+    let site = plan_site(versioned(), [page_at("fr/v1/guide/setup.md", src)], [])
+    assert href_of(site, 0u64) == "/fr/legacy/1/start%20here/"
+    assert output_of(site, 0u64) == "fr/legacy/1/start here/index.html"
+}
+
+test "drafts have no address and never collide, hidden pages keep theirs" {
+    let pages = [
+        page_at("a.md", "# A"),
+        page_at("b.md", "---\nslug: a\ndraft: true\n---\n# B"),
+        page_at("c.md", "---\nhidden: true\n---\n# C"),
+    ]
+    let site = plan_site(bdocs.core.SiteConfig.default(), pages, [])
+    assert site.issues.is_empty()
+    assert site.pages[1u64].address.is_none()
+    assert site.pages[2u64].hidden && href_of(site, 2u64) == "/c/"
+}
+
+test "titles fall back from frontmatter to the first H1 to the file name" {
+    assert page_at("a.md", "---\ntitle: ' Front '\n---\n# Head").title == "Front"
+    assert page_at("a.md", "## Two\n\n# One").title == "One"
+    assert page_at("guide/getting-started.md", "text").title == "Getting started"
+    assert page_at("api_reference/index.md", "text").title == "Api reference"
+    assert page_at("README.md", "text").title == "Home"
+    assert page_at("élan.md", "text").title == "élan"
+}
+
+test "index.md and README.md in one folder collide and name both sources" {
+    let site = plan_paths(bdocs.core.SiteConfig.default(), ["guide/index.md", "guide/README.md"])
+    assert site.has_errors() && site.issues.len() == 1u64
+    let diag = site.issues[0u64].locate("# Page")
+    assert bdocs.core.format_diagnostic(diag) == "error[BD_SITE_OUTPUT_COLLISION] guide/README.md:1:1: 'guide/index.md' and 'guide/README.md' both write 'guide/index.html'\n  hint: give one of them a different slug or file name"
+}
+
+test "a colliding slug is reported on its own line" {
+    let src = "---\r\ntitle: B\r\n\"slug\" : /a\r\n---\r\nslug: not this one"
+    let pages = [page_at("b.md", src), page_at("a.md", "# A")]
+    let site = plan_site(bdocs.core.SiteConfig.default(), pages, [])
+    assert site.issues.len() == 1u64
+    let diag = site.issues[0u64].locate(src)
+    assert diag.file == "b.md" && diag.line == 3u64 && diag.col == 1u64
+    assert diag.message == "'b.md' and 'a.md' both write 'a/index.html'"
+    let toml = "+++\nslug = 'a'\n+++\n"
+    assert Issue { anchor: .Slug, ..site.issues[0u64].clone() }.locate(toml).line == 2u64
+}
+
+test "pages and assets cannot overwrite or nest inside each other" {
+    let config = bdocs.core.SiteConfig { clean_urls: false, ..bdocs.core.SiteConfig.default() }
+    let same = plan_site(config, [page_at("a.md", "# A")], ["a.html"])
+    assert same.issues.len() == 1u64 && same.issues[0u64].diagnostic.file == "a.md"
+    let nested = plan_site(bdocs.core.SiteConfig.default(), [page_at("logo.svg.md", "# Logo")], ["logo.svg"])
+    assert nested.issues.len() == 1u64
+    assert nested.issues[0u64].diagnostic.message
+        == "'logo.svg' writes the file 'logo.svg', but 'logo.svg.md' needs a folder with that name"
+}
+
+test "outputs that differ only in case are a warning" {
+    let site = plan_paths(bdocs.core.SiteConfig.default(), ["Guide.md", "guide.md"])
+    assert site.issues.len() == 1u64 && !site.has_errors()
+    assert site.issues[0u64].diagnostic.severity == .Warning
+}
+
+test "pages that did not compile completely cannot be published" {
+    let options = bdocs.compiler.CompileOptions {
+        limits: bdocs.compiler.CompileLimits { max_links: 1u64, max_diagnostics: 0u64 },
+    }
+    let cut = bdocs.compiler.compile_markdown("cut.md", "[a](b) [c](d)", options)
+    let bad = bdocs.compiler.compile_markdown("bad.md", "---\ntitle: [\n---\n", bdocs.compiler.CompileOptions.default())
+    let pages = [PageSummary.from_page(cut), PageSummary.from_page(bad)]
+    let site = plan_site(bdocs.core.SiteConfig.default(), pages, [])
+    assert [i.diagnostic.code.clone() for i in site.issues] == ["BD_SITE_PAGE_INCOMPLETE", "BD_SITE_PAGE_INCOMPLETE"]
+    assert site.issues[0u64].diagnostic.file == "cut.md" && site.has_errors()
+}
