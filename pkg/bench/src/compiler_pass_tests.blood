@@ -1,0 +1,205 @@
+namespace bdocs.bench
+
+test "compiler is an explicit flag with its own checksum label" {
+    let flags: Vec<str> = ["--pages=3", "--compiler"]
+    assert (try parse_args(flags.view_of())) == .Ok(Options { compiler: true, pages: 3u64 })
+    let invalid: Vec<str> = ["--compiler=stock"]
+    assert (try parse_args(invalid.view_of())).is_err()
+    assert help_text().contains("--compiler")
+    let runs: Vec<RunMetrics> = []
+    let summary = summarize_runs(0u64, 0u64, runs.view_of())
+    let report = format_mode_summary(summary, .None, true)
+    assert report.contains("(CompiledPage, index-ordered)")
+    assert !report.contains("frontmatter+html")
+}
+
+test "compiler retains owned pages with global paths and folds uneven chunks in page order" {
+    let corpus = generate_corpus(5u64)
+    let whole: Vec<CompiledChunk> = [compile_chunk(corpus.view_of(), 0u64, 5u64)]
+    let parts = Vec.new<CompiledChunk>()
+    let paths = Set.new<str>()
+    let input_bytes = 0u64
+    let html_bytes = 0u64
+    for w in 0u64..4u64 {
+        let (start, end) = worker_chunk_range(5u64, 4u64, w)
+        let part = compile_chunk(corpus.view_of(), start, end)
+        for i in start..end {
+            let page = part.pages[i - start]
+            assert page == whole[0u64].pages[i]
+            assert paths.insert(page.source_path.clone())
+            assert page.source_hash == bdocs.core.ContentHash.from_str(corpus[i])
+            assert !page.html.is_empty()
+            assert page == bdocs.compiler.compile_markdown(page.source_path, corpus[i], .{})
+            assert !page.headings.is_empty()
+            input_bytes += corpus[i].len()
+            html_bytes += page.html.len()
+        }
+        parts.push(move part)
+    }
+    let result = fold_compiled(whole.view_of(), 5u64)
+    assert result.pages == 5u64
+    assert result.error_count == 0u64
+    assert result.input_bytes == input_bytes
+    assert result.output_bytes == html_bytes
+    assert result == fold_compiled(parts.view_of(), 5u64)
+    assert result.checksum != execute_partitioned(corpus.view_of(), 1u64).checksum
+    parts.reverse()
+    assert result.checksum != fold_compiled(parts.view_of(), 5u64).checksum
+}
+
+test "compiler retains failed pages and counts only error diagnostics" {
+    let corpus: Vec<str> = ["---\ntitle: unfinished\n", "# OK\n"]
+    let chunk = compile_chunk(corpus.view_of(), 0u64, 2u64)
+    assert chunk.pages.len() == 2u64
+    assert chunk.pages[0u64].diagnostics[0u64].severity == .Error
+    assert chunk.pages[0u64].html.is_empty()
+    assert !chunk.pages[1u64].html.is_empty()
+    let chunks: Vec<CompiledChunk> = [chunk]
+    let result = fold_compiled(chunks.view_of(), 2u64)
+    assert result.pages == 2u64
+    assert result.input_bytes == corpus[0u64].len() + corpus[1u64].len()
+    assert result.output_bytes == chunks[0u64].pages[1u64].html.len()
+    assert result.error_count == 1u64
+    chunks[0u64].pages[0u64].diagnostics.push(bdocs.core.Diagnostic.warning("W", "warning"))
+    let warned = fold_compiled(chunks.view_of(), 2u64)
+    assert warned.error_count == 1u64
+    assert warned.checksum != result.checksum
+    chunks[0u64].pages[0u64].diagnostics.push(bdocs.core.Diagnostic.error("E", "error"))
+    assert fold_compiled(chunks.view_of(), 2u64).error_count == 2u64
+}
+
+test "pass consistency checks every result except elapsed time" {
+    let m = RunMetrics {
+        pages: 1u64, elapsed_ns: 2u64, input_bytes: 3u64,
+        output_bytes: 4u64, error_count: 0u64, checksum: 5u64,
+    }
+    assert same_results(m, RunMetrics { elapsed_ns: 9u64, ..m })
+    assert !same_results(m, RunMetrics { pages: 0u64, ..m })
+    assert !same_results(m, RunMetrics { input_bytes: 0u64, ..m })
+    assert !same_results(m, RunMetrics { output_bytes: 0u64, ..m })
+    assert !same_results(m, RunMetrics { error_count: 1u64, ..m })
+    assert !same_results(m, RunMetrics { checksum: 0u64, ..m })
+}
+
+priv fn digest(page: bdocs.compiler.CompiledPage) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    compiled_page_hash(mut buf, page)
+}
+
+test "compiler digest covers independent page fields, framing and sorted custom metadata" {
+    let p = bdocs.compiler.compile_markdown("a.md", "# A", .{})
+    let seen = Set.new<u64>()
+    assert seen.insert(digest(p))
+    p.source_path = "b.md"
+    assert seen.insert(digest(p))
+    p.dialect = .Mdx
+    assert seen.insert(digest(p))
+    p.frontmatter.title = .Some("")
+    assert seen.insert(digest(p))
+    p.frontmatter.tags = ["a", "bc"]
+    assert seen.insert(digest(p))
+    p.frontmatter.tags = ["ab", "c"]
+    assert seen.insert(digest(p))
+    p.frontmatter.custom.insert("z", "last")
+    p.frontmatter.custom.insert("a", "first")
+    let sorted = digest(p)
+    assert seen.insert(sorted)
+    p.frontmatter.custom = Map.new<str, str>()
+    p.frontmatter.custom.insert("a", "first")
+    p.frontmatter.custom.insert("z", "last")
+    assert digest(p) == sorted
+    p.frontmatter.custom.insert("z", "other")
+    assert seen.insert(digest(p))
+    p.body_offset = 2u64
+    assert seen.insert(digest(p))
+    p.html = "ab"
+    p.plain_text = "c"
+    assert seen.insert(digest(p))
+    p.html = "a"
+    p.plain_text = "bc"
+    assert seen.insert(digest(p))
+    p.html = "b"
+    assert seen.insert(digest(p))
+    p.plain_text = "bd"
+    assert seen.insert(digest(p))
+    p.headings[0u64].level = 2u64
+    assert seen.insert(digest(p))
+    p.headings[0u64].id = "id"
+    assert seen.insert(digest(p))
+    p.headings[0u64].text = "title"
+    assert seen.insert(digest(p))
+    p.headings[0u64].span.start = 0u64
+    assert seen.insert(digest(p))
+    p.headings[0u64].span.end = 2u64
+    assert seen.insert(digest(p))
+    p.requires_js = true
+    assert seen.insert(digest(p))
+    p.script_policy = .DataOnly
+    assert seen.insert(digest(p))
+    p.script_policy = .Interactive
+    assert seen.insert(digest(p))
+    p.source_hash.value = 1u64
+    assert seen.insert(digest(p))
+    p.output_hash.value = 2u64
+    assert seen.insert(digest(p))
+    p.options_hash.value = 3u64
+    assert seen.insert(digest(p))
+}
+
+test "compiler digest covers nested TOC, links, dependencies and diagnostics even before extraction" {
+    let p = bdocs.compiler.compile_markdown("a.md", "", .{})
+    let seen = Set.new<u64>()
+    assert seen.insert(digest(p))
+    let child = bdocs.compiler.TocEntry { level: 3u64, id: "b", text: "B" }
+    p.toc = [bdocs.compiler.TocEntry { level: 2u64, id: "a", text: "A", children: [child] }]
+    assert seen.insert(digest(p))
+    p.toc[0u64].children[0u64].level = 4u64
+    assert seen.insert(digest(p))
+    p.toc[0u64].children[0u64].id = "c"
+    assert seen.insert(digest(p))
+    p.toc[0u64].children[0u64].text = "C"
+    assert seen.insert(digest(p))
+    let span = bdocs.compiler.SourceSpan.new(1u64, 4u64)
+    p.links = [bdocs.compiler.ExtractedLink { target: "/a", kind: .InternalPage, text: "A", span }]
+    assert seen.insert(digest(p))
+    p.links[0u64].target = "/b"
+    assert seen.insert(digest(p))
+    p.links[0u64].resolved_route = .Some(bdocs.core.RoutePath.root())
+    assert seen.insert(digest(p))
+    p.links[0u64].resolved_route = .Some(bdocs.core.RoutePath.from_raw("/b"))
+    assert seen.insert(digest(p))
+    p.links[0u64].anchor = .Some("")
+    assert seen.insert(digest(p))
+    p.links[0u64].anchor = .Some("section")
+    assert seen.insert(digest(p))
+    p.links[0u64].kind = .Anchor
+    assert seen.insert(digest(p))
+    p.links[0u64].text = "B"
+    assert seen.insert(digest(p))
+    p.links[0u64].span.start = 2u64
+    assert seen.insert(digest(p))
+    p.dependencies = [bdocs.compiler.PageDependency { path: "a", kind: .Asset, span }]
+    assert seen.insert(digest(p))
+    p.dependencies[0u64].path = "b"
+    assert seen.insert(digest(p))
+    p.dependencies[0u64].kind = .Partial
+    assert seen.insert(digest(p))
+    p.dependencies[0u64].span.end = 5u64
+    assert seen.insert(digest(p))
+    p.diagnostics = [bdocs.core.Diagnostic.info("I", "info")]
+    assert seen.insert(digest(p))
+    p.diagnostics[0u64].severity = .Warning
+    assert seen.insert(digest(p))
+    p.diagnostics[0u64].code = "W"
+    assert seen.insert(digest(p))
+    p.diagnostics[0u64].file = "a.md"
+    assert seen.insert(digest(p))
+    p.diagnostics[0u64].line = 1u64
+    assert seen.insert(digest(p))
+    p.diagnostics[0u64].col = 2u64
+    assert seen.insert(digest(p))
+    p.diagnostics[0u64].message = "warning"
+    assert seen.insert(digest(p))
+    p.diagnostics[0u64].hint = .Some("hint")
+    assert seen.insert(digest(p))
+}
