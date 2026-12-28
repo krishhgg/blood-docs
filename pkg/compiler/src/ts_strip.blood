@@ -358,6 +358,7 @@ priv fn TsTokens.starts_expression_statement(s: TsTokens, k: u64) -> bool {
 priv struct TsAngle {
     priv open: u64,
     priv binding: u64,
+    priv argument: u64,
 }
 
 // Structural decisions are made in source order, before a slash or angle
@@ -368,31 +369,72 @@ priv struct TsGoal {
     priv boundary: bool = false,
 }
 
+// Reuse the type parser's last operator checkpoint across line breaks.
+// A partial type such as "readonly" or "T |" still needs an operand, even
+// though the parser has consumed every token available to the lexer.
+@derive(Copy)
+priv struct TsTypeCursor {
+    priv start: u64 = 0u64,
+    priv resume: u64 = 0u64,
+    priv conditions: u64 = 0u64,
+    priv branches: u64 = 0u64,
+}
+
+priv fn TsTokens.type_origin(s: TsTokens, assertion: u64, declaration: u64, binding: u64) -> u64 {
+    if assertion != 0u64 { return assertion + 1u64 }
+    if binding != 0u64 {
+        let i = s.next(binding)
+        if s.at(i) == "!" || s.at(i) == "?" { i += 1u64 }
+        if s.at(i) == ":" { return i + 1u64 }
+    }
+    if s.at(declaration) == "type" && s.same_line_word(declaration) {
+        let i = declaration + 2u64
+        if s.angles(i) { i = s.next(i) }
+        if s.at(i) == "=" { return i + 1u64 }
+    }
+    let head = if s.at(declaration) == "declare" { declaration + 1u64 } else { declaration }
+    if s.at(head) == "function" {
+        let after = s.after_parameters(head + 1u64)
+        if after > head + 1u64 && s.at(after) == ":" { return after + 1u64 }
+    }
+    0u64
+}
+
 priv fn TsTokens.goal(s: TsTokens, c: u8, newline: bool, operand: bool, jump: bool,
-    angle: u64, assertion: u64, declaration: u64, binding: u64) -> TsGoal {
+    angle: u64, assertion: u64, declaration: u64, binding: u64, argument: u64, mut cursor: TsTypeCursor) -> TsGoal {
     let k = s.tokens.len()
     if newline && jump { return TsGoal { operand: true, boundary: true } }
     if !newline && c != '/' { return TsGoal { operand } }
+    // An open angle may still be a comparison. Only a confirmed outer
+    // type can change how a slash or a following assertion is tokenized.
+    let start = s.type_origin(assertion, declaration, binding)
+    let end = 0u64
+    if start != 0u64 {
+        let (stop, pending) = s.type_progress(start, assertion != 0u64, mut cursor)
+        if pending { return TsGoal { operand: true } }
+        end = stop
+    }
     let instantiated = angle != 0u64 && s.next(angle) == k && !s.tokens[angle].prefix
         && s.type_list(angle + 1u64, k - 1u64, false)
-    let asserted = if assertion > 0u64 && assertion + 1u64 < k
-        && (instantiated || operand || c == '(' || c == '[' || c == 0x60u8) {
-        s.scan_type(assertion + 1u64, true)
-    } else { 0u64 }
+    let asserted = if assertion != 0u64 { end } else { 0u64 }
     // An assertion ends a left-hand-side expression. Calls, subscripts and
     // tags require a new statement here, unlike binary continuations.
     if newline && asserted == k && (c == '(' || c == '[' || c == 0x60u8) {
         return TsGoal { operand: true, boundary: true }
     }
+    let annotated = assertion == 0u64 && end == k
+    let bare = binding > 0u64 && ts_word(s.at(binding)) && binding + 1u64 == k
+    if bare && argument == binding && c == '{' {
+        let (_end, pending) = s.type_progress(argument, false, mut cursor)
+        if pending { return TsGoal { operand: true } }
+    }
     if newline && (c == '/' || (s.jsx && c == '<') || c == '{')
-        && ((c != '{' && (s.at(declaration) == "type" || s.at(declaration) == "declare")
-            && s.same_line_word(declaration)) || s.tokens[k - 1u64].statement_after
-            || (binding > 0u64 && ts_word(s.at(binding)) && s.annotation(binding + 1u64) == k)) {
+        && (annotated || bare || s.tokens[k - 1u64].statement_after
+            || (start == 0u64 && c != '{' && (s.at(declaration) == "type" || s.at(declaration) == "declare")
+                && s.same_line_word(declaration))) {
         return TsGoal { operand: true, boundary: true }
     }
     // 'x as number < y >' is a comparison. 'f<T>' is an operand.
-    let annotated = operand && binding > 0u64 && binding + 2u64 < k
-        && s.at(binding + 1u64) == ":" && s.annotation(binding + 1u64) == k
     let complete = (instantiated && asserted != angle) || asserted == k || annotated
     TsGoal { operand: operand && !complete }
 }
@@ -425,6 +467,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
     let angles: Vec<TsAngle> = []
     let closed_angle = 0u64
     let assertion = 0u64
+    let cursor = TsTypeCursor {}
     let first = s.tokens.len()
     let parameter = first
     let field = 0u64
@@ -452,7 +495,8 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         let d = ts_byte(s.src, i + 1u64)
         let k = s.tokens.len()
         if s.probing && c == '<' && d == '/' { return i }
-        let goal = s.goal(c, newline, prefix, jump, closed_angle, assertion, declaration, variable)
+        let argument = if angles.is_empty() { 0u64 } else { angles[angles.len() - 1u64].argument }
+        let goal = s.goal(c, newline, prefix, jump, closed_angle, assertion, declaration, variable, argument, mut cursor)
         prefix = goal.operand
         if goal.boundary {
             angles.clear()
@@ -509,7 +553,21 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         let name = s.at(k)
         let before = s.syntax(k - 1u64)
         let qualified = before == "." || before == "?." || before == "#"
+        // Contextual modifiers such as "unique symbol" can be recognized
+        // only once the token after the break exists. Inside an open angle
+        // parse the current argument, not the unfinished outer reference.
         let starts = s.starts_expression_statement(k)
+        if starts || (newline && !prefix && c == '{') {
+            let in_argument = argument > assertion
+            let origin = if in_argument { argument } else { s.type_origin(assertion, declaration, variable) }
+            if origin > 0u64 && origin < k {
+                let (end, _pending) = s.type_progress(origin, assertion != 0u64 && !in_argument, mut cursor)
+                if end > k {
+                    starts = false
+                    type_position = true
+                }
+            }
+        }
         if members && starts { key = true }
         if scope == .Class && key { field = k }
         let static_block = key && name == "static" && ts_byte(s.src, ts_significant(s.src, i)) == '{'
@@ -601,7 +659,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
                 && s.at(params_end) == ":" && s.type_end(params_end + 1u64) == k))
             // A value followed by a block ends a statement. Record this on
             // the brace so a preceding call cannot become a method signature.
-            let separate = c == '{' && statements && newline && !prefix && !declared && !class_body
+            let separate = c == '{' && statements && newline && !prefix && !declared && !class_body && !type_position
                 && !(method && function_expr) && assertion + 1u64 != k && before != "extends"
                 && !s.tokens[k - 1u64].binds
             let block = declared || separate || c == '{' && (at_statement || (method && !function_expr)
@@ -635,7 +693,10 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         }
         if module_end { s.tokens[k].statement_after = true }
         if c == '<' && d != '=' {
-            angles.push(TsAngle { open: k, binding: variable })
+            angles.push(TsAngle { open: k, binding: variable, argument: k + 1u64 })
+        } else if (c == ',' || s.at(k) == "=") && !angles.is_empty() {
+            let top = angles.len() - 1u64
+            angles[top].argument = k + 1u64
         } else if c == '>' && !angles.is_empty() {
             let angle = angles[angles.len() - 1u64]
             angles.truncate(angles.len() - 1u64)
@@ -655,10 +716,7 @@ priv fn TsTokens.lex(mut s: TsTokens, start: u64, close: u8, depth: u64, scope: 
         }
         let word = s.syntax(k)
         if ts_name(c) {
-            let type_op = word == "keyof" && (assertion != 0u64 || s.at(declaration) == "type"
-                || s.at(declaration) == "declare" || (variable > 0u64 && s.at(variable + 1u64) == ":"
-                    && s.annotation(variable + 1u64) > k))
-            prefix = ts_prefix(word) || of_op || type_op
+            prefix = ts_prefix(word) || of_op
         } else if word == "!" || word == "++" || word == "--" {
             prefix = !s.tokens[k].postfix
         } else {
@@ -881,7 +939,8 @@ priv fn TsTokens.constructor_type(s: TsTokens, start: u64) -> bool {
     if s.at(i) != "new" { return false }
     i += 1u64
     if s.angles(i) { i = s.next(i) }
-    s.at(i) == "(" && s.at(s.next(i)) == "=>"
+    // At the lexer frontier the constructor still needs its parameters.
+    i == s.tokens.len() || (s.at(i) == "(" && s.at(s.next(i)) == "=>")
 }
 
 priv fn TsTokens.predicate(s: TsTokens, i: u64) -> bool {
@@ -889,9 +948,16 @@ priv fn TsTokens.predicate(s: TsTokens, i: u64) -> bool {
 }
 
 priv fn TsTokens.scan_type(s: TsTokens, start: u64, assertion: bool) -> u64 {
-    let i = start
-    let conditional = 0u64
-    let branches = 0u64
+    let cursor = TsTypeCursor {}
+    let (end, _pending) = s.type_progress(start, assertion, mut cursor)
+    end
+}
+
+priv fn TsTokens.type_progress(s: TsTokens, start: u64, assertion: bool, mut cursor: TsTypeCursor) -> (u64, bool) {
+    if cursor.start != start { cursor = TsTypeCursor { start, resume: start } }
+    let i = cursor.resume
+    let conditional = cursor.conditions
+    let branches = cursor.branches
     while i < s.tokens.len() {
         let w = s.at(i)
         let result = s.at(i - 1u64) == "=>" || (i > 1u64 && s.at(i - 1u64) == ":" && s.at(i - 2u64) == ")")
@@ -899,6 +965,7 @@ priv fn TsTokens.scan_type(s: TsTokens, start: u64, assertion: bool) -> u64 {
             || ((w == "new" || w == "abstract") && s.constructor_type(i))
             || w == "|" || w == "&" || w == "-" {
             i += 1u64
+            cursor.resume = i
             continue
         }
         if s.angles(i) {
@@ -906,12 +973,13 @@ priv fn TsTokens.scan_type(s: TsTokens, start: u64, assertion: bool) -> u64 {
             continue
         }
         if w.is_empty() || !(ts_word(w) || ts_numeric(w) || ts_string(w)
-            || w == "(" || w == "[" || w == "{" || s.tokens[i].literal) { break }
+            || w == "(" || w == "[" || w == "{" || s.tokens[i].literal) { return (i, false) }
         let reference = ts_reference(w)
         i = s.next(i)
         if w == "import" && s.at(i) == "(" { i = s.next(i) }
         if w == "(" && s.at(i) == "=>" {
             i += 1u64
+            cursor.resume = i
             continue
         }
         while i < s.tokens.len() {
@@ -932,10 +1000,11 @@ priv fn TsTokens.scan_type(s: TsTokens, start: u64, assertion: bool) -> u64 {
             branches += 1u64
         } else if op == ":" && branches > 0u64 {
             branches -= 1u64
-        } else if op != "|" && op != "&" && (op != "is" || s.line_break(i)) { break }
+        } else if op != "|" && op != "&" && (op != "is" || s.line_break(i)) { return (i, false) }
         i += 1u64
+        cursor = TsTypeCursor { start, resume: i, conditions: conditional, branches }
     }
-    i
+    (i, true)
 }
 
 priv fn TsTokens.annotation(s: TsTokens, start: u64) -> u64 {
@@ -986,13 +1055,18 @@ priv fn TsTokens.body(s: TsTokens, start: u64) -> u64 {
     i
 }
 
-priv fn TsTokens.signature(s: TsTokens, start: u64) -> u64 {
+priv fn TsTokens.after_parameters(s: TsTokens, start: u64) -> u64 {
     let i = start
     if s.at(i) == "*" { i += 1u64 }
     if ts_word(s.at(i)) { i += 1u64 }
     if s.angles(i) { i = s.next(i) }
     if s.at(i) != "(" { return start }
-    let after = s.next(i)
+    s.next(i)
+}
+
+priv fn TsTokens.signature(s: TsTokens, start: u64) -> u64 {
+    let after = s.after_parameters(start)
+    if after == start { return start }
     if s.at(after) == ":" { s.type_end(after + 1u64) } else { after }
 }
 
@@ -1347,17 +1421,24 @@ priv fn TsTokens.type_items(s: TsTokens, start: u64, end: u64, kind: TsItems, de
             if s.at(i) == "extends" { i = s.type_expr(i + 1u64, depth) }
             if s.at(i) == "=" { i = s.type_expr(i + 1u64, depth) }
         } else if kind == .Members {
+            let signed = s.at(i) == "+" || s.at(i) == "-"
+            if signed {
+                if s.at(i + 1u64) != "readonly" || s.at(i + 2u64) != "[" { return false }
+                i += 1u64
+            }
             if s.at(i) == "readonly" && ts_member_name(s.at(i + 1u64)) { i += 1u64 }
             if (s.at(i) == "get" || s.at(i) == "set") && ts_member_name(s.at(i + 1u64))
                 && s.at(s.next(i + 1u64)) == "(" { i += 1u64 }
             if s.at(i) == "[" {
                 let key = i + 1u64
                 let mapped = ts_word(s.at(key)) && s.at(key + 1u64) == "in"
+                if signed && !mapped { return false }
                 if mapped || (ts_word(s.at(key)) && s.at(key + 1u64) == ":") { key += 2u64 }
                 key = s.type_expr(key, depth + 1u64)
                 if mapped && s.at(key) == "as" { key = s.type_expr(key + 1u64, depth + 1u64) }
                 if key != s.next(i) - 1u64 { return false }
                 i = s.next(i)
+                if mapped && (s.at(i) == "+" || s.at(i) == "-") && s.at(i + 1u64) == "?" { i += 1u64 }
             } else if ts_word(s.at(i)) || ts_string(s.at(i)) || ts_numeric(s.at(i)) {
                 i += 1u64
             } else if s.at(i) != "(" && !s.angles(i) { return false }

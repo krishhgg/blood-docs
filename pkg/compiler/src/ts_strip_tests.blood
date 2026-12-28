@@ -1264,3 +1264,74 @@ test "strip_typescript: uncertain JSX type boundaries roll back all edits" {
     assert rollback.code == prefix && !rollback.changed && rollback.diagnostics.len() == 1u64
     assert rollback.diagnostics[0u64].code == "BD_TS_UNSUPPORTED_SYNTAX"
 }
+
+test "strip_typescript: multiline types end before new regex and JSX statements" {
+    for jsx in [false, true] {
+        for ty in ["readonly\nnumber[]", "keyof\nArray<string>", "typeof\nconsole",
+            "number extends string ? 1 :\n2", "number |\nstring", "readonly /*\n*/ number[]"] {
+            for head in ["let x:", "type X=", "declare let x:"] {
+                let src = "$head$ty\n/foo!/.test('foo!') && /x as T/.test('x as T') && log(42);"
+                let out = strip_typescript("case.ts", src, TsStripOptions { allow_jsx: jsx })
+                assert out.diagnostics.is_empty() && ts_aligned(src, out.code)
+                assert out.code.ends_with("\n/foo!/.test('foo!') && /x as T/.test('x as T') && log(42);")
+                ts_fixture(out.code, jsx)
+            }
+        }
+    }
+    ts_fixture("let x«:readonly»\n«number[]»\n<div>Hi! x as T{v «as number»}</div>;", true)
+    ts_fixture("let x«:keyof»\n«{foo:number}»\n/foo!/.test(s);", true)
+}
+
+test "strip_typescript: multiline assertions preserve calls and class field boundaries" {
+    for gap in [" ", "\n", " /*\r\n*/ ", " // type\n", "\u{2028}", "\u{2029}"] {
+        for op in ["as", "satisfies"] {
+            let left = "$op readonly"
+            let pad = ts_repeat(" ", left.len() - 1u64)
+            let cast = "$left${gap}number[]"
+            let erased = ";$pad$gap        "
+            ts_relocated("const a=f $cast\n(log(42));", "const a=f $erased\n(log(42));")
+            ts_relocated("class C{a=f $cast\n[1]=2}", "class C{a=f $erased\n[1]=2}")
+        }
+    }
+    ts_fixture("const x=24 «as number»\n/ (3 «as number») / 2;", true)
+    ts_fixture("const a=(f «as typeof»\n«f»)\n(log(42));", true)
+    ts_fixture("class C {a=(f «as typeof»\n«f»)\n[1]=2}", true)
+}
+
+test "strip_typescript: multiline type goals include signed mapped modifiers" {
+    for prefix in ["", "readonly ", "+readonly ", "-readonly "] {
+        for opt in ["", "?", "+?", "-?"] {
+            let ty = "<T>(x:{$prefix[K in keyof T as K]$opt:T[K]})=>T"
+            ts_fixture("let f«: string | ($ty)»; log(42);", true)
+            ts_fixture("f«<$ty>»(42);", true)
+        }
+    }
+    ts_fixture("const n«:number»=1;\r\nlet f«: string | (<T>(x:{-readonly [K in keyof T]-?:T[K]})=>T)»; console.log(n,42);", true)
+}
+
+test "strip_typescript: multiline unions roll back ambiguous JSX" {
+    for candidate in ["<T>runtime!</T>", "(<T>runtime!</T>)", "\n<T>runtime!</T>", "/*\n*/ (<T>runtime!</T>)"] {
+        let src = "const n:number=1; let f: string | $candidate; log(42);"
+        let out = strip_typescript("broken.tsx", src, TsStripOptions {})
+        assert out.code == src && !out.changed && out.diagnostics.len() == 1u64
+        assert out.diagnostics[0u64].code == "BD_TS_UNSUPPORTED_SYNTAX"
+    }
+}
+
+test "strip_typescript: multiline type arguments and ambient signatures retain ownership" {
+    for jsx in [false, true] {
+        ts_fixture("let v«:Array<readonly»\n«number[]>»\n/foo!/.test(s);", jsx)
+        ts_fixture("let v«:Map<number,keyof»\n«{a:number}>»\n/foo!/.test(s);", jsx)
+        ts_fixture("f«<Array<readonly»\n«number[]>>»();", jsx)
+        ts_fixture("«declare function f<T>():readonly»\n«T[]»\n/foo!/.test(s);", jsx)
+        ts_fixture("«declare const k:unique»\n«symbol»\n/foo!/.test(s);", jsx)
+        ts_fixture("«type F<T>=T extends infer»\n«U?U:T»\n/foo!/.test(s);", jsx)
+        ts_fixture("let f«:abstract»\n«new()=>number»\n/foo!/.test(s);", jsx)
+        ts_fixture("let f«:new»\n«<T>()=>T»\n/foo!/.test(s);", jsx)
+    }
+}
+
+test "strip_typescript: open comparisons leave division and assertions in expression context" {
+    ts_fixture("const a=2 < readonly / (x «as number») / 3;", true)
+    ts_relocated("const a=2 < n as boolean\n(log(42));", "const a=2 < n ;         \n(log(42));")
+}
