@@ -52,10 +52,10 @@ Drive mapped journeys from [features/README.md](features/README.md) using the `d
 - Fails immediately if the observed exit code does not match the expected exit code (default `0`).
 
 Feature journeys currently mapped:
+- [features/jsx.md](features/jsx.md) — release JSX transformation and execution with Node and React.
 - [features/cli-basics.md](features/cli-basics.md)
 - [features/benchmark-cli.md](features/benchmark-cli.md)
 - [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction and opt-in MDX candidate locations.
-- [features/jsx.md](features/jsx.md) — release JSX transformation and execution with Node and React.
 
 ## Evidence
 

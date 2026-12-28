@@ -656,3 +656,32 @@ test "jsx computed method names require an expression and can contain JSX" {
         "_jsx(X, { v: {[_jsx(\"i\", {}).type](){return _jsx(B, {})}} })")
     assert jsx_case("<X v={{[[]]:[]}}/>", "_jsx(X, { v: {[[]]:[]} })")
 }
+
+test "jsx update operators cannot be postfix across a line terminator" {
+    assert js_identity("let changed=false;\nconst n=0\n++/[<x/>]/.exec(\"jx\").index === 1 && (changed=true);\nconsole.log(changed)")
+    let template = r#"`${"#
+    let ops: Vec<str> = ["++", "--"]
+    let breaks: Vec<str> = ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"]
+    for op in ops {
+        for line in breaks {
+            let gaps: Vec<str> = [line.clone(), " /* before$line */ ", " // update$line\t"]
+            for gap in gaps {
+                let start = "const n=0$gap$op"
+                let update = "$start/[<x/>]/.exec(\"jx\").index;"
+                assert js_identity(update)
+                assert js_identity("if (ok) { { $update } }")
+                assert js_identity("let n=0.5$gap$op/[<x/>]/.lastIndex;")
+                assert jsx_case("$start<X box={box}/>.props.box.n;", "${start}_jsx(X, { box: box }).props.box.n;")
+                let call = "(()=>{ $update return n })()"
+                assert js_identity("$template$call}`")
+                assert jsx_case("<p>{$call}</p>", "_jsx(\"p\", { children: $call })")
+            }
+            assert jsx_error("<p>{n$line$op}</p>", "BD_JSX_INVALID_SYNTAX")
+            assert jsx_case("<p>{$line$op<i box={box}/>.props.box.n}</p>",
+                "_jsx(\"p\", { children: $line${op}_jsx(\"i\", { box: box }).props.box.n })")
+            // A break after a postfix update still permits division.
+            assert js_identity("let n=4; n /* same line */$op$line/ 2 < limit;")
+            assert jsx_case("let n=4; n$op$line/ <X/>.props.n;", "let n=4; n$op$line/ _jsx(X, {}).props.n;")
+        }
+    }
+}

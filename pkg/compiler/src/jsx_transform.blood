@@ -518,18 +518,26 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
         let i = p.pos
         let c = b[i]
         let next = js_at(b, i + 1u64)
+        let update = (c == '+' || c == '-') && next == c
         // A bare binding or a static module clause can end here. The
         // initializer of a binding is an ordinary, continuable expression.
         if goal == .ModuleEnd && js_module_continues(b, i) { goal = .Module }
+        let can_end_expression = !goal.accepts_operand() && goal != .Member
         if i > trivia && (goal == .Jump || goal == .Return || goal == .Yield || goal == .ModuleEnd
             // An ungrouped block arrow is a complete assignment expression.
             // Only a surrounding list or conditional may continue here.
             || (scope.statements && goal == .ArrowEnd && c != ',' && c != ':')
             || (goal == .Bound && !scope.for_header && c != '=' && c != ',')
-            || (scope.statements && !goal.accepts_operand() && goal != .Member
+            // A postfix update cannot have a line terminator before it,
+            // including one inside a block comment.
+            || (update && can_end_expression)
+            || (scope.statements && can_end_expression
                 && (c == '{' || js_name_start(c)) && !js_keyword_at(b, i, "in")
                 && !js_keyword_at(b, i, "instanceof")))
             && js_line_end(b[0u64..i], trivia) < i {
+            if update && can_end_expression && depth > 0u64 && !scope.statements {
+                fail JsxError { at: i, message: "Line break before postfix update" }
+            }
             goal = .Statement
             scope.variables = false
         }
@@ -640,7 +648,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             // Keep decimal points in numbers, separate from member access.
             if std.text.is_ascii_digit(c) && js_at(b, p.pos) == '.' {
                 p.pos += 1u64
-                while p.pos < b.len() && js_name_byte(b[p.pos]) { p.pos += 1u64 }
+                while p.pos < b.len() && js_name_byte(b[p.pos]) && b[p.pos] < 128u8 { p.pos += 1u64 }
             }
             let word = if p.pos - i <= 10u64 && std.text.is_ascii_alpha(c) {
                 std.text.from_utf8_lossy(b[i..p.pos])
@@ -706,7 +714,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 }
                 goal = if spread { .Operand } else { .Member }
                 incomplete = true
-            } else if (c == '+' || c == '-') && next == c {
+            } else if update {
                 p.pos += 1u64
                 goal = if operand { .Operand } else { .Value }
                 incomplete = operand

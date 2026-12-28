@@ -5,6 +5,7 @@ Compile JSX into JavaScript that imports React’s automatic runtime, then rende
 ## Sub-features
 
 - Preserve JavaScript comparisons, division and regular expressions inside methods named `class`.
+- Distinguish prefix updates on a new line from postfix updates followed by division.
 - Keep directives ahead of imports and select helpers for elements, fragments and keys after a spread.
 - Report mismatched closing tags with their source location and return no partial module.
 
@@ -33,11 +34,16 @@ namespace bdocs.bench
 pub fn main() -> u8 {
     let path = "view.jsx"
     let opts = bdocs.compiler.JsxTransformOptions {}
-    let plain = r#"export const matched = {class(){return /[<x/>]/.test("j")}}.class(); export const smaller = 8 / 2 < 5;"#
+    let plain = r#"export const matched = {class(){return /[<x/>]/.test("j")}}.class(); export const smaller = 8 / 2 < 5;
+let n = 8
+++/[<x/>]/.exec("jx").index === 1 && n++;
+export const half = n-- / 2;"#
     let keep = bdocs.compiler.transform_jsx(path, plain, opts)
     if !keep.diagnostics.is_empty() || keep.code != plain || keep.used_jsx
         || keep.used_jsxs || keep.used_fragment || keep.used_create_element { return 1u8 }
-    let body = r#"const view = {class(name,props){return <><b key="label">{name}</b><i {...props} key="note">!</i></>}};"#
+    let body = r#"export const box = {n:0}
+--<i box={box}/>.props.box.n;
+const view = {class(name,props){return <><b key="label">{name}</b><i {...props} key="note">!</i></>}};"#
     let src = "'use client';\n$plain\n$body\nexport default view.class(\"Ada\", {title:\"ok\"});"
     let out = bdocs.compiler.transform_jsx(path, src, opts)
     if !out.diagnostics.is_empty() || !out.used_jsx || !out.used_jsxs
@@ -63,10 +69,12 @@ cat > "$stage/check.mjs" <<'JS'
 import assert from 'node:assert/strict';
 import { Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import view, { matched, smaller } from './view.mjs';
+import view, { matched, smaller, half, box } from './view.mjs';
 
 assert.equal(matched, false);
 assert.equal(smaller, true);
+assert.equal(half, 4);
+assert.equal(box.n, -1);
 assert.equal(view.type, Fragment);
 assert.deepEqual(view.props.children.map(child => child.key), ['label', 'note']);
 const html = renderToStaticMarkup(view);
