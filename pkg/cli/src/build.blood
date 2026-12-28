@@ -1,0 +1,187 @@
+namespace bdocs.cli
+
+priv struct BuildPaths {
+    source: str,
+    target: str,
+}
+
+// Names the file a build failed on, so output problems never read as source problems.
+priv struct BuildError {
+    path: str,
+    message: str,
+}
+
+priv fn path_value(flag: str, args: [str], at: u64) -> str fails { PageError } {
+    if at >= args.len() || args[at] == "--page" || args[at] == "--out" {
+        fail PageError { message: "$flag needs a path" }
+    }
+    let value = args[at]
+    if value.starts_with("-") {
+        fail PageError { message: "$flag path '$value' starts with a dash. Write it as './$value'." }
+    }
+    if flag == "--page" && !value.ends_with(".md") {
+        fail PageError { message: "--page '$value' must end in lowercase '.md'. Pass a Markdown file with that extension. MDX is not supported." }
+    }
+    if flag == "--out" && !value.ends_with(".html") {
+        fail PageError { message: "--out '$value' must end in lowercase '.html'. Choose an output name with that extension." }
+    }
+    value.clone()
+}
+
+priv fn build_paths(args: [str]) -> BuildPaths fails { PageError } {
+    let source: Option<str> = .None
+    let target: Option<str> = .None
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--page" {
+            if source is .Some(_) { fail PageError { message: "--page was given more than once. Build one page at a time." } }
+            source = .Some(path_value(arg, args, i + 1u64)?)
+        } else if arg == "--out" {
+            if target is .Some(_) { fail PageError { message: "--out was given more than once. Choose one output file." } }
+            target = .Some(path_value(arg, args, i + 1u64)?)
+        } else if arg.starts_with("-") {
+            fail PageError { message: "unknown option '$arg'. Use --page and --out, each followed by a path." }
+        } else {
+            fail PageError { message: "unexpected argument '$arg'. Put --page before the source and --out before the output." }
+        }
+        i += 2u64
+    }
+    let .Some(page) = source else { fail PageError { message: "missing --page INPUT.md" } }
+    let .Some(out) = target else { fail PageError { message: "missing --out OUTPUT.html" } }
+    BuildPaths { source: page, target: out }
+}
+
+priv fn kind_name(kind: std.sys.FileKind) -> str {
+    match kind {
+        .File => "a regular file",
+        .Dir => "a directory",
+        .Symlink => "a symbolic link",
+        .Other => "a pipe, socket or device",
+    }
+}
+
+// Compare while the input is still open. Let the OS resolve parent components,
+// including paths through symlinked directories followed by "..".
+priv fn target_mode(target: str, source: std.sys.FileId) -> u32 needs { std.sys.Fs } fails { BuildError } {
+    let private_mode = 384u32 // 0600, further restricted by the process umask
+    let st = try {
+        std.sys.Fs.lstat(target)?
+    } catch {
+        err => {
+            if err.kind is .NotFound { return private_mode }
+            fail BuildError { path: target.clone(), message: "cannot inspect the output (${err.kind})" }
+        }
+    }
+    if st.kind != .File {
+        fail BuildError { path: target.clone(), message: "the output is ${kind_name(st.kind)}. Choose a regular file or a new name." }
+    }
+    let .Some(id) = st.file_id() else {
+        fail BuildError { path: target.clone(), message: "cannot identify the output file" }
+    }
+    if id == source { fail BuildError { path: target.clone(), message: "the output is the same file as the source. Choose another output." } }
+    private_mode & st.mode.to_u32()
+}
+
+priv fn not_regular(source: str, kind: std.sys.FileKind) -> BuildError {
+    let hint = if kind is .Symlink { "Pass the file it points to." } else { "Pass a regular Markdown file." }
+    BuildError { path: source.clone(), message: "the source is ${kind_name(kind)}. $hint" }
+}
+
+priv fn read_open_page(fd: std.os.Fd, paths: BuildPaths, limit: u64) -> (str, u32)
+    needs { std.sys.Fs } fails { BuildError, std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File { fail not_regular(paths.source, st.kind) }
+    if st.len > limit {
+        fail BuildError { path: paths.source.clone(), message: "the source is ${st.len} bytes. The limit is $limit." }
+    }
+    let .Some(id) = st.file_id() else {
+        fail BuildError { path: paths.source.clone(), message: "cannot identify the source file" }
+    }
+    let mode = target_mode(paths.target, id)?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit)?
+    let src = try {
+        bytes.into_str()?
+    } catch {
+        std.Malformed { at } => fail BuildError { path: paths.source.clone(), message: "invalid UTF-8 at byte $at" },
+    }
+    (src, mode)
+}
+
+priv fn read_page(paths: BuildPaths, limit: u64) -> (str, u32)
+    needs { std.sys.Fs } fails { BuildError, std.sys.IoError } {
+    let fd = try {
+        std.sys.Fs.open(paths.source, .ReadNonBlockNoFollow)?
+    } catch {
+        err => {
+            // The open result is final. This lookup only explains why it failed.
+            if (try std.sys.Fs.lstat(paths.source)) is .Ok(st) && st.kind != .File {
+                fail not_regular(paths.source, st.kind)
+            }
+            fail err
+        }
+    }
+    let result = {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        read_open_page(fd, paths, limit)?
+    }
+    std.sys.Fs.close(move fd)?
+    result
+}
+
+priv fn publish(target: str, mode: u32, doc: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(target, mode)?
+    match try file.write_all(doc) {
+        .Err(err) => {
+            file.abort()
+            fail err
+        },
+        .Ok(_) => file.commit()?,
+    }
+}
+
+priv fn build_page(paths: BuildPaths) needs { std.sys.Fs, std.sys.Stdio } fails { BuildError } {
+    let options = bdocs.compiler.CompileOptions.default()
+    let (src, mode) = try {
+        read_page(paths, options.limits.max_input_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail BuildError { path: paths.source.clone(), message: "cannot read the source ($kind)" },
+        BuildError { path, message } => fail BuildError { path, message },
+    }
+    let page = bdocs.compiler.compile_markdown(paths.source, src, options)
+    for diag in page.diagnostics {
+        if diag.severity != .Error {
+            std.sys.Stdio.eprintln("${paths.source}:${diag.line}:${diag.col}: ${diag.severity.label()}: ${diag.code} ${diag.message}")
+        }
+    }
+    let doc = try {
+        render_page(page)?
+    } catch {
+        err => fail BuildError { path: paths.source.clone(), message: err.message },
+    }
+    try {
+        publish(paths.target, mode, doc)?
+    } catch {
+        err => fail BuildError { path: paths.target.clone(), message: "cannot write the output (${err.kind}). Check that its directory exists and is writable." },
+    }
+}
+
+priv fn build_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let paths = try {
+        build_paths(args)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${err.message}\nUsage: blood-docs build --page INPUT.md --out OUTPUT.html")
+            return 2u8
+        },
+    }
+    try {
+        build_page(paths)?
+        0u8
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${err.path}: ${err.message}")
+            1u8
+        },
+    }
+}
