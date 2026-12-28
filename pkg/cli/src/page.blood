@@ -1,0 +1,247 @@
+namespace bdocs.cli
+
+@derive(Eq, Show)
+pub struct PageError {
+    pub message: str,
+}
+
+priv fn page_title(page: bdocs.compiler.CompiledPage) -> str {
+    if page.frontmatter.title is .Some(title) && !title.trim().is_empty() {
+        return title.trim()
+    }
+    for h in page.headings {
+        if h.level == 1 && !h.text.trim().is_empty() { return h.text.trim() }
+    }
+    "Blood Docs"
+}
+
+priv fn check_size(bytes: u64, limit: u64) fails { PageError } {
+    if bytes > limit {
+        fail PageError { message: "complete HTML document exceeds $limit bytes" }
+    }
+}
+
+// Buffer.text escapes all five special characters for text and quoted attributes.
+// NUL is not valid in HTML, so match the article renderer and write U+FFFD.
+// Bound the expansion of even a multi-megabyte frontmatter scalar as we write it.
+priv fn escaped(mut out: html.Buffer, value: str, limit: u64) fails { PageError } {
+    let start = 0u64
+    while start < value.len() {
+        let end = std.num.min<u64>(start + 4096u64, value.len())
+        while !value.is_char_boundary(end) { end -= 1u64 }
+        let chunk = value[start..end].clone()
+        out.text(chunk.replace("\x00", "\u{FFFD}"))
+        check_size(out.len(), limit)?
+        start = end
+    }
+}
+
+priv fn outline(mut out: html.Buffer, entries: [bdocs.compiler.TocEntry], limit: u64) fails { PageError } {
+    if entries.is_empty() { return }
+    out.raw_trusted("<ol>")
+    for entry in entries {
+        out.raw_trusted("<li><a href=\"#")
+        escaped(mut out, entry.id, limit)?
+        out.raw_trusted("\">")
+        if entry.text.trim().is_empty() {
+            out.raw_trusted("Section")
+        } else {
+            escaped(mut out, entry.text, limit)?
+        }
+        out.raw_trusted("</a>")
+        outline(mut out, entry.children.view_of(), limit)?
+        out.raw_trusted("</li>")
+    }
+    out.raw_trusted("</ol>")
+}
+
+priv fn navigation(mut out: html.Buffer, entries: [bdocs.compiler.TocEntry], limit: u64) fails { PageError } {
+    if entries.is_empty() { return }
+    out.raw_trusted("<nav aria-label=\"On this page\"><details open><summary>On this page</summary>")
+    outline(mut out, entries, limit)?
+    out.raw_trusted("</details></nav>")
+}
+
+/// Wrap a trusted Markdown compiler result produced with raw HTML disabled.
+/// The compiler owns all article markup and fragment IDs. The colon in the
+/// skip target cannot occur in a compiler-generated heading slug.
+/// A caller can tighten the default document limit with `max_bytes`.
+pub fn render_page(page: bdocs.compiler.CompiledPage, max_bytes: u64 = std.u64.MAX) -> str fails { PageError } {
+    for diag in page.diagnostics {
+        if diag.severity == .Error {
+            fail PageError { message: "${diag.line}:${diag.col} ${diag.code} ${diag.message}" }
+        }
+    }
+    if page.frontmatter.draft { fail PageError { message: "draft pages cannot be published" } }
+    if page.links_truncated { fail PageError { message: "incomplete link inventory" } }
+    if page.dialect != .Markdown || page.requires_js || page.script_policy != .NoScripts {
+        fail PageError { message: "expected a script-free Markdown page" }
+    }
+
+    let defaults = bdocs.compiler.CompileOptions.default()
+    let limit = std.num.min<u64>(max_bytes, defaults.limits.max_output_bytes)
+    check_size(page.html.len(), limit)?
+    let out = html.Buffer.new()
+    out.raw_trusted("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    escaped(mut out, page_title(page), limit)?
+    out.raw_trusted("</title>")
+    if page.frontmatter.description is .Some(description) && !description.trim().is_empty() {
+        out.raw_trusted("<meta name=\"description\" content=\"")
+        escaped(mut out, description.trim(), limit)?
+        out.raw_trusted("\">")
+    }
+    out.raw_trusted("<style>")
+    out.raw_trusted(reading_styles())
+    out.raw_trusted("</style></head>\n<body><header>Blood Docs<a class=\"skip\" href=\"#article:start\">Skip to content</a></header><div class=\"reader\">")
+    if page.frontmatter.toc {
+        if page.frontmatter.toc_depth is .Some(depth) {
+            let entries = bdocs.compiler.build_toc(page.headings.view_of(), defaults.toc_min_depth, depth)
+            navigation(mut out, entries.view_of(), limit)?
+        } else {
+            navigation(mut out, page.toc.view_of(), limit)?
+        }
+    }
+    out.raw_trusted("<main id=\"article:start\" tabindex=\"-1\"><article>")
+    let end = "</article><footer><a href=\"#\">Back to top ↑</a></footer></main></div></body></html>\n"
+    check_size(out.len() + page.html.len() + end.len(), limit)?
+    out.raw_trusted(page.html)
+    out.raw_trusted(end)
+    let doc = out.finish().into_str()
+    if !bdocs.compiler.is_strict_zero_js_html(doc) {
+        fail PageError { message: "document violates NoScripts policy" }
+    }
+    doc
+}
+
+priv fn reading_styles() -> str {
+    r#"
+:root {
+  color-scheme: light dark;
+  --paper: #fcfbf8;
+  --ink: #242026;
+  --muted: #625c65;
+  --line: #ded9d5;
+  --wash: #f2eeeb;
+  --rubric: #a12440;
+  --code: #25232c;
+  --type: #fbf3e7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #19181d;
+    --ink: #f1ece7;
+    --muted: #c2b9c1;
+    --line: #46414a;
+    --wash: #302c34;
+    --rubric: #ff92a3;
+    --code: #0f0e12;
+  }
+}
+* { box-sizing: border-box }
+body {
+  margin: auto;
+  max-width: 71rem;
+  padding: 0 clamp(1.25rem, 5vw, 4rem);
+  color: var(--ink);
+  background: var(--paper);
+  font: 1.075rem/1.75 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  padding: 1.25rem 0;
+  border-bottom: 1px solid var(--line);
+  font-weight: 750;
+  letter-spacing: -.035em;
+}
+header::before {
+  content: "";
+  width: .9em;
+  height: .9em;
+  border-radius: 0 60% 60%;
+  transform: rotate(45deg);
+  background: var(--rubric);
+}
+a { color: var(--rubric); text-underline-offset: .2em }
+a:hover { text-decoration-thickness: .13em }
+:focus-visible { outline: 3px solid var(--rubric); outline-offset: 4px }
+.skip:not(:focus) { position: absolute; clip-path: inset(50%) }
+.reader { max-width: 43rem; margin: clamp(2rem, 6vw, 5rem) auto }
+main, nav { min-width: 0 }
+nav { font-size: .9rem; line-height: 1.45; margin-bottom: 2rem }
+summary {
+  cursor: pointer;
+  color: var(--rubric);
+  font-size: .75rem;
+  font-weight: 750;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+nav ol { list-style: none; margin: .75rem 0 0; padding: 0 }
+nav ol ol { margin: 0; border-left: 1px solid var(--line); padding-left: 1em }
+nav a { display: block; padding: .36em 0; color: var(--muted); text-decoration: none }
+nav a:hover { text-decoration: underline; color: var(--rubric) }
+@media (min-width: 60rem) {
+  .reader:has(nav) {
+    max-width: none;
+    display: grid;
+    grid-template-columns: minmax(0, 43rem) minmax(12rem, 1fr);
+    gap: 6%;
+  }
+  nav {
+    grid-area: 1 / 2;
+    position: sticky;
+    top: 2rem;
+    align-self: start;
+    max-height: calc(100vh - 4rem);
+    overflow: auto;
+    padding: .5rem;
+  }
+}
+h1, h2, h3, h4, h5, h6 {
+  line-height: 1.2;
+  letter-spacing: -.025em;
+  margin: 2em 0 .6em;
+  scroll-margin-top: 2rem;
+}
+h1, h2 { font-family: Georgia, "Times New Roman", serif; text-wrap: balance }
+h1 { font-size: clamp(2rem, 7vw, 4.5rem); letter-spacing: -.05em; line-height: 1.06 }
+h2 { font-size: clamp(1.85rem, 4vw, 2.35rem); padding-top: .9em; border-top: 1px solid var(--line) }
+h3 { font-size: 1.3rem }
+h4, h5, h6 { font-size: 1em }
+article > :first-child { margin-top: 0 }
+article > h1:first-child + p { font-size: 1.19em; line-height: 1.55; color: var(--muted) }
+:target:is(h1,h2,h3,h4,h5,h6), li::marker { color: var(--rubric) }
+article :is(ol,ul) { padding-left: 1.5em }
+article li + li { margin-top: .4em }
+blockquote { margin: 1.6em 0; padding-left: 1.2em; border-left: 3px solid var(--rubric) }
+code { font: .88em/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace; background: var(--wash); padding: .15em .32em; border-radius: .25em }
+pre {
+  margin: 1.5em 0;
+  padding: 1.2em;
+  background: var(--code);
+  color: var(--type);
+  border-radius: .5rem;
+  white-space: pre-wrap;
+  tab-size: 2;
+  font: inherit;
+  line-height: 1.5;
+}
+pre code { background: none; padding: 0 }
+img { max-width: 100%; height: auto }
+table { display: block; overflow-x: auto; border-collapse: collapse; font-size: .94em }
+th, td {
+  padding: .55em clamp(.45em, 2vw, .85em);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: normal;
+  border-bottom: 1px solid var(--line);
+}
+table code { white-space: nowrap }
+th { background: var(--wash) }
+hr { border: 0; border-top: 1px solid var(--line) }
+footer { margin-top: 4rem; padding: 1.5rem 0; border-top: 1px solid var(--line); font-size: .9rem }
+"#
+}
