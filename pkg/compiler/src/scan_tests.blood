@@ -1,0 +1,166 @@
+namespace bdocs.compiler
+
+@derive(Eq, Show)
+priv struct ScanSample {
+    priv hits: Vec<ScanHit> = [],
+    priv targets: Vec<str> = [],
+}
+
+priv fn sample_batch(
+    mut sample: ScanSample,
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    src: str,
+    offset: u64,
+    dialect: DocDialect,
+    mode: ScanMode,
+) {
+    for i in 0u64..batch.events.len() {
+        if scan_leaf(dialect, mode, batch, i, src, offset) is .Some(hit) {
+            sample.hits.push(hit)
+        }
+        // Use the same reference book after observing the leaf.
+        if batch.events[i] is .Para { text, .. } {
+            inlines.parse(text.slice(batch.text)) { ev =>
+                if ev is .Link { dest, .. } {
+                    sample.targets.push(std.text.from_utf8_lossy(dest))
+                }
+            }
+        }
+    }
+}
+
+priv fn scan_sample(
+    src: str,
+    chunk: u64 = 16_384u64,
+    dialect: DocDialect = .Mdx,
+    mode: ScanMode = .MdxCandidates,
+    indexed: bool = false,
+) -> ScanSample {
+    let .Ok(doc) = (try bdocs.core.split_and_parse_frontmatter(src)) else {
+        assert false
+        return ScanSample {}
+    }
+    let body: [u8] = doc.body_view(src)
+    let stream = md.EventStream.new(.Gfm)
+    if indexed {
+        let point = stream.begin_index()
+        stream.feed(body) { _, mut _ => { assert false } }
+        stream.rewind(move point)
+    }
+    let sample = ScanSample {}
+    let at = 0u64
+    while at < body.len() {
+        let end = at + std.num.min<u64>(chunk, body.len() - at)
+        stream.feed(body[at..end]) { batch, mut inlines =>
+            sample_batch(mut sample, batch, mut inlines, src, doc.body_offset, dialect, mode)
+        }
+        at = end
+    }
+    stream.finish { batch, mut inlines =>
+        sample_batch(mut sample, batch, mut inlines, src, doc.body_offset, dialect, mode)
+    }
+    sample
+}
+
+priv fn expected_hit(kind: CandidateKind, start: u64, end: u64, name_end: u64) -> ScanHit {
+    ScanHit {
+        kind,
+        syntax: SourceSpan.new(start, end),
+        name: SourceSpan.new(start + 1u64, name_end),
+    }
+}
+
+test "scan_leaf requires both MDX and explicit opt-in, even for complete leaves" {
+    let src = "{a}\n\n{A.b2.C3}\n\n<X/>\n\n<DIV />"
+    assert scan_sample(src, 1u64, .Markdown, .Disabled).hits.is_empty()
+    assert scan_sample(src, 1u64, .Markdown, .MdxCandidates).hits.is_empty()
+    assert scan_sample(src, 1u64, .Mdx, .Disabled).hits.is_empty()
+    // A native HTML name is a lexical collision, never proof of registration.
+    let expected: Vec<ScanHit> = [
+        expected_hit(.Path, 0u64, 3u64, 2u64),
+        expected_hit(.Path, 5u64, 14u64, 13u64),
+        expected_hit(.SelfClosing, 16u64, 20u64, 18u64),
+        expected_hit(.SelfClosing, 22u64, 29u64, 26u64),
+    ]
+    assert scan_sample(src).hits == expected
+}
+
+test "scan_leaf maps BOM, CRLF, frontmatter and nested tight lists to physical bytes" {
+    let src = "\u{FEFF}---\r\ntitle: \"{ignore}\"\r\n---\r\n> - {site.Title2}\r\n> - `{site.Title2}`\r\n\r\n<Card />\r\n\r\n[id]\r\n\r\n[id]: /path\r\n"
+    let sample = scan_sample(src)
+    assert sample.hits.len() == 2u64
+    assert sample.hits[0] == expected_hit(.Path, 36u64, 49u64, 48u64)
+    assert sample.hits[1] == expected_hit(.SelfClosing, 74u64, 82u64, 79u64)
+    assert sample.hits[0].syntax.slice_of(src) == .Some("{site.Title2}")
+    assert sample.hits[0].name.slice_of(src) == .Some("site.Title2")
+    assert sample.hits[1].syntax.slice_of(src) == .Some("<Card />")
+    assert sample.hits[1].name.slice_of(src) == .Some("Card")
+    assert sample.targets.len() == 1u64 && sample.targets[0] == "/path"
+    assert scan_sample(src, 1u64) == sample
+    assert scan_sample(src, 7u64, .Mdx, .MdxCandidates, true) == sample
+}
+
+test "scan_leaf preserves repeated use sites and forward references across feeds" {
+    let src = "[go][id]\r\n\r\n{x}\r\n\r\n> {x}\r\n\r\n[id]: /docs/{hide} \"{title}\"\r\n"
+    let sample = scan_sample(src)
+    assert sample.hits.len() == 2u64
+    assert sample.hits[0] == expected_hit(.Path, 12u64, 15u64, 14u64)
+    assert sample.hits[1] == expected_hit(.Path, 21u64, 24u64, 23u64)
+    assert sample.targets.len() == 1u64 && sample.targets[0] == "/docs/{hide}"
+    for chunk in 1u64..src.len() {
+        assert scan_sample(src, chunk) == sample
+    }
+    assert scan_sample(src, 3u64, .Mdx, .MdxCandidates, true) == sample
+
+    let nested = scan_sample("> [id]: /go\n> {a}\n>\n> <Card/>\n\n[id]\n")
+    assert nested.hits.len() == 2u64
+    assert nested.hits[0] == expected_hit(.Path, 14u64, 17u64, 16u64)
+    assert nested.hits[1] == expected_hit(.SelfClosing, 22u64, 29u64, 27u64)
+    assert nested.targets.len() == 1u64 && nested.targets[0] == "/go"
+}
+
+test "scan_leaf leaves inline syntax, other blocks and larger raw blocks alone" {
+    let inputs: Vec<str> = [
+        "\\{x}", "&#123;x}", "\\<Card/>", "&lt;Card/>", "`{x}`", "`` one `\r\n{x} ``",
+        "*{x}*", "a*{x}*b", "{x} {x}", "text <Card/>", "[{x}](/a/{b})", "[id]: /{x}",
+        "# {x}", "{x}\n===", "| {a} |\n|---|\n| {b} |", "    {x}", "~~~\n<Card/>\n~~~",
+        "> -     {a}\r\n> - ```lang\r\n>   {b}\r\n>   ```\r\n",
+        "<Card />\n# {x}\n[id]: /ok\n\n[id]", "<Card/>\n<Card/>", "<Card>\n{x}\n</Card>",
+        "<!--\n<Card/>\n-->", "<div>\n{x}\n</div>", "<Card p={x} />",
+    ]
+    for input in inputs {
+        assert scan_sample(input, 1u64).hits.is_empty()
+    }
+}
+
+test "scan_leaf rejects empty, malformed and non-ASCII names before mapping" {
+    let inputs: Vec<str> = [
+        "", "\n", "{", "{}", "{.}", "{a.}", "{.a}", "{a..b}", "{1a}", "{a.2}", "{a-b}",
+        "{a_b}", "{ a }", "{{a}}", "{a\n.b}", "{a", "{é}", "{a.日}", "<Aé/>", "<a/>",
+        "</>", "< />", "<A>", "<A  />", "<A\t/>", "<A.B/>", "<A-b/>", "<A/> tail",
+    ]
+    for input in inputs {
+        assert scan_sample(input).hits.is_empty()
+    }
+    let src = "é日\r\n\r\n{a}\r\n\r\n<A2/>"
+    let sample = scan_sample(src, 1u64)
+    assert sample.hits.len() == 2u64
+    assert sample.hits[0] == expected_hit(.Path, 9u64, 12u64, 11u64)
+    assert sample.hits[1] == expected_hit(.SelfClosing, 16u64, 21u64, 19u64)
+    assert sample == scan_sample(src)
+}
+
+test "scan_leaf declines invalid indices, offsets and mismatched physical spelling" {
+    let calls = 0u64
+    md.parse_events("{a}", .Gfm) { batch, mut _ =>
+        calls += 1u64
+        assert scan_leaf(.Mdx, .MdxCandidates, batch, 0u64, "{a}", 0u64).is_some()
+        assert scan_leaf(.Mdx, .MdxCandidates, batch, batch.events.len(), "{a}", 0u64).is_none()
+        assert scan_leaf(.Mdx, .MdxCandidates, batch, 0u64, "{a}", std.u64.MAX).is_none()
+        assert scan_leaf(.Mdx, .MdxCandidates, batch, 0u64, "{a", 0u64).is_none()
+        assert scan_leaf(.Mdx, .MdxCandidates, batch, 0u64, "{b}", 0u64).is_none()
+        assert scan_leaf(.Mdx, .MdxCandidates, batch, 0u64, "é{a}", 1u64).is_none()
+    }
+    assert calls == 1u64
+}
