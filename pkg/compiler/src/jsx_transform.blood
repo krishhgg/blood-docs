@@ -368,6 +368,7 @@ priv struct JsGroup {
     priv close: u8 = 0u8,
     priv after: JsGoal = .Value,
     priv head: JsHead = .None,
+    priv heritage_bodies: u64 = 0u64,
     priv list: JsList = .Other,
     priv variables: bool = false,
     priv statements: bool = false,
@@ -400,7 +401,11 @@ priv fn js_word(mut scope: JsGroup, before: JsGoal, word: str, b: [u8], end: u64
     if before == .Member { return .Value }
     if before == .Jump { return .Jump }
     let declaring = before == .Statement || before == .Export || before == .AsyncDecl
-    if word == "class" {
+    // In one delimiter, only the outer class may be a declaration. Each
+    // class or function nested in its extends clause produces a value.
+    if (word == "class" || word == "function") && (scope.head == .ClassDecl || scope.head == .ClassValue) {
+        scope.heritage_bodies += 1u64
+    } else if word == "class" {
         scope.head = if declaring { .ClassDecl } else { .ClassValue }
     } else if word == "function" {
         scope.head = if declaring { .FunctionDecl } else { .FunctionValue }
@@ -627,7 +632,11 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             if after_value && word != "in" && word != "instanceof" {
                 fail JsxError { at: i, message: "Missing operator between expressions" }
             }
-            goal = js_word(mut scope, goal, word, b, p.pos)
+            let before = goal
+            goal = js_word(mut scope, before, word, b, p.pos)
+            // A keyword operator needs a right operand just like punctuation.
+            // Member names and bare class fields are not operators.
+            incomplete = before != .Statement && (goal == .Operand || goal == .Construct)
         } else {
             p.pos += 1u64
             if goal == .Module && (c == ',' || c == '*') { continue }
@@ -651,10 +660,11 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 goal = .Operand
             } else if c == '{' {
                 let class_body = scope.head == .ClassDecl || scope.head == .ClassValue
-                let block = if class_body { scope.head == .ClassDecl }
+                let block = if class_body { scope.heritage_bodies == 0u64 && scope.head == .ClassDecl }
                     else { goal == .Statement || goal == .Catch || goal == .Paren }
                 let statements = block || class_body || goal == .Body
-                scope.head = .None
+                if scope.heritage_bodies > 0u64 { scope.heritage_bodies -= 1u64 }
+                else { scope.head = .None }
                 parents.push(scope)
                 let after: JsGoal = if goal == .Module { .ModuleEnd } else if block { .Statement } else { .Value }
                 scope = JsGroup { close: '}', statements, after }
@@ -806,6 +816,7 @@ priv fn jsx_name(mut p: JsxParser, b: [u8], tag: bool) -> str fails { JsxError }
 priv fn jsx_value(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxError } {
     let start = p.pos
     let c = js_at(b, start)
+    if c == '<' { return jsx_element(mut p, b, depth)? }
     if c == '"' || c == '\'' {
         let end = std.bytes.find_byte(b, start + 1u64, b.len(), c)
         if end == b.len() { fail JsxError { at: start, message: "Unclosed JSX attribute string" } }
@@ -817,7 +828,7 @@ priv fn jsx_value(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxError
         let value = jsx_js(mut p, b, depth, start)?
         if !value.is_empty() { return value }
     }
-    fail JsxError { at: start, message: "Expected a quoted string or nonempty JSX expression" }
+    fail JsxError { at: start, message: "Expected a quoted string, JSX element or nonempty expression" }
 }
 
 priv struct JsxProps {

@@ -473,3 +473,81 @@ test "jsx distinguishes missing operands from array holes and trailing arguments
     ]
     for expr in valid { assert jsx_case("<p>{$expr}</p>", "_jsx(\"p\", { children: $expr })") }
 }
+
+test "jsx direct attribute elements and fragments match braced values" {
+    let values: Vec<str> = [
+        "<B/>", "<>hi</>", "<><B/>ok<C/></>", "<B key={k} x={1}>hello {x}</B>",
+        "<B {...p} key={k}/>", "<UI.Card aria-label='&amp;'/>", "<B>{[1,2].map(i => <C key={i}/>)}</B>",
+    ]
+    for value in values {
+        let direct = jsx_bare("<A a={1} icon=$value disabled key={k}>one<C/></A>")
+        assert direct.diagnostics.is_empty() && direct.used_jsxs && direct.used_jsx
+        assert direct == jsx_bare("<A a={1} icon={$value} disabled key={k}>one<C/></A>")
+    }
+    assert jsx_case("<A icon=<B/>/>", "_jsx(A, { icon: _jsx(B, {}) })")
+    assert jsx_case("<A icon=<B foo=<C/> /> />", "_jsx(A, { icon: _jsx(B, { foo: _jsx(C, {}) }) })")
+    assert jsx_case("<A key=<B/> />", "_jsx(A, {}, _jsx(B, {}))")
+    let mixed = jsx_bare("<A {...p} key=<B/> icon=<>hi</>>ok</A>")
+    assert mixed.used_create_element && mixed.used_fragment && mixed.used_jsx
+    assert mixed.code == r#"_createElement(A, { ...p, key: _jsx(B, {}), icon: _jsx(_Fragment, { children: "hi" }) }, "ok")"#
+}
+
+test "jsx direct attribute failures retain nested locations and limits" {
+    assert jsx_error("<A icon=<B>", "BD_JSX_UNCLOSED_TAG")
+    assert jsx_error("<A icon=<B/>", "BD_JSX_UNCLOSED_TAG")
+    assert jsx_error("<A icon=<B></C> />", "BD_JSX_MISMATCHED_TAG")
+    assert jsx_error("<A icon=<>hi</B> />", "BD_JSX_MISMATCHED_TAG")
+    assert jsx_error("<A icon=<B id={x", "BD_JSX_UNCLOSED_EXPR")
+    assert jsx_error("<A icon=<B a=/> />", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<A icon=<B/> <C/> />", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<A icon=</> />", "BD_JSX_INVALID_SYNTAX")
+    let bad = jsx_limited("<A icon=<B>\n</C> />", 100u64, 512u64, 0u64)
+    assert bad.code.is_empty() && bad.diagnostics.len() == 1u64
+    assert bad.diagnostics[0u64].line == 2u64 && bad.diagnostics[0u64].col == 1u64
+    let src = "<A icon=<>hi<B/></> />"
+    let full = transform_jsx("limits.jsx", src, JsxTransformOptions {})
+    assert full.diagnostics.is_empty() && full.used_jsxs && full.used_fragment
+    assert jsx_limited(src, src.len(), full.code.len(), 1u64) == full
+    let short = jsx_limited(src, src.len(), full.code.len() - 1u64, 1u64)
+    assert short.code.is_empty() && short.diagnostics[0u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
+    assert jsx_bare(jsx_nest(127u64, "<A i=", " />")).diagnostics.is_empty()
+    assert jsx_error(jsx_nest(128u64, "<A i=", " />"), "BD_JSX_DEPTH_LIMIT")
+}
+
+test "jsx resumes the outer class goal after nested heritage bodies" {
+    let bases: Vec<str> = [
+        "class {}", "function(){}", "class Base {}", "function Base(x=1){}", "class extends class {} {}",
+        "class extends function(){} {}", "class B extends class C extends function D() {} {} {}",
+        "(class {})", "(function(){})", "class {static Base=class {}}.Base",
+    ]
+    for base in bases {
+        let cls = "class A extends $base {}"
+        assert js_identity("$cls /[<x/>]/.test(\"j\") ? console.log(true) : console.log(false);")
+        assert jsx_case("$cls\n<p/>;", "$cls\n_jsx(\"p\", {});")
+        assert jsx_case("const n = $cls / 2; <p/>;", "const n = $cls / 2; _jsx(\"p\", {});")
+        assert js_identity("const n = $cls < 2;")
+        assert jsx_case("<p n={$cls / 2}/>", "_jsx(\"p\", { n: $cls / 2 })")
+    }
+}
+
+test "jsx keyword operators require operands in groups, lists and calls" {
+    let missing: Vec<str> = ["typeof", "x instanceof", "a in", "void", "new", "delete", "await"]
+    for op in missing {
+        assert jsx_error("<X value={fn($op)}/>", "BD_JSX_INVALID_SYNTAX")
+        assert jsx_error("<p>{[$op]}</p>", "BD_JSX_INVALID_SYNTAX")
+        assert jsx_error("<p>{($op)}</p>", "BD_JSX_INVALID_SYNTAX")
+        assert jsx_error("<i>{foo[$op]}</i>", "BD_JSX_INVALID_SYNTAX")
+        assert jsx_error("<i>{f($op,1)}</i>", "BD_JSX_INVALID_SYNTAX")
+        assert jsx_error("<i>{[$op,]}</i>", "BD_JSX_INVALID_SYNTAX")
+    }
+    let valid: Vec<str> = [
+        "typeof x", "x instanceof Object", "'a' in obj", "void x", "new Number(x)", "delete obj.a",
+        "await Promise.resolve(x)", "f(typeof x,)", "obj[typeof x]", "[,,new Object(),]",
+    ]
+    for expr in valid { assert jsx_case("<p>{$expr}</p>", "_jsx(\"p\", { children: $expr })") }
+    let keys: Vec<str> = ["typeof", "instanceof", "in", "void", "new", "delete", "await"]
+    for key in keys {
+        let expr = "({$key:4}).$key"
+        assert jsx_case("<p>{$expr}</p>", "_jsx(\"p\", { children: $expr })")
+    }
+}
