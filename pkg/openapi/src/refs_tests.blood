@@ -1,0 +1,30 @@
+namespace bdocs.openapi
+
+priv fn problem(text: str) -> Option<RefProblem> { (try parse_ref(text)).err() }
+
+test "references split into a file and decoded pointer tokens" {
+    assert parse_ref("#/a~1b/c~0d/~01")? == RefParts { file: "", tokens: ["a/b", "c~d", "~1"] }
+    assert parse_ref("x%20y.yaml#/paths/~1u~1%7Bid%7D")? == RefParts { file: "x y.yaml", tokens: ["paths", "/u/{id}"] }
+    assert parse_ref("common.json")? == RefParts { file: "common.json", tokens: [] }
+    assert parse_ref("common.json#")? == RefParts { file: "common.json", tokens: [] }
+    assert parse_ref("#/")? == RefParts { file: "", tokens: [""] }
+}
+
+test "references that cannot be used are classified" {
+    assert problem("https://example.com/a.json#/b") == .Some(.Remote)
+    assert problem("//example.com/a.json") == .Some(.Remote)
+    assert problem("file:///etc/passwd") == .Some(.Remote)
+    assert problem("#Pet") == .Some(.Anchor)
+    for bad in ["#/a~2", "#/a~", "#/%zz", "a%2", "/etc/passwd", "%2Fetc/passwd", "a\\b.yaml", "a.yaml?x=1"] {
+        assert problem(bad) is .Some(.Invalid(_))
+    }
+}
+
+test "paths stay under the first file's directory" {
+    assert resolve_path("api/root.yaml", "api/root.yaml", "parts/pet.yaml") == .Some("api/parts/pet.yaml")
+    assert resolve_path("api/root.yaml", "api/parts/pet.yaml", "../common.yaml") == .Some("api/common.yaml")
+    assert resolve_path("root.yaml", "root.yaml", "./a.yaml") == .Some("a.yaml")
+    assert resolve_path("../api/root.yaml", "../api/root.yaml", "../b.yaml") == .Some("../b.yaml")
+    assert resolve_path("root.yaml", "root.yaml", "../secret.yaml") == .None
+    assert resolve_path("../root.yaml", "../root.yaml", "../secret.yaml") == .None
+}

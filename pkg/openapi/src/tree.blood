@@ -1,0 +1,249 @@
+/// One JSON-shaped tree for both input formats. Everything after parsing reads this tree, so a
+/// JSON file and its YAML equivalent cannot be treated differently.
+namespace bdocs.openapi
+
+/// Syntax of an API description file.
+@derive(Copy, Eq, Show)
+pub enum Format { Json, Yaml }
+
+/// Fixed ceilings for reading a file. Reaching one is `BD_OAS_LIMIT` or `BD_OAS_ALIAS_LIMIT`.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Bytes in any one file.
+    pub max_file_bytes: u64 = 33_554_432,
+    /// Values, after YAML aliases are expanded.
+    pub max_nodes: u64 = 4_000_000,
+    /// Values one file may add by expanding YAML aliases. Long strings count as several.
+    pub max_alias_nodes: u64 = 100_000,
+}
+
+/// Deepest nesting accepted in either format.
+pub const MAX_DEPTH: u64 = 100
+
+/// Objects and arrays at least this large get a lookup index.
+priv const INDEX_MIN: u64 = 12
+priv const NO_INDEX: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+priv enum NodeKind { Null, Bool, Number, Str, Array, Object }
+
+/// A value and, for an object member, its key. A container's children follow it, up to `end`.
+@derive(Copy)
+priv struct Node {
+    kind: NodeKind,
+    key_at: u32,
+    key_len: u32,
+    text_at: u32,
+    text_len: u32,
+    end: u32,
+    count: u32,
+    index: u32,
+    /// Byte offset in a JSON source, or a `yaml.NodeId` index.
+    origin: u32,
+}
+
+priv struct Tree {
+    nodes: Vec<Node>,
+    /// Decoded keys and scalars.
+    text: std.bytes.Bytes,
+    /// Children of large containers: by key for objects, by position for arrays.
+    index: Vec<u32>,
+}
+
+/// Why a file could not become a tree. `at` is a byte offset into the source.
+@derive(Eq, Show)
+priv struct TreeError {
+    code: str,
+    at: u64,
+    message: str,
+}
+
+priv fn tree_new(capacity: u64) -> Tree {
+    Tree {
+        nodes: Vec.with_capacity<Node>(capacity / 24 + 8),
+        text: std.bytes.Bytes.with_capacity(capacity / 2 + 16),
+        index: [],
+    }
+}
+
+priv fn tree_key(t: Tree, i: u32) -> [u8] from { t } {
+    let n = t.nodes[i.to_u64()]
+    t.text.view_of()[n.key_at.to_u64()..n.key_at.to_u64() + n.key_len.to_u64()]
+}
+
+priv fn tree_text(t: Tree, i: u32) -> [u8] from { t } {
+    let n = t.nodes[i.to_u64()]
+    t.text.view_of()[n.text_at.to_u64()..n.text_at.to_u64() + n.text_len.to_u64()]
+}
+
+/// The bytes came from a `str`, so they always decode.
+priv fn owned(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+priv fn tree_push_text(mut t: Tree, bytes: [u8]) -> (u32, u32) {
+    let at = t.text.len().to_u32()
+    t.text.push_bytes(bytes)
+    (at, bytes.len().to_u32())
+}
+
+/// Appends a node with no children yet and returns its position.
+priv fn tree_add(mut t: Tree, kind: NodeKind, key: (u32, u32), text: (u32, u32), origin: u64) -> u32 {
+    let at = t.nodes.len().to_u32()
+    t.nodes.push(Node {
+        kind,
+        key_at: key.0,
+        key_len: key.1,
+        text_at: text.0,
+        text_len: text.1,
+        end: at + 1,
+        count: 0,
+        index: NO_INDEX,
+        origin: origin.to_u32(),
+    })
+    at
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    let i: u64 = 0
+    while i < n {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+        i += 1
+    }
+    a.len().cmp(b.len())
+}
+
+/// Finishes a container once its children are in place. Returns the later of two equal keys.
+priv fn tree_close(mut t: Tree, at: u32, count: u64) -> Option<u32> {
+    let end = t.nodes.len().to_u32()
+    t.nodes[at.to_u64()].end = end
+    t.nodes[at.to_u64()].count = count.to_u32()
+    let is_object = t.nodes[at.to_u64()].kind == .Object
+    if count < INDEX_MIN {
+        return if is_object { duplicate_in_small(t, at, end) } else { .None }
+    }
+    let children: Vec<u32> = Vec.with_capacity<u32>(count)
+    let c = at + 1
+    while c < end {
+        children.push(c)
+        c = t.nodes[c.to_u64()].end
+    }
+    let duplicate: Option<u32> = .None
+    if is_object {
+        children.sort_by { (a: u32, b: u32) -> Ordering =>
+            let by_key = compare_bytes(tree_key(t, a), tree_key(t, b))
+            if by_key == .Equal { a.cmp(b) } else { by_key }
+        }
+        for i in 1..children.len() {
+            if tree_key(t, children[i - 1]).eq(tree_key(t, children[i])) {
+                duplicate = .Some(children[i])
+                break
+            }
+        }
+    }
+    t.nodes[at.to_u64()].index = t.index.len().to_u32()
+    t.index.append_move(move children)
+    duplicate
+}
+
+priv fn duplicate_in_small(t: Tree, at: u32, end: u32) -> Option<u32> {
+    let a = at + 1
+    while a < end {
+        let next = t.nodes[a.to_u64()].end
+        let b = next
+        while b < end {
+            if tree_key(t, a).eq(tree_key(t, b)) { return .Some(b) }
+            b = t.nodes[b.to_u64()].end
+        }
+        a = next
+    }
+    .None
+}
+
+/// Finds an object member by key.
+priv fn tree_child(t: Tree, at: u32, key: [u8]) -> Option<u32> {
+    let n = t.nodes[at.to_u64()]
+    if n.kind != .Object { return .None }
+    if n.index == NO_INDEX {
+        let c = at + 1
+        while c < n.end {
+            if tree_key(t, c).eq(key) { return .Some(c) }
+            c = t.nodes[c.to_u64()].end
+        }
+        return .None
+    }
+    let lo = n.index.to_u64()
+    let hi = lo + n.count.to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare_bytes(tree_key(t, t.index[mid]), key) {
+            .Equal => return .Some(t.index[mid]),
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// Finds an array element by position.
+priv fn tree_element(t: Tree, at: u32, position: u64) -> Option<u32> {
+    let n = t.nodes[at.to_u64()]
+    if n.kind != .Array || position >= n.count.to_u64() { return .None }
+    if n.index != NO_INDEX { return .Some(t.index[n.index.to_u64() + position]) }
+    let c = at + 1
+    for _ in 0..position { c = t.nodes[c.to_u64()].end }
+    .Some(c)
+}
+
+/// Follows decoded JSON Pointer tokens from the root.
+priv fn tree_at(t: Tree, tokens: Vec<str>) -> Option<u32> {
+    let at: u32 = 0
+    for token in tokens {
+        let next: Option<u32> = .None
+        if t.nodes[at.to_u64()].kind == .Array {
+            if array_position(token) is .Some(position) { next = tree_element(t, at, position) }
+        } else {
+            next = tree_child(t, at, token)
+        }
+        let .Some(found) = next else { return .None }
+        at = found
+    }
+    .Some(at)
+}
+
+/// RFC 6901 positions are plain digits without a leading zero.
+priv fn array_position(token: str) -> Option<u64> {
+    let b: [u8] = token
+    if b.len() == 0 || b.len() > 9 || (b.len() > 1 && b[0] == '0') { return .None }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Writes a value as compact JSON, keeping key order and number spelling.
+priv fn tree_write_json(t: Tree, at: u32, mut out: std.bytes.Bytes) {
+    let n = t.nodes[at.to_u64()]
+    match n.kind {
+        .Null => out.push_str("null"),
+        .Bool | .Number => out.push_bytes(tree_text(t, at)),
+        .Str => std.json.push_str_bytes(mut out, tree_text(t, at)),
+        .Array | .Object => {
+            out.push_byte(if n.kind == .Array { '[' } else { '{' })
+            let c = at + 1
+            while c < n.end {
+                if c > at + 1 { out.push_byte(',') }
+                if n.kind == .Object {
+                    std.json.push_str_bytes(mut out, tree_key(t, c))
+                    out.push_byte(':')
+                }
+                tree_write_json(t, c, mut out)
+                c = t.nodes[c.to_u64()].end
+            }
+            out.push_byte(if n.kind == .Array { ']' } else { '}' })
+        },
+    }
+}

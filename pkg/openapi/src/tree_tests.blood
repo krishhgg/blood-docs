@@ -1,0 +1,125 @@
+namespace bdocs.openapi
+
+priv fn json_of(t: Tree) -> str {
+    let out = std.bytes.Bytes.new()
+    tree_write_json(t, 0, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn repeat(piece: str, times: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(piece.len() * times)
+    for _ in 0..times { out.push_str(piece) }
+    out.to_str() ?? ""
+}
+
+/// The error code for `text`, or `ok`. Every error must point inside the source.
+priv fn tree_code(text: str, format: Format, limits: Limits) -> str {
+    let error: Option<TreeError> = .None
+    if format == .Json {
+        if (try json_tree(text, limits)) is .Err(e) { error = .Some(e.clone()) }
+    } else {
+        if (try yaml_tree(text, limits)) is .Err(e) { error = .Some(e.clone()) }
+    }
+    let .Some(e) = error else { return "ok" }
+    assert e.at <= text.len() && !e.message.is_empty()
+    e.code.clone()
+}
+
+test "JSON keeps order, number spelling and key positions" {
+    let t = json_tree("{\"a\" : [1, -2.5e3, true, null, \"x\\n\\u00e9\"], \"b\\/c\":{}, \"\":[]}", Limits {})?
+    assert json_of(t) == "{\"a\":[1,-2.5e3,true,null,\"x\\né\"],\"b/c\":{},\"\":[]}"
+    assert t.nodes[1].origin == 1
+    assert t.nodes[7].origin == 45
+}
+
+test "YAML scalars follow the 1.2 core schema and JSON spelling" {
+    let y = yaml_tree("a: [1, 0x10, 0o17, 007, .5, -.5, 3.1.0, +4, 1., 1e3, yes, '5', !!str 6, null, ~, 2020-01-01, .inf, .NaN]\nb: &x {k: v}\nc: *x\n200: |\n  hi\nd:\n", Limits {})?
+    assert json_of(y.tree) == "{\"a\":[1,16,15,7,0.5,-0.5,\"3.1.0\",4,1.0,1e3,\"yes\",\"5\",\"6\",null,null,\"2020-01-01\",\".inf\",\".NaN\"],\"b\":{\"k\":\"v\"},\"c\":{\"k\":\"v\"},\"200\":\"hi\\n\",\"d\":null}"
+}
+
+test "YAML offsets come back for plain, quoted and escaped keys" {
+    let text = "é: 1\n'b': {c: 2}\n\"d\": 3\n\"\\x65\": 4\n"
+    let y = yaml_tree(text, Limits {})?
+    // An escaped key has no span of its own, so the last one points at the value before it.
+    assert [yaml_offset(y.doc, text, y.tree.nodes[i].origin) for i in 1..6] == [0, 6, 12, 18, 23]
+}
+
+test "lookup works on both sides of the index threshold" {
+    for n in [3u64, 11, 12, 500] {
+        let b = std.bytes.Bytes.new()
+        b.push_byte('{')
+        for i in 0..n { b.push_str("\"k${i * 7 % n}x$i\":[$i],") }
+        b.push_str("\"list\":[")
+        for i in 0..n { b.push_str(if i == 0 { "0" } else { ",$i" }) }
+        b.push_str("]}")
+        let t = json_tree(b.to_str()?, Limits {})?
+        for i in 0..n {
+            let .Some(at) = tree_child(t, 0, "k${i * 7 % n}x$i") else { assert false; return }
+            assert tree_text(t, at + 1).eq("$i")
+            let .Some(item) = tree_at(t, ["list", "$i"]) else { assert false; return }
+            assert tree_text(t, item).eq("$i")
+        }
+        for missing in ["$n", "00", "-1", "", "x"] { assert tree_at(t, ["list", missing.clone()]).is_none() }
+        assert tree_child(t, 0, "k").is_none()
+    }
+}
+
+test "malformed input gives a located error" {
+    for text in ["", " ", "{", "{\"a\":1,}", "{\"a\":1}}", "{\"a\":01}", "[1 2]", "\"\\x\"", "nul", "{\"a\" 1}", "\u{FEFF}{"] {
+        assert tree_code(text, .Json, Limits {}) == "BD_OAS_SYNTAX"
+    }
+    for text in ["", "# only a comment\n", "a: [1", "a: *b\n", "a: b: c\n", "\"a", "a: 1\n---\nb: 2\n", "? [a]\n: b\n", "a:\n\t- b\n"] {
+        assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_SYNTAX"
+    }
+}
+
+test "duplicate keys are errors in small and large objects" {
+    assert tree_code("{\"a\":1,\"b\":2,\"\\u0061\":3}", .Json, Limits {}) == "BD_OAS_DUPLICATE_KEY"
+    assert tree_code("a: 1\nb: 2\n\"a\": 3\n", .Yaml, Limits {}) == "BD_OAS_DUPLICATE_KEY"
+    let wide = "{\"a\":0"
+    for i in 0..100 { wide.push(",\"k$i\":$i") }
+    assert tree_code("$wide}", .Json, Limits {}) == "ok"
+    assert tree_code("$wide,\"a\":1}", .Json, Limits {}) == "BD_OAS_DUPLICATE_KEY"
+}
+
+@timeout(ms: 5000)
+test "a YAML alias bomb stops at the alias limit" {
+    let text = "x-0: &a0 [x, x, x, x, x, x, x, x, x]\n"
+    for i in 1..30 {
+        let p = "*a${i - 1}, "
+        text.push("x-$i: &a$i [${repeat(p, 8)}*a${i - 1}]\n")
+    }
+    assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_ALIAS_LIMIT"
+    // One long string repeated costs as much as many values.
+    let long = "x-a: &a ${repeat("y", 1_000_000)}\nx-b: [${repeat("*a, ", 50_000)}*a]\n"
+    assert tree_code(long, .Yaml, Limits {}) == "BD_OAS_ALIAS_LIMIT"
+    assert tree_code("x-a: &a {b: [*a]}\n", .Yaml, Limits {}) == "BD_OAS_ALIAS_LIMIT"
+}
+
+@timeout(ms: 5000)
+test "nesting stops at the same depth in both formats" {
+    for n in [1u64, MAX_DEPTH] {
+        assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Json, Limits {}) == "ok"
+        assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Yaml, Limits {}) == "ok"
+    }
+    for n in [MAX_DEPTH + 1, 200_000] {
+        assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Json, Limits {}) == "BD_OAS_LIMIT"
+        assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Yaml, Limits {}) == "BD_OAS_LIMIT"
+        assert tree_code(repeat("{\"a\":", n), .Json, Limits {}) == "BD_OAS_LIMIT"
+    }
+    let steps = std.bytes.Bytes.new()
+    for i in 0..2_000 {
+        for _ in 0..i { steps.push_byte(' ') }
+        steps.push_str("a:\n")
+    }
+    assert tree_code(steps.to_str()?, .Yaml, Limits {}) == "BD_OAS_LIMIT"
+}
+
+test "value and size limits apply to both formats" {
+    for format in [Format.Json, .Yaml] {
+        assert tree_code("[1,2,3]", format, Limits { max_nodes: 4 }) == "ok"
+        assert tree_code("[1,2,3]", format, Limits { max_nodes: 3 }) == "BD_OAS_LIMIT"
+        assert tree_code("[1,2,3]", format, Limits { max_file_bytes: 7 }) == "ok"
+        assert tree_code("[1,2,3]", format, Limits { max_file_bytes: 6 }) == "BD_OAS_LIMIT"
+    }
+}

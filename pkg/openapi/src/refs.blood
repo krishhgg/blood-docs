@@ -1,0 +1,120 @@
+/// Splits and resolves the text of `$ref`. Nothing here reads a file.
+namespace bdocs.openapi
+
+@derive(Eq, Show)
+priv struct RefParts {
+    /// Relative file, percent-decoded. Empty means the current file.
+    file: str,
+    tokens: Vec<str>,
+}
+
+@derive(Eq, Show)
+priv enum RefProblem { Remote, Anchor, Invalid(str) }
+
+priv fn has_scheme(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ':' { return i > 0 }
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !(is_digit(c) || c == '+' || c == '-' || c == '.')) { return false }
+    }
+    false
+}
+
+priv fn percent_decode(text: str) -> Option<str> {
+    let b: [u8] = text
+    if !text.contains("%") { return .Some(text.clone()) }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' {
+            if i + 2 >= b.len() { return .None }
+            let .Some(hi) = std.enc.hex_nibble(b[i + 1]) else { return .None }
+            let .Some(lo) = std.enc.hex_nibble(b[i + 2]) else { return .None }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+/// Decodes one JSON Pointer token: `~1` is `/` and `~0` is `~`.
+priv fn pointer_token(raw: str) -> Option<str> {
+    if !raw.contains("~") { return .Some(raw.clone()) }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '~' {
+            if i + 1 >= b.len() || (b[i + 1] != '0' && b[i + 1] != '1') { return .None }
+            out.push_byte(if b[i + 1] == '0' { '~' } else { '/' })
+            i += 2
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn parse_ref(text: str) -> RefParts fails { RefProblem } {
+    let hash = text.find("#") ?? text.len()
+    let file_text = text[0..hash].clone()
+    if has_scheme(file_text) || file_text.starts_with("//") { fail RefProblem.Remote }
+    let .Some(file) = percent_decode(file_text) else { fail RefProblem.Invalid("bad percent escape") }
+    if file.starts_with("/") { fail RefProblem.Invalid("absolute file paths are not supported") }
+    if file.contains("?") || file.contains("\\") || file.contains("\0") {
+        fail RefProblem.Invalid("a file path cannot contain `?`, a backslash or NUL")
+    }
+    if hash + 1 >= text.len() { return RefParts { file, tokens: [] } }
+    let .Some(pointer) = percent_decode(text[hash + 1..].clone()) else {
+        fail RefProblem.Invalid("bad percent escape")
+    }
+    if !pointer.starts_with("/") { fail RefProblem.Anchor }
+    let tokens: Vec<str> = []
+    for raw in pointer[1..].clone().split("/") {
+        let .Some(token) = pointer_token(raw) else {
+            fail RefProblem.Invalid("`~` must be followed by 0 or 1 in a JSON Pointer")
+        }
+        tokens.push(token)
+    }
+    RefParts { file, tokens }
+}
+
+/// Counts leading `..` segments in a normalized path.
+priv fn parent_steps(path: str) -> u64 {
+    let n: u64 = 0
+    for part in path.split("/") {
+        if !part.eq("..") { break }
+        n += 1
+    }
+    n
+}
+
+priv fn directory_of(path: str) -> str {
+    match (try std.path.parent_in(.Posix, path)).ok() {
+        .Some(parent) => parent,
+        .None => "",
+    }
+}
+
+/// Path of `file` written in `from`, or `.None` when it leaves the first file's directory through
+/// more `..` steps than that directory itself has.
+priv fn resolve_path(root: str, from: str, file: str) -> Option<str> {
+    let path = std.path.normalize_in(.Posix, std.path.join_in(.Posix, directory_of(from), file))
+    let allowed = parent_steps(std.path.normalize_in(.Posix, directory_of(root)))
+    if parent_steps(path) > allowed { .None } else { .Some(path) }
+}
+
+/// Files named `.json` are JSON and `.yaml` or `.yml` are YAML. Anything else is JSON when it
+/// starts with `{` or `[`.
+priv fn format_of(path: str, text: str) -> Format {
+    if path.ends_with(".json") { return .Json }
+    if path.ends_with(".yaml") || path.ends_with(".yml") { return .Yaml }
+    let first = text.trim()
+    if first.starts_with("{") || first.starts_with("[") { .Json } else { .Yaml }
+}
