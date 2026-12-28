@@ -15,7 +15,7 @@ A stale heading or link can send readers to missing content, and an unmarked inc
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify.py
 ```
 
-Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies the current workspace sources and lockfile to a temporary directory and uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here. The check took 6.4 seconds with dependencies cached.
+Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies the current workspace sources and lockfile to a temporary directory and uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here. The full check took 12 seconds on the synced revision.
 
 Expect `PASS 39360 cases`, five caught mutations, then the same clean pass. Each variant starts from the original source. A missing mutation site, build failure, crash, wrong failure or unexpected pass stops the run.
 
@@ -52,7 +52,7 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `2a89ec14c5adb1ae43b8a640ca5791b0ad67fcf1`.
+Last verified compiler commit `ba49fe1769a1a45339281b3e1ea9da9a2e4acd05`.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
