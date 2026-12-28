@@ -18,32 +18,69 @@ priv fn yaml_scalar_offset(doc: yaml.Doc, src: [u8], id: yaml.NodeId) -> Option<
     .Some(if marked && lo > len { lo - len - 1 } else { lo - len })
 }
 
-/// Largest source that is parsed again to find one position, which takes about a millisecond.
+/// Where a collection starts, when the first value inside it has a span of its own.
+priv fn yaml_inside_offset(doc: yaml.Doc, src: [u8], node: u32) -> Option<u64> {
+    // A collection's first child is the next node.
+    let id = node
+    while doc.kind(yaml.NodeId { idx: id }) is .Map | .Seq {
+        if doc.child_count(yaml.NodeId { idx: id }) == 0 { return .None }
+        id += 1
+    }
+    let .Some(at) = yaml_scalar_offset(doc, src, yaml.NodeId { idx: id }) else { return .None }
+    // Block collections start where that value does. `[` and `{` come before it.
+    while id > node && doc.is_flow(yaml.NodeId { idx: id - 1 }) {
+        id -= 1
+        let back = at
+        while back > 0 && (src[back - 1] is ' ' | '\t' | '\r' | '\n') { back -= 1 }
+        if back == 0 || (src[back - 1] != '[' && src[back - 1] != '{') { break }
+        at = back - 1
+    }
+    .Some(at)
+}
+
+/// Largest source that is parsed again to find one position, which takes up to 25 milliseconds.
 priv const MAX_REPARSE_BYTES: u64 = 1_048_576
 
-/// Nodes searched on each side for a nearby position in a larger source.
+/// Bytes one file may spend on parsing again, however many positions are asked for.
+priv const REPARSE_BUDGET: u64 = 4_194_304
+
+/// The least one of those costs, so that a small file cannot ask for thousands.
+priv const MIN_REPARSE_COST: u64 = 65_536
+
+/// Nodes searched on each side for a nearby position.
 priv const MAX_OFFSET_STEPS: u32 = 64
 
-/// Offset of a node. In a source over [[MAX_REPARSE_BYTES]], a node without a span of its own gets
-/// the offset of the first scalar near it, looking inside and after it first.
-priv fn yaml_offset(doc: yaml.Doc, src: [u8], node: u32) -> u64 {
+/// Offset of a node. An empty collection, or a scalar the parser decoded, has no span to find it
+/// by, so the source is parsed again up to it while `budget` lasts. After that, or in a source over
+/// [[MAX_REPARSE_BYTES]], it gets the offset of the first scalar near it, looking after it first.
+priv fn yaml_offset(doc: yaml.Doc, src: [u8], node: u32, mut budget: u64) -> u64 {
     if yaml_scalar_offset(doc, src, yaml.NodeId { idx: node }) is .Some(at) { return at }
-    if src.len() <= MAX_REPARSE_BYTES {
+    if yaml_inside_offset(doc, src, node) is .Some(at) { return at }
+    let cost = std.num.max<u64>(src.len(), MIN_REPARSE_COST)
+    if src.len() <= MAX_REPARSE_BYTES && cost <= budget {
+        budget -= cost
         // With room for only the nodes before this one, the parser stops where this one starts.
+        // Long tag prefixes can decode to far more than the source, so that is limited too.
         let again = yaml.Doc.new()
         let scratch = yaml.ParseScratch.new()
-        let options = yaml.Options { max_nodes: node.to_u64() }
-        if (try yaml.Doc.parse_view_into_with(src, options, mut scratch, mut again)) is .Err(e) {
+        let options = yaml.Options { max_nodes: node.to_u64(), max_decoded_bytes: MAX_REPARSE_BYTES }
+        if (try yaml.Doc.parse_view_into_with(src, options, mut scratch, mut again)) is .Err(e) && e.kind == .NodeLimit {
             return std.num.min<u64>(e.offset, src.len())
         }
     }
-    for step in 1..MAX_OFFSET_STEPS {
+    for step in 1..MAX_OFFSET_STEPS + 1 {
         if yaml_scalar_offset(doc, src, yaml.NodeId { idx: node + step }) is .Some(at) { return at }
     }
-    for step in 1..std.num.min<u32>(MAX_OFFSET_STEPS, node) {
+    for step in 1..std.num.min<u32>(MAX_OFFSET_STEPS, node) + 1 {
         if yaml_scalar_offset(doc, src, yaml.NodeId { idx: node - step }) is .Some(at) { return at }
     }
     0
+}
+
+/// Position of the one error that stops a file from being read.
+priv fn yaml_fatal_offset(doc: yaml.Doc, src: [u8], node: u32) -> u64 {
+    let budget = REPARSE_BUDGET
+    yaml_offset(doc, src, node, mut budget)
 }
 
 priv struct YamlBuilder {
@@ -60,6 +97,8 @@ priv struct YamlTree {
     tree: Tree,
     doc: yaml.Doc,
     tagged: Vec<u32>,
+    /// What [[yaml_offset]] may still spend on this file.
+    reparse_left: u64 = REPARSE_BUDGET,
 }
 
 priv fn yaml_error(e: yaml.Error) -> TreeError {
@@ -103,7 +142,7 @@ priv fn yaml_spend(mut b: YamlBuilder, doc: yaml.Doc, src: [u8], origin: u32, le
     if cost > b.alias_left {
         fail TreeError {
             code: "BD_OAS_ALIAS_LIMIT",
-            at: yaml_offset(doc, src, origin),
+            at: yaml_fatal_offset(doc, src, origin),
             message: "YAML aliases expand to too many values",
         }
     }
@@ -116,7 +155,8 @@ priv fn yaml_note_tag(mut b: YamlBuilder, doc: yaml.Doc, src: [u8], id: yaml.Nod
     for name in ["str", "null", "bool", "int", "float", "map", "seq"] {
         if is_core_tag(tag, name) { return }
     }
-    b.tagged.push(origin)
+    // A key and its value point at the same place.
+    if b.tagged.len() == 0 || b.tagged[b.tagged.len() - 1] != origin { b.tagged.push(origin) }
 }
 
 /// Adds one value. `origin` is the YAML node to point at, which is the key of an object member.
@@ -131,15 +171,15 @@ priv fn yaml_value(
     aliased: bool,
 ) fails { TreeError } {
     if b.tree.nodes.len() >= b.max_nodes {
-        fail TreeError { code: "BD_OAS_LIMIT", at: yaml_offset(doc, src, origin), message: "more than ${b.max_nodes} values" }
+        fail TreeError { code: "BD_OAS_LIMIT", at: yaml_fatal_offset(doc, src, origin), message: "more than ${b.max_nodes} values" }
     }
     let kind = doc.kind(id)
     if kind == .Alias {
         let .Some(target) = doc.resolve(id) else {
-            fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_offset(doc, src, id.idx), message: "invalid YAML: unknown alias" }
+            fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_fatal_offset(doc, src, id.idx), message: "invalid YAML: unknown alias" }
         }
         if b.active.contains(target.idx) {
-            fail TreeError { code: "BD_OAS_ALIAS_LIMIT", at: yaml_offset(doc, src, id.idx), message: "a YAML alias contains itself" }
+            fail TreeError { code: "BD_OAS_ALIAS_LIMIT", at: yaml_fatal_offset(doc, src, id.idx), message: "a YAML alias contains itself" }
         }
         b.active.push(target.idx)
         yaml_value(mut b, doc, src, target, origin, key, depth, true)?
@@ -156,7 +196,7 @@ priv fn yaml_value(
     if depth >= MAX_DEPTH {
         fail TreeError {
             code: "BD_OAS_LIMIT",
-            at: yaml_offset(doc, src, origin),
+            at: yaml_fatal_offset(doc, src, origin),
             message: "nested more than $MAX_DEPTH levels deep",
         }
     }
@@ -170,10 +210,10 @@ priv fn yaml_value(
     while next is .Some(child) {
         if is_map {
             let .Some(name_id) = doc.resolve(child) else {
-                fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_offset(doc, src, child.idx), message: "invalid YAML: unknown alias" }
+                fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_fatal_offset(doc, src, child.idx), message: "invalid YAML: unknown alias" }
             }
             if doc.kind(name_id) != .Scalar {
-                fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_offset(doc, src, child.idx), message: "a mapping key must be a scalar" }
+                fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_fatal_offset(doc, src, child.idx), message: "a mapping key must be a scalar" }
             }
             let .Some(value) = doc.next_child(id, child) else { break }
             // A key costs as much as a value, or an alias could copy a long one for free.
@@ -194,7 +234,7 @@ priv fn yaml_value(
     }
     if anchored { b.active.truncate(b.active.len() - 1) }
     if tree_close(mut b.tree, at, count) is .Some(twice) {
-        fail duplicate_key(b.tree, twice, yaml_offset(doc, src, b.tree.nodes[twice.to_u64()].origin))
+        fail duplicate_key(b.tree, twice, yaml_fatal_offset(doc, src, b.tree.nodes[twice.to_u64()].origin))
     }
 }
 
@@ -240,7 +280,7 @@ priv fn yaml_number(
         if digits.len() > MAX_RADIX_DIGITS {
             fail TreeError {
                 code: "BD_OAS_LIMIT",
-                at: yaml_offset(doc, src, origin),
+                at: yaml_fatal_offset(doc, src, origin),
                 message: "a hexadecimal or octal number has more than $MAX_RADIX_DIGITS digits",
             }
         }

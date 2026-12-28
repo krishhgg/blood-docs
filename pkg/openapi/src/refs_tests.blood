@@ -15,7 +15,7 @@ test "references that cannot be used are classified" {
     assert problem("//example.com/a.json") == .Some(.Remote)
     assert problem("file:///etc/passwd") == .Some(.Remote)
     assert problem("#Pet") == .Some(.Anchor)
-    for bad in ["#/a~2", "#/a~", "#/%zz", "a%2", "/etc/passwd", "%2Fetc/passwd", "a\\b.yaml", "a.yaml?x=1", " https://example.com/a", "#/a ", "#/a#b"] {
+    for bad in ["#/a~2", "#/a~", "#/%zz", "a%2", "/etc/passwd", "%2Fetc/passwd", "C%3A/Windows/win.ini", "a\\b.yaml", "a.yaml?x=1", " https://example.com/a", "#/a ", "#/a#b"] {
         assert problem(bad) is .Some(.Invalid(_))
     }
 }
@@ -42,6 +42,11 @@ test "paths stay under the first file's directory" {
         ("../root.yaml", "../secret.yaml"),
         ("../root.yaml", "../../secret.yaml"),
         ("/srv/docs/api/root.yaml", "../../../../etc/passwd"),
+        // The directory itself is not a file.
+        ("root.yaml", "."),
+        ("root.yaml", "sub/.."),
+        ("api/root.yaml", "."),
+        ("/root.yaml", "."),
     ] {
         assert resolve_path(root, root, file) == .None
     }

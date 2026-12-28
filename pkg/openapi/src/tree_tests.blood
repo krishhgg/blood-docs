@@ -58,6 +58,7 @@ test "YAML keys become JSON text before they are compared" {
 test "only tags outside the core schema are noted, on keys too" {
     let y = yaml_tree("[!!str a, !x b, !!binary c, {!y d: 1}, !!seq []]", Limits {})?
     assert y.tagged.len() == 3
+    assert (yaml_tree("!x a: !y 1\nb: !z 2\n", Limits {})?).tagged.len() == 2
 }
 
 /// The text from each value's position, cut to `n` bytes.
@@ -65,7 +66,7 @@ priv fn yaml_marks(text: str, n: u64) -> Vec<str> fails { TreeError } {
     let y = yaml_tree(text, Limits {})?
     let src: [u8] = text
     [{
-        let at = yaml_offset(y.doc, text, node.origin)
+        let at = yaml_offset(y.doc, text, node.origin, mut y.reparse_left)
         owned(src[at..std.num.min<u64>(at + n, src.len())])
     } for node in y.tree.nodes]
 }
@@ -76,6 +77,30 @@ test "YAML offsets come back for every kind of value" {
     assert yaml_marks(servers, 6)? == ["server", "server", "url: a", "url: a", "desc: ", "url: b", "url: b", "[x, y]", "x, y]\n", "y]\n  -", "{}\n  -", "\"\\x41\""]
     // The key after a block scalar, which has no span of its own.
     assert yaml_marks("d: |\n  one\n  two\n\"\\x61\": 2\n", 6)? == ["d: |\n ", "d: |\n ", "\"\\x61\""]
+}
+
+test "a collection starts at its bracket or at its first value" {
+    // A bracket in a comment is not the one that opens the list.
+    let nested = "- # [ note\n  k: [\n    [ { a: 1 }, [2]], {}, {\"\\x61\": 3}]\n"
+    assert yaml_marks(nested, 4)? == ["k: [", "k: [", "k: [", "[ { ", "{ a:", "a: 1", "[2]]", "2]],", "{}, ", "{\"\\x", "\"\\x6"]
+}
+
+test "asking for many positions costs no more than the budget" {
+    // Each of these is decoded or empty, so none has a span, and the tag prefix makes every parse
+    // of this 57 KB file decode 60 MB.
+    let tags = "%TAG !e! ${repeat("a", 10_000)}\n---\n[${repeat("!e!x a, ", 5_000)}${repeat("!e!x {}, ", 1_000)}{}]\n"
+    for text in [tags, "[${repeat("{},", 40_000)}{}]\n", "[${repeat("\"\\n\",", 40_000)}1]\n"] {
+        let y = yaml_tree(text, Limits {})?
+        let src: [u8] = text
+        let spent: u64 = 0
+        for back in 0..1_000 {
+            let left = y.reparse_left
+            let at = yaml_offset(y.doc, text, y.tree.nodes[y.tree.nodes.len() - 1 - back].origin, mut y.reparse_left)
+            if y.reparse_left < left { spent += 1 }
+            assert at < src.len()
+        }
+        assert spent > 0 && spent * MIN_REPARSE_COST <= REPARSE_BUDGET
+    }
 }
 
 test "a large YAML file still gets a position near each value" {
@@ -98,6 +123,7 @@ test "errors point at their cause in both formats" {
     assert error_at("${repeat("[", 101)}${repeat("]", 101)}", .Yaml) == "[${repeat("]", 101)}"
     assert error_at("a: 1\nb: 2\nc: *missing\n", .Yaml) == "*missing\n"
     assert error_at("x: 1\n? [y, z]\n: 2\n", .Yaml) == "[y, z]\n: 2\n"
+    assert error_at("[   1, 2]: 3\n", .Yaml) == "[   1, 2]: 3\n"
     // The first repeat wins at every size.
     let more = "\"k\":0"
     for i in 0..20 { more.push(",\"k$i\":0") }

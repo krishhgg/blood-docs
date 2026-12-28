@@ -68,6 +68,8 @@ priv fn parse_ref(text: str) -> RefParts fails { RefProblem } {
     if !text.trim().eq(text) { fail RefProblem.Invalid("a reference cannot start or end with a space") }
     if has_scheme(file_text) || file_text.starts_with("//") { fail RefProblem.Remote }
     let .Some(file) = percent_decode(file_text) else { fail RefProblem.Invalid("bad percent escape") }
+    // Decoding can reveal `C:/`, which is an absolute path on Windows.
+    if has_scheme(file) { fail RefProblem.Invalid("a file path cannot start with a drive or a URL scheme") }
     if file.starts_with("/") { fail RefProblem.Invalid("absolute file paths are not supported") }
     if file.contains("?") || file.contains("\\") || file.contains("\0") {
         fail RefProblem.Invalid("a file path cannot contain `?`, a backslash or NUL")
@@ -95,14 +97,14 @@ priv fn directory_of(path: str) -> str {
     }
 }
 
-/// Whether a normalized `path` is below the normalized directory `dir`.
+/// Whether a normalized `path` is below the normalized directory `dir`, and is not `dir` itself.
 priv fn is_below(dir: str, path: str) -> bool {
     if dir.is_empty() || dir == "." {
-        return !path.starts_with("/") && !path.eq("..") && !path.starts_with("../")
+        return !path.starts_with("/") && !path.is_empty() && !path.eq(".") && !path.eq("..") && !path.starts_with("../")
     }
     let base = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
     // `../..` starts with `../` and is still above it.
-    path.starts_with(base) && !path[base.len()..].eq("..") && !path[base.len()..].starts_with("../")
+    path.starts_with(base) && path.len() > base.len() && !path[base.len()..].eq("..") && !path[base.len()..].starts_with("../")
 }
 
 /// Path of `file` written in `from`, or `.None` when it leaves the first file's directory.
