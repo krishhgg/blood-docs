@@ -155,7 +155,8 @@ article a > img, article p > img:not(:only-child) { display: inline-block; margi
 code { font-family: var(--bdocs-mono); font-size: .86em }
 :not(pre) > code { padding: .12em .32em; border-radius: 4px; background: var(--bdocs-wash); overflow-wrap: anywhere }
 :is(h1, h2, h3, h4, h5, h6) > code { padding: 0; background: none; font-size: .94em }
-a > code { text-decoration: inherit }
+/* Keeps the underline below the underscores of names such as max_bytes. */
+a:has(> code) { text-underline-offset: .34em }
 pre {
   overflow-x: auto;
   padding: 1rem 1.15rem;
