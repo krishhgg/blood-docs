@@ -1,0 +1,109 @@
+sidebar
+  Kestrel -> /kestrel/
+  Quickstart -> /kestrel/quickstart/
+  Guides -> /kestrel/guides/
+    Producers -> /kestrel/guides/producers/
+    Consumers -> /kestrel/guides/consumers/
+    Deploy -> /kestrel/guides/deploy/
+      Bare metal -> /kestrel/guides/deploy/bare-metal/
+      Docker -> /kestrel/guides/deploy/docker/
+  Concepts -> no link
+    Streams -> /kestrel/concepts/streams/
+    順序と配信 -> /kestrel/concepts/%E9%A0%86%E5%BA%8F%E3%81%A8%E9%85%8D%E4%BF%A1/
+  Reference -> no link
+    Configuration -> /kestrel/reference/configuration/
+    Error codes -> /kestrel/errors/
+
+concepts/streams.md
+  trail: Concepts > Streams and positions
+  previous: Docker
+  next: 順序と配信
+
+concepts/順序と配信.md
+  trail: Concepts > 順序と配信
+  previous: Streams and positions
+  next: Configuration
+  順序 -> #順序
+  重複 -> #重複
+  順序 -> #順序-1
+
+guides/consumers.md
+  trail: Guides > Consumers
+  previous: Producers
+  next: Deploy
+  Reading -> #reading
+  Saving your position -> #saving-your-position
+  Failures -> #failures
+    Example -> #example
+  Groups -> #groups
+    Example -> #example-1
+
+guides/deploy/README.md
+  trail: Guides > Deploy
+  previous: Consumers
+  next: Bare metal
+
+guides/deploy/bare-metal.md
+  trail: Guides > Deploy > Bare metal
+  previous: Deploy
+  next: Docker
+  Install -> #install
+  Backups -> #backups
+
+guides/deploy/docker.md
+  trail: Guides > Deploy > Docker
+  previous: Bare metal
+  next: Streams and positions
+  Run the image -> #run-the-image
+  Upgrade -> #upgrade
+
+guides/index.md
+  trail: Guides
+  previous: Quickstart
+  next: Producers
+
+guides/producers.md
+  trail: Guides > Producers
+  previous: Guides
+  next: Consumers
+  Sending -> #sending
+  Batching -> #batching
+    Choosing a size -> #choosing-a-size
+  Retries -> #retries
+
+index.md
+  trail: Kestrel
+  previous: none
+  next: Quickstart
+  How it fits together -> #how-it-fits-together
+  What it does not do -> #what-it-does-not-do
+
+quickstart.md
+  trail: Quickstart
+  previous: Kestrel
+  next: Guides
+  Start the server -> #start-the-server
+  Send a message -> #send-a-message
+  Read it back -> #read-it-back
+  Next steps -> #next-steps
+
+reference/configuration.md
+  trail: Reference > Configuration
+  previous: 順序と配信
+  next: Error codes
+  data_dir -> #data-dir
+  idempotency_window -> #idempotency-window
+  max_message_bytes -> #max-message-bytes
+
+reference/error-codes.md
+  trail: Reference > Error codes
+  previous: Configuration
+  next: none
+  KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES -> #kst-e-message-exceeds-configured-maximum-bytes
+  KST_E_STREAM_LOCKED -> #kst-e-stream-locked
+
+reference/legacy-api.md
+  trail: Reference > Legacy API
+  previous: none
+  next: none
+  Endpoints -> #endpoints

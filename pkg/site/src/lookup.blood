@@ -1,0 +1,73 @@
+namespace bdocs.site
+
+/// What a content route points at.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Page { index: u64 },
+    Asset { index: u64 },
+    /// The page exists but is a draft, so nothing is written for it.
+    Draft { index: u64 },
+}
+
+/// Finds pages and assets by the content-root routes the compiler records in links.
+@derive(Eq, Show)
+pub struct Lookup {
+    /// `source_path_to_route(source_path)` for every page, drafts included.
+    priv by_source: Map<str, u64>,
+    /// Public routes, which differ from source routes for slugs and prefixes.
+    priv by_route: Map<str, u64>,
+    priv by_asset: Map<str, u64>,
+}
+
+pub fn Lookup.new(site: Site) -> Lookup {
+    let found = Lookup {
+        by_source: Map.with_capacity<str, u64>(site.pages.len()),
+        by_route: Map.with_capacity<str, u64>(site.pages.len()),
+        by_asset: Map.with_capacity<str, u64>(site.assets.len()),
+    }
+    for i in 0u64..site.pages.len() {
+        let page = site.pages[i]
+        let source = bdocs.core.source_path_to_route(page.source_path, bdocs.core.RouteOptions.default())
+        // A draft must not hide a published page with the same route, such as index.md and README.md.
+        let taken = found.by_source.get_cloned(source.path)
+        if taken.is_none() || (page.address.is_some() && site.pages[taken ?? 0u64].address.is_none()) {
+            found.by_source.insert(source.path.clone(), i)
+        }
+        if page.address is .Some(address) && !found.by_route.contains(address.route) {
+            found.by_route.insert(address.route.clone(), i)
+        }
+    }
+    for i in 0u64..site.assets.len() {
+        found.by_asset.insert(file_route(site.assets[i].source_path), i)
+    }
+    found
+}
+
+/// Looks up a canonical route. Source files win over public routes, because that is how the
+/// compiler resolves relative links. Assets come last, for extensions it treats as pages.
+pub fn Lookup.find(lookup: Lookup, site: Site, route: str) -> Option<Target> {
+    let source = lookup.by_source.get_cloned(route)
+    if source is .Some(i) && site.pages[i].address.is_some() {
+        return .Some(.Page { index: i })
+    }
+    if lookup.by_route.get_cloned(route) is .Some(i) {
+        return .Some(.Page { index: i })
+    }
+    if lookup.by_asset.get_cloned(route) is .Some(i) {
+        return .Some(.Asset { index: i })
+    }
+    if source is .Some(i) { .Some(.Draft { index: i }) } else { .None }
+}
+
+pub fn Lookup.find_asset(lookup: Lookup, route: str) -> Option<u64> {
+    lookup.by_asset.get_cloned(route)
+}
+
+/// The URL to link to, or `.None` for a draft.
+pub fn Site.href(site: Site, target: Target) -> Option<str> {
+    match target {
+        .Page { index } => if site.pages[index].address is .Some(a) { .Some(a.href.clone()) } else { .None },
+        .Asset { index } => .Some(site.assets[index].address.href.clone()),
+        .Draft { .. } => .None,
+    }
+}

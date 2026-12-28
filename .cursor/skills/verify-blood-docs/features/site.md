@@ -9,12 +9,16 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Drafts are never written. Hidden pages are written but kept out of navigation.
 - Paths outside the content folder, and asset paths that name no file, are errors.
 - Output collisions name both sources and point at the `slug` line when a slug caused them.
+- A sidebar per locale and version, generated from folders or taken from the configuration.
+- Breadcrumbs, previous and next pages, and an outline that follows `toc` and `toc_depth`.
 
 ## How to get to it (user POV)
 
 Compile each page, keep `bdocs.site.PageSummary.from_page(page)` and release the page. Then call `bdocs.site.plan_site(config, summaries, assets)`. Each entry in `site.pages` has an `address` with its canonical `route`, the `href` to link to and the `output_path` to write. A draft has no address. `site.issues` lists the problems. Call `issue.locate(src)` with the source of `issue.page` to add the line and column.
 
 Lay content out as `[locale/][version/]page.md`. The version folder is the version `id`. Pages outside those folders belong to the default locale and version. Defaults have no URL prefix unless the version sets a `path`, which then applies to every page of that version. A slug replaces the whole path below the prefixes.
+
+Call `Lookup.new(site)` and `plan_navigation(config, site, summaries, lookup)` for the sidebars and each page's neighbours. A generated sidebar starts with the home page, then follows `sidebar_position` and then natural name order. A folder takes its label, link and position from its `index.md` or `README.md`. With `auto_sidebar` off, the configured groups are used instead. A listed page that does not exist fails the build when `strict_links` is on. Other locales and versions reuse the shared sidebar and leave out pages they do not have.
 
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
@@ -32,6 +36,9 @@ EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
 
 "$SCRIPT" drive site-routes -- site-driver routes "$SKILL/fixtures/site"
 diff "$SKILL/fixtures/site/expected/routes.txt" "$EV/site-routes.stdout"
+
+"$SCRIPT" drive site-navigation -- site-driver navigation "$SKILL/fixtures/site"
+diff "$SKILL/fixtures/site/expected/navigation.txt" "$EV/site-navigation.stdout"
 
 "$SCRIPT" drive --expect-exit 1 site-collisions -- site-driver routes "$SKILL/fixtures/broken-site"
 diff "$SKILL/fixtures/broken-site/expected/routes.txt" "$EV/site-collisions.stdout"

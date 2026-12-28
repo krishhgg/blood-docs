@@ -8,6 +8,9 @@ pub struct PageSummary {
     pub source_path: str,
     pub title: str,
     pub slug: Option<str> = .None,
+    pub sidebar_label: Option<str> = .None,
+    pub sidebar_position: Option<i64> = .None,
+    pub badge: Option<str> = .None,
     pub draft: bool = false,
     pub hidden: bool = false,
     /// Why this page cannot be published, when compilation left it incomplete.
@@ -122,6 +125,9 @@ pub fn PageSummary.from_page(page: bdocs.compiler.CompiledPage) -> PageSummary {
     PageSummary {
         title: page_title(page, path),
         slug: non_blank(fm.slug),
+        sidebar_label: non_blank(fm.sidebar_label),
+        sidebar_position: fm.sidebar_position,
+        badge: non_blank(fm.badge),
         draft: fm.draft,
         hidden: fm.hidden,
         blocker: page_blocker(page),

@@ -1,0 +1,205 @@
+namespace bdocs.site
+
+/// Renders a tree as indented lines so tests can compare the whole sidebar at once.
+priv fn sketch(tree: NavTree, id: u64, depth: u64, mut out: str) {
+    for child in tree.nodes[id].children {
+        for _ in 0u64..depth {
+            out.push("  ")
+        }
+        let node = tree.nodes[child]
+        let mark = if node.is_group { "+" } else { "-" }
+        let badge = if node.badge is .Some(b) { " [$b]" } else { "" }
+        out.push("$mark ${node.label} ${node.href.clone() ?? "(no link)"}$badge\n")
+        sketch(tree, child, depth + 1u64, mut out)
+    }
+}
+
+priv fn sidebar(nav: Navigation, scope: u64) -> str {
+    let out = ""
+    sketch(nav.trees[scope], 0u64, 0u64, mut out)
+    out
+}
+
+priv fn trail(crumbs: [Crumb]) -> str {
+    std.text.join([if c.href is .Some(h) { "${c.label} ($h)" } else { c.label.clone() } for c in crumbs], " > ")
+}
+
+priv fn front(path: str, fields: str) -> PageSummary {
+    page_at(path, "---\n$fields\n---\n")
+}
+
+priv fn neighbour(site: Site, i: Option<u64>) -> str {
+    if i is .Some(p) { site.pages[p].source_path.clone() } else { "-" }
+}
+
+test "generated sidebars follow the home page, positions, then natural names" {
+    let config = bdocs.core.SiteConfig.default()
+    let pages = [
+        front("page-10.md", "title: Ten"),
+        front("page-2.md", "title: Two"),
+        front("zebra/index.md", "title: Zebra\nsidebar_position: 1"),
+        front("zebra/b.md", "title: B\nsidebar_position: 2\nbadge: New"),
+        front("zebra/a.md", "title: A\nsidebar_position: 2"),
+        front("zebra/first.md", "title: Long title\nsidebar_label: First\nsidebar_position: -5"),
+        front("getting-started/deep/one.md", "title: One"),
+        front("alone/README.md", "title: Alone"),
+        front("index.md", "title: Welcome\nsidebar_position: 99"),
+        front("draft-only/x.md", "draft: true"),
+        front("hidden-only/x.md", "hidden: true"),
+    ]
+    let site = plan_site(config, pages, [])
+    let lookup = Lookup.new(site)
+    let nav = plan_navigation(config, site, pages, lookup)
+    assert sidebar(nav, 0u64) == r#"- Welcome /
++ Zebra /zebra/
+  - First /zebra/first/
+  - A /zebra/a/
+  - B /zebra/b/ [New]
+- Alone /alone/
++ Getting started (no link)
+  + Deep (no link)
+    - One /getting-started/deep/one/
+- Two /page-2/
+- Ten /page-10/
+"#
+    let order: Vec<str> = []
+    let at: Option<u64> = .Some(8u64)
+    while at is .Some(i) {
+        order.push(site.pages[i].title.clone())
+        at = nav.places[i].next
+    }
+    assert std.text.join(order, ",") == "Welcome,Zebra,Long title,A,B,Alone,One,Two,Ten"
+    assert neighbour(site, nav.places[2u64].prev) == "index.md"
+    assert nav.places[9u64] == Place {} && nav.places[10u64] == Place {}
+}
+
+test "a hidden landing page names its folder without being linked" {
+    let config = bdocs.core.SiteConfig.default()
+    let pages = [
+        front("api/index.md", "title: Reference\nhidden: true\nsidebar_position: 1"),
+        front("api/calls.md", "title: Calls"),
+        front("about.md", "title: About"),
+        front("api/secret/old.md", "title: Old\nhidden: true"),
+    ]
+    let site = plan_site(config, pages, [])
+    let lookup = Lookup.new(site)
+    let nav = plan_navigation(config, site, pages, lookup)
+    assert sidebar(nav, 0u64) == "+ Reference (no link)\n  - Calls /api/calls/\n- About /about/\n"
+    assert trail(nav.breadcrumbs(site, pages, lookup, 1u64)) == "Reference > Calls (/api/calls/)"
+    assert trail(nav.breadcrumbs(site, pages, lookup, 3u64)) == "Reference (/api/) > Secret > Old (/api/secret/old/)"
+    assert trail(nav.breadcrumbs(site, pages, lookup, 2u64)) == "About (/about/)"
+}
+
+priv fn listed() -> Vec<bdocs.core.NavGroup> {
+    [
+        bdocs.core.NavGroup { title: "", items: [.Page { path: "index" }] },
+        bdocs.core.NavGroup {
+            title: "Start",
+            items: [
+                .Page { path: "/guide/setup.md", label: .Some("Set up"), badge: .Some("Beta") },
+                .Link { label: "Play", href: "https://play.example.test", external: true },
+                .Link { label: "Logo", href: "/logo.svg", external: false },
+                .Group { group: bdocs.core.NavGroup { title: "More", collapsed: true, items: [.Page { path: "guide" }] } },
+                .Page { path: "secret" },
+            ],
+        },
+    ]
+}
+
+test "a configured sidebar keeps its order and labels" {
+    let config = bdocs.core.SiteConfig {
+        base_path: "/docs",
+        nav: bdocs.core.NavConfig { auto_sidebar: false, sidebar: listed() },
+        ..bdocs.core.SiteConfig.default()
+    }
+    let pages = [
+        front("guide/setup.md", "title: Setup"), front("guide/index.md", "title: Guide"),
+        front("index.md", "title: Home"), front("secret.md", "hidden: true"), front("unlisted.md", "title: Unlisted"),
+    ]
+    let site = plan_site(config, pages, ["logo.svg"])
+    let lookup = Lookup.new(site)
+    let nav = plan_navigation(config, site, pages, lookup)
+    assert nav.issues.is_empty()
+    assert sidebar(nav, 0u64) == r#"- Home /docs/
++ Start (no link)
+  - Set up /docs/guide/setup/ [Beta]
+  - Play https://play.example.test
+  - Logo /docs/logo.svg
+  + More (no link)
+    - Guide /docs/guide/
+"#
+    assert trail(nav.breadcrumbs(site, pages, lookup, 1u64)) == "Start > More > Guide (/docs/guide/)"
+    assert neighbour(site, nav.places[0u64].next) == "guide/index.md"
+    assert nav.places[4u64] == Place {}
+}
+
+test "missing sidebar entries fail strict builds and warn otherwise" {
+    let group = bdocs.core.NavGroup {
+        title: "Start",
+        items: [
+            .Page { path: "gone" },
+            .Link { label: "Bad", href: "javascript:alert(1)", external: true },
+            .Link { label: "Gone", href: "/gone", external: false },
+        ],
+    }
+    let config = bdocs.core.SiteConfig {
+        nav: bdocs.core.NavConfig { auto_sidebar: false, sidebar: [group] }, ..bdocs.core.SiteConfig.default()
+    }
+    let pages = [front("index.md", "title: Home")]
+    let site = plan_site(config, pages, [])
+    let strict = plan_navigation(config, site, pages, Lookup.new(site))
+    assert [i.diagnostic.code.clone() for i in strict.issues] == ["BD_SITE_NAV_PAGE", "BD_SITE_NAV_LINK", "BD_SITE_NAV_LINK"]
+    assert strict.issues[0u64].is_error() && sidebar(strict, 0u64) == ""
+    config.markdown.strict_links = false
+    let relaxed = plan_navigation(config, site, pages, Lookup.new(site))
+    assert relaxed.issues.len() == 3u64 && !relaxed.issues[0u64].is_error()
+}
+
+test "other locales and versions share a sidebar but only list pages they have" {
+    let config = versioned()
+    config.nav = bdocs.core.NavConfig { auto_sidebar: false, sidebar: listed() }
+    config.versions.versions[1u64].sidebar = [
+        bdocs.core.NavGroup { title: "Old", items: [.Page { path: "v1/only" }] },
+    ]
+    let pages = [
+        front("index.md", "title: Home"), front("guide/setup.md", "title: Setup"), front("guide/index.md", "title: Guide"),
+        front("v1/only.md", "title: Only"), front("fr/guide/setup.md", "title: Installer"), front("fr/next/z.md", "title: Z"),
+        front("secret.md", "title: Secret"),
+    ]
+    let site = plan_site(config, pages, ["logo.svg"])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert nav.issues.is_empty()
+    assert sidebar(nav, 1u64) == "+ Old (no link)\n  - Only /legacy/1/only/\n"
+    assert sidebar(nav, 3u64) == "+ Start (no link)\n  - Set up /fr/guide/setup/ [Beta]\n  - Play https://play.example.test\n  - Logo /logo.svg\n"
+    assert nav.places[4u64].prev.is_none() && nav.places[4u64].next.is_none()
+    assert sidebar(nav, 5u64) == "- Z /fr/next/z/\n"
+}
+
+test "published pages win lookups over drafts with the same route" {
+    let pages = [front("a/README.md", "draft: true"), front("a/index.md", "title: A"), front("b.md", "draft: true"),
+        front("c.md", "slug: /start")]
+    let site = plan_site(bdocs.core.SiteConfig.default(), pages, ["LICENSE"])
+    let lookup = Lookup.new(site)
+    assert lookup.find(site, "/a") == .Some(.Page { index: 1u64 })
+    assert lookup.find(site, "/b") == .Some(.Draft { index: 2u64 })
+    assert lookup.find(site, "/start") == .Some(.Page { index: 3u64 }) && lookup.find(site, "/c") == .Some(.Page { index: 3u64 })
+    assert lookup.find(site, "/LICENSE") == .Some(.Asset { index: 0u64 }) && lookup.find(site, "/none").is_none()
+}
+
+test "outlines follow toc and toc_depth" {
+    let config = bdocs.core.SiteConfig.default()
+    let body = "# Title\n\n## A\n\n### A1\n\n#### A1a\n\n## A\n"
+    let options = bdocs.compiler.CompileOptions.default()
+    let full = page_outline(config, bdocs.compiler.compile_markdown("p.md", body, options))
+    assert full.len() == 2u64 && full[0u64].children[0u64].children[0u64].id == "a1a" && full[1u64].id == "a-1"
+    let short = page_outline(config, bdocs.compiler.compile_markdown("p.md", "---\ntoc_depth: 2\n---\n$body", options))
+    assert short.len() == 2u64 && short[0u64].children.is_empty()
+    assert page_outline(config, bdocs.compiler.compile_markdown("p.md", "---\ntoc: false\n---\n$body", options)).is_empty()
+}
+
+test "natural order handles digits, case and prefixes" {
+    let names = ["b", "a10", "a2", "A1", "a02", "a", "a2b"]
+    let sorted = names.to_vec()
+    sorted.sort_by { (a: str, b: str) -> Ordering => natural_cmp(a, b) }
+    assert sorted == ["a", "A1", "a02", "a2", "a2b", "a10", "b"]
+}

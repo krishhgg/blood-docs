@@ -18,6 +18,8 @@ pub struct Page {
     pub title: str,
     /// Index into [[Site.scopes]].
     pub scope: u64,
+    /// The source path below its locale and version folders.
+    pub scoped_path: str,
     /// Hidden pages are written and can be linked to, but no navigation mentions them.
     pub hidden: bool,
     /// `.None` for a draft, which is never written.
@@ -248,6 +250,7 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
             source_path: page.source_path.clone(),
             title: page.title.clone(),
             scope: scoped.scope,
+            scoped_path: move scoped.rest,
             hidden: page.hidden,
             address,
         })
