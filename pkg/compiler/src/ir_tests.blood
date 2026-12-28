@@ -125,6 +125,8 @@ test "CompiledPage owns structured IR with separate requires_js and ScriptPolicy
         resolved_route: .Some(bdocs.core.RoutePath.from_raw("/docs/setup")),
         anchor: .Some("install"),
         kind: .InternalPage,
+        is_image: false,
+        html_start: 9u64,
         text: "Setup",
         span: SourceSpan.new(12u64, 38u64),
     }

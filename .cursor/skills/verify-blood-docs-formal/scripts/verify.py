@@ -27,6 +27,10 @@ MARKDOWN_DELETIONS = {
         "html Doc.Deferred bytes=142 headings=2 links=0 diagnostics=0",
 }
 
+# Record the end of the tag instead of the start of its destination.
+LINK_START = ("html_start: s.link_html_start,", "html_start: s.html_buf.len(),",
+              "links Doc.Paragraph bytes=51 headings=1 links=1 diagnostics=0")
+
 # SourceSpan.merge has the same struct literal. Match the whole constructor.
 SPAN_NEW = """pub fn SourceSpan.new(start: u64, end: u64) -> SourceSpan {
     if end < start {
@@ -91,6 +95,7 @@ def main():
         run(work)
         for statement, expected in MARKDOWN_DELETIONS.items():
             check_mutation(work, "markdown.blood", statement, "", expected)
+        check_mutation(work, "markdown.blood", *LINK_START)
         check_mutation(work, "span.blood", SPAN_NEW, SHORT_SPAN,
                        "heading-span Doc.Paragraph bytes=18 headings=1 links=0 diagnostics=0")
         run(work)

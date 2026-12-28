@@ -98,6 +98,8 @@ priv struct RenderScratch {
     priv pending_space: bool,
     priv links: Vec<ExtractedLink>,
     priv label_start: Option<(u64, u64)>,
+    /// Where the destination of the last link or image tag starts in `html_buf`.
+    priv link_html_start: u64,
     priv links_truncated: bool,
     priv dependencies: Vec<PageDependency>,
     priv asset_paths: Set<str>,
@@ -132,6 +134,7 @@ priv fn RenderScratch.new() -> RenderScratch {
         pending_space: false,
         links: [],
         label_start: .None,
+        link_html_start: 0u64,
         links_truncated: false,
         dependencies: [],
         asset_paths: Set.new<str>(),
@@ -997,6 +1000,7 @@ priv fn open_anchor_tag(mut s: RenderScratch, dest: [u8], title: Option<[u8]>, m
     }
     let mark = s.html_buf.mark()
     s.html_buf.raw_trusted("<a href=\"")
+    s.link_html_start = s.html_buf.len()
     push_escaped_to_html_buf(mut s.html_buf, clean_dest)
     s.html_buf.raw_trusted("\"")
     if title is .Some(t) {
@@ -1027,6 +1031,7 @@ priv fn write_image_tag(mut s: RenderScratch, dest: str, alt: [u8], title: Optio
     }
     let mark = s.html_buf.mark()
     s.html_buf.raw_trusted("<img src=\"")
+    s.link_html_start = s.html_buf.len()
     push_escaped_to_html_buf(mut s.html_buf, clean_dest)
     s.html_buf.raw_trusted("\" alt=\"")
     push_escaped_to_html_buf(mut s.html_buf, alt)
@@ -1056,6 +1061,7 @@ priv fn write_autolink(mut s: RenderScratch, href_prefix: str, text: [u8], max_o
     }
     let mark = s.html_buf.mark()
     s.html_buf.raw_trusted("<a href=\"")
+    s.link_html_start = s.html_buf.len()
     if !href_prefix.is_empty() {
         s.html_buf.raw_trusted(href_prefix)
     }
@@ -1188,6 +1194,8 @@ priv fn record_link(
         resolved_route: move resolved.resolved_route,
         anchor: move resolved.anchor,
         kind: resolved.kind,
+        is_image,
+        html_start: s.link_html_start,
         text,
         span: s.cur_span,
     })

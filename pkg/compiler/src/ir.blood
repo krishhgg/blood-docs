@@ -135,6 +135,10 @@ pub struct ExtractedLink {
     pub resolved_route: Option<bdocs.core.RoutePath> = .None,
     pub anchor: Option<str> = .None,
     pub kind: LinkKind,
+    /// Written as `![text](target)`. A link to a file can have the same kind.
+    pub is_image: bool,
+    /// Where the escaped destination starts in [[CompiledPage.html]]. It ends before the next `"`.
+    pub html_start: u64,
     pub text: str,
     /// Markdown inline events share the physical span of their enclosing block, including
     /// the whole table for a cell and the use site for a reference link.
