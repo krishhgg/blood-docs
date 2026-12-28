@@ -254,7 +254,9 @@ test "strip_typescript property: JavaScript values keep their spelling" {
         let src = "const x = [($a), /* as T */ ($b)];"
         let res = strip_typescript("case.js", src, TsStripOptions {})
         t.show("src", src)
+        let ts = strip_typescript("case.ts", src, TsStripOptions {})
         res.code == src && !res.changed && res.diagnostics.is_empty()
+            && ts.code == src && !ts.changed && ts.diagnostics.is_empty()
     }
 }
 
@@ -290,4 +292,110 @@ test "strip_typescript property: depth stops before descending past the bound" {
             res.code == src && res.diagnostics.is_empty()
         }
     }
+}
+
+test "strip_typescript: comparisons across lines and after assertions" {
+    let src = ""
+    for i in 0u64..129u64 { src.push("const check$i = a < b\n") }
+    ts_fixture(src, true)
+    ts_fixture("const a = x < y\nconst e = <div>Hi!</div>;", true)
+    ts_fixture("const v = 1 «as number» < 2 ? 10 : 0 > +3;", false)
+    ts_fixture("const v = x «as number» < y ? a : b > +c;", false)
+    ts_relocated("const v = x as number < y > (z);", "const v = (x         < y) > (z);")
+    ts_fixture("const v = x «satisfies number» < y > +c;", false)
+    ts_fixture("const v = x «as const» < y ? a : b > +c;", false)
+    ts_fixture("const v = x «as \"hi\"» < y ? a : b > +c;", false)
+    ts_fixture("const v = x «as Box<Y>»;", false)
+    ts_fixture("const v = x «as Box<A extends B ? C : D>»;", false)
+    ts_fixture("const v = x «as Box<Map<A, B>>»;", false)
+}
+
+test "strip_typescript: declaration boundaries and contextual names" {
+    ts_fixture("«declare module \"a\"»\nconsole.log(\"keep\");", false)
+    ts_fixture("«declare module \"a\"»\n«{ export type T = string }»\nfoo()", false)
+    ts_fixture("class C {} /x as T/.test(\"x as T\")", false)
+    ts_fixture("class C {} /x!/.test(\"x!\");", false)
+    ts_fixture("export class C«<T>» extends B«<T>» {} /x as T/.test(s);", false)
+    ts_fixture("function f(x«:T»)«: number» {return 1} /x as T/.test(s);", false)
+    ts_fixture("const c = class C {} / (x «as T») / y;", false)
+    ts_fixture("const s = \"a\u{2028}x as T\u{2029}end\";", false)
+    ts_fixture("const s = 'a\u{2029}x as T\u{2028}end';", false)
+    ts_fixture("class C { readonly\n x = 1 }", false)
+    ts_fixture("class C { public\n x = 1; }", false)
+    ts_fixture("const obj = { get as() {return 1}, set as(v) {this.n=v}, async satisfies() { return 1; } };", false)
+    ts_fixture("class C { «[key: string]: number;» }", false)
+    ts_fixture("class C { «readonly [key: string]: number;» [sym]«: number» = 3 }", false)
+    ts_fixture("class C { [pick ? a : b]«: number» = 3; [Symbol.iterator]()«: Iterator<T>» { return y; } }", false)
+    ts_reject("class C { \"constructor\"(public x: number) {} }", 25u64)
+    ts_reject("class C { 'constructor'(private y: string) {} }", 25u64)
+    ts_reject("import fs = require(\"fs\");", 1u64)
+    ts_reject("import Alias = Namespace.Member;", 1u64)
+    ts_fixture("«import type Foo = require(\"foo\");»", false)
+    ts_fixture("«import type Foo = Namespace.Member;»", false)
+}
+
+test "strip_typescript: instantiation expressions, literal types and const parameters" {
+    ts_fixture("new pkg.Map«<string, number>»;", false)
+    ts_fixture("const v = new pkg.N.Map«<string, number>»;", false)
+    ts_fixture("const specialized = fn«<string>»;", false)
+    ts_fixture("cb(fn«<T>», fn«<A,B>»);", false)
+    ts_fixture("const a = fn«<T>»\nconst m = x;", false)
+    ts_fixture("let x«: 1.5» = 1.5; let y«: 1e-3» = 0.001;", false)
+    ts_fixture("let x«: .5» = .5; let y«: -2.1E+3» = -2100; let z«: 0xFE» = 0xFE;", false)
+    ts_fixture("const f = «<const T,>»(x«:T») => x;", true)
+    ts_fixture("const f = «<const T,>»(x«: T»)«: T» => x;", true)
+    ts_fixture("const f = «<const T extends object>»(x«: T»)«: T» => x;", true)
+}
+
+priv fn ts_relocated(src: str, expected: str) {
+    let one = strip_typescript("case.ts", src, TsStripOptions {})
+    assert one.changed && one.diagnostics.is_empty() && one.code == expected
+    assert ts_aligned(src, one.code)
+    ts_fixture(expected, false)
+}
+
+test "strip_typescript: ASI barriers and multiline arrow returns" {
+    ts_relocated("const x = 1\ninterface T {}\n/abc/.test(y);", "const x = 1\n;             \n/abc/.test(y);")
+    ts_relocated("const x = 1\ntype T = string\n/ab as T/.test(y);", "const x = 1\n;              \n/ab as T/.test(y);")
+    ts_relocated("const f = (x: number):\n number => x;", "const f = (x          \n      ) => x;")
+    ts_relocated("const f = (x: number):\r\n Foo<T> => x;", "const f = (x          \r\n      ) => x;")
+    ts_relocated("const f = (): {\n x: number\n} => ({x:1});", "const f = (    \n          \n) => ({x:1});")
+    ts_relocated("const f = ():\n T/*c*/ => 1;", "const f = (  \n )/*c*/ => 1;")
+    ts_relocated("const f = (x)\n: T => x;", "const f = (x \n  ) => x;")
+    ts_fixture("const f = cond ? ()«: number» => 1 : ()«: number» => 2;", false)
+    ts_fixture("const f = ok ? (x)«: number» => 1 : () => 2;", false)
+    ts_fixture("const f = ok ? ()«: number» => 1 : () => 2;", false)
+    ts_fixture("const f = ok ? f() : a => a ? b : c;", false)
+    ts_fixture("const f = ok ? (x) : a => a ? b : c;", false)
+    ts_fixture("const f = ok ? (x) : x => x;", false)
+}
+
+test "strip_typescript: language selects calls and comparisons independently of spacing" {
+    let calls = "fn<T>(z); fn <T> (z); fn < T > (z); x < y > (z);"
+    let paths: Vec<str> = ["input.ts", "input.tsx", "input.js", "input.jsx", "input.mjs", "input.cjs"]
+    for path in paths {
+        let ts = path.ends_with(".ts") || path.ends_with(".tsx")
+        let opts = TsStripOptions { allow_jsx: path.ends_with("x") }
+        let one = strip_typescript(path, calls, opts)
+        assert one.changed == ts && one.diagnostics.is_empty()
+        if ts {
+            assert one.code == "fn   (z); fn     (z); fn       (z); x       (z);"
+        } else { assert one.code == calls }
+        let two = strip_typescript(path, one.code, opts)
+        assert two.code == one.code && !two.changed && two.diagnostics.is_empty()
+    }
+    ts_relocated("const v = x as number<y>(z);", "const v = (x        <y)>(z);")
+    ts_relocated("const v = a + x as number < y > (z);", "const v = (a + x         < y) > (z);")
+    ts_relocated("a + x as number<y>(z);", "(a + x        <y)>(z);")
+    ts_relocated("foo()\nx as number < y > (z);", "foo()\n;(x        < y) > (z);")
+    let src = "const v = x as number<y>(z);"
+    let exact = strip_typescript("case.tsx", src, TsStripOptions { limits: CompileLimits { max_output_bytes: src.len() } })
+    assert exact.code == "const v = (x        <y)>(z);" && exact.diagnostics.is_empty()
+    let short = strip_typescript("case.tsx", src, TsStripOptions { limits: CompileLimits { max_output_bytes: src.len() - 1u64 } })
+    assert short.code.is_empty() && short.diagnostics[0u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
+    ts_fixture("const f = ok ? ()«: number» => foo«<T,U>»() : ()«: number» => 2;", false)
+    ts_fixture("const a = (class C {} / (v «as T») / b);", false)
+    ts_fixture("const fn = foo«<T> as X»;", false)
+    ts_relocated("const a = 1\ninterface A{}\ninterface B{}\n/ab!/.test(\"abc\");",
+        "const a = 1\n             \n;            \n/ab!/.test(\"abc\");")
 }
