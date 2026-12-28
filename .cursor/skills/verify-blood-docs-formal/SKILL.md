@@ -55,7 +55,7 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `e6828e44fc8ba48456c73725b6ce7fe9fdcba1be`. Both sweeps and all six controls ran on this commit.
+Last verified compiler commit `bb826ae7b712f05858e3a3686beb4d8de4b6053b`. Both sweeps and all seven controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 

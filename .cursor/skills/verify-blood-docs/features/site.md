@@ -24,7 +24,7 @@ Call `Lookup.new(site)` and `plan_navigation(config, site, summaries, lookup)` f
 
 A listed path or a configured link may name a file (`guide.md`), a folder (`guide/`) or a route (`/guide`). `guide.md` and `guide/index.md` are never mixed up. A link looks in its own locale and version first. An empty link, a draft, or an address of another host without `external = true` is refused. Sidebars stop at 64 levels, and a page below that is reported. Problems are in `nav.issues`, and `nav.has_errors()` says whether to stop.
 
-Call `check_links(config, site, lookup, summaries)` for every link problem, or `check_page_links` for one page. Both return issues to pass through `locate`. `write_article(out, page, site, lookup)` copies a page's compiled HTML with its links rewritten. The compiled page itself keeps the links as written, so it stays valid when the base path, a slug or a prefix changes.
+Call `check_links(config, site, lookup, summaries)` for every link problem, or `check_page_links` for one page. Both return issues to pass through `locate`. For many issues on one page, use one `Locator`, which reads the source once. An image must point at an asset, never at a page. `write_article(out, page, site, lookup)` copies a page's compiled HTML with its links rewritten, at the positions the compiler recorded in `html_start`. The compiled page itself keeps the links as written, so it stays valid when the base path, a slug or a prefix changes.
 
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
@@ -57,6 +57,9 @@ test ! -s "$EV/site-check.stdout"
 
 "$SCRIPT" drive --expect-exit 1 site-broken -- site-driver check "$SKILL/fixtures/broken-site"
 diff "$SKILL/fixtures/broken-site/expected/check.txt" "$EV/site-broken.stdout"
+
+"$SCRIPT" drive site-html -- site-driver html "$SKILL/fixtures/site"
+diff "$SKILL/fixtures/site/expected/html.txt" "$EV/site-html.stdout"
 )
 ```
 

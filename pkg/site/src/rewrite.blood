@@ -2,81 +2,32 @@ namespace bdocs.site
 
 // CompiledPage.html holds links as the author wrote them, so that a cached page stays valid when
 // the base path, a slug or a prefix changes. They are replaced here, while the page is copied
-// into its shell.
-//
-// The compiler writes `<a href="` and `<img src="` itself and records each one in `page.links` in
-// the same order. Walking both together finds every destination without parsing HTML or resolving
-// anything twice. A tag that is not next in the list came from raw HTML. It is still rewritten
-// when some recorded link has the same destination, because the same text on the same page always
-// means the same place. Anything else is copied unchanged.
+// into its shell. The compiler records where each destination starts, so nothing has to be found
+// in the HTML, and links that came from raw HTML are copied unchanged.
 
-priv struct HrefMatcher {
-    priv scratch: std.bytes.Bytes,
-}
-
-priv fn HrefMatcher.matches(mut m: HrefMatcher, value: [u8], target: str) -> bool {
-    let raw: [u8] = target
-    if value.len() < raw.len() {
-        return false
-    }
-    m.scratch.clear()
-    html.escape_text_into(target, mut m.scratch)
-    value == m.scratch.view_of()
-}
-
-priv fn could_be(link: bdocs.compiler.ExtractedLink, is_image: bool) -> bool {
-    !is_image || link.kind is .Asset | .External
-}
-
-priv fn site_href(site: Site, lookup: Lookup, link: bdocs.compiler.ExtractedLink) -> Option<str> {
-    if link.kind is .External | .Mailto | .Anchor {
-        return .None
-    }
+priv fn site_href(site: Site, lookup: Lookup, from: str, link: bdocs.compiler.ExtractedLink) -> Option<str> {
     let .Some(route) = link.resolved_route else { return .None }
-    let .Some(target) = resolve_link(site, lookup, link.kind, route.path) else { return .None }
+    let .Some(target) = resolve_link(site, lookup, from, link.target, link.kind, link.is_image, route.path) else { return .None }
     let .Some(href) = site.href(target) else { return .None }
     .Some("$href${url_suffix(link.target)}")
 }
 
-/// Appends the page's compiled HTML with every internal link and asset pointing at its final URL.
-/// A link that resolves to nothing keeps the author's text.
+/// Appends the page's compiled HTML with every internal link and image pointing at its final URL.
+/// A link that resolves to nothing keeps the author's text. So does a link beyond the compiler's
+/// limit, but [[plan_site]] already refuses a page with `links_truncated`.
 pub fn write_article(mut out: html.Buffer, page: bdocs.compiler.CompiledPage, site: Site, lookup: Lookup) {
     let bytes: [u8] = page.html
-    let end = bytes.len()
-    let matcher = HrefMatcher { scratch: std.bytes.Bytes.new() }
-    let next = 0u64
     let copied = 0u64
-    let at = if page.links.is_empty() { end } else { std.bytes.find_byte(bytes, 0u64, end, '<') }
-    while at < end {
-        let rest = bytes[at..end]
-        let is_image = std.bytes.starts_with(rest, "<img src=\"")
-        if is_image || std.bytes.starts_with(rest, "<a href=\"") {
-            let from = at + if is_image { 10u64 } else { 9u64 }
-            let to = std.bytes.find_byte(bytes, from, end, '"')
-            let value = bytes[from..to]
-            let hit: Option<u64> = .None
-            if next < page.links.len() && could_be(page.links[next], is_image)
-                && matcher.matches(value, page.links[next].target) {
-                hit = .Some(next)
-                next += 1u64
-            } else {
-                for k in 0u64..page.links.len() {
-                    if could_be(page.links[k], is_image) && matcher.matches(value, page.links[k].target) {
-                        hit = .Some(k)
-                        break
-                    }
-                }
-            }
-            if hit is .Some(k) && site_href(site, lookup, page.links[k]) is .Some(href) {
-                out.raw_trusted(page.html[copied..from])
-                out.text(href)
-                copied = to
-            }
-            at = to
-        } else {
-            at += 1u64
+    let from = clean_source_path(page.source_path)
+    for link in page.links {
+        if link.kind is .External | .Mailto | .Anchor {
+            continue
         }
-        at = std.bytes.find_byte(bytes, at, end, '<')
+        if site_href(site, lookup, from, link) is .Some(href) {
+            out.raw_trusted(page.html[copied..link.html_start])
+            out.text(href)
+            copied = std.bytes.find_byte(bytes, link.html_start, bytes.len(), '"')
+        }
     }
-    out.raw_trusted(page.html[copied..end])
+    out.raw_trusted(page.html[copied..bytes.len()])
 }

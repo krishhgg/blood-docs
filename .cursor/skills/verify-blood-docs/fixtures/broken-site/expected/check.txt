@@ -2,6 +2,9 @@ error[BD_SITE_OUTPUT_COLLISION] guides/index.md:1:1: 'guides/README.md' and 'gui
   hint: give one of them a different slug or file name
 error[BD_SITE_OUTPUT_COLLISION] setup.md:3:1: 'guides/install.md' and 'setup.md' both write 'guides/install/index.html'
   hint: give one of them a different slug or file name
+error[BD_SITE_NAV_PAGE]: the sidebar lists 'guides/missing', but there is no such page
+error[BD_SITE_NAV_LINK]: the sidebar links to '//status.example.test', which is another host's address, so it needs 'external = true'
+error[BD_SITE_NAV_LINK]: the sidebar links to 'javascript:alert(1)', which is not a kind of address a sidebar can open
 error[BD_SITE_BROKEN_LINK] links.md:8:20: 'guides/missing.md' does not match any page (looked for '/guides/missing')
 error[BD_SITE_BROKEN_LINK] links.md:8:55: 'later.md' links to 'later.md', which is a draft
 error[BD_SITE_BROKEN_ANCHOR] links.md:10:26: '#nowhere' needs a heading with id 'nowhere', but 'links.md' has none

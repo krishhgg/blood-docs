@@ -92,9 +92,15 @@ priv fn print_navigation(
 }
 
 priv fn print_issues(input: Input, issues: [bdocs.site.Issue], mut out: std.text.Builder) {
+    let loc = bdocs.site.Locator.new()
+    let last: Option<u64> = .None
     for issue in issues {
-        let src = if issue.page is .Some(p) { input.sources[p].clone() } else { "" }
-        out.push_str(bdocs.core.format_diagnostic(issue.locate(src)))
+        if issue.page != last {
+            loc = bdocs.site.Locator.new()
+            last = issue.page
+        }
+        let diag = if issue.page is .Some(p) { loc.locate(issue, input.sources[p]) } else { issue.diagnostic.clone() }
+        out.push_str(bdocs.core.format_diagnostic(diag))
         out.push_str("\n")
     }
 }
@@ -102,8 +108,8 @@ priv fn print_issues(input: Input, issues: [bdocs.site.Issue], mut out: std.text
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, bdocs.core.ConfigError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 2u64 || (args[0u64] != "routes" && args[0u64] != "navigation" && args[0u64] != "check") {
-            std.sys.Stdio.eprintln("usage: site-driver routes|navigation|check SITE")
+        if args.len() != 2u64 || (args[0u64] != "routes" && args[0u64] != "navigation" && args[0u64] != "check" && args[0u64] != "html") {
+            std.sys.Stdio.eprintln("usage: site-driver routes|navigation|check|html SITE")
             return 2u8
         }
         let input = read_input(args[1u64])?
@@ -122,6 +128,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, bdocs.core.ConfigErr
             print_routes(site, mut out)
         } else if args[0u64] == "navigation" {
             print_navigation(input, site, nav, lookup, pages.view_of(), compiled.view_of(), mut out)
+        }
+        if args[0u64] == "html" {
+            for i in 0u64..compiled.len() {
+                if site.pages[i].address is .Some(address) {
+                    let article = html.Buffer.new()
+                    bdocs.site.write_article(mut article, compiled[i], site, lookup)
+                    out.push_str("<!-- ${address.output_path} -->\n${article.to_str()}")
+                }
+            }
         }
         let failed = site.has_errors()
         print_issues(input, site.issues.view_of(), mut out)

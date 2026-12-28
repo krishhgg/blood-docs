@@ -1,12 +1,18 @@
 namespace bdocs.site
 
-priv fn resolve_link(site: Site, lookup: Lookup, kind: bdocs.compiler.LinkKind, route: str) -> Option<Target> {
+/// What a link in the page `from` points at. An image only ever points at an asset.
+priv fn resolve_link(
+    site: Site, lookup: Lookup, from: str, target: str, kind: bdocs.compiler.LinkKind, is_image: bool, route: str,
+) -> Option<Target> {
     if kind == .Asset {
         if lookup.find_asset(route) is .Some(i) {
             return .Some(.Asset { index: i })
         }
+        if is_image {
+            return .None
+        }
     }
-    lookup.find(site, route)
+    find_wanted(lookup, site, wanted_link(from, target, route))
 }
 
 /// The fragment as a browser compares it with ids: percent-decoded, without any text directive.
@@ -15,18 +21,43 @@ priv fn decoded_anchor(anchor: str) -> str {
     let end = std.bytes.find(bytes, 0u64, bytes.len(), ":~:")
     let raw = anchor[0u64..end].clone()
     let text = ""
-    if (try std.url.decode_component(raw, mut text)) is .Ok(_) { text } else { raw }
+    if (try std.url.decode_segment(raw, mut text)) is .Ok(_) { text } else { raw }
+}
+
+/// Counts identical destinations in one block, going through a page's links once.
+priv struct RepeatCounter {
+    priv next: u64 = 0u64,
+    priv block: u64 = 0u64,
+    priv seen: Map<str, u64>,
+}
+
+/// How many links before `k` have the same destination in the same block. `k` must not go down.
+priv fn RepeatCounter.before(mut counter: RepeatCounter, links: [PageLink], k: u64) -> u64 {
+    if counter.next == 0u64 || links[k].span.start != counter.block {
+        // Links are in source order, so a block's links are together.
+        counter.seen.clear()
+        counter.block = links[k].span.start
+        while counter.next < k && links[counter.next].span.start != counter.block {
+            counter.next += 1u64
+        }
+    }
+    while counter.next < k {
+        let target = links[counter.next].target
+        counter.seen.insert(target.clone(), (counter.seen.get_cloned(target) ?? 0u64) + 1u64)
+        counter.next += 1u64
+    }
+    counter.seen.get_cloned(links[k].target) ?? 0u64
 }
 
 /// `#top` and an empty fragment always scroll to the top of a page.
 priv fn has_anchor(page: PageSummary, anchor: str) -> bool {
-    anchor.is_empty() || std.text.eq_ignore_ascii_case(anchor, "top") || page.heading_ids.contains(anchor)
+    anchor.is_empty() || std.text.eq_ignore_ascii_case(anchor, "top") || page.has_heading(anchor)
 }
 
 /// Heading ids are lower case with hyphens, so `#Max_Size` most likely meant `#max-size`.
 priv fn anchor_hint(page: PageSummary, anchor: str) -> Option<str> {
     let close = bdocs.compiler.slugify_heading(anchor)
-    if page.heading_ids.contains(close) { .Some("did you mean '#$close'?") } else { .None }
+    if page.has_heading(close) { .Some("did you mean '#$close'?") } else { .None }
 }
 
 /// Checks the links of page `i` against every page and asset. Pages can be checked in any order
@@ -39,6 +70,7 @@ pub fn check_page_links(
         return issues
     }
     let links = pages[i].links.view_of()
+    let repeats = RepeatCounter { seen: Map.new<str, u64>() }
     for k in 0u64..links.len() {
         let link = links[k]
         let code = ""
@@ -46,12 +78,15 @@ pub fn check_page_links(
         let hint: Option<str> = .None
         let landing: Option<u64> = if link.kind == .Anchor { .Some(i) } else { .None }
         if link.route is .Some(route) {
-            let found = resolve_link(site, lookup, link.kind, route)
+            let found = resolve_link(site, lookup, pages[i].source_path, link.target, link.kind, link.is_image, route)
             if found is .Some(.Page { index }) {
                 landing = .Some(index)
             } else if found is .Some(.Draft { index }) {
                 code = "BD_SITE_BROKEN_LINK"
                 message = "'${link.target}' links to '${pages[index].source_path}', which is a draft"
+            } else if found.is_none() && link.target.is_empty() {
+                code = "BD_SITE_MISSING_ASSET"
+                message = "the image has no address"
             } else if found.is_none() && link.kind == .Asset {
                 code = "BD_SITE_MISSING_ASSET"
                 message = "'${link.target}' does not match any file (looked for '$route')"
@@ -71,12 +106,7 @@ pub fn check_page_links(
         if code.is_empty() {
             continue
         }
-        let earlier = 0u64
-        for j in 0u64..k {
-            if links[j].span == link.span && links[j].target == link.target {
-                earlier += 1u64
-            }
-        }
+        let earlier = repeats.before(links, k)
         issues.push(Issue {
             diagnostic: bdocs.core.Diagnostic {
                 severity: if config.markdown.strict_links { .Error } else { .Warning },
