@@ -1,0 +1,166 @@
+namespace bdocs.compiler
+
+priv fn checked_fences(mut worker: MarkdownCompiler, src: str, opts: CompileOptions) -> CompiledPageWithFences {
+    let result = worker.compile_with_fences("docs/page.md", src, opts)
+    assert result.page == compile_markdown("docs/page.md", src, opts)
+    result
+}
+
+test "fences map raw info and full blocks to literal physical offsets in both dialects" {
+    let src = "\u{FEFF}---\r\ntitle: Café\r\n---\r\n> - ~~~~\tc&#43;\\+  名  \r\n>   <Card />\r\n>   ~~~~~  \r\n\r\n````\r```\r````\r~~~ \t \nx\n~~~\n```what?!\ny"
+    let expected: Vec<CodeFence> = [
+        CodeFence {
+            block: SourceSpan { start: 31u64, end: 78u64 },
+            info: SourceSpan { start: 35u64, end: 51u64 },
+            language: "c++",
+        },
+        CodeFence {
+            block: SourceSpan { start: 82u64, end: 95u64 },
+            info: SourceSpan { start: 86u64, end: 86u64 },
+            language: "",
+        },
+        CodeFence {
+            block: SourceSpan { start: 96u64, end: 108u64 },
+            info: SourceSpan { start: 99u64, end: 102u64 },
+            language: "",
+        },
+        CodeFence {
+            block: SourceSpan { start: 109u64, end: 120u64 },
+            info: SourceSpan { start: 112u64, end: 118u64 },
+            language: "what",
+        },
+    ]
+    let worker = MarkdownCompiler.new()
+    let md = checked_fences(mut worker, src, CompileOptions.default())
+    let mdx = checked_fences(mut worker, src, CompileOptions { dialect: .Mdx })
+    assert md.complete && md.fences == expected
+    assert mdx.complete && mdx.fences == expected
+    assert md.fences[0].info.slice_of(src) == .Some("\tc&#43;\\+  名  ")
+    assert md.fences[2].info.slice_of(src) == .Some(" \t ")
+    assert md.page.html.contains("class=\"language-c++\"")
+    assert md.page.html.contains("&lt;Card /&gt;")
+}
+
+test "fences preserve metadata spellings without interpreting them or scanning code as MDX" {
+    let worker = MarkdownCompiler.new()
+    let opts = CompileOptions { dialect: .Mdx }
+    let examples: Vec<(str, str)> = [
+        ("js title=\"x.js\" highlight={2}", "js"),
+        ("js title=\"x.js\" {2} showLineNumbers", "js"),
+        ("js filename=\"x.js\" {2} showLineNumbers", "js"),
+        ("js title=\"x.js\" {2}", "js"),
+        ("js{2}", "js2"),
+        ("js [x.js]", "js"),
+        ("js title=\"x.js\" lineNumbers", "js"),
+    ]
+    let markers: Vec<str> = ["```", "~~~"]
+    for (info, language) in examples {
+        for marker in markers {
+            let src = "$marker$info\nconst x = \"<Card />\";\nconsole.log(x) // [!code highlight]\n{site.Title2}\n<Card />\n$marker"
+            let result = checked_fences(mut worker, src, opts)
+            assert result.complete && result.fences.len() == 1u64
+            assert result.fences[0].block.slice_of(src) == .Some(src.clone())
+            assert result.fences[0].info.slice_of(src) == .Some(info.clone())
+            assert result.fences[0].language == language
+            assert result.page.html.contains("class=\"language-$language\"")
+            assert result.page.html.contains("&quot;&lt;Card /&gt;&quot;;\nconsole.log(x) // [!code highlight]\n")
+            assert result.page.plain_text == "const x = \"<Card />\"; console.log(x) // [!code highlight] {site.Title2} <Card />"
+            let hits = worker.compile_with_candidates("docs/page.md", src, opts)
+            assert hits.page == result.page && hits.complete && hits.candidates.is_empty()
+        }
+    }
+}
+
+test "fences keep exact capacity separate from loss and ignore raw, inline and indented code" {
+    let worker = MarkdownCompiler.new()
+    let opaque = "    ```js\n    <Card/>\n    ```\n\n\t~~~ts\n\n>     ```\n\n`~~~`\n\n<pre>\n```mdx\n</pre>\n"
+    let src = "~~~\n~~~\n\n```\n```\n\n$opaque"
+    for cap in 0u64..4u64 {
+        let opts = CompileOptions {
+            limits: CompileLimits { max_expanded_nodes: cap, max_diagnostics: 0u64 },
+        }
+        let result = checked_fences(mut worker, src, opts)
+        assert result.complete == (cap >= 2u64)
+        assert result.page.diagnostics.is_empty()
+        if result.complete {
+            assert result.fences.len() == 2u64
+            assert result.fences[0].info == SourceSpan { start: 3u64, end: 3u64 }
+            assert result.fences[1].info == SourceSpan { start: 12u64, end: 12u64 }
+        } else {
+            assert result.fences.is_empty()
+        }
+        let none = checked_fences(mut worker, opaque, opts)
+        assert none.complete && none.fences.is_empty()
+    }
+}
+
+test "fences survive split markers, split scalars and deferred references without changing other analyses" {
+    let worker = MarkdownCompiler.new()
+    let opts = CompileOptions { dialect: .Mdx, limits: CompileLimits { max_deferred_md_bytes: 512u64 } }
+    let .Ok(reg) = (try ComponentRegistry.new([ComponentBinding { name: "Card", id: "card" }])) else {
+        assert false
+        return
+    }
+    for pad in 500u64..512u64 {
+        let prefix = std.text.repeat("a", pad)
+        let src = "$prefix\n\n```js 名\r\n<Card/>\r\n```\r\n[go][id]\n\n> ~~~ts\n> {x}\n> ~~~\n\n[id]: /ok\n\n<Card/>"
+        let scan = worker.compile_with_candidates("docs/page.md", src, opts)
+        let sites = worker.compile_with_components("docs/page.md", src, opts, reg)
+        let result = checked_fences(mut worker, src, opts)
+        assert result.complete && result.fences.len() == 2u64
+        assert result.fences[0].block.start == pad + 2u64
+        assert result.fences[0].info.slice_of(src) == .Some("js 名")
+        assert result.fences[1].block.slice_of(src) == .Some("~~~ts\n> {x}\n> ~~~")
+        assert result.fences[1].info.slice_of(src) == .Some("ts")
+        assert result.page.links.len() == 1u64 && result.page.links[0].target == "/ok"
+        assert scan.complete && scan.page == result.page && scan.candidates.len() == 1u64
+        assert sites.complete && sites.page == result.page && sites.sites.len() == 1u64
+        assert sites.sites[0].id == .Some("card") && sites.sites[0].syntax.start == src.len() - 7u64
+        assert worker.compile_with_candidates("docs/page.md", src, opts) == scan
+        assert worker.compile_with_components("docs/page.md", src, opts, reg) == sites
+    }
+}
+
+test "fences discard every record on page errors or truncation and recover on reuse" {
+    let worker = MarkdownCompiler.new()
+    let cases: Vec<(str, CompileLimits, str)> = [
+        ("~~~", CompileLimits { max_input_bytes: 2u64 }, "BD_CMP_INPUT_TOO_LARGE"),
+        ("---\ntitle: [unterminated\n", CompileLimits {}, "BD_FM_ERROR"),
+        ("~~~\n~~~\n## H", CompileLimits { max_headings: 0u64 }, "BD_CMP_HEADINGS_LIMIT"),
+        ("~~~\n~~~\n\nmore text", CompileLimits { max_output_bytes: 26u64 }, "BD_CMP_OUTPUT_TOO_LARGE"),
+        ("~~~\n~~~\n\n[later]\n\n", CompileLimits { max_deferred_md_bytes: 0u64 }, "BD_CMP_DEFERRED_LIMIT"),
+        ("~~~\n~~~\n\n<script>alert(1)</script>", CompileLimits {}, "BD_SAFE_SCRIPT_FORBIDDEN"),
+        ("~~~\n~~~\n\n[a](a.pdf)", CompileLimits { max_links: 0u64 }, ""),
+    ]
+    for (src, limits, code) in cases {
+        let opts = CompileOptions {
+            allow_raw_html: true, limits: CompileLimits { max_diagnostics: 0u64, ..limits },
+        }
+        let result = checked_fences(mut worker, src, opts)
+        assert !result.complete && result.fences.is_empty()
+        if code.is_empty() {
+            assert result.page.links_truncated && result.page.diagnostics.is_empty()
+        } else {
+            assert result.page.diagnostics.len() == 1u64 && result.page.diagnostics[0].code == code
+        }
+        let next = checked_fences(mut worker, "~~~~~", CompileOptions.default())
+        assert next.complete && next.fences.len() == 1u64
+        assert next.fences[0].info == SourceSpan { start: 5u64, end: 5u64 }
+    }
+}
+
+test "fences reject a mismatched physical spelling even when the language and length agree" {
+    let src = "~~~js x\n~~~"
+    let scan = ScanCollector { mode: .Fences }
+    md.parse_events(src, .Gfm) { batch, mut _ =>
+        for i in 0u64..batch.events.len() {
+            if batch.events[i] is .Code { info, .. } {
+                let block = physical_event_span(batch, i, 0u64)
+                observe_fence(mut scan, block, batch, info, move "js", src, 0u64, 2u64)
+                assert scan.fences.len() == 1u64 && scan.mode == .Fences
+                observe_fence(mut scan, block, batch, info, move "js", "~~~js y\n~~~", 0u64, 2u64)
+            }
+        }
+    }
+    assert scan.mode == .Disabled
+}

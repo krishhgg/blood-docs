@@ -9,6 +9,7 @@ Use the Blood compiler API to build navigation, index readable text and track lo
 - HTTP and HTTPS destinations without `//` stay external. Embedded NULs become U+FFFD in both rendered URLs and asset metadata.
 - Ordered MDX candidate locations with physical half-open UTF-8 byte spans for the syntax and its name.
 - Exact component matches and misses against a reusable caller registry, with unchanged rendered output.
+- Ordered fenced code blocks, raw info strings and sanitized languages in Markdown and MDX.
 - Link truncation with suppressed warnings and reuse of the compiler.
 
 ## How to get to it (user POV)
@@ -20,6 +21,10 @@ For analysis, call `compile_with_candidates` with the same arguments and `dialec
 Build a `bdocs.compiler.ComponentRegistry` once from `ComponentBinding` entries. Names match `[A-Z][A-Za-z0-9]*`. The [reserved list](../../../../pkg/compiler/src/components.blood) compares names after ASCII lowercasing and covers HTML, SVG 2, MathML Core and selected legacy and presentation elements. For example, `Div`, `PATH` and `Mrow` are reserved. IDs are caller-defined symbols matching `[A-Za-z][A-Za-z0-9_-]{0,63}`. Aliases can share an ID. An invalid entry or duplicate exact name rejects the entire registry and reports the zero-based index.
 
 Call `compile_with_components(path, src, opts, registry)` with `dialect: .Mdx` and `allow_raw_html: false`. When `complete` is true, `sites` contains every self-closing candidate in source order. Each site has `syntax` and `name` spans and an owned `id`. A miss has `.None`, including reserved names. Paths count toward the same candidate limit but never appear in `sites`. Matching neither executes code nor changes the page, its hashes or dependencies.
+
+Call `compile_with_fences(path, src, opts)` to inventory languages or read the original metadata. Each `CodeFence` in `fences` has half-open UTF-8 spans into `src`. The `block` starts on the first backtick or tilde and stops before the line break of the last line in the parser event. It can include container prefixes on subsequent lines. An unclosed fence can extend to EOF. The compiler makes no claim about a closing marker or a contiguous code body.
+
+Use `info.slice_of(src)` for the exact bytes after the opening run, including leading and trailing spaces and tabs. Empty info has a zero-length span immediately after the run. Whitespace alone has a nonempty span. The separate `language` matches the HTML renderer. It decodes escapes and entities, skips leading bytes through ASCII space, takes the first token and keeps ASCII letters, digits, `_`, `+` and `-`. For example, `js{2}` yields `js2`. No metadata or aliases are interpreted.
 
 ## Driving it with verify-blood-docs.sh
 
@@ -103,12 +108,30 @@ pub fn main() -> u8 {
     let again = worker.compile_with_components(path, "<CARD/>\n\n<Card/>", opts, reg)
     if !again.complete || again.sites.len() != 2u64 || !again.sites[0].id.is_none()
         || again.sites[1].id != .Some("docs_card") { return 19u8 }
+    let code = "\u{FEFF}---\r\ntitle: Guide\r\n---\r\n> ~~~~  js{2} \t\r\n> <Card />\r\n> ~~~~\r\n\r\n```\n{x}"
+    let lost = worker.compile_with_fences(path, code, bdocs.compiler.CompileOptions {
+        limits: bdocs.compiler.CompileLimits { max_expanded_nodes: 1u64 },
+    })
+    if lost.complete || !lost.fences.is_empty() { return 20u8 }
+    let md = worker.compile_with_fences(path, code, bdocs.compiler.CompileOptions.default())
+    let inventory = worker.compile_with_fences(path, code, opts)
+    let opaque = worker.compile_with_candidates(path, code, opts)
+    if !md.complete || !inventory.complete || inventory.fences.len() != 2u64 || md.fences != inventory.fences
+        || md.page != worker.compile_page(path, code, bdocs.compiler.CompileOptions.default())
+        || inventory.page != opaque.page || !opaque.complete || !opaque.candidates.is_empty()
+        || !inventory.page.html.contains("class=\"language-js2\"") { return 21u8 }
+    let first = inventory.fences[0]
+    let last = inventory.fences[1]
+    if first.info.slice_of(code) != .Some("  js{2} \t") || first.language != "js2"
+        || last.block.slice_of(code) != .Some("```\n{x}") || !last.language.is_empty() { return 22u8 }
     provide { std.sys.SystemStdio } {
         let proof = "${page.plain_text} | ${route.path} | ${page.dependencies[0u64].path}\n"
         let targets = "${dest.links[0u64].kind} | ${dest.dependencies[0u64].path} | ${dest.dependencies[1u64].path}\n"
         let spans = "MDX [${a.syntax.start},${a.syntax.end}) [${b.syntax.start},${b.syntax.end})\n"
         let component = "Component [${analysis.sites[0].name.start},${analysis.sites[0].name.end}) $id\n"
-        let result = try std.sys.Stdio.write_out("$proof$targets$spans$component")
+        let fences = "Fences [${first.block.start},${first.block.end}) [${last.block.start},${last.block.end})\n"
+        let info = "Info [${first.info.start},${first.info.end}) [${last.info.start},${last.info.end})\n"
+        let result = try std.sys.Stdio.write_out("$proof$targets$spans$component$fences$info")
         if result is .Err(_) { return 6u8 }
     }
     0u8
@@ -121,6 +144,8 @@ grep -Fxq 'Guide Setup Next PDF cover | /docs/sub/next | docs/sub/book.pdf' "$EV
 grep -Fxq 'LinkKind.External | docs/sub/p�ic.png | docs/sub/p%00ic.png' "$EV/markdown-extraction.stdout"
 grep -Fxq 'MDX [31,44) [48,56)' "$EV/markdown-extraction.stdout"
 grep -Fxq 'Component [49,53) docs_card' "$EV/markdown-extraction.stdout"
+grep -Fxq 'Fences [29,62) [66,73)' "$EV/markdown-extraction.stdout"
+grep -Fxq 'Info [33,42) [69,69)' "$EV/markdown-extraction.stdout"
 )
 ```
 
@@ -128,5 +153,7 @@ grep -Fxq 'Component [49,53) docs_card' "$EV/markdown-extraction.stdout"
 
 - The fixture must exit zero. Its exit codes distinguish truncation (1), reuse (2), navigation or text (3), routes or assets (4–5), output failure (6), external links (7), embedded NULs (8) and percent escapes (9). Codes 10–13 cover the dialect gate, overflow, page parity at exact capacity and candidate ranges.
 - Codes 14–19 check registry validation, page and range equality, ID lookup, raw HTML exclusion and case-sensitive reuse. With raw HTML enabled, component analysis always returns `complete=false` and no sites, even when candidate scanning finds tags.
+- Codes 20–22 check fence overflow, recovery at exact capacity, page equality, MDX opacity and physical spelling. Inline code, indented code and fence-like text inside raw blocks do not count. A page with no fences can be complete even at zero capacity.
+- Either dialect can produce a complete fence inventory. A lost record beyond `max_expanded_nodes`, an invalid mapping, truncated links or a page error returns `complete=false` and no fences.
 - Skip caching a page with `links_truncated` even when diagnostics are empty. Never publish or cache a page with an error diagnostic.
-- Markdown, a lost hit beyond `max_expanded_nodes`, link truncation and page errors all return `complete=false` and an empty vector. Never use incomplete results for expansion or caching.
+- For MDX candidate and component analysis, Markdown, a lost hit beyond `max_expanded_nodes`, link truncation and page errors all return `complete=false` and an empty vector. Never use incomplete results for expansion or caching.

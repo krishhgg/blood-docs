@@ -39,4 +39,4 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 - [JSX Transformation](jsx.md) — JavaScript preservation, located errors, key and child evaluation order, wide sibling lists, React element props and server rendering.
 - [CLI Basics](cli-basics.md) — `blood-docs` version banner, help output, and unknown command handling.
 - [Benchmark CLI](benchmark-cli.md) — `bdocs-bench` default parser baseline and opt-in retained `MarkdownCompiler` benchmark, multi-worker checksum determinism, zero-warmup summary clarity, and strict argument bounds.
-- [Markdown Extraction](markdown-extraction.md) — compiler API output, rendered link targets, route resolution, dependency completeness, compiler reuse, MDX candidate locations and opt-in component registry matching.
+- [Markdown Extraction](markdown-extraction.md) — compiler API output, rendered link targets, route resolution, dependency completeness, compiler reuse, MDX candidate locations, opt-in component registry matching and fenced code inventories.
