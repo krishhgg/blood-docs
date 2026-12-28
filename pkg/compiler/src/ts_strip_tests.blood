@@ -896,3 +896,117 @@ test "strip_typescript: readonly type members accept all property names" {
     let keys: Vec<str> = ["\"a\"", "'a'", "1", "[k: string]", "answer"]
     for key in keys { ts_fixture("const f=x=>x; console.log(f«<{readonly $key: number}>»(42));", true) }
 }
+
+test "strip_typescript: new statements and spreads require operands" {
+    let gaps: Vec<str> = ["\n", "\r\n", "\u{2028}", " /*\n*/ "]
+    for gap in gaps {
+        for jsx in [true, false] {
+            ts_fixture("const x«: number» = 1${gap}!/foo!/.test(\"foo!\") && console.log(42);", jsx)
+            ts_fixture("let n=1; n++${gap}!!/foo as T/.test(\"foo as T\");", jsx)
+            ts_fixture("const x=42${gap}!!false || console.log(x);", jsx)
+            ts_fixture("const enabled = true${gap}console.log(1), enabled ? 2 : 3;", jsx)
+            ts_fixture("const g=f«<T>»${gap}!!false || console.log(g);", jsx)
+            ts_fixture("const a=f «as () => void»${gap}!!false || console.log(a);", jsx)
+        }
+        ts_fixture("const x=1${gap}!<div>Hi! x as T</div>;", true)
+    }
+    ts_fixture("const m=[.../foo!/.exec(\"foo!\")«!»];", false)
+    ts_fixture("console.log(.../foo as T/.exec(\"foo as T\") || []);", true)
+    ts_fixture("const props={...!ready && {disabled:true}};", false)
+    ts_fixture("const el=<div {.../foo!/.exec(\"foo!\")} {...!ready && props}/>;", true)
+    ts_fixture("const view=[...<A>Hi! x as T</A>.props];", true)
+    ts_fixture("let n=24; const y=n«!» / (3 «as number») / 2; n++ / (3 «as number») / 2;", true)
+    ts_fixture("const\nx«:number»=1, y«:number»=2; const z = x«!»\n/ (3 «as number») / 2;", false)
+}
+
+test "strip_typescript: assertion boundaries survive erasure" {
+    let casts: Vec<str> = ["as object", "satisfies object", "as const", "as () => void", "as unknown as Function"]
+    let tails: Vec<str> = ["(console.log(1));", "[1].forEach(console.log);", "`tag`;"]
+    for cast in casts {
+        let spaces = ts_repeat(" ", cast.len() - 1u64)
+        let erased = if cast == "as unknown as Function" { "           ;          " } else { ";$spaces" }
+        for tail in tails {
+            ts_relocated("const a=f $cast\n$tail", "const a=f $erased\n$tail")
+        }
+        ts_relocated("class C { a=f $cast\n[1]=2 }", "class C { a=f $erased\n[1]=2 }")
+    }
+    ts_relocated("const x=1\ntype T=number;\n<T,>(v:T)=>v;console.log(x);",
+        "const x=1\n;             \n    (v  )=>v;console.log(x);")
+    ts_fixture("const a=f«!»\n(y); const b=g «as number»\n+ (3 «as number»);", false)
+    ts_fixture("const a=f «as () => void»\n/ (3 «as number») / 2;", false)
+}
+
+test "strip_typescript: opposing flat comparisons stay shallow" {
+    let less = ts_repeat("1 < 2,", 129u64)
+    let more = ts_repeat("2 > 1,", 129u64)
+    ts_fixture("const flags=[$less${more}false];", true)
+}
+
+test "strip_typescript: erased generic arrows respect restricted joins" {
+    for prefix in ["return", "return async", "throw", "yield", "const f=async"] {
+        ts_relocated("$prefix <T,>\n(x:T)=>x", "$prefix (   \n x  )=>x")
+        ts_relocated("$prefix <T,\n>(x:T)=>x", "$prefix (  \n  x  )=>x")
+        ts_relocated("$prefix <T,>/*\r\n*/(x:T)=>x", "$prefix (   /*\r\n*/ x  )=>x")
+    }
+    ts_fixture("function f(){ return\n«<T,>»(x«:T»)=>x }", true)
+    ts_fixture("const a=f«<T>»\n(x); const b=(f «as Function»)\n(x); const c=f«!»\n(x);", false)
+}
+
+test "strip_typescript property: unwrapped statements keep their boundaries" {
+    let first: Vec<str> = ["const x=1", "const x=42 as const", "let x: number=42", "const x=f satisfies () => void"]
+    let middle: Vec<str> = ["type A=number;", "interface T {}", "declare const y: string;", "type T=number; interface U {}"]
+    let last: Vec<str> = ["(log(42));", "[1].map(f);", "`abc`;", "!!false || log(1);", "<T,>(v:T)=>v;", "!/foo!/.test(s);"]
+    let gaps: Vec<str> = ["\r", "\r\n", "\n", "\u{2028}", "\u{2029}", " /*\n*/ "]
+    verify.property(seed: 1701u64, trials: 96u64, name: "ts_adjacent") { mut t =>
+        let gap = gaps[t.pick(gaps.len())]
+        let src = "${first[t.pick(first.len())]}$gap${middle[t.pick(middle.len())]}$gap${last[t.pick(last.len())]}"
+        let opts = TsStripOptions { allow_jsx: t.pick(2u64) == 1u64 }
+        let one = strip_typescript("fixture", src, opts)
+        let two = strip_typescript("fixture", one.code, opts)
+        t.show("src", src)
+        one.diagnostics.is_empty() && two.diagnostics.is_empty() && ts_aligned(src, one.code)
+            && one.code == two.code && !two.changed
+    }
+}
+
+test "strip_typescript: only a declaration or parameter owns a binding comma" {
+    ts_fixture("const o={let: a, var: 2, const: true}; console.log(o);", true)
+    ts_fixture("const o={let, var: 2};", false)
+    ts_fixture("const a=1 < 2, b«: boolean»=3 > 1, c«: number»=42;", false)
+    ts_fixture("const a=1\nrun(), ready ? yes() : no();", true)
+    ts_fixture("const a=1,\nb«: boolean»=ready ? yes() : no();", false)
+    ts_relocated("const a=1 as const\n[1].map(f), ready ? yes() : no();", "const a=1 ;       \n[1].map(f), ready ? yes() : no();")
+}
+
+test "strip_typescript: updates after ASI take regex operands while postfix updates divide" {
+    for op in ["++", "--"] {
+        for jsx in [false, true] {
+            ts_fixture("const n=0\n${op}/[<x/>!]/.exec(\"jx\").index;", jsx)
+            ts_fixture("const x=42 /*\r\n*/${op}/foo as T/.exec(\"foo as T\").index;", jsx)
+            ts_fixture("let n=12; n$op / (3 «as number») / 2;", jsx)
+        }
+    }
+}
+
+test "strip_typescript: flat comparisons before indexed values" {
+    let left = ts_repeat("1 < 2,", 129u64)
+    let right = ts_repeat("2 > [1],", 129u64)
+    ts_fixture("const a=[$left${right}false];", true)
+    ts_fixture("const a=[$left${right}f«<A,B>»(42)];", false)
+}
+
+test "strip_typescript: only committed type arguments consume the angle budget" {
+    for n in [127u64, 128u64, 129u64] {
+        let chain = ts_repeat("1 < ", n)
+        ts_fixture("const a=${chain}2;", false)
+        let open = ts_repeat("A<", n)
+        let close = ts_repeat(">", n)
+        if n <= 128u64 {
+            ts_fixture("«type T=${open}U$close;»", false)
+        } else {
+            let result = strip_typescript("a.ts", "type T=${open}U$close;", TsStripOptions { allow_jsx: false })
+            assert result.code.is_empty() && result.diagnostics.len() == 1u64
+            assert result.diagnostics[0u64].code == "BD_TS_DEPTH_LIMIT"
+        }
+    }
+}
