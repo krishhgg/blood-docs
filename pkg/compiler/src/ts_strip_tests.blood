@@ -485,3 +485,85 @@ test "strip_typescript: regex statements stay opaque while slash after a value d
     ts_fixture("const c = class C {} / (x «as number») / y;", true)
     ts_fixture("const v = obj.break\n / (x «as number») / y;", true)
 }
+
+test "strip_typescript: nested type arguments preserve runtime effects and erase signatures" {
+    let comparisons: Vec<str> = [
+        "const x=1,y=2; console.log(x < -y > (0));",
+        "let hits=0; class C { constructor(){hits++} } const x=n=>n; console.log(x < new C > (0), hits);",
+        "let hits=0; class C { constructor(){hits++} } const x=n=>n; console.log(x < new C() > (0), hits);",
+    ]
+    for src in comparisons { ts_fixture(src, false) }
+    let effects: Vec<str> = [
+        "[delete obj.p]", "{p: delete obj.p}", "(delete obj.p)", "[(delete obj.p)]",
+        "[void (delete obj.p)]", "`a\u{24}{delete obj.p}`",
+    ]
+    for effect in effects {
+        ts_fixture("const obj={p:1},x=n=>n; console.log(x < $effect > (0), \"p\" in obj);", false)
+        ts_fixture("const v = <p>{x < $effect > (0)}</p>;", true)
+    }
+    let arguments: Vec<str> = [
+        "-2", "-1.5e2", "-4n", "new () => string", "abstract new <T>(v:T) => T", "[number, string]",
+        "[x: number, y?: string, ...z: boolean[]]", "{a: string; b?: number}", "((x:T)=>T)[]",
+        "Array<Promise<string>>", "T extends U ? T : never", "typeof ns.x", "keyof T", "(string | number)[]",
+    ]
+    for ty in arguments { ts_fixture("const x=n=>n; console.log(x «< $ty >» (42));", false) }
+}
+
+test "strip_typescript: default exports walk object values and reject parameter properties" {
+    ts_fixture("export default {type:\"json\", x:2};", false)
+    ts_fixture("export default {x:1 «as number»};", false)
+    ts_reject("export default {c:class C {constructor(public x:number){}}};", 40u64)
+}
+
+test "strip_typescript: declaration chains and blocks keep statements separate" {
+    let head = "function f(){return ()=>console.log(\"called\")} f()\n"
+    ts_relocated("${head}type A = number;\ntype B = number;\n(console.log(\"keep\"))",
+        "${head}                \n;               \n(console.log(\"keep\"))")
+    ts_relocated("${head}type A = number;\ninterface B {}\n(console.log(\"keep\"))",
+        "${head}                \n;             \n(console.log(\"keep\"))")
+    ts_relocated("const x=1,y=2,z=0; if(false) {} x as number < y > (z);",
+        "const x=1,y=2,z=0; if(false) {} (x         < y) > (z);")
+    ts_relocated("class A {} x as number < y > (z);", "class A {} (x         < y) > (z);")
+    ts_relocated("interface Foo {} x as number < y > (z);", "                 (x         < y) > (z);")
+    ts_relocated("type Foo = number; x as number < y > (z);", "                   (x         < y) > (z);")
+    ts_relocated("${head}type T=number;\nx as number < y > (z);",
+        "${head}              \n;(x        < y) > (z);")
+}
+
+test "strip_typescript: lexical context survives function generics and return annotations" {
+    ts_fixture("let n=0; class C { m()«: void» { {} /foo!/.test(\"foo!\") && n++; } } new C().m(); console.log(n);", false)
+    ts_fixture("let n=0; const a={m()«:void» { {} /foo!/.test(\"foo!\") && n++ }}; a.m(); console.log(n);", true)
+    ts_fixture("const x=1; const f = function«<T>»() {} / (x «as number») / 2; console.log(f);", false)
+    ts_fixture("const x=1; const f = async function fun«<T>»() «: Promise<void>» {} / (x «as number») / 2; console.log(f);", false)
+}
+
+test "strip_typescript: instantiation operators and contextual method names" {
+    ts_fixture("const f = «<T>»(x«:T») => x; console.log(f«<number>» instanceof Function);", false)
+    ts_fixture("const f=«<T>»(x«:T»)=>x; const obj={[f]:true}; console.log(f«<number>» in obj);", false)
+    ts_fixture("const obj={ if(x«:number») { return x; } }; console.log(obj.if(3));", false)
+    ts_fixture("class C { 0(x«:number»)«: number» { return x; } } console.log(new C()[0](5));", true)
+    ts_fixture("const obj={ 9(x«:number»)«:number»{return x},while(x«:number»){return x} }; console.log(obj[9](2),obj.while(1));", false)
+    ts_fixture("const x=2; const f = function«<T>»() {} / (x «as number») / 2;", false)
+    ts_fixture("const v = <div><p>{x < -y > (0)}</p><p>{x < [delete obj.p] > (0)}</p></div>;", true)
+}
+
+test "strip_typescript: semicolonless bindings and modules precede regex statements" {
+    let prefixes: Vec<str> = [
+        "let x", "var x", "let x, y", "export {}", "export let x", "import \"node:fs\"",
+        "import * as fs from \"node:fs\"", "import { readFile } from \"node:fs\"",
+        "export { readFile } from \"node:fs\"", "export * from \"node:fs\"",
+        "let x«: number»", "let x = 1, y«: number»", "var x, y = 3, z", "export let x«!: number»",
+        "export { readFile as r } from \"node:fs\"",
+    ]
+    for prefix in prefixes {
+        ts_fixture("$prefix\n/foo!/.test(\"foo!\") ? console.log(true) : console.log(false);", true)
+        ts_fixture("$prefix\n/x as T/.test(\"x as T\") ? console.log(true) : console.log(false);", true)
+    }
+    let initialized: Vec<str> = [
+        "let x = 24", "var x = 24", "export let x = 24", "let k = 1, x«: number» = 24",
+        "const x = 24", "let x = (24)", "let x = {v:24}.v", "let x = 24 «as number»",
+    ]
+    for prefix in initialized { ts_fixture("$prefix\n / (3 «as number») / 2; console.log(x);", true) }
+    ts_fixture("export default 24\n / (3 «as number») / 2;", true)
+    ts_fixture("export default {}\n / (3 «as number») / 2;", true)
+}
