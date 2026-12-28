@@ -10,6 +10,14 @@ priv fn count_diag_code(diags: [bdocs.core.Diagnostic], code: str) -> u64 {
     n
 }
 
+test "an empty Markdown document has no extracted content" {
+    let page = compile_markdown("empty.md", "", CompileOptions.default())
+    assert page.plain_text == ""
+    assert page.toc.is_empty()
+    assert page.links.is_empty()
+    assert page.dependencies.is_empty()
+}
+
 test "compile_markdown renders all GFM blocks, tight vs loose lists, tasks, ordered start, and tables" {
     let doc = """
 # Heading One
@@ -65,8 +73,9 @@ const ok = true;
     assert page.body_offset == 0u64
     assert !page.requires_js
     assert page.script_policy == .NoScripts
-    assert page.plain_text == ""
-    assert page.toc.is_empty()
+    assert page.plain_text == "Heading One Heading Two code Paragraph with em, strong, del, a < b & c, and soft break plus hard break. Outer quote Inner quote tight one tight two nested item loose one loose two shipped pending third fourth fn main() { println!(\"<ok & \\\"safe\\\">\"); } int x = 1; const ok = true; Plain Left Center Right a x|y p|q 9 short"
+    assert page.toc.len() == 1u64
+    assert page.toc[0u64] == TocEntry { level: 2u64, id: "heading-two-code", text: "Heading Two code" }
     assert page.links.is_empty()
     assert page.dependencies.is_empty()
     assert page.diagnostics.is_empty()
@@ -162,6 +171,21 @@ test "compile_markdown handles links, nested image alt text, autolinks, and unsa
     assert page.html.contains("<a href=\"https://www.example.com\">www.example.com</a>")
     assert page.html.contains("javascript:alert(1)")
 
+    assert page.links.len() == 6u64
+    assert page.links[0u64].text == "Safe link"
+    assert page.links[0u64].target == "https://example.com/a?x=1&y=2"
+    assert page.links[1u64].anchor == .Some("top")
+    assert page.links[2u64].text == "outer bold code inner"
+    assert page.links[3u64].target == "https://blood.test"
+    assert page.links[4u64].kind == .Mailto
+    assert page.links[4u64].target == "mailto:user@example.com"
+    assert page.links[4u64].text == "user@example.com"
+    assert page.links[5u64].target == "https://www.example.com"
+    assert page.links[5u64].text == "www.example.com"
+    assert page.dependencies.len() == 1u64
+    assert page.dependencies[0u64].path == "a.png"
+    assert page.plain_text.contains("outer bold code inner bad pic https://blood.test user@example.com www.example.com")
+
     // 4 unsafe links + 1 unsafe image + 1 unsafe autolink = 6 BD_MD_UNSAFE_URL warnings
     assert count_diag_code(page.diagnostics.view_of(), "BD_MD_UNSAFE_URL") == 6u64
 }
@@ -248,6 +272,10 @@ test "MarkdownCompiler reuse resets reference links, heading IDs, buffers, and e
     let r3 = comp.compile_page("p3.md", page3_src, opts)
     let f3 = compile_markdown("p3.md", page3_src, opts)
     assert r3 == f3
+    assert r1.links[0u64].target == "https://a.test"
+    assert r2.links.is_empty()
+    assert r3.links[0u64].target == "https://b.test"
+    assert r3.links[0u64].text == "other"
     assert r3.html.contains("<a href=\"https://b.test\">other</a>")
 }
 
@@ -837,4 +865,326 @@ test "compile_markdown budgets trimmed image destinations tightly at exact max_o
     )
     assert too_tight.html.len() <= 43u64
     assert count_diag_code(too_tight.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+}
+
+test "extraction skips raw markup, normalizes whitespace and preserves inline boundaries" {
+    let doc = """
+# Intro
+
+Body   <span>with</span>\t**bold**! [read   `now`](go.md)
+then   ![a *small* pic](./img.png).
+
+<div>raw block</div>
+
+    one\ttwo
+    three
+
+| A | B |
+| --- | --- |
+| C | D |
+"""
+    for allow in [false, true] {
+        let opts = CompileOptions { allow_raw_html: allow }
+        let page = compile_markdown("docs/index.md", doc, opts)
+        assert page.plain_text == "Intro Body with bold! read now then a small pic. one two three A B C D"
+        assert page.links.len() == 2u64
+        assert page.links[0u64].text == "read now"
+        assert page.links[1u64].text == "a small pic"
+    }
+    let nul = compile_markdown("s.md", "  café\x00x\r\n\r\n中文\t \n", CompileOptions.default())
+    assert nul.plain_text == "café\u{FFFD}x 中文"
+}
+
+test "extraction preserves source order, linked labels and first asset spans" {
+    let doc = """
+---
+title: Demo
+---
+## [Go ![icon](../img/a%20b.png) *now*](guide.md#part)
+
+![repeat](/img/a%20b.png?v=2) ![remote](https://cdn.io/icon.png)
+
+[PDF](./report.PDF) [data](../data.json) [PDF2](report.PDF#two)
+
+![bad](javascript:evil.png) [bad](javascript:evil.pdf)
+"""
+    let page = compile_markdown("docs/index.md", doc, CompileOptions.default())
+    assert page.plain_text == "Go icon now repeat remote PDF data PDF2 bad bad"
+    assert page.links.len() == 7u64
+    assert page.links[0u64].text == "Go icon now"
+    assert page.links[0u64].resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/guide" })
+    assert page.links[0u64].anchor == .Some("part")
+    assert page.links[1u64].text == "icon"
+    assert page.links[1u64].kind == .Asset
+    assert page.links[1u64].span.start >= page.body_offset
+    assert page.links[1u64].span.start < page.links[2u64].span.start
+    assert page.links[3u64].kind == .External
+    assert page.links[3u64].resolved_route.is_none()
+    assert page.dependencies.len() == 3u64
+    assert page.dependencies[0u64] == PageDependency {
+        kind: .Asset, path: "img/a b.png", span: page.links[1u64].span,
+    }
+    assert page.dependencies[1u64] == PageDependency {
+        kind: .Asset, path: "docs/report.PDF", span: page.links[4u64].span,
+    }
+    assert page.dependencies[2u64] == PageDependency {
+        kind: .Asset, path: "data.json", span: page.links[5u64].span,
+    }
+    assert count_diag_code(page.diagnostics.view_of(), "BD_MD_UNSAFE_URL") == 2u64
+}
+
+test "extraction caps links and dependencies, warns once and continues rendering" {
+    let doc = "[a](a.pdf)\n\n![b](b.png)\n\n[extra](c.json) <x@y.net>\n"
+    let comp = MarkdownCompiler.new()
+    for limit in [2u64, 0u64, 4u64] {
+        let opts = CompileOptions { limits: CompileLimits { max_links: limit } }
+        let page = comp.compile_page("cap.md", doc, opts)
+        assert page.links.len() == limit
+        assert page.links_truncated == (limit < 4u64)
+        assert page.dependencies.len() == std.num.min<u64>(limit, 3u64)
+        assert page.plain_text == "a b extra x@y.net"
+        assert page.html.contains("mailto:x@y.net")
+        if limit < 4u64 {
+            assert page.diagnostics.len() == 1u64
+            let diag = page.diagnostics[0u64]
+            assert diag.code == "BD_CMP_LINKS_LIMIT"
+            assert diag.severity == .Warning
+            assert diag.file == "cap.md"
+            assert diag.line == (if limit == 0u64 { 1u64 } else { 5u64 })
+        } else {
+            assert page.diagnostics.is_empty()
+        }
+    }
+}
+
+test "extraction rolls back all metadata at output and deferred limits and resets for reuse" {
+    let prefix = "## Keep\n\n![first](one.png)\n\n"
+    let path = "docs/page.md"
+    let expected = compile_markdown(path, prefix, CompileOptions.default())
+    let buf = std.text.Builder.from_str(prefix)
+    buf.push_str("<div>\n\n### Lost\n\n[discard](two.pdf) ![ghost](three.png)\n\n")
+    buf.push_str("[later]\n\n")
+    for _ in 0u64..40u64 {
+        buf.push_str("Waiting for the reference definition.\n\n")
+    }
+    buf.push_str("</div>\n\n[later]: later.md\n")
+    let doc = buf.finish()
+    let comp = MarkdownCompiler.new()
+    for deferred in [false, true] {
+        let limits = if deferred {
+            CompileLimits { max_deferred_md_bytes: 512u64 }
+        } else {
+            CompileLimits { max_output_bytes: 200u64 }
+        }
+        let page = comp.compile_page(path, doc, CompileOptions { allow_raw_html: true, limits })
+        let code = if deferred { "BD_CMP_DEFERRED_LIMIT" } else { "BD_CMP_OUTPUT_TOO_LARGE" }
+        assert count_diag_code(page.diagnostics.view_of(), code) == 1u64
+        assert page.html == expected.html
+        assert page.headings == expected.headings
+        assert page.toc == expected.toc
+        assert page.plain_text == expected.plain_text
+        assert page.links == expected.links
+        assert page.dependencies == expected.dependencies
+
+        let opts = CompileOptions { allow_raw_html: true }
+        let next = comp.compile_page(path, doc, opts)
+        assert next == compile_markdown(path, doc, opts)
+        assert next.toc[0u64].children[0u64].text == "Lost"
+        assert next.links.len() == 4u64
+        assert next.dependencies.len() == 3u64
+        assert next.dependencies[1u64].path == "docs/two.pdf"
+        assert page.plain_text == "Keep first"
+    }
+}
+
+test "extraction follows the emitted part of a link when open tags unwind" {
+    let opts = CompileOptions { limits: CompileLimits { max_output_bytes: 34u64 } }
+    let page = compile_markdown("f.md", "[ok **too long**](a.pdf)", opts)
+    assert count_diag_code(page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+    assert page.html == "<p><a href=\"a.pdf\">ok </a></p>\n"
+    assert page.plain_text == "ok"
+    assert page.links.len() == 1u64
+    assert page.links[0u64].text == "ok"
+    assert page.dependencies[0u64].path == "a.pdf"
+}
+
+test "heading limits stop at the first excess heading before registering duplicate IDs" {
+    let comp = MarkdownCompiler.new()
+    let doc = "# A\n# B\n# B\n"
+    for raw in [false, true] {
+        for limit in [1u64, 0u64, 2u64, 3u64] {
+            let opts = CompileOptions {
+                allow_raw_html: raw, toc_min_depth: 1u64,
+                limits: CompileLimits { max_headings: limit },
+            }
+            let page = comp.compile_page("one.md", doc, opts)
+            assert page.headings.len() == limit
+            assert page.toc.len() == limit
+            if limit < 3u64 {
+                assert page.diagnostics.len() == 1u64
+                let diag = page.diagnostics[0u64]
+                assert diag.code == "BD_CMP_HEADINGS_LIMIT"
+                assert diag.severity == .Error
+                assert diag.file == "one.md"
+                assert diag.line == limit + 1u64
+                assert diag.col == 3u64
+                let prefix = doc[0u64..limit * 4u64].clone()
+                let complete = compile_markdown("one.md", prefix, opts)
+                assert complete.diagnostics.is_empty()
+                assert page.html == complete.html
+                assert page.plain_text == complete.plain_text
+                assert page.toc == complete.toc
+            } else {
+                assert page.diagnostics.is_empty()
+                assert page.html.ends_with("<h1 id=\"b-1\">B</h1>\n")
+                assert page.headings[2u64].id == "b-1"
+            }
+        }
+    }
+}
+
+test "a heading must fit its full contents before it contributes HTML or metadata" {
+    let comp = MarkdownCompiler.new()
+    let prefix = "## Keep\n\n[asset](a.pdf)\n\n"
+    let doc = "${prefix}## [other](b.pdf) ![img](c.png) & end\n"
+    for raw in [false, true] {
+        let opts = CompileOptions { allow_raw_html: raw, limits: CompileLimits { max_output_bytes: 21u64 } }
+        let page = comp.compile_page("short.md", "# Hello\n", opts)
+        assert page.html == ""
+        assert page.headings.is_empty()
+        assert page.plain_text == ""
+        assert count_diag_code(page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+
+        let full = compile_markdown("f.md", doc, CompileOptions { allow_raw_html: raw })
+        let expected = compile_markdown("f.md", prefix, CompileOptions { allow_raw_html: raw })
+        // The last text fits before escaping '&', forcing rollback after both asset writes.
+        let capped = comp.compile_page("f.md", doc, CompileOptions {
+            allow_raw_html: raw, limits: CompileLimits { max_output_bytes: full.html.len() - 1u64 },
+        })
+        assert count_diag_code(capped.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+        assert capped.html == expected.html
+        assert capped.plain_text == expected.plain_text
+        assert capped.headings == expected.headings
+        assert capped.toc == expected.toc
+        assert capped.links == expected.links
+        assert capped.dependencies == expected.dependencies
+        assert comp.compile_page("f.md", doc, CompileOptions { allow_raw_html: raw }) == full
+    }
+    let nested = compile_markdown("q.md", "> kept\n>\n> ## Hello\n", CompileOptions {
+        limits: CompileLimits { max_output_bytes: 60u64 },
+    })
+    assert nested.html == "<blockquote>\n<p>kept</p>\n</blockquote>\n"
+    assert nested.plain_text == "kept"
+    assert nested.headings.is_empty()
+}
+
+test "extraction uses physical enclosing blocks for repeated labels, references and table links" {
+    let para = "[same](one.pdf) [same](two.pdf)\r\nthen [same][ref]"
+    let table = "| links |\r\n| --- |\r\n| [same](four.pdf) ![same](five.png) |"
+    let doc = "\u{FEFF}---\r\ntitle: Links\r\n---\r\n$para\r\n\r\n$table\r\n\r\n[ref]: three.pdf\r\n"
+    let page = compile_markdown("d/page.md", doc, CompileOptions.default())
+    assert page.diagnostics.is_empty()
+    assert page.links.len() == 5u64
+    assert page.dependencies.len() == 5u64
+    assert page.links[0u64].span.start == page.body_offset
+    assert (page.links[0u64].span.slice_of(doc) ?? "invalid") == para
+    assert page.links[2u64].target == "three.pdf"
+    assert (page.links[3u64].span.slice_of(doc) ?? "invalid") == "$table\r\n"
+    for i in 0u64..page.links.len() {
+        let block = if i < 3u64 { page.links[0u64].span } else { page.links[3u64].span }
+        assert page.links[i].text == "same"
+        assert page.links[i].span == block
+        assert page.dependencies[i].span == block
+    }
+}
+
+test "property: every raw-mode budget preserves the metadata of exactly the completed blocks" {
+    let blocks: Vec<str> = [
+        "## Café\n\n",
+        "[start](here.md) ![a](a.png)\n\n",
+        "### [PDF](b.pdf) & more\n\n",
+        "![repeat](a.png) [last](c.json)\n\n",
+    ]
+    let prefixes: Vec<CompiledPage> = []
+    let doc = ""
+    let opts = CompileOptions { allow_raw_html: true }
+    prefixes.push(compile_markdown("d/p.md", doc, opts))
+    for block in blocks {
+        doc = "$doc$block"
+        prefixes.push(compile_markdown("d/p.md", doc, opts))
+    }
+    let comp = MarkdownCompiler.new()
+    verify.property(seed: 1302u64, trials: 40u64, name: "extraction_output_prefix") { mut t =>
+        let cap = t.uint_span(0u64, prefixes[blocks.len()].html.len())
+        let page = comp.compile_page("d/p.md", doc, CompileOptions {
+            allow_raw_html: true, limits: CompileLimits { max_output_bytes: cap },
+        })
+        let i = blocks.len()
+        while i > 0u64 && prefixes[i].html.len() > cap {
+            i -= 1u64
+        }
+        let expected = prefixes[i]
+        page.html == expected.html && page.plain_text.len() <= cap
+            && page.plain_text == expected.plain_text && page.headings == expected.headings
+            && page.toc == expected.toc && page.links == expected.links
+            && page.dependencies == expected.dependencies
+    }
+}
+
+test "extraction regression: escaped document extensions use the source directory of index pages" {
+    let doc = "[next](next%2Emd?lang=en#top) [also](next.md?lang=en#top) [third](next.m%64)"
+    let page = compile_markdown("docs/sub/index.md", doc, CompileOptions.default())
+    assert page.links.len() == 3u64
+    assert page.links[0u64].target == "next%2Emd?lang=en#top"
+    assert page.links[0u64].anchor == .Some("top")
+    for link in page.links {
+        assert link.kind == .InternalPage
+        assert link.resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/sub/next" })
+    }
+    assert page.dependencies.is_empty()
+}
+
+test "extraction regression: escaped asset extensions preserve targets and deduplicate paths" {
+    let doc = "[report](report%2Epdf?v=1) [b](book.p%64f) [again](report.pdf) [literal](raw%252Epdf)"
+    let page = compile_markdown("docs/sub/index.md", doc, CompileOptions.default())
+    assert page.links.len() == 4u64
+    assert page.links[0u64].target == "report%2Epdf?v=1"
+    assert page.links[0u64].kind == .Asset
+    assert page.links[1u64].kind == .Asset
+    assert page.links[2u64].resolved_route == page.links[0u64].resolved_route
+    assert page.links[3u64].kind == .InternalPage
+    assert page.links[3u64].resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/raw%252Epdf" })
+    assert page.dependencies.len() == 2u64
+    assert page.dependencies[0u64].path == "docs/sub/report.pdf"
+    assert page.dependencies[1u64].path == "docs/sub/book.pdf"
+}
+
+test "extraction regression: suppressed warnings still mark incomplete links across worker reuse" {
+    let comp = MarkdownCompiler.new()
+    let opts = CompileOptions { limits: CompileLimits { max_links: 1u64, max_diagnostics: 0u64 } }
+    let page = comp.compile_page("p.md", "[first](page.md) ![Logo](logo.png)", opts)
+    assert page.html.contains("<img src=\"logo.png\"")
+    assert page.links.len() == 1u64
+    assert page.dependencies.is_empty()
+    assert page.diagnostics.is_empty()
+    assert page.links_truncated
+    let next = comp.compile_page("p.md", "![Logo](logo.png)", opts)
+    assert !next.links_truncated
+    assert next.dependencies.len() == 1u64
+}
+
+test "link truncation follows the retained prefix when an incomplete heading rolls back" {
+    let prefix = "[first](page.md)\n\n"
+    let doc = "${prefix}## ![Logo](logo.png) more\n"
+    let full = compile_markdown("p.md", doc, CompileOptions.default())
+    for raw in [false, true] {
+        let opts = CompileOptions {
+            allow_raw_html: raw,
+            limits: CompileLimits { max_links: 1u64, max_output_bytes: full.html.len() - 1u64 },
+        }
+        let page = compile_markdown("p.md", doc, opts)
+        assert count_diag_code(page.diagnostics.view_of(), "BD_CMP_OUTPUT_TOO_LARGE") == 1u64
+        assert page.html == compile_markdown("p.md", prefix, opts).html
+        assert !page.links_truncated
+    }
 }

@@ -54,6 +54,7 @@ Drive mapped journeys from [features/README.md](features/README.md) using the `d
 Feature journeys currently mapped:
 - [features/cli-basics.md](features/cli-basics.md)
 - [features/benchmark-cli.md](features/benchmark-cli.md)
+- [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for the Markdown compiler API.
 
 ## Evidence
 
