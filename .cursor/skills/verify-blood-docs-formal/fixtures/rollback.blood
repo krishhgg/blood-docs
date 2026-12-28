@@ -1,0 +1,191 @@
+namespace bdocs.bench
+
+// The expected snapshots are literal renderings of these four documents.
+// In particular, no call to the compiler supplies a cutoff or a metadata oracle.
+priv const PREFIX: str = "## K\n\n![B](b.png)\n\n"
+priv const LINK: str = "[![é](i.png)](go%2Emd#x) &"
+priv const H2: str = "<h2 id=\"k\">K</h2>\n"
+priv const IMAGE: str = "<p><img src=\"b.png\" alt=\"B\"></p>\n"
+priv const OPEN: str = "<a href=\"go%2Emd#x\">"
+priv const INNER: str = "<img src=\"i.png\" alt=\"é\">"
+
+@derive(Copy, Eq, Show)
+priv enum Doc { Paragraph, Heading, Raw, Deferred }
+
+priv fn source(doc: Doc) -> str {
+    match doc {
+        .Paragraph => "${PREFIX}$LINK\n",
+        .Heading => "${PREFIX}### $LINK\n",
+        .Raw => "${PREFIX}<div>\n\n### $LINK\n\n</div>\n",
+        .Deferred => "${PREFIX}<div>\n\n### X\n\n[Y](go%2Emd#x)\n\n![é](i.png)\n\n[ref]\n\n</div>\n",
+    }
+}
+
+priv struct Snapshot {
+    priv html: str = "",
+    priv text: str = "",
+    priv links: u64 = 0u64,
+    priv rolled_links: u64 = 0u64,
+    priv error: str = "BD_CMP_OUTPUT_TOO_LARGE",
+}
+
+// A paragraph can unwind at any complete inline write. A heading is atomic.
+// In raw mode only the entire balanced div can follow the clean prefix.
+priv fn expected(doc: Doc, bytes: u64, headings: u64) -> Snapshot {
+    if headings == 0u64 { return Snapshot { error: "BD_CMP_HEADINGS_LIMIT" } }
+    if bytes < H2.len() { return Snapshot {} }
+    let raw = doc == .Raw || doc == .Deferred
+    let base = "$H2$IMAGE"
+    if bytes < base.len() {
+        let empty = "${H2}<p></p>\n"
+        return Snapshot { html: if !raw && bytes >= empty.len() { empty } else { H2 }, text: "K" }
+    }
+    let kept = Snapshot { html: base.clone(), text: "K B", links: 1u64 }
+    let anchor = "$OPEN$INNER</a>"
+    if doc == .Paragraph {
+        let empty = "${base}<p></p>\n"
+        let opened = "${base}<p>${OPEN}</a></p>\n"
+        let linked = "${base}<p>$anchor</p>\n"
+        let full = "${base}<p>$anchor &amp;</p>\n"
+        if bytes < empty.len() { return kept }
+        if bytes < opened.len() { return Snapshot { html: empty, text: "K B", links: 1u64 } }
+        if bytes < linked.len() { return Snapshot { html: opened, text: "K B", links: 2u64 } }
+        if bytes < full.len() { return Snapshot { html: linked, text: "K B é", links: 3u64 } }
+        return Snapshot { html: full, text: "K B é &", links: 3u64, error: "" }
+    }
+    let start = if raw { "${base}<div>\n" } else { base }
+    if bytes < start.len() { return kept }
+    if headings == 1u64 {
+        kept.error = "BD_CMP_HEADINGS_LIMIT"
+        return kept
+    }
+    // Warnings count even the writes that the final checkpoint discards.
+    if doc == .Deferred {
+        let title = "${start}<h3 id=\"x\">X</h3>\n"
+        let opened = "${title}<p>${OPEN}</a></p>\n"
+        let before = "${title}<p>${OPEN}Y</a></p>\n"
+        let through = "${before}<p>$INNER</p>\n"
+        if bytes >= opened.len() { kept.rolled_links = 1u64 }
+        if bytes >= through.len() {
+            kept.rolled_links = 2u64
+            kept.error = "BD_CMP_DEFERRED_LIMIT"
+        }
+        return kept
+    }
+    let title = "${start}<h3 id=\"é\">"
+    let opened = "${title}${OPEN}</a></h3>\n"
+    let linked = "${title}$anchor</h3>\n"
+    if bytes >= opened.len() { kept.rolled_links = 1u64 }
+    if bytes >= linked.len() { kept.rolled_links = 2u64 }
+    let heading = "${title}$anchor &amp;</h3>\n"
+    let full = if raw { "${heading}</div>\n" } else { heading }
+    if bytes < full.len() { return kept }
+    Snapshot { html: full, text: "K B é &", links: 3u64, error: "" }
+}
+
+priv fn check_page(doc: Doc, page: bdocs.compiler.CompiledPage, want: Snapshot, limits: bdocs.compiler.CompileLimits) -> str {
+    if page.html.len() > limits.max_output_bytes { return "byte-budget" }
+    if page.html != want.html { return "html" }
+    if page.output_hash != bdocs.core.ContentHash.from_str(want.html) { return "output-hash" }
+    if page.plain_text != want.text { return "plain-text" }
+
+    // Physical byte offsets of the enclosing inline source, excluding heading syntax.
+    let start = match doc { .Paragraph => PREFIX.len(), .Heading => PREFIX.len() + 4u64, _ => PREFIX.len() + 11u64 }
+    let span = bdocs.compiler.SourceSpan.new(start, start + LINK.len())
+    let headings: Vec<bdocs.compiler.Heading> = []
+    let toc: Vec<bdocs.compiler.TocEntry> = []
+    if !want.html.is_empty() {
+        headings.push(bdocs.compiler.Heading { level: 2u64, id: "k", text: "K", span: bdocs.compiler.SourceSpan.new(3u64, 4u64) })
+        toc.push(bdocs.compiler.TocEntry { level: 2u64, id: "k", text: "K" })
+        if doc != .Paragraph && want.error.is_empty() {
+            headings.push(bdocs.compiler.Heading { level: 3u64, id: "é", text: "é &", span })
+            toc[0u64].children.push(bdocs.compiler.TocEntry { level: 3u64, id: "é", text: "é &" })
+        }
+    }
+    if page.headings != headings { return "headings" }
+    if page.toc != toc { return "toc" }
+
+    let first = bdocs.compiler.SourceSpan.new(6u64, 17u64)
+    let links: Vec<bdocs.compiler.ExtractedLink> = [
+        bdocs.compiler.ExtractedLink {
+            target: "b.png", kind: .Asset, text: "B", span: first,
+            resolved_route: .Some(bdocs.core.RoutePath { path: "/d/b.png" }),
+        },
+        bdocs.compiler.ExtractedLink {
+            target: "go%2Emd#x", kind: .InternalPage, anchor: .Some("x"), span,
+            text: if want.links == 3u64 { "é" } else { "" },
+            resolved_route: .Some(bdocs.core.RoutePath { path: "/d/go" }),
+        },
+        bdocs.compiler.ExtractedLink {
+            target: "i.png", kind: .Asset, text: "é", span,
+            resolved_route: .Some(bdocs.core.RoutePath { path: "/d/i.png" }),
+        },
+    ]
+    links.truncate(std.num.min<u64>(want.links, limits.max_links))
+    if page.links != links { return "links" }
+    let deps: Vec<bdocs.compiler.PageDependency> = []
+    if !links.is_empty() { deps.push(bdocs.compiler.PageDependency { path: "d/b.png", kind: .Asset, span: first }) }
+    if links.len() == 3u64 { deps.push(bdocs.compiler.PageDependency { path: "d/i.png", kind: .Asset, span }) }
+    if page.dependencies != deps { return "dependencies" }
+    let incomplete = want.links > limits.max_links
+    if page.links_truncated != incomplete { return "links-truncated" }
+
+    // A dropped link can warn before a later rollback. Errors have priority
+    // even with a zero diagnostic budget. The flag describes only retained HTML.
+    let errors: u64 = 0u64
+    let warnings: u64 = 0u64
+    for diag in page.diagnostics {
+        if diag.severity == .Error && diag.code == want.error { errors += 1u64 }
+        else if diag.severity == .Warning && diag.code == "BD_CMP_LINKS_LIMIT" { warnings += 1u64 }
+        else { return "diagnostic" }
+    }
+    if errors != (if want.error.is_empty() { 0u64 } else { 1u64 }) { return "error-count" }
+    let dropped = want.links + want.rolled_links > limits.max_links
+    let warn = dropped && limits.max_diagnostics > errors
+    if warnings != (if warn { 1u64 } else { 0u64 }) { return "link-warning" }
+    ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        let worker = bdocs.compiler.MarkdownCompiler.new()
+        let probe = "## K\n\n![other](i.png) ![B](b.png)"
+        let defaults = bdocs.compiler.CompileOptions.default()
+        let clean = bdocs.compiler.compile_markdown("d/probe.md", probe, defaults)
+        let count: u64 = 0u64
+        for doc in [Doc.Paragraph, Doc.Heading, Doc.Raw, Doc.Deferred] {
+            let src = source(doc)
+            for bytes in 0u64..164u64 {
+                for h in 0u64..4u64 {
+                    let want = expected(doc, bytes, h)
+                    for l in 0u64..5u64 {
+                        for d in 0u64..3u64 {
+                            let opts = bdocs.compiler.CompileOptions {
+                                allow_raw_html: doc == .Raw || doc == .Deferred,
+                                limits: bdocs.compiler.CompileLimits {
+                                    max_output_bytes: bytes, max_headings: h, max_links: l, max_diagnostics: d,
+                                    max_deferred_md_bytes: if doc == .Deferred { 0u64 } else { 512u64 },
+                                },
+                            }
+                            let fresh = bdocs.compiler.compile_markdown("d/index.md", src, opts)
+                            let reused = worker.compile_page("d/index.md", src, opts)
+                            let next = worker.compile_page("d/probe.md", probe, defaults)
+                            let failure = check_page(doc, fresh, want, opts.limits)
+                            if failure.is_empty() && reused != fresh { failure = "reuse-input" }
+                            if failure.is_empty() && next != clean { failure = "reuse-probe" }
+                            if !failure.is_empty() {
+                                std.sys.Stdio.eprintln("FAIL $failure $doc bytes=$bytes headings=$h links=$l diagnostics=$d")
+                                std.sys.Stdio.eprintln("expected HTML: ${want.html} expected text: ${want.text}")
+                                std.sys.Stdio.eprintln("fresh: $fresh\nreused: $reused\nprobe: $next")
+                                return 1u8
+                            }
+                            count += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("PASS $count cases")
+        0u8
+    }
+}
