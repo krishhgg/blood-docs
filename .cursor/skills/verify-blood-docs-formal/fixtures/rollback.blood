@@ -91,11 +91,14 @@ priv fn check_page(doc: Doc, page: bdocs.compiler.CompiledPage, want: Snapshot, 
 
     // Physical byte offsets of the enclosing inline source, excluding heading syntax.
     let start = match doc { .Paragraph => PREFIX.len(), .Heading => PREFIX.len() + 4u64, _ => PREFIX.len() + 11u64 }
-    let span = bdocs.compiler.SourceSpan.new(start, start + LINK.len())
+    // Build expected ranges directly so a constructor bug cannot change both sides.
+    let span = bdocs.compiler.SourceSpan { start, end: start + LINK.len() }
     let headings: Vec<bdocs.compiler.Heading> = []
     let toc: Vec<bdocs.compiler.TocEntry> = []
     if !want.html.is_empty() {
-        headings.push(bdocs.compiler.Heading { level: 2u64, id: "k", text: "K", span: bdocs.compiler.SourceSpan.new(3u64, 4u64) })
+        let title = bdocs.compiler.SourceSpan { start: 3u64, end: 4u64 }
+        if !page.headings.is_empty() && page.headings[0u64].span != title { return "heading-span" }
+        headings.push(bdocs.compiler.Heading { level: 2u64, id: "k", text: "K", span: title })
         toc.push(bdocs.compiler.TocEntry { level: 2u64, id: "k", text: "K" })
         if doc != .Paragraph && want.error.is_empty() {
             headings.push(bdocs.compiler.Heading { level: 3u64, id: "é", text: "é &", span })
@@ -105,7 +108,7 @@ priv fn check_page(doc: Doc, page: bdocs.compiler.CompiledPage, want: Snapshot, 
     if page.headings != headings { return "headings" }
     if page.toc != toc { return "toc" }
 
-    let first = bdocs.compiler.SourceSpan.new(6u64, 17u64)
+    let first = bdocs.compiler.SourceSpan { start: 6u64, end: 17u64 }
     let links: Vec<bdocs.compiler.ExtractedLink> = [
         bdocs.compiler.ExtractedLink {
             target: "b.png", kind: .Asset, text: "B", span: first,
