@@ -41,3 +41,4 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 - [Benchmark CLI](benchmark-cli.md) — `bdocs-bench` default parser baseline and opt-in retained `MarkdownCompiler` benchmark, multi-worker checksum determinism, zero-warmup summary clarity, and strict argument bounds.
 - [Markdown Extraction](markdown-extraction.md) — compiler API output, rendered link targets, route resolution, dependency completeness, page error and cache checks, compiler reuse, MDX candidate locations, opt-in component registry matching and fenced code inventories.
 - [Standalone Markdown Page](build-page.md) — render the Quickstart, check offline navigation and verify safe file replacement and recovery.
+- [Dependency Graph](dependency-graph.md) — which pages to compile, render, reuse and delete after a change, broken links, import cycles, output collisions, saved state and a 10,000-page planning benchmark.

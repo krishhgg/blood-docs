@@ -1,0 +1,71 @@
+namespace bdocs.graph
+
+priv const UNSEEN: u64 = std.u64.MAX
+
+/// Files grouped by import cycle, with every group after the groups it depends on.
+/// A file outside any cycle is a group of one.
+priv struct Groups {
+    priv members: Vec<u64> = [],
+    /// End of each group in `members`.
+    priv ends: Vec<u64> = [],
+    priv group_of: Vec<u64> = [],
+}
+
+/// Tarjan's algorithm with an explicit stack, so import depth cannot overflow the call stack.
+priv fn group_files(nodes: Vec<Node>) -> Groups {
+    let count = nodes.len()
+    let members = Vec.with_capacity<u64>(count)
+    let ends = Vec.with_capacity<u64>(count)
+    let group_of = Vec.filled<u64>(count, UNSEEN)
+    let seen_at = Vec.filled<u64>(count, UNSEEN)
+    let low = Vec.filled<u64>(count, UNSEEN)
+    let open: Vec<u64> = []
+    let visits: Vec<(u64, u64)> = []
+    let clock = 0u64
+    for root in 0u64..count {
+        if seen_at[root] != UNSEEN {
+            continue
+        }
+        visits.push((root, 0u64))
+        while visits.len() > 0u64 {
+            let top = visits.len() - 1u64
+            let (node, next) = visits[top]
+            if next == 0u64 {
+                seen_at[node] = clock
+                low[node] = clock
+                clock += 1u64
+                open.push(node)
+            }
+            if next < nodes[node].deps.len() {
+                visits[top] = (node, next + 1u64)
+                let dep = nodes[node].deps[next]
+                if seen_at[dep] == UNSEEN {
+                    visits.push((dep, 0u64))
+                } else if group_of[dep] == UNSEEN {
+                    low[node] = std.num.min<u64>(low[node], seen_at[dep])
+                }
+                continue
+            }
+            visits.truncate(top)
+            if top > 0u64 {
+                let (parent, _) = visits[top - 1u64]
+                low[parent] = std.num.min<u64>(low[parent], low[node])
+            }
+            if low[node] == seen_at[node] {
+                let at = open.len()
+                while at > 0u64 {
+                    at -= 1u64
+                    let member = open[at]
+                    group_of[member] = ends.len()
+                    members.push(member)
+                    if member == node {
+                        break
+                    }
+                }
+                open.truncate(at)
+                ends.push(members.len())
+            }
+        }
+    }
+    Groups { members, ends, group_of }
+}

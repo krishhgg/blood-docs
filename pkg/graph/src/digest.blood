@@ -1,0 +1,41 @@
+namespace bdocs.graph
+
+/// A 256-bit BLAKE3 digest. Build one from content, or fill `bytes` when loading a saved state.
+@derive(Copy, Eq, Hash, Show)
+pub struct Digest {
+    pub bytes: [u8; 32],
+}
+
+pub fn Digest.from_bytes(data: [u8]) -> Digest {
+    Digest { bytes: std.hash.blake3(data) }
+}
+
+pub fn Digest.from_str(text: str) -> Digest {
+    Digest.from_bytes(text)
+}
+
+/// Combines two digests in order, so `combine(a, b)` differs from `combine(b, a)`.
+pub fn Digest.combine(a: Digest, b: Digest) -> Digest {
+    let buf = std.bytes.Bytes.with_capacity(96u64)
+    buf.push_bytes(b"bdocs.graph.combine.v1\0")
+    buf.push_bytes(a.bytes)
+    buf.push_bytes(b.bytes)
+    Digest.from_bytes(buf.view_of())
+}
+
+/// Hashes `data` under `key`, which costs less than hashing both as one message.
+priv fn keyed_digest(key: Digest, data: [u8]) -> Digest {
+    Digest { bytes: std.hash.blake3_keyed(key.bytes, data) }
+}
+
+/// Formats the digest as 64 lowercase hexadecimal characters.
+pub fn Digest.to_hex(digest: Digest) -> str {
+    let out = ""
+    std.enc.push_hex(mut out, digest.bytes, 32u64)
+    out
+}
+
+/// All zeros, for an input that a build does not have.
+pub fn Digest.none() -> Digest {
+    Digest { bytes: [0u8; 32] }
+}

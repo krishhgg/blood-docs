@@ -56,6 +56,7 @@ Feature journeys currently mapped:
 - [features/cli-basics.md](features/cli-basics.md)
 - [features/benchmark-cli.md](features/benchmark-cli.md)
 - [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, page error and cache checks, MDX candidate locations, opt-in component registry matching and fenced code inventories.
+- [features/dependency-graph.md](features/dependency-graph.md) — release benchmark that checks build plans for a 10,000-page site.
 - [features/build-page.md](features/build-page.md) — publish the Quickstart, inspect the standalone page and recover from failed builds.
 
 ## Evidence
