@@ -1,0 +1,86 @@
+# JSX Transformation
+
+Compile JSX into JavaScript that imports React’s automatic runtime, then render the generated module on the server.
+
+## Sub-features
+
+- Preserve JavaScript comparisons, division and regular expressions inside methods named `class`.
+- Keep directives ahead of imports and select helpers for elements, fragments and keys after a spread.
+- Report mismatched closing tags with their source location and return no partial module.
+
+## How to get to it (user POV)
+
+Call `bdocs.compiler.transform_jsx(path, source, bdocs.compiler.JsxTransformOptions {})`. Inspect `diagnostics` before using `code`. With `auto_import: false`, supply the runtime bindings indicated by the `used_*` flags yourself.
+
+## Driving it with verify-blood-docs.sh
+
+After launch and doctor, run this block from the repository root with Node 22 on `PATH`. Export `JSX_NODE_MODULES` as the absolute path to an existing `node_modules` containing matching `react` and `react-dom` 19 packages and their dependencies. This journey uses them only to execute the result offline.
+
+```sh
+(
+set -eu
+SCRIPT=.cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh
+EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
+stage=$(mktemp -d "/tmp/blood-docs-verify-scratch-${RUN_ID}/jsx.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage/pkg/bench/src"
+cp workspace.blood package.lock "$stage/"
+cp -R pkg/core pkg/compiler pkg/cli "$stage/pkg/"
+cp pkg/bench/package.blood "$stage/pkg/bench/"
+cat > "$stage/pkg/bench/src/verify_jsx.blood" <<'BLOOD'
+namespace bdocs.bench
+
+pub fn main() -> u8 {
+    let path = "view.jsx"
+    let opts = bdocs.compiler.JsxTransformOptions {}
+    let plain = r#"export const matched = {class(){return /[<x/>]/.test("j")}}.class(); export const smaller = 8 / 2 < 5;"#
+    let keep = bdocs.compiler.transform_jsx(path, plain, opts)
+    if !keep.diagnostics.is_empty() || keep.code != plain || keep.used_jsx
+        || keep.used_jsxs || keep.used_fragment || keep.used_create_element { return 1u8 }
+    let body = r#"const view = {class(name,props){return <><b key="label">{name}</b><i {...props} key="note">!</i></>}};"#
+    let src = "'use client';\n$plain\n$body\nexport default view.class(\"Ada\", {title:\"ok\"});"
+    let out = bdocs.compiler.transform_jsx(path, src, opts)
+    if !out.diagnostics.is_empty() || !out.used_jsx || !out.used_jsxs
+        || !out.used_fragment || !out.used_create_element { return 2u8 }
+    if !out.code.starts_with("'use client';\nimport ") || !out.code.contains(plain) { return 3u8 }
+    let bad = bdocs.compiler.transform_jsx(path, "<p>\n</b>", opts)
+    if !bad.code.is_empty() || bad.diagnostics.len() != 1u64 { return 4u8 }
+    let d = bad.diagnostics[0u64]
+    if d.code != "BD_JSX_MISMATCHED_TAG" || d.severity != .Error
+        || d.file != path || d.line != 2u64 || d.col != 1u64 { return 5u8 }
+    provide { std.sys.Host } {
+        let write = try std.sys.Stdio.write_out(out.code)
+        if write is .Err(_) { return 6u8 }
+    }
+    0u8
+}
+BLOOD
+(cd "$stage" && "${BLOOD_BIN:-blood}" build bdocs.bench.main --release -o ./verify-jsx)
+"$SCRIPT" drive jsx-transform -- "$stage/verify-jsx"
+cp "$EV/jsx-transform.stdout" "$stage/view.mjs"
+ln -s "${JSX_NODE_MODULES:?set JSX_NODE_MODULES}" "$stage/node_modules"
+cat > "$stage/check.mjs" <<'JS'
+import assert from 'node:assert/strict';
+import { Fragment } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import view, { matched, smaller } from './view.mjs';
+
+assert.equal(matched, false);
+assert.equal(smaller, true);
+assert.equal(view.type, Fragment);
+assert.deepEqual(view.props.children.map(child => child.key), ['label', 'note']);
+const html = renderToStaticMarkup(view);
+assert.equal(html, '<b>Ada</b><i title="ok">!</i>');
+console.log(html);
+JS
+"$SCRIPT" drive jsx-runtime -- node "$stage/check.mjs"
+grep -Fxq '<b>Ada</b><i title="ok">!</i>' "$EV/jsx-runtime.stdout"
+)
+```
+
+Expect both exits to be zero. Inspect `jsx-transform.stdout` for the complete module and `jsx-runtime.stdout` for the rendered HTML. The release binary exits 4 or 5 if the malformed source produces partial code or fails to identify `</b>` at line 2, column 1 of `view.jsx`.
+
+## Gotchas
+
+- Pass JavaScript with JSX after stripping any TypeScript syntax. The transformer scans JavaScript context and does not validate the entire JavaScript grammar.
+- Execute only trusted fixtures. The compiler emits source without running it.
