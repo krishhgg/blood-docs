@@ -1010,3 +1010,90 @@ test "strip_typescript: only committed type arguments consume the angle budget" 
         }
     }
 }
+
+test "strip_typescript: statement blocks after automatic semicolons" {
+    let heads: Vec<str> = ["const n«: number»=1", "const n=1 «as const»", "let n«: Map<K,V>[]»",
+        "const n=f«<number>»", "const n=()=>{}", "«import type {T} from './dep.js'»", "import './dep.js'"]
+    for head in heads {
+        ts_fixture("$head\n{ if(ok) /foo!/.test(s); }\n/foo as T/.test(s);", false)
+        ts_fixture("$head /*\r\n*/ { if(ok) <div>Hi! x as T</div>; }\n<div>{x «as T»}!</div>;", true)
+    }
+    ts_fixture("function f(){return\n{ if(ok) /foo!/.test(s); }}", true)
+    ts_fixture("const obj=\n{value:24} / (3 «as number») / 2;", true)
+    ts_fixture("const v=ok ?\n{} :\n{} / (3 «as number») / 2;", false)
+    ts_fixture("const v=function f()\n{} / (3 «as number») / 2;", true)
+    ts_fixture("const v=class C\n{} / (3 «as number») / 2;", false)
+    ts_fixture("const obj=v «as»\n«{x:number}»; class Box«<T>»\n{ x«:T» }", true)
+}
+
+test "strip_typescript: optional calls take type arguments before JSX scanning" {
+    for jsx in [true, false] {
+        ts_fixture("function f«<T>»(v«:T»){return v} console.log(f?.«<number>»(2)); const age«: number» = 42;", jsx)
+        ts_fixture("const v=o?.fn?. /*a*/ «<A<B>>»(x «as A<B>»); const t«:T»=y;", jsx)
+        ts_fixture("f«<T>»?.(x); f?.(x); o?.[k]?.«<T>»(x);", jsx)
+    }
+    ts_fixture("const el=<div>{echo?.«<number>»(2)}</div>; const n«:number»=42;", true)
+    ts_fixture("const el=<div title={f?.«<string>»('Hi!')}>Hi! x as T</div>;", true)
+}
+
+test "strip_typescript: of belongs to the for header" {
+    for jsx in [false, true] {
+        ts_fixture("const of=()=>console.log(1), ready=true; const n=1\nof(), ready ? console.log(2) : console.log(3);", jsx)
+        ts_fixture("const n=1 «as const» /*\n*/ of(), ok ? 2 : 3;", jsx)
+        ts_fixture("let v«: void»\nof(), ready ? yes() : no();", jsx)
+        ts_fixture("const n=keyof\nof(), ready ? yes() : no();", jsx)
+        ts_fixture("«type T=keyof»\n«Props»\n/foo!/.test(s);", jsx)
+        ts_fixture("for(const of\nof /foo!/.exec(s) || []) console.log(of);", jsx)
+        ts_fixture("for (const x\nof xs) /foo!/.test(x); const y=o.of / (3 «as number») / 2;", jsx)
+    }
+}
+
+test "strip_typescript: default imports named type and from" {
+    for jsx in [false, true] {
+        ts_fixture("«import type from from './dep.js';» const x«: typeof from»=3;", jsx)
+        ts_fixture("«import type from» /*c*/ «from './dep.js';»", jsx)
+        ts_fixture("import type from './dep.js'; console.log(type);", jsx)
+        ts_fixture("import type, {«type T,»value} from './dep.js'; console.log(type,value);", jsx)
+        ts_fixture("import from from './dep.js'; console.log(from);", jsx)
+    }
+}
+
+test "strip_typescript: calls before blocks differ from generic method signatures" {
+    for gap in ["\n", " /*\n*/ ", ";\n"] {
+        for jsx in [false, true] {
+            ts_fixture("function id«<T>»(v«:T»){console.log(v)} id«<1>»(1)$gap{console.log(2)}", jsx)
+            ts_fixture("id«<number[]>»([1])$gap{console.log(2)}", jsx)
+            ts_fixture("id«<Map<string,number>>»(new Map())$gap{console.log(2)}", jsx)
+        }
+    }
+    ts_fixture("function id«<T extends object>»(v«:T»)\n{return v}", true)
+    ts_fixture("class C { id«<T extends object>»(v«:T»)\n{return v} }", false)
+    ts_fixture("const o={id«<T=number>»(v«:T»)\n{return v}};", true)
+}
+
+test "strip_typescript: mixed type depth crosses delimiter groups" {
+    for pair in ["()", "[]"] {
+        let left = ts_repeat("A<", 63u64)
+        let right = ts_repeat(">", 63u64)
+        let inner = "${pair[0u64..1u64]}${left}number$right${pair[1u64..2u64]}"
+        for n in [63u64, 64u64, 65u64] {
+            let open = ts_repeat("A<", n)
+            let close = ts_repeat(">", n)
+            let src = "type X=$open$inner$close;"
+            if n <= 64u64 { ts_fixture("«$src»", false) }
+            else {
+                let res = strip_typescript("test.ts", src, TsStripOptions { allow_jsx: false })
+                assert res.code.is_empty() && res.diagnostics.len() == 1u64
+                assert res.diagnostics[0u64].code == "BD_TS_DEPTH_LIMIT"
+            }
+        }
+    }
+}
+
+test "strip_typescript: class property names do not own the next method body" {
+    ts_fixture("const o={class:1, m(){if(true)/foo!/.test(s)}};", false)
+    ts_fixture("const o={class /*c*/ :1, m(){if(true)<div>Hi! x as T</div>}};", true)
+    ts_fixture("const o={class(){if(true)/foo!/.test(s)}};", true)
+    ts_fixture("const o={class«<T>»(x«:T»){if(true)/foo!/.test(s);return x}};", true)
+    ts_fixture("const C=class«<T>» { m(x«:T»){if(true)/foo!/.test(s);return x} };", true)
+}
