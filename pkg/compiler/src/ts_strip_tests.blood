@@ -1335,3 +1335,11 @@ test "strip_typescript: open comparisons leave division and assertions in expres
     ts_fixture("const a=2 < readonly / (x «as number») / 3;", true)
     ts_relocated("const a=2 < n as boolean\n(log(42));", "const a=2 < n ;         \n(log(42));")
 }
+
+test "strip_typescript: function bodies stay attached across multiline return types" {
+    for jsx in [false, true] {
+        ts_fixture("function f()«:number»\n{return 42} log(f());", jsx)
+        ts_fixture("function f()«:readonly»\n«number[]» /*\n*/ {return [42]} log(f());", jsx)
+        ts_fixture("function f(x«:unknown»)«:asserts x is number»\n{log(42)}", jsx)
+    }
+}

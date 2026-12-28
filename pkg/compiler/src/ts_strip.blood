@@ -423,6 +423,11 @@ priv fn TsTokens.goal(s: TsTokens, c: u8, newline: bool, operand: bool, jump: bo
         return TsGoal { operand: true, boundary: true }
     }
     let annotated = assertion == 0u64 && end == k
+    // Completing a return type leaves the function waiting for its body.
+    // A binding in the same position would instead precede a new block.
+    if annotated && c == '{' && s.at(declaration) == "function" {
+        return TsGoal { operand: false }
+    }
     let bare = binding > 0u64 && ts_word(s.at(binding)) && binding + 1u64 == k
     if bare && argument == binding && c == '{' {
         let (_end, pending) = s.type_progress(argument, false, mut cursor)
