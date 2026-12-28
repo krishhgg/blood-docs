@@ -8,6 +8,7 @@ Use the Blood compiler API to build navigation, index readable text and track lo
 - Document routes and deduplicated asset dependencies for encoded URLs.
 - HTTP and HTTPS destinations without `//` stay external. Embedded NULs become U+FFFD in both rendered URLs and asset metadata.
 - Ordered MDX candidate locations with physical half-open UTF-8 byte spans for the syntax and its name.
+- Exact component matches and misses against a reusable caller registry, with unchanged rendered output.
 - Link truncation with suppressed warnings and reuse of the compiler.
 
 ## How to get to it (user POV)
@@ -15,6 +16,10 @@ Use the Blood compiler API to build navigation, index readable text and track lo
 Call `bdocs.compiler.MarkdownCompiler.new()` and pass a site-relative source path, Markdown and compile options to `compile_page`. Inspect the returned `CompiledPage`.
 
 For analysis, call `compile_with_candidates` with the same arguments and `dialect: .Mdx`. The result contains the same `page`, a `candidates` vector and a `complete` flag. Use `hit.syntax.slice_of(src)` and `hit.name.slice_of(src)` on the original document including any BOM and frontmatter. A whole paragraph such as `{site.Title2}` or an isolated raw block such as `<Card />` can match. This performs no lookup or evaluation. Even `<DIV />` can match.
+
+Build a `bdocs.compiler.ComponentRegistry` once from `ComponentBinding` entries. Names match `[A-Z][A-Za-z0-9]*`. The [reserved list](../../../../pkg/compiler/src/components.blood) compares names after ASCII lowercasing and covers HTML, SVG 2, MathML Core and selected legacy and presentation elements. For example, `Div`, `PATH` and `Mrow` are reserved. IDs are caller-defined symbols matching `[A-Za-z][A-Za-z0-9_-]{0,63}`. Aliases can share an ID. An invalid entry or duplicate exact name rejects the entire registry and reports the zero-based index.
+
+Call `compile_with_components(path, src, opts, registry)` with `dialect: .Mdx` and `allow_raw_html: false`. When `complete` is true, `sites` contains every self-closing candidate in source order. Each site has `syntax` and `name` spans and an owned `id`. A miss has `.None`, including reserved names. Paths count toward the same candidate limit but never appear in `sites`. Matching neither executes code nor changes the page, its hashes or dependencies.
 
 ## Driving it with verify-blood-docs.sh
 
@@ -81,11 +86,29 @@ pub fn main() -> u8 {
     let b = scan.candidates[1]
     if a.kind != .Path || a.syntax.slice_of(src) != .Some("{site.Title2}") || a.name.slice_of(src) != .Some("site.Title2")
         || b.kind != .SelfClosing || b.syntax.slice_of(src) != .Some("<Card />") || b.name.slice_of(src) != .Some("Card") { return 13u8 }
+    let card = bdocs.compiler.ComponentBinding { name: "Card", id: "docs_card" }
+    let invalid = try bdocs.compiler.ComponentRegistry.new([
+        card.clone(), bdocs.compiler.ComponentBinding { name: "Div", id: "native" },
+    ])
+    if !(invalid is .Err(.ReservedName(1u64))) { return 14u8 }
+    let .Ok(reg) = (try bdocs.compiler.ComponentRegistry.new([card])) else { return 15u8 }
+    let analysis = worker.compile_with_components(path, src, opts, reg)
+    if !analysis.complete || analysis.page != scan.page || analysis.sites.len() != 1u64
+        || analysis.page.script_policy != .NoScripts || analysis.page.diagnostics[0].code != "BD_MD_RAW_HTML"
+        || analysis.sites[0].syntax != b.syntax || analysis.sites[0].name != b.name { return 16u8 }
+    let .Some(id) = analysis.sites[0].id else { return 17u8 }
+    let raw = bdocs.compiler.CompileOptions { dialect: .Mdx, allow_raw_html: true }
+    let skipped = worker.compile_with_components(path, src, raw, reg)
+    if skipped.complete || !skipped.sites.is_empty() || skipped.page != worker.compile_page(path, src, raw) { return 18u8 }
+    let again = worker.compile_with_components(path, "<CARD/>\n\n<Card/>", opts, reg)
+    if !again.complete || again.sites.len() != 2u64 || !again.sites[0].id.is_none()
+        || again.sites[1].id != .Some("docs_card") { return 19u8 }
     provide { std.sys.SystemStdio } {
         let proof = "${page.plain_text} | ${route.path} | ${page.dependencies[0u64].path}\n"
         let targets = "${dest.links[0u64].kind} | ${dest.dependencies[0u64].path} | ${dest.dependencies[1u64].path}\n"
         let spans = "MDX [${a.syntax.start},${a.syntax.end}) [${b.syntax.start},${b.syntax.end})\n"
-        let result = try std.sys.Stdio.write_out("$proof$targets$spans")
+        let component = "Component [${analysis.sites[0].name.start},${analysis.sites[0].name.end}) $id\n"
+        let result = try std.sys.Stdio.write_out("$proof$targets$spans$component")
         if result is .Err(_) { return 6u8 }
     }
     0u8
@@ -97,11 +120,13 @@ mv "$stage/verify-markdown" "$BIN/"
 grep -Fxq 'Guide Setup Next PDF cover | /docs/sub/next | docs/sub/book.pdf' "$EV/markdown-extraction.stdout"
 grep -Fxq 'LinkKind.External | docs/sub/p�ic.png | docs/sub/p%00ic.png' "$EV/markdown-extraction.stdout"
 grep -Fxq 'MDX [31,44) [48,56)' "$EV/markdown-extraction.stdout"
+grep -Fxq 'Component [49,53) docs_card' "$EV/markdown-extraction.stdout"
 )
 ```
 
 ## Gotchas
 
 - The fixture must exit zero. Its exit codes distinguish truncation (1), reuse (2), navigation or text (3), routes or assets (4–5), output failure (6), external links (7), embedded NULs (8) and percent escapes (9). Codes 10–13 cover the dialect gate, overflow, page parity at exact capacity and candidate ranges.
+- Codes 14–19 check registry validation, page and range equality, ID lookup, raw HTML exclusion and case-sensitive reuse. With raw HTML enabled, component analysis always returns `complete=false` and no sites, even when candidate scanning finds tags.
 - Skip caching a page with `links_truncated` even when diagnostics are empty. Never publish or cache a page with an error diagnostic.
 - Markdown, a lost hit beyond `max_expanded_nodes`, link truncation and page errors all return `complete=false` and an empty vector. Never use incomplete results for expansion or caching.
