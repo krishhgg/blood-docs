@@ -136,6 +136,8 @@ pub struct ExtractedLink {
     pub anchor: Option<str> = .None,
     pub kind: LinkKind,
     pub text: str,
+    /// Markdown inline events share the physical span of their enclosing block, including
+    /// the whole table for a cell and the use site for a reference link.
     pub span: SourceSpan,
 }
 
@@ -153,6 +155,7 @@ pub enum PageDependencyKind {
 pub struct PageDependency {
     pub path: str,
     pub kind: PageDependencyKind,
+    /// For Markdown assets, the enclosing block span of the first emitted occurrence.
     pub span: SourceSpan,
 }
 
@@ -168,9 +171,13 @@ pub struct CompiledPage {
     pub headings: Vec<Heading>,
     pub toc: Vec<TocEntry>,
     pub links: Vec<ExtractedLink>,
+    /// True when max_links dropped a link, even if the warning was suppressed.
+    /// Dependencies may be incomplete. A page with this flag must not be cached.
+    pub links_truncated: bool = false,
     pub dependencies: Vec<PageDependency>,
     pub requires_js: bool,
     pub script_policy: ScriptPolicy,
+    /// A page with any error diagnostic may be incomplete and must not be published or cached.
     pub diagnostics: Vec<bdocs.core.Diagnostic>,
     pub source_hash: bdocs.core.ContentHash,
     pub output_hash: bdocs.core.ContentHash,

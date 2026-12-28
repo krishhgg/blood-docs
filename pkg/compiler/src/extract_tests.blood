@@ -1,0 +1,130 @@
+namespace bdocs.compiler
+
+priv fn toc_fixtures(levels: [u64]) -> Vec<Heading> {
+    let headings: Vec<Heading> = []
+    for i in 0u64..levels.len() {
+        headings.push(Heading { level: levels[i], id: "h-$i", text: "Title $i", span: SourceSpan.empty(i) })
+    }
+    headings
+}
+
+test "build_toc handles leading deep headings, skipped levels, siblings and depth filters" {
+    let levels: Vec<u64> = [3u64, 2u64, 4u64, 3u64, 2u64]
+    let headings = toc_fixtures(levels.view_of())
+    let tree = build_toc(headings.view_of(), 2u64, 4u64)
+    assert tree.len() == 3u64
+    assert tree[0u64] == TocEntry { level: 3u64, id: "h-0", text: "Title 0" }
+    assert tree[1u64].id == "h-1"
+    assert tree[1u64].children.len() == 2u64
+    assert tree[1u64].children[0u64].id == "h-2"
+    assert tree[1u64].children[1u64].id == "h-3"
+    assert tree[2u64].id == "h-4"
+    assert tree[2u64].children.is_empty()
+
+    let filtered = build_toc(headings.view_of(), 3u64, 3u64)
+    assert filtered.len() == 2u64
+    assert filtered[0u64].id == "h-0"
+    assert filtered[1u64].id == "h-3"
+    assert build_toc(headings.view_of(), 5u64, 2u64).is_empty()
+    let empty: Vec<Heading> = []
+    assert build_toc(empty.view_of(), 1u64, 6u64).is_empty()
+}
+
+priv fn collect_preorder(nodes: [TocEntry], mut ids: Vec<str>) {
+    for node in nodes {
+        ids.push(node.id.clone())
+        collect_preorder(node.children.view_of(), mut ids)
+    }
+}
+
+test "property: TOC preorder contains every included heading exactly once" {
+    verify.property(seed: 1301u64, trials: 100u64, name: "toc_filtered_preorder") { mut t =>
+        let min_depth = t.uint_span(1u64, 6u64)
+        let max_depth = t.uint_span(1u64, 6u64)
+        let levels: Vec<u64> = []
+        let count = t.uint_span(0u64, 32u64)
+        for _ in 0u64..count {
+            levels.push(t.uint_span(1u64, 6u64))
+        }
+        let headings = toc_fixtures(levels.view_of())
+        let expected: Vec<str> = []
+        for h in headings {
+            if h.level >= min_depth && h.level <= max_depth {
+                expected.push(h.id.clone())
+            }
+        }
+        let tree = build_toc(headings.view_of(), min_depth, max_depth)
+        let ids: Vec<str> = []
+        collect_preorder(tree.view_of(), mut ids)
+        ids.len() == expected.len() && ids == expected
+    }
+}
+
+test "link classification trims controls and distinguishes anchors, mail and external destinations" {
+    let src = "docs/page.md"
+    assert classify_and_resolve_link(src, " \t#part#2\r\x7f", false) == LinkResolution {
+        kind: .Anchor, target: "#part#2", anchor: .Some("part#2"),
+    }
+    assert classify_and_resolve_link(src, "#", false) == LinkResolution { kind: .Anchor, target: "#" }
+    assert classify_and_resolve_link(src, "MAILTO:a@b.io", false) == LinkResolution {
+        kind: .Mailto, target: "MAILTO:a@b.io",
+    }
+    let external: Vec<str> = ["hTtP://a.io/#x", "HTTPS://e.io/a.jpg", "//cdn.io/a.svg#id", "TeL:1234"]
+    for url in external {
+        assert classify_and_resolve_link(src, url, true) == LinkResolution { kind: .External, target: url.clone() }
+    }
+}
+
+priv fn assert_page_route(src: str, url: str, expected: str, anchor: Option<str> = .None) {
+    assert classify_and_resolve_link(src, url, false) == LinkResolution {
+        kind: .InternalPage, target: url.clone(), anchor: anchor.clone(),
+        resolved_route: .Some(bdocs.core.RoutePath { path: expected.clone() }),
+    }
+}
+
+test "link resolution uses source paths for documents and route directories for clean URLs" {
+    let src = "docs/guides/intro.md"
+    assert_page_route(src, "page.md#section", "/docs/guides/page", .Some("section"))
+    assert_page_route(src, "./my%20guide.MDX?x#top", "/docs/guides/my%20guide", .Some("top"))
+    assert_page_route(src, "../other/README.md", "/docs/other")
+    assert_page_route(src, "/docs/index.MARKDOWN#", "/docs")
+    assert_page_route(src, "../../../up.md", "/up")
+    assert_page_route(src, "/docs/intro", "/docs/intro")
+    assert_page_route(src, "../api/auth", "/docs/api/auth")
+    assert_page_route(src, "/guides/install/", "/guides/install")
+    assert_page_route(src, "overview", "/docs/guides/overview")
+    assert_page_route(src, "?tab=1#top", "/docs/guides/intro", .Some("top"))
+    assert_page_route(src, "", "/docs/guides/intro")
+    assert_page_route("docs/sub/index.md", "next.md", "/docs/sub/next")
+    assert_page_route("docs/sub/index.md", "next", "/docs/next")
+    assert_page_route("docs/100%20#/intro.md", "café.md", "/docs/100%2520%23/caf%C3%A9")
+}
+
+test "asset paths are decoded exactly once after normalizing separators and clamping traversal" {
+    let src = "docs/sub/start.md"
+    let url = "..\\img/./my%20pic.SvG?v=3#logo"
+    assert classify_and_resolve_link(src, url, false) == LinkResolution {
+        kind: .Asset, target: url, anchor: .Some("logo"),
+        resolved_route: .Some(bdocs.core.RoutePath { path: "/docs/img/my%20pic.SvG" }),
+        asset_dep_path: .Some("docs/img/my pic.SvG"),
+    }
+    let image = classify_and_resolve_link(src, "/%2e%2e%2F..%5cimg/100%2520", true)
+    assert image.kind == .Asset
+    assert image.asset_dep_path == .Some("img/100%20")
+    assert image.resolved_route == .Some(bdocs.core.RoutePath { path: "/img/100%2520" })
+    let query = classify_and_resolve_link(src, "?v#x", true)
+    assert query.kind == .Asset
+    assert query.anchor == .Some("x")
+    assert query.asset_dep_path.is_none()
+    assert query.resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/sub/start" })
+    let extensions: Vec<str> = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico", "pdf", "zip",
+        "tar", "gz", "json", "yaml", "yml", "txt", "csv", "xml", "wasm", "mp4",
+        "webm", "mp3", "wav", "woff", "woff2", "ttf", "otf", "css", "js", "mjs",
+    ]
+    for ext in extensions {
+        let result = classify_and_resolve_link(src, "../../../file.$ext?download", false)
+        assert result.kind == .Asset
+        assert result.asset_dep_path == .Some("file.$ext")
+    }
+}
