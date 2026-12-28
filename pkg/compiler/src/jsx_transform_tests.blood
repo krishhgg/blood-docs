@@ -1,0 +1,237 @@
+namespace bdocs.compiler
+
+priv fn jsx_bare(src: str) -> JsxTransformResult {
+    transform_jsx("page.jsx", src, JsxTransformOptions { auto_import: false })
+}
+
+priv fn jsx_nest(n: u64, open: str, close: str) -> str {
+    let prefix = std.text.repeat(open, n)
+    let suffix = std.text.repeat(close, n)
+    "$prefix<Leaf />$suffix"
+}
+
+test "jsx depth guard includes expressions and fragments" {
+    let ok = jsx_bare(jsx_nest(127u64, "<>", "</>"))
+    assert ok.diagnostics.is_empty()
+    assert ok.used_fragment && ok.used_jsx
+    let nested = jsx_bare(jsx_nest(128u64, "<Box x={", "} />"))
+    assert nested.diagnostics.len() == 1u64
+    assert nested.diagnostics[0u64].code == "BD_JSX_DEPTH_LIMIT"
+    assert nested.code.is_empty()
+}
+
+test "jsx smoke" {
+    let a = jsx_bare("<div>Hello {name}!</div>")
+    assert a.code == r#"_jsxs("div", { children: ["Hello ", name, "!"] })"#
+    let b = jsx_bare("<X {...p} key={k}><i/>ok</X>")
+    assert b.code == r#"_createElement(X, { ...p, key: k }, _jsx("i", {}), "ok")"#
+    assert b.used_create_element && b.used_jsx && !b.used_jsxs
+    assert jsx_bare("<p><").diagnostics.len() == 1u64
+}
+
+priv fn jsx_case(source: str, expected: str) -> bool {
+    let result = jsx_bare(source)
+    result.diagnostics.is_empty() && result.code == expected
+}
+
+test "jsx intrinsic, member, fragment and prop forms" {
+    assert jsx_case(r#"<div/>"#, r#"_jsx("div", {})"#)
+    assert jsx_case(r#"<Counter />"#, r#"_jsx(Counter, {})"#)
+    assert jsx_case(r#"<UI.Card />"#, r#"_jsx(UI.Card, {})"#)
+    assert jsx_case(r#"<UI.Card.Title/>"#, r#"_jsx(UI.Card.Title, {})"#)
+    assert jsx_case(r#"<my-widget data-slot="left" />"#, r#"_jsx("my-widget", { "data-slot": "left" })"#)
+    assert jsx_case(r#"<svg:path xml:lang='en'/>"#, r#"_jsx("svg:path", { "xml:lang": "en" })"#)
+    assert jsx_case(r#"<input disabled className="btn" aria-label='go'/>"#, r#"_jsx("input", { disabled: true, className: "btn", "aria-label": "go" })"#)
+    assert jsx_case(r#"<Counter n={n + 1} onClick={() => setN(n + 1)}/>"#, r#"_jsx(Counter, { n: n + 1, onClick: () => setN(n + 1) })"#)
+    assert jsx_case(r#"<UI.Card icon={<Icon size={16} />}/>"#, r#"_jsx(UI.Card, { icon: _jsx(Icon, { size: 16 }) })"#)
+    assert jsx_case(r#"<></>"#, r#"_jsx(_Fragment, {})"#)
+    assert jsx_case(r#"<><i/>ok</>"#, r#"_jsxs(_Fragment, { children: [_jsx("i", {}), "ok"] })"#)
+    assert jsx_case(r#"<p title="a &amp; &lt; &gt; &quot; &apos; &#39; &#x41;"/>"#, r#"_jsx("p", { title: "a & < > \" ' ' A" })"#)
+    assert jsx_case(r#"<p>&amp;amp; &#65; &#x1f680; &unknown;</p>"#, r#"_jsx("p", { children: "&amp; A 🚀 &unknown;" })"#)
+    assert jsx_case(r#"<p title="C:\docs\new">Café 日本</p>"#, r#"_jsx("p", { title: "C:\\docs\\new", children: "Café 日本" })"#)
+}
+
+test "jsx children, spread ordering and key placement" {
+    assert jsx_case(r#"<span>Hello {name}!</span>"#, r#"_jsxs("span", { children: ["Hello ", name, "!"] })"#)
+    assert jsx_case(r#"<b>  padded  </b>"#, r#"_jsx("b", { children: "  padded  " })"#)
+    assert jsx_case(r#"<i>{/* no child */}</i>"#, r#"_jsx("i", {})"#)
+    assert jsx_case(r#"<i>{}ok{/* end */}</i>"#, r#"_jsx("i", { children: "ok" })"#)
+    assert jsx_case(r#"<div children="fallback"/>"#, r#"_jsx("div", { children: "fallback" })"#)
+    assert jsx_case(r#"<div children="fallback">x</div>"#, r#"_jsx("div", { children: "fallback", children: "x" })"#)
+    assert jsx_case(r#"<X {...p} a={1} {...q}/>"#, r#"_jsx(X, { ...p, a: 1, ...q })"#)
+    assert jsx_case(r#"<X key={k} {...p} a={1}/>"#, r#"_jsx(X, { ...p, a: 1 }, k)"#)
+    assert jsx_case(r#"<X a={1} key="fixed">x{n}</X>"#, r#"_jsxs(X, { a: 1, children: ["x", n] }, "fixed")"#)
+    assert jsx_case(r#"<X {...p} key={k}/>"#, r#"_createElement(X, { ...p, key: k })"#)
+    assert jsx_case(r#"<X {...p} key={k}>one<i/></X>"#, r#"_createElement(X, { ...p, key: k }, "one", _jsx("i", {}))"#)
+    assert jsx_case(r#"<X {...p} key={k} {...q}>{n}</X>"#, r#"_createElement(X, { ...p, key: k, ...q }, n)"#)
+    assert jsx_case("<p>\r\n  first \r \t second\t\n\n   third\n</p>", r#"_jsx("p", { children: "first second third" })"#)
+    assert jsx_case("<p>Hello \n   world {name}\n   !\n</p>", r#"_jsxs("p", { children: ["Hello world ", name, "!"] })"#)
+    assert jsx_case("<i>{ // only\n }</i>", r#"_jsx("i", {})"#)
+}
+
+test "jsx expression context, nested callbacks and templates" {
+    assert jsx_case(r#"<ul>{items.map(x => <li key={x.id}>{x.label}</li>)}</ul>"#, r#"_jsx("ul", { children: items.map(x => _jsx("li", { children: x.label }, x.id)) })"#)
+    assert jsx_case(r#"<X render={x => x < 10 ? <b>{x}</b> : <i/>}/>"#, r#"_jsx(X, { render: x => x < 10 ? _jsx("b", { children: x }) : _jsx("i", {}) })"#)
+    assert jsx_case(r#"<X a={{x: "}", y: <i/>}}/>"#, r#"_jsx(X, { a: {x: "}", y: _jsx("i", {})} })"#)
+    assert jsx_case(r#"<p>{/<X>[}]/.test(s) ? n / 2 : 0}</p>"#, r#"_jsx("p", { children: /<X>[}]/.test(s) ? n / 2 : 0 })"#)
+    assert jsx_case(r#"a < b && c > d ? <i/> : <b/>"#, r#"a < b && c > d ? _jsx("i", {}) : _jsx("b", {})"#)
+    assert jsx_case(r#"ok && <X/> || <i/>"#, r#"ok && _jsx(X, {}) || _jsx("i", {})"#)
+    assert jsx_case(r#"nil ?? <b/>"#, r#"nil ?? _jsx("b", {})"#)
+    assert jsx_case(r#"[<X/>, (<i/>), {x: <b/>}]"#, r#"[_jsx(X, {}), (_jsx("i", {})), {x: _jsx("b", {})}]"#)
+    assert jsx_case(r#"(() => { return <p>{n}</p> })()"#, r#"(() => { return _jsx("p", { children: n }) })()"#)
+    assert jsx_case(r#"<div>{`raw <b> ${`${n}`}`}</div>"#, r#"_jsx("div", { children: `raw <b> ${`${n}`}` })"#)
+    assert jsx_case(r#"`value ${(<i/>).type}`"#, r#"`value ${(_jsx("i", {})).type}`"#)
+    assert jsx_case(r#"<X x={(a, b)} />"#, r#"_jsx(X, { x: (a, b) })"#)
+    assert jsx_case("function* f(){yield <X/>} async function g(){return await <Y/>}",
+        "function* f(){yield _jsx(X, {})} async function g(){return await _jsx(Y, {})}")
+}
+
+priv fn js_identity(src: str) -> bool {
+    let r = transform_jsx("plain.js", src, JsxTransformOptions {})
+    r.diagnostics.is_empty() && r.code == src && !r.used_jsx && !r.used_jsxs
+        && !r.used_fragment && !r.used_create_element
+}
+
+test "jsx leaves JavaScript literals, operators and comparisons byte-for-byte intact" {
+    assert js_identity("a < b && c > d")
+    assert js_identity("x < 10")
+    assert js_identity("a<b && c>d; x<10; a() <B; arr[0]<C; x++<y; z--<t; 12<n; a<<bits; b<<=1")
+    assert js_identity(r#""<div>"<x; '<button/>'<y; /<p>[<]/g<x; obj.return<value; a / b / c <d"#)
+    assert js_identity(r#"const t = `<a> ${ `${ "<b>" }` + /[}]/.source } </a>`;"#)
+    assert js_identity(r#"if (x) /<Fake>/.test(s); if (ok) {} /<x>[\/]/g.test(s);"#)
+    assert js_identity(r#"const x = /[<]tag[>]/; const y = a / /<x>/.exec(s).length;"#)
+    assert js_identity("/* <div> */ // <span />\nlet café = '→'; // <>\r\n")
+    assert js_identity("const s = 'a\\' <Bad>'; /* <A> */ let n = (a + b) / 2;")
+    assert js_identity("const x = {} <y; (foo())<bar; obj?.await<x;")
+    assert js_identity("const _jsx = 0;\r\n'use client';\r\n")
+}
+
+test "jsx mixed module preserves lexical boundaries and only changes expression positions" {
+    assert jsx_case("const m = a<b; // <x/>\nfunction f(){return<X/>}",
+        "const m = a<b; // <x/>\nfunction f(){return _jsx(X, {})}")
+    assert jsx_case("if (ok) <X/>; {} <Y/>;", "if (ok) _jsx(X, {}); {} _jsx(Y, {});")
+    assert jsx_case("export default<UI.Card/>", "export default _jsx(UI.Card, {})")
+    assert jsx_case("const v = x / 2 < n ? <X/> : /<b>/.test(s);",
+        "const v = x / 2 < n ? _jsx(X, {}) : /<b>/.test(s);")
+    assert jsx_case("<X a={1, 2}>{a,b}</X>", "_jsx(X, { a: (1, 2), children: (a,b) })")
+    assert jsx_case("<X>{a // value\n}</X>", "_jsx(X, { children: a // value\n })")
+}
+
+test "jsx minimal imports follow comments, BOM, hashbang and directives" {
+    let header = "\u{FEFF}#!/usr/bin/env node\n/* lead */\r\n\"use client\";\n// keep\n'use strict'\n"
+    let r = transform_jsx("page.jsx", "${header}export default <><i/><b/></>;", JsxTransformOptions {})
+    assert r.diagnostics.is_empty()
+    assert r.used_fragment && r.used_jsx && r.used_jsxs && !r.used_create_element
+    assert r.code == "${header}import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from \"react/jsx-runtime\";\nexport default _jsxs(_Fragment, { children: [_jsx(\"i\", {}), _jsx(\"b\", {})] });"
+    let simple = transform_jsx("page.jsx", "'use client';<X/>", JsxTransformOptions {})
+    assert simple.code == "'use client';import { jsx as _jsx } from \"react/jsx-runtime\";\n_jsx(X, {})"
+    let classic = transform_jsx("page.jsx", "<X {...p} key='k'/>", JsxTransformOptions { create_element_import: "compat" })
+    assert classic.code == "import { createElement as _createElement } from \"compat\";\n_createElement(X, { ...p, key: \"k\" })"
+    assert !classic.used_jsx && !classic.used_jsxs && classic.used_create_element
+    let custom = transform_jsx("page.jsx", "<p>1{n}</p>", JsxTransformOptions { runtime_import: "a\"b" })
+    assert custom.code == "import { jsxs as _jsxs } from \"a\\\"b\";\n_jsxs(\"p\", { children: [\"1\", n] })"
+}
+
+test "jsx generated names avoid collisions in user code" {
+    let src = "const _jsx=1, _jsx2=2, _jsxs=3, _Fragment=4, _createElement=5; <><X/><X {...p} key={k}/></>"
+    let r = transform_jsx("page.jsx", src, JsxTransformOptions {})
+    assert r.code.starts_with("import { jsx as _jsx3, jsxs as _jsxs2, Fragment as _Fragment2 } from \"react/jsx-runtime\";\nimport { createElement as _createElement2 } from \"react\";\n")
+    assert r.code.ends_with("_jsxs2(_Fragment2, { children: [_jsx3(X, {}), _createElement2(X, { ...p, key: k })] })")
+}
+
+priv fn jsx_error(src: str, code: str) -> bool {
+    let r = jsx_bare(src)
+    r.code.is_empty() && r.diagnostics.len() == 1u64 && r.diagnostics[0u64].severity == .Error
+        && r.diagnostics[0u64].code == code && r.diagnostics[0u64].file == "page.jsx"
+}
+
+test "jsx malformed syntax reports the offending physical source location" {
+    assert jsx_error("<div></span>", "BD_JSX_MISMATCHED_TAG")
+    assert jsx_error("<></div>", "BD_JSX_MISMATCHED_TAG")
+    assert jsx_error("<a>", "BD_JSX_UNCLOSED_TAG")
+    assert jsx_error("<A", "BD_JSX_UNCLOSED_TAG")
+    assert jsx_error("<p>{x", "BD_JSX_UNCLOSED_EXPR")
+    assert jsx_error("<X attr=/>", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<X {...}/>", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<p><", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<p a={/* nothing */}/>", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<X.Y. />", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<X title='oops", "BD_JSX_INVALID_SYNTAX")
+    let mismatch = jsx_bare("\u{FEFF}/* α */\r\nconst x = <p>🚀</a>")
+    assert mismatch.diagnostics[0u64].line == 2u64 && mismatch.diagnostics[0u64].col == 15u64
+    let expr = jsx_bare("<p>\n  {items.map(() => <X/>)")
+    assert expr.diagnostics[0u64].line == 2u64 && expr.diagnostics[0u64].col == 3u64
+}
+
+priv fn jsx_limited(src: str, input: u64, output: u64, diagnostics: u64) -> JsxTransformResult {
+    transform_jsx("limits.jsx", src, JsxTransformOptions {
+        limits: CompileLimits { max_input_bytes: input, max_output_bytes: output, max_diagnostics: diagnostics },
+    })
+}
+
+test "jsx byte budgets include imports, multibyte text and unchanged JS" {
+    let src = "<p>🚀</p>"
+    let full = transform_jsx("limits.jsx", src, JsxTransformOptions {})
+    let n = full.code.len()
+    assert n > src.len()
+    assert jsx_limited(src, src.len(), n, 1u64) == full
+    let input = jsx_limited(src, src.len() - 1u64, n, 0u64)
+    assert input.code.is_empty() && input.diagnostics.len() == 1u64
+    assert input.diagnostics[0u64].code == "BD_CMP_INPUT_TOO_LARGE"
+    let output = jsx_limited(src, src.len(), n - 1u64, 1u64)
+    assert output.code.is_empty() && output.diagnostics.len() == 1u64
+    assert output.diagnostics[0u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
+    assert jsx_limited("abc", 3u64, 2u64, 1u64).diagnostics[0u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
+    assert jsx_limited("", 0u64, 0u64, 0u64).diagnostics.is_empty()
+}
+
+test "property: jsx plain JS pass-through is exact" {
+    verify.property(seed: 12101u64, trials: 100u64, name: "jsx_js_identity") { mut t =>
+        let literal = std.json.encode(t.utf8(64u64))
+        let n = t.uint_span(0u64, 99u64)
+        js_identity("const v = $literal; const x = a<$n && b>c ? /<x>/.test(v) : v / 2;")
+    }
+}
+
+test "property: jsx arbitrary UTF-8 is deterministic and bounded" {
+    let tokens: Vec<str> = ["<", ">", "<p>", "</p>", "{", "}", "<X a={", "`", "/*", "/", "\\", "🚀", "&amp;"]
+    verify.property(seed: 12102u64, trials: 160u64, name: "jsx_bounded") { mut t =>
+        let buf = std.bytes.Bytes.new()
+        for _ in 0u64..t.uint_span(1u64, 12u64) {
+            buf.push_str(tokens[t.pick(tokens.len())])
+            buf.push_str(t.utf8(8u64))
+        }
+        let src = buf.into_str_lossy()
+        let limit = t.uint_span(0u64, 128u64)
+        let r = jsx_limited(src, 512u64, limit, 1u64)
+        r == jsx_limited(src, 512u64, limit, 1u64) && r.code.len() <= limit
+            && r.diagnostics.len() <= 1u64 && (r.diagnostics.is_empty() || r.code.is_empty())
+    }
+}
+
+test "property: jsx nesting is bounded even with repeated expression transitions" {
+    verify.property(seed: 12103u64, trials: 12u64, name: "jsx_depth") { mut t =>
+        let n = t.uint_span(128u64, 1024u64)
+        let src = jsx_nest(n, "<Box>{", "}</Box>")
+        jsx_error(src, "BD_JSX_DEPTH_LIMIT")
+    }
+}
+
+test "jsx handles keys between props and multiple spreads without reordering" {
+    assert jsx_case(r#"<X a={n} key={k} disabled/>"#, r#"_jsx(X, { a: n, disabled: true }, k)"#)
+    assert jsx_case(r#"<X key="early" {...p} key={k} />"#, r#"_createElement(X, { key: "early", ...p, key: k })"#)
+    assert jsx_case(r#"<X {...p} key={k} children="a">b</X>"#, r#"_createElement(X, { ...p, key: k, children: "a" }, "b")"#)
+    assert jsx_case(r#"<X key={k} a={1} {...p} b={2}/>"#, r#"_jsx(X, { a: 1, ...p, b: 2 }, k)"#)
+}
+
+test "jsx scalar references, trivia and unusual text stay well formed" {
+    assert jsx_case(r#"<i>&amp &unknown; &lt; &copy;</i>"#, r#"_jsx("i", { children: "&amp &unknown; < ©" })"#)
+    assert jsx_case("<p>&#999999999999999999999999; &#xD800;</p>", "_jsx(\"p\", { children: \"� �\" })")
+    assert jsx_case("return\u{2003}<X/>", "return\u{2003}_jsx(X, {})")
+    assert jsx_case("// <Bad>\u{2028}<X/>", "// <Bad>\u{2028}_jsx(X, {})")
+    assert js_identity("// \u{2003}<Fake/>\nconst x = a\u{00A0}<b;")
+    let deep = jsx_nest(512u64, r#"`${"#, "}`")
+    let transformed = jsx_bare(deep)
+    assert transformed.diagnostics.is_empty()
+    assert transformed.code == deep.replace("<Leaf />", "_jsx(Leaf, {})")
+}

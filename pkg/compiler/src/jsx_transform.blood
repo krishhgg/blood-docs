@@ -1,0 +1,724 @@
+namespace bdocs.compiler
+
+/// Automatic JSX runtime configuration for JavaScript (strip TypeScript first).
+@derive(Eq, Show)
+pub struct JsxTransformOptions {
+    pub runtime_import: str = "react/jsx-runtime",
+    pub create_element_import: str = "react",
+    pub auto_import: bool = true,
+    pub limits: CompileLimits = CompileLimits.default(),
+}
+
+/// An error leaves code empty so callers never receive partial JavaScript.
+@derive(Eq, Show)
+pub struct JsxTransformResult {
+    pub code: str = "",
+    pub used_jsx: bool = false,
+    pub used_jsxs: bool = false,
+    pub used_fragment: bool = false,
+    pub used_create_element: bool = false,
+    pub diagnostics: Vec<bdocs.core.Diagnostic> = [],
+}
+
+priv const MAX_JSX_DEPTH: u64 = 128u64
+
+priv struct JsxError {
+    priv at: u64,
+    priv code: str = "BD_JSX_INVALID_SYNTAX",
+    priv message: str,
+}
+
+priv struct JsxParser {
+    priv pos: u64 = 0u64,
+    priv limit: u64,
+    priv jsx: str,
+    priv jsxs: str,
+    priv fragment: str,
+    priv create: str,
+    priv result: JsxTransformResult = JsxTransformResult {},
+}
+
+priv fn JsxParser.check_size(p: JsxParser, size: u64) fails { JsxError } {
+    if size > p.limit {
+        fail JsxError {
+            at: p.pos, code: "BD_CMP_OUTPUT_TOO_LARGE", message: "JSX output exceeds the byte limit",
+        }
+    }
+}
+
+priv fn js_at(b: [u8], i: u64) -> u8 {
+    if i < b.len() { b[i] } else { 0u8 }
+}
+
+priv fn js_name_start(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == '_' || c == '$' || c >= 128u8
+}
+
+priv fn js_name_byte(c: u8) -> bool {
+    js_name_start(c) || (c >= '0' && c <= '9')
+}
+
+// Reserve helper-shaped identifiers even in nested scopes.
+priv fn jsx_alias(src: str, base: str) -> str {
+    if !src.contains(base) { return base.clone() }
+    let b: [u8] = src
+    let taken = Set.new<str>()
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '_' && std.bytes.starts_with(b[i..b.len()], base) {
+            let start = i
+            i += base.len()
+            while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1u64 }
+            if !js_name_byte(js_at(b, i)) || js_space_end(b, i) > i {
+                let _ = taken.insert(std.text.from_utf8_lossy(b[start..i]))
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let name = base.clone()
+    let n = 2u64
+    while taken.contains(name) {
+        name = "$base$n"
+        n += 1u64
+    }
+    name
+}
+
+priv fn js_line_separator(b: [u8], i: u64) -> bool {
+    js_at(b, i) == 0xE2u8 && js_at(b, i + 1u64) == 0x80u8
+        && (js_at(b, i + 2u64) == 0xA8u8 || js_at(b, i + 2u64) == 0xA9u8)
+}
+
+// Three-byte ECMAScript whitespace, including interior BOMs and line separators.
+priv fn js_wide_space(b: [u8], i: u64) -> bool {
+    if i + 2u64 >= b.len() { return false }
+    let x = b[i]
+    let y = b[i + 1u64]
+    let z = b[i + 2u64]
+    (x == 0xE2u8 && y == 0x80u8 && ((z >= 0x80u8 && z <= 0x8Au8) || z == 0xAFu8))
+        || (x == 0xE2u8 && y == 0x81u8 && z == 0x9Fu8)
+        || (x == 0xE1u8 && y == 0x9Au8 && z == 0x80u8)
+        || (x == 0xE3u8 && y == 0x80u8 && z == 0x80u8)
+        || (x == 0xEFu8 && y == 0xBBu8 && z == 0xBFu8)
+        || js_line_separator(b, i)
+}
+
+priv fn js_space_end(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() {
+        if is_html_space(b[i]) || b[i] == 11u8 {
+            i += 1u64
+        } else if b[i] == 0xC2u8 && js_at(b, i + 1u64) == 0xA0u8 {
+            i += 2u64
+        } else if b[i] >= 0xE0u8 && js_wide_space(b, i) {
+            i += 3u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn js_line_end(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && b[i] != '\r' && b[i] != '\n' {
+        if b[i] == 0xE2u8 && js_line_separator(b, i) { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn js_trivia(b: [u8], start: u64) -> u64 {
+    let i = js_space_end(b, start)
+    while js_at(b, i) == '/' {
+        let c = js_at(b, i + 1u64)
+        if c == '/' {
+            i = js_line_end(b, i + 2u64)
+        } else if c == '*' {
+            i += 2u64
+            while i < b.len() && !(b[i] == '*' && js_at(b, i + 1u64) == '/') { i += 1u64 }
+            if i < b.len() { i += 2u64 }
+        } else {
+            break
+        }
+        i = js_space_end(b, i)
+    }
+    i
+}
+
+// Quotes and regexps both support escapes. Slashes inside a character
+// class do not end a regexp, and flags belong to the same operand.
+priv fn js_literal_end(b: [u8], start: u64) -> u64 {
+    let quote = b[start]
+    let i = start + 1u64
+    let in_class = false
+    while i < b.len() {
+        let c = b[i]
+        i += 1u64
+        if c == '\\' && i < b.len() {
+            i += 1u64
+        } else if c == quote && !in_class {
+            if quote == '/' {
+                while i < b.len() && std.text.is_ascii_alpha(b[i]) { i += 1u64 }
+            }
+            break
+        } else if quote == '/' {
+            if c == '[' { in_class = true }
+            if c == ']' { in_class = false }
+            if c == '\n' || c == '\r' { break }
+        }
+    }
+    i
+}
+
+priv fn js_header(b: [u8]) -> u64 {
+    let i = if has_leading_utf8_bom(b) { 3u64 } else { 0u64 }
+    if js_at(b, i) == '#' && js_at(b, i + 1u64) == '!' { i = js_line_end(b, i) }
+    i
+}
+
+priv fn js_import_offset(b: [u8]) -> u64 {
+    let i = js_trivia(b, js_header(b))
+    while js_at(b, i) == '"' || js_at(b, i) == '\'' {
+        let end = js_literal_end(b, i)
+        let next = js_trivia(b, end)
+        if js_at(b, next) == ';' {
+            i = js_trivia(b, next + 1u64)
+        } else if js_line_end(b, end) < next {
+            let c = js_at(b, next)
+            if c == '(' || c == '[' || c == '.' || c == '`' || c == '/' || c == '<'
+                || c == '+' || c == '-' || c == '?' || c == '&' || c == '|' {
+                break
+            }
+            i = next
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn jsx_with_imports(p: JsxParser, body: str, options: JsxTransformOptions) -> str fails { JsxError } {
+    let specs: Vec<str> = []
+    if p.result.used_jsx { specs.push("jsx as ${p.jsx}") }
+    if p.result.used_jsxs { specs.push("jsxs as ${p.jsxs}") }
+    if p.result.used_fragment { specs.push("Fragment as ${p.fragment}") }
+    if specs.is_empty() && !p.result.used_create_element { return body.clone() }
+    let b: [u8] = body
+    let at = js_import_offset(b)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[0u64..at])
+    if !specs.is_empty() {
+        let names = std.text.join(specs, ", ")
+        let path = std.json.encode(options.runtime_import)
+        out.push_str("import { $names } from $path;\n")
+    }
+    if p.result.used_create_element {
+        let path = std.json.encode(options.create_element_import)
+        out.push_str("import { createElement as ${p.create} } from $path;\n")
+    }
+    p.check_size(out.len() + b.len() - at)?
+    out.push_bytes(b[at..b.len()])
+    out.into_str_lossy()
+}
+
+// JSX requires a semicolon. HTML's legacy unterminated references would
+// change literal text such as "&copy" or "&notable".
+priv fn jsx_decode(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let start = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let amp = std.bytes.find_byte(raw, i, raw.len(), '&')
+        if amp == raw.len() { break }
+        i = amp + 1u64
+        let numeric = js_at(raw, i) == '#'
+        let value = 0u64
+        if numeric {
+            i += 1u64
+            let hex = js_at(raw, i) == 'x' || js_at(raw, i) == 'X'
+            if hex { i += 1u64 }
+            let radix = if hex { 16u64 } else { 10u64 }
+            let digits = i
+            while i < raw.len() && hex_digit_val(raw[i]) < radix {
+                if value <= 0x10FFFFu64 {
+                    value = value * radix + hex_digit_val(raw[i])
+                }
+                i += 1u64
+            }
+            if i == digits { continue }
+        } else {
+            while i < raw.len() && std.text.is_ascii_alnum(raw[i]) { i += 1u64 }
+        }
+        if js_at(raw, i) != ';' { continue }
+        out.push_bytes(raw[start..amp])
+        if numeric {
+            if value > 0x10FFFFu64 || (value >= 0xD800u64 && value <= 0xDFFFu64) {
+                value = 0xFFFDu64
+            }
+            let _ = out.push_scalar(value.to_u32())
+        } else {
+            let buf: [u8; 6] = [0u8; 6]
+            let count = html.named_entity_into(raw[amp + 1u64..i], mut buf)
+            if count == 0u64 {
+                out.push_bytes(raw[amp..i + 1u64])
+            } else {
+                out.push_bytes(buf[0u64..count])
+            }
+        }
+        i += 1u64
+        start = i
+    }
+    out.push_bytes(raw[start..raw.len()])
+    out.into_str_lossy()
+}
+
+priv fn jsx_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let start = i
+        while i < raw.len() && raw[i] != '\n' && raw[i] != '\r' { i += 1u64 }
+        let end = i
+        if start > 0u64 {
+            while start < end && (raw[start] == ' ' || raw[start] == '\t') { start += 1u64 }
+        }
+        if end < raw.len() {
+            while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t') { end -= 1u64 }
+        }
+        if end > start {
+            if !out.is_empty() { out.push_byte(' ') }
+            out.push_bytes(raw[start..end])
+        }
+        i += 1u64
+    }
+    if out.is_empty() { return "" }
+    std.json.encode(jsx_decode(out.view_of()))
+}
+
+priv fn js_prefix(word: str) -> bool {
+    word == "return" || word == "throw" || word == "yield" || word == "await"
+        || word == "case" || word == "default" || word == "else" || word == "do"
+        || word == "typeof" || word == "delete" || word == "void" || word == "new"
+        || word == "in" || word == "instanceof"
+}
+
+// Copy JavaScript in contiguous runs. Only JSX consumes recursion depth.
+// Template substitutions share the scanner, with a stack of brace levels
+// telling us when to resume reading literal template text.
+priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails { JsxError } {
+    let out = std.bytes.Bytes.new()
+    let segment = p.pos
+    if depth == 0u64 { p.pos = js_header(b) }
+    let operand = true
+    let member = false
+    let control = false
+    let parens: Vec<bool> = []
+    let brackets = 0u64
+    let blocks: Vec<bool> = []
+    let block_next = depth == 0u64
+    let templates: Vec<u64> = []
+    let literal = false
+    let comma = false
+    let empty = true
+    while p.pos < b.len() {
+        if literal {
+            let c = b[p.pos]
+            p.pos += 1u64
+            if c == '\\' && p.pos < b.len() {
+                p.pos += 1u64
+            } else if c == '`' {
+                literal = false
+                operand = false
+            } else if c == '$' && js_at(b, p.pos) == '{' {
+                p.pos += 1u64
+                templates.push(blocks.len())
+                blocks.push(false)
+                literal = false
+                operand = true
+            }
+            continue
+        }
+        p.pos = js_trivia(b, p.pos)
+        if p.pos == b.len() { break }
+        let i = p.pos
+        let c = b[i]
+        let next = js_at(b, i + 1u64)
+        if c == '}' && blocks.is_empty() && depth > 0u64 { break }
+        empty = false
+        let statement = block_next
+        block_next = false
+        let after_dot = member
+        let after_control = control
+        member = false
+        control = false
+        if c == '`' {
+            p.pos += 1u64
+            literal = true
+        } else if c == '"' || c == '\'' || (c == '/' && operand) {
+            p.pos = js_literal_end(b, i)
+            operand = false
+        } else if c == '<' && operand && (next == '>' || js_name_start(next)) {
+            p.check_size(out.len() + i - segment)?
+            out.push_bytes(b[segment..i])
+            // A keyword can abut '<', but cannot abut the emitted identifier.
+            if i > 0u64 && js_name_byte(b[i - 1u64]) && b[i - 1u64] < 128u8 {
+                out.push_byte(' ')
+            }
+            let element = jsx_element(mut p, b, depth)?
+            p.check_size(out.len() + element.len())?
+            out.push_str(element)
+            segment = p.pos
+            operand = false
+        } else if js_name_byte(c) {
+            p.pos += 1u64
+            while p.pos < b.len() && js_name_byte(b[p.pos]) {
+                if b[p.pos] >= 128u8 && js_space_end(b, p.pos) > p.pos { break }
+                p.pos += 1u64
+            }
+            let after_value = !operand
+            operand = false
+            if !after_dot && p.pos - i <= 10u64 && std.text.is_ascii_alpha(c) {
+                let word = std.text.from_utf8_lossy(b[i..p.pos])
+                operand = js_prefix(word) || (after_value && word == "of")
+                block_next = word == "do" || word == "else" || word == "try" || word == "finally"
+                control = word == "if" || word == "while" || word == "for" || word == "with"
+                    || word == "switch" || word == "catch"
+            }
+        } else {
+            p.pos += 1u64
+            if c == '(' {
+                parens.push(after_control)
+                operand = true
+            } else if c == ')' {
+                operand = parens.try_pop() ?? false
+                block_next = true
+            } else if c == '[' {
+                brackets += 1u64
+                operand = true
+            } else if c == ']' {
+                if brackets > 0u64 { brackets -= 1u64 }
+                operand = false
+            } else if c == '{' {
+                blocks.push(statement)
+                block_next = statement
+                operand = true
+            } else if c == '}' {
+                operand = blocks.try_pop() ?? false
+                block_next = operand
+                if !templates.is_empty() && templates[templates.len() - 1u64] == blocks.len() {
+                    let _ = templates.try_pop()
+                    literal = true
+                }
+            } else if c == '<' && next == '<' {
+                p.pos += 1u64
+                operand = true
+            } else if c == '.' {
+                operand = next == '.' && js_at(b, i + 2u64) == '.'
+                if operand { p.pos += 2u64 }
+                member = !operand
+            } else if (c == '+' || c == '-') && next == c {
+                p.pos += 1u64
+            } else {
+                if c == ',' && blocks.is_empty() && parens.is_empty() && brackets == 0u64 {
+                    comma = true
+                }
+                block_next = c == ';'
+                operand = true
+            }
+        }
+    }
+    if depth > 0u64 && p.pos == b.len() {
+        fail JsxError { at: opening, code: "BD_JSX_UNCLOSED_EXPR", message: "Expected } to close JSX expression" }
+    }
+    if depth == 0u64 || !empty {
+        p.check_size(out.len() + p.pos - segment)?
+        out.push_bytes(b[segment..p.pos])
+    }
+    if depth > 0u64 { p.pos += 1u64 }
+    let value = out.into_str_lossy()
+    if comma && depth > 0u64 { "($value)" } else { value }
+}
+
+priv fn jsx_name(mut p: JsxParser, b: [u8], tag: bool) -> str fails { JsxError } {
+    let start = p.pos
+    let dotted = false
+    let colon = false
+    let dashed = false
+    while true {
+        if !js_name_start(js_at(b, p.pos)) || js_space_end(b, p.pos) != p.pos {
+            fail JsxError { at: p.pos, message: "Expected a JSX name" }
+        }
+        p.pos += 1u64
+        while p.pos < b.len() {
+            let c = b[p.pos]
+            if c == '-' && !dotted {
+                dashed = true
+            } else if !js_name_byte(c) || (c >= 128u8 && js_space_end(b, p.pos) > p.pos) {
+                break
+            }
+            p.pos += 1u64
+        }
+        let sep = js_at(b, p.pos)
+        if sep == '.' && tag && !colon && !dashed {
+            dotted = true
+        } else if sep == ':' && !colon && !dotted {
+            colon = true
+        } else {
+            break
+        }
+        p.pos += 1u64
+    }
+    std.text.from_utf8_lossy(b[start..p.pos])
+}
+
+priv fn jsx_value(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxError } {
+    let start = p.pos
+    let c = js_at(b, start)
+    if c == '"' || c == '\'' {
+        let end = std.bytes.find_byte(b, start + 1u64, b.len(), c)
+        if end == b.len() { fail JsxError { at: start, message: "Unclosed JSX attribute string" } }
+        p.pos = end + 1u64
+        return std.json.encode(jsx_decode(b[start + 1u64..end]))
+    }
+    if c == '{' {
+        p.pos += 1u64
+        let value = jsx_js(mut p, b, depth, start)?
+        if !value.is_empty() { return value }
+    }
+    fail JsxError { at: start, message: "Expected a quoted string or nonempty JSX expression" }
+}
+
+priv struct JsxProps {
+    priv fields: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv key: str = "",
+    priv key_at: u64 = 0u64,
+    priv classic: bool = false,
+    priv closed: bool = false,
+}
+
+// Defer extraction until the entire opening tag has been scanned. A later
+// key after a spread needs the original evaluation order, including any
+// earlier key. Compact the fields at most once, even with repeated keys.
+priv fn JsxProps.extract_key(mut props: JsxProps) {
+    let at = props.key_at
+    let end = at + "key: ".len() + props.key.len()
+    let fields = std.bytes.Bytes.new()
+    if at > 0u64 { fields.push_bytes(props.fields.view_of()[0u64..at - 2u64]) }
+    if end < props.fields.len() {
+        let tail = if at == 0u64 { end + 2u64 } else { end }
+        fields.push_bytes(props.fields.view_of()[tail..props.fields.len()])
+    }
+    props.fields = move fields
+}
+
+priv fn jsx_attributes(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> JsxProps fails { JsxError } {
+    let props = JsxProps {}
+    let spread = false
+    while true {
+        p.pos = js_trivia(b, p.pos)
+        if p.pos == b.len() {
+            fail JsxError { at: opening, code: "BD_JSX_UNCLOSED_TAG", message: "Incomplete JSX opening tag" }
+        }
+        let c = b[p.pos]
+        if c == '>' {
+            p.pos += 1u64
+            break
+        }
+        if c == '/' && js_at(b, p.pos + 1u64) == '>' {
+            p.pos += 2u64
+            props.closed = true
+            break
+        }
+        let start = p.pos
+        if !props.fields.is_empty() { props.fields.push_str(", ") }
+        let field = ""
+        if c == '{' {
+            p.pos = js_trivia(b, start + 1u64)
+            if !std.bytes.starts_with(b[p.pos..b.len()], "...") {
+                fail JsxError { at: start, message: "Expected a spread attribute" }
+            }
+            p.pos += 3u64
+            let expr = jsx_js(mut p, b, depth, start)?
+            if expr.is_empty() { fail JsxError { at: start, message: "Missing spread expression" } }
+            field = "...$expr"
+            spread = true
+        } else {
+            let name = jsx_name(mut p, b, false)?
+            p.pos = js_trivia(b, p.pos)
+            let value = "true"
+            if js_at(b, p.pos) == '=' {
+                p.pos = js_trivia(b, p.pos + 1u64)
+                value = jsx_value(mut p, b, depth)?
+            }
+            if name == "key" {
+                props.classic = spread
+                props.key_at = props.fields.len()
+                props.key = value.clone()
+            }
+            let prop = if name.contains("-") || name.contains(":") {
+                std.json.encode(name)
+            } else if name == "__proto__" {
+                "[\"__proto__\"]"
+            } else {
+                name.clone()
+            }
+            field = "$prop: $value"
+        }
+        p.check_size(props.fields.len() + field.len())?
+        props.fields.push_str(field)
+    }
+    if props.classic {
+        props.key = ""
+    } else if !props.key.is_empty() {
+        props.extract_key()
+    }
+    props
+}
+
+priv struct JsxChildren {
+    priv args: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv count: u64 = 0u64,
+}
+
+priv fn jsx_children(
+    mut p: JsxParser, b: [u8], depth: u64, opening: u64, tag: str,
+) -> JsxChildren fails { JsxError } {
+    let children = JsxChildren {}
+    while p.pos < b.len() {
+        let start = p.pos
+        let c = b[start]
+        if c == '<' && js_at(b, start + 1u64) == '/' {
+            p.pos += 2u64
+            let closing = if js_at(b, p.pos) == '>' { "" } else { jsx_name(mut p, b, true)? }
+            p.pos = js_space_end(b, p.pos)
+            if js_at(b, p.pos) != '>' {
+                fail JsxError { at: start, message: "Expected > after JSX closing tag" }
+            }
+            if closing != tag {
+                fail JsxError {
+                    at: start, code: "BD_JSX_MISMATCHED_TAG", message: "Expected </$tag>, found </$closing>",
+                }
+            }
+            p.pos += 1u64
+            return children
+        }
+        let child = if c == '<' {
+            jsx_element(mut p, b, depth)?
+        } else if c == '{' {
+            p.pos += 1u64
+            jsx_js(mut p, b, depth, start)?
+        } else {
+            while p.pos < b.len() && b[p.pos] != '<' && b[p.pos] != '{' { p.pos += 1u64 }
+            jsx_text(b[start..p.pos])
+        }
+        if !child.is_empty() {
+            if children.count > 0u64 { children.args.push_str(", ") }
+            p.check_size(children.args.len() + child.len())?
+            children.args.push_str(child)
+            children.count += 1u64
+        }
+    }
+    fail JsxError { at: opening, code: "BD_JSX_UNCLOSED_TAG", message: "Expected </$tag>" }
+}
+
+priv fn jsx_element(mut p: JsxParser, b: [u8], depth: u64) -> str fails { JsxError } {
+    let opening = p.pos
+    if depth >= MAX_JSX_DEPTH {
+        fail JsxError { at: opening, code: "BD_JSX_DEPTH_LIMIT", message: "JSX nesting limit exceeded" }
+    }
+    p.pos += 1u64
+    let fragment = js_at(b, p.pos) == '>'
+    let tag = if fragment { "" } else { jsx_name(mut p, b, true)? }
+    let kind = if fragment {
+        p.result.used_fragment = true
+        p.fragment.clone()
+    } else if !tag.contains(".") && ((tag.byte(0u64) >= 'a' && tag.byte(0u64) <= 'z')
+        || tag.contains("-") || tag.contains(":")) {
+        std.json.encode(tag)
+    } else {
+        tag.clone()
+    }
+    let props = jsx_attributes(mut p, b, depth + 1u64, opening)?
+    let children = if props.closed {
+        JsxChildren {}
+    } else {
+        jsx_children(mut p, b, depth + 1u64, opening, tag)?
+    }
+    let helper = if props.classic {
+        p.result.used_create_element = true
+        p.create.clone()
+    } else if children.count > 1u64 {
+        p.result.used_jsxs = true
+        p.jsxs.clone()
+    } else {
+        p.result.used_jsx = true
+        p.jsx.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$helper($kind, {")
+    if !props.fields.is_empty() {
+        out.push_byte(' ')
+        out.push_bytes(props.fields.view_of())
+    }
+    if !props.classic && children.count > 0u64 {
+        if !props.fields.is_empty() { out.push_byte(',') }
+        out.push_str(" children: ")
+        if children.count > 1u64 { out.push_byte('[') }
+        out.push_bytes(children.args.view_of())
+        if children.count > 1u64 { out.push_byte(']') }
+    }
+    if !props.fields.is_empty() || children.count > 0u64 { out.push_byte(' ') }
+    out.push_byte('}')
+    if props.classic && children.count > 0u64 {
+        out.push_str(", ")
+        out.push_bytes(children.args.view_of())
+    } else if !props.key.is_empty() {
+        out.push_str(", ")
+        out.push_str(props.key)
+    }
+    out.push_byte(')')
+    p.check_size(out.len())?
+    out.into_str_lossy()
+}
+
+priv fn jsx_transform_impl(src: str, options: JsxTransformOptions) -> JsxTransformResult fails { JsxError } {
+    if src.len() > options.limits.max_input_bytes {
+        fail JsxError { at: 0u64, code: "BD_CMP_INPUT_TOO_LARGE", message: "JSX input exceeds the byte limit" }
+    }
+    if src.len() <= options.limits.max_output_bytes && !src.contains("<") {
+        return JsxTransformResult { code: src.clone() }
+    }
+    let p = JsxParser {
+        limit: options.limits.max_output_bytes,
+        jsx: jsx_alias(src, "_jsx"),
+        jsxs: jsx_alias(src, "_jsxs"),
+        fragment: jsx_alias(src, "_Fragment"),
+        create: jsx_alias(src, "_createElement"),
+    }
+    let body = jsx_js(mut p, src, 0u64, 0u64)?
+    let code = if options.auto_import {
+        jsx_with_imports(p, body, options)?
+    } else {
+        body
+    }
+    p.result.code = move code
+    p.result
+}
+
+/// Transforms JSX in JS expression positions. Fail fast at the first invalid
+/// construct, retaining the error under the compiler's diagnostic budget.
+pub fn transform_jsx(source_path: str, src: str, options: JsxTransformOptions) -> JsxTransformResult {
+    try {
+        jsx_transform_impl(src, options)?
+    } catch {
+        err => {
+            let result = JsxTransformResult {}
+            let diag = bdocs.core.Diagnostic.error(err.code, err.message)
+            let located = diag_with_span(diag, src, source_path, SourceSpan.empty(err.at))
+            push_diagnostic(mut result.diagnostics, move located, options.limits.max_diagnostics)
+            result
+        }
+    }
+}
