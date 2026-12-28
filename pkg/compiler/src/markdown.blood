@@ -1517,7 +1517,7 @@ priv fn render_batch(
     batch: md.Batch,
     mut inlines: md.Inlines,
     mut s: RenderScratch,
-    mut scan: CandidateCollector,
+    mut scan: ScanCollector,
     mut id_reg: IdRegistry,
     mut headings: Vec<Heading>,
     mut diags: Vec<bdocs.core.Diagnostic>,
@@ -1624,6 +1624,10 @@ priv fn render_batch(
                 s.cur_span = physical_event_span(batch, i, body_offset)
                 let lang = extract_sanitized_code_lang(info.slice(batch.text), mut s.tmp_buf, mut s.dec_buf)
                 let open_html = if lang.is_empty() { "<pre><code>" } else { "<pre><code class=\"language-$lang\">" }
+                if scan.mode == .Fences {
+                    observe_fence(mut scan, s.cur_span, batch, info, move lang,
+                        src, body_offset, options.limits.max_expanded_nodes)
+                }
                 if !open_tag(mut s, open_html, .PreCode, max_out) {
                     return
                 }
@@ -1703,7 +1707,7 @@ pub fn MarkdownCompiler.compile_page(
     src: str,
     options: CompileOptions,
 ) -> CompiledPage {
-    let scan = CandidateCollector {}
+    let scan = ScanCollector {}
     compile_document(mut comp, source_path, src, options, mut scan)
 }
 
@@ -1718,22 +1722,24 @@ pub fn MarkdownCompiler.compile_with_candidates(
     src: str,
     options: CompileOptions,
 ) -> CompiledPageWithCandidates {
-    let scan = CandidateCollector {}
+    let scan = ScanCollector {}
     if options.dialect == .Mdx {
         scan.mode = .MdxCandidates
     }
     let page = compile_document(mut comp, source_path, src, options, mut scan)
-    // The page retains its first error even at zero diagnostic capacity.
-    // Check after script verification so the entire collection commits together.
-    let complete = scan.mode == .MdxCandidates && !page.links_truncated
-    for diag in page.diagnostics {
-        if diag.severity == .Error {
-            complete = false
-            break
-        }
-    }
+    let complete = scan.mode == .MdxCandidates && analysis_complete(page)
     let candidates = if complete { move scan.hits } else { [] }
     CompiledPageWithCandidates { page, candidates, complete }
+}
+
+// Check after script verification so each collection commits together.
+// The page retains its first error even at zero diagnostic capacity.
+priv fn analysis_complete(page: CompiledPage) -> bool {
+    if page.links_truncated { return false }
+    for diag in page.diagnostics {
+        if diag.severity == .Error { return false }
+    }
+    true
 }
 
 priv fn compile_document(
@@ -1741,7 +1747,7 @@ priv fn compile_document(
     source_path: str,
     src: str,
     options: CompileOptions,
-    mut scan: CandidateCollector,
+    mut scan: ScanCollector,
 ) -> CompiledPage {
     comp.stream.reset()
     comp.scratch.reset()

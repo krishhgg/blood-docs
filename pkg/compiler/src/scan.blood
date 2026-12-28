@@ -4,6 +4,7 @@ namespace bdocs.compiler
 priv enum ScanMode {
     Disabled,
     MdxCandidates,
+    Fences,
 }
 
 @derive(Copy, Eq, Show)
@@ -33,13 +34,14 @@ pub struct CompiledPageWithCandidates {
 
 // Local to one compilation. Stop scanning on the first lost hit, including
 // at a zero limit. Reaching the limit alone does not imply a lost hit.
-priv struct CandidateCollector {
+priv struct ScanCollector {
     priv mode: ScanMode = .Disabled,
     priv hits: Vec<ScanHit> = [],
+    priv fences: Vec<CodeFence> = [],
 }
 
 priv fn observe_candidate(
-    mut scan: CandidateCollector,
+    mut scan: ScanCollector,
     batch: md.Batch,
     index: u64,
     src: str,

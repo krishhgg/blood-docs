@@ -1,0 +1,84 @@
+namespace bdocs.compiler
+
+/// Physical UTF-8 ranges into the original document. The block starts at the
+/// first marker and ends at the parser's last line end, before its line break.
+/// Info includes all spaces and tabs after the opening run. Empty info anchors
+/// at the run end. Language is the renderer's sanitized first token.
+@derive(Eq, Show)
+pub struct CodeFence {
+    pub block: SourceSpan,
+    pub info: SourceSpan,
+    pub language: str,
+}
+
+@derive(Eq, Show)
+pub struct CompiledPageWithFences {
+    pub page: CompiledPage,
+    pub fences: Vec<CodeFence>,
+    pub complete: bool,
+}
+
+/// Collect fenced code in source order in either dialect without changing
+/// rendering. Losing a fence beyond max_expanded_nodes, an invalid mapping,
+/// truncated links or any page error returns complete=false and no fences.
+pub fn MarkdownCompiler.compile_with_fences(
+    mut comp: MarkdownCompiler,
+    source_path: str,
+    src: str,
+    options: CompileOptions,
+) -> CompiledPageWithFences {
+    let scan = ScanCollector { mode: .Fences }
+    let page = compile_document(mut comp, source_path, src, options, mut scan)
+    let complete = scan.mode == .Fences && analysis_complete(page)
+    let fences = if complete { move scan.fences } else { [] }
+    CompiledPageWithFences { page, fences, complete }
+}
+
+priv fn at_line_end(bytes: [u8], at: u64) -> bool {
+    at == bytes.len() || bytes[at] == '\r' || bytes[at] == '\n'
+}
+
+priv fn observe_fence(
+    mut scan: ScanCollector,
+    block: SourceSpan,
+    batch: md.Batch,
+    info: md.Span,
+    move lang: str,
+    src: str,
+    body_offset: u64,
+    limit: u64,
+) {
+    let bytes: [u8] = src
+    if block.is_empty() || block.end > src.len() || !src.is_char_boundary(block.start)
+        || !at_line_end(bytes, block.end)
+    {
+        scan.mode = .Disabled
+        return
+    }
+    // Indented code also emits Code, but its source starts on indentation.
+    // Never skip whitespace here, even when the literal begins with markers.
+    let marker = bytes[block.start]
+    if info.is_empty() && (marker == ' ' || marker == '\t') { return }
+    let after = block.start
+    while after < block.end && bytes[after] == marker { after += 1u64 }
+    if (marker != '`' && marker != '~') || after - block.start < 3u64 || scan.fences.len() >= limit {
+        scan.mode = .Disabled
+        return
+    }
+
+    // Empty spans have no source run and may map into another line.
+    let physical = if info.is_empty() {
+        SourceSpan.empty(after)
+    } else {
+        let .Some(mapped) = scan_physical_span(batch, info, src, body_offset) else {
+            scan.mode = .Disabled
+            return
+        }
+        mapped
+    }
+    if physical.start != after || physical.end > block.end || !at_line_end(bytes, physical.end) {
+        scan.mode = .Disabled
+        return
+    }
+    scan.fences.push(CodeFence { block, info: physical, language: move lang })
+}
