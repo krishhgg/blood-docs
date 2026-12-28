@@ -346,20 +346,21 @@ priv fn jsx_text(raw: [u8]) -> str {
 // on '{': a statement block resumes statements, an object produces a value.
 @derive(Copy, Eq)
 priv enum JsGoal {
-    Statement, Operand, Value, Member, Paren, Body, Control, For, Catch,
+    Statement, Operand, Value, Member, Paren, FunctionBody, Arrow, ArrowEnd, Control, For, Catch,
     Return, Yield, Jump, Construct, Export, Async, AsyncDecl,
     Binding, Bound, Module, ModuleEnd,
 }
 
 priv fn JsGoal.accepts_operand(g: JsGoal) -> bool {
-    g != .Value && g != .Bound && g != .Paren && g != .Member && g != .Async && g != .AsyncDecl
+    g != .Value && g != .Bound && g != .Paren && g != .Member
+        && g != .ArrowEnd && g != .Async && g != .AsyncDecl
 }
 
 @derive(Copy, Eq)
-priv enum JsHead { None, FunctionValue, FunctionDecl, ClassValue, ClassDecl }
+priv enum JsFunction { None, Expression, Declaration }
 
 @derive(Copy, Eq)
-priv enum JsList { Other, Group, Array, Index }
+priv enum JsGroupKind { Other, Group, Array, Index, Class, Interpolation }
 
 // Contain pending class/function heads and conditional operators in their
 // own delimiter. Only statement lists admit labels and case clauses.
@@ -367,18 +368,19 @@ priv enum JsList { Other, Group, Array, Index }
 priv struct JsGroup {
     priv close: u8 = 0u8,
     priv after: JsGoal = .Value,
-    priv head: JsHead = .None,
-    priv heritage_bodies: u64 = 0u64,
-    priv list: JsList = .Other,
+    priv kind: JsGroupKind = .Other,
+    priv function: JsFunction = .None,
+    priv classes: u64 = 0u64,
+    priv class_decl: bool = false,
     priv variables: bool = false,
     priv statements: bool = false,
     priv for_header: bool = false,
-    priv template: bool = false,
     priv questions: u64 = 0u64,
 }
 
 priv fn js_word(mut scope: JsGroup, before: JsGoal, word: str, b: [u8], end: u64) -> JsGoal {
     if before == .Module { return .Module }
+    if before == .Statement && scope.kind == .Class && word != "static" { return .Value }
     if before == .Binding { return .Bound }
     if before == .Statement || before == .Export || (scope.for_header && before == .Operand) {
         if word == "let" || word == "var" || word == "const" {
@@ -401,14 +403,13 @@ priv fn js_word(mut scope: JsGroup, before: JsGoal, word: str, b: [u8], end: u64
     if before == .Member { return .Value }
     if before == .Jump { return .Jump }
     let declaring = before == .Statement || before == .Export || before == .AsyncDecl
-    // In one delimiter, only the outer class may be a declaration. Each
-    // class or function nested in its extends clause produces a value.
-    if (word == "class" || word == "function") && (scope.head == .ClassDecl || scope.head == .ClassValue) {
-        scope.heritage_bodies += 1u64
-    } else if word == "class" {
-        scope.head = if declaring { .ClassDecl } else { .ClassValue }
+    // A base expression can introduce more classes or a function with
+    // its own parameter list and body. Only the outer class can declare.
+    if word == "class" {
+        if scope.classes == 0u64 { scope.class_decl = declaring }
+        scope.classes += 1u64
     } else if word == "function" {
-        scope.head = if declaring { .FunctionDecl } else { .FunctionValue }
+        scope.function = if declaring { .Declaration } else { .Expression }
     }
     if word == "for" || (before == .For && word == "await") { return .For }
     if word == "catch" { return .Catch }
@@ -498,7 +499,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             } else if c == '$' && js_at(b, p.pos) == '{' {
                 p.pos += 1u64
                 parents.push(scope)
-                scope = JsGroup { close: '}', template: true }
+                scope = JsGroup { close: '}', kind: .Interpolation }
                 literal = false
                 goal = .Operand
             }
@@ -514,6 +515,9 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
         // initializer of a binding is an ordinary, continuable expression.
         if goal == .ModuleEnd && js_module_continues(b, i) { goal = .Module }
         if i > trivia && (goal == .Jump || goal == .Return || goal == .Yield || goal == .ModuleEnd
+            // An ungrouped block arrow is a complete assignment expression.
+            // Only a surrounding list or conditional may continue here.
+            || (scope.statements && goal == .ArrowEnd && c != ',' && c != ':')
             || (goal == .Bound && !scope.for_header && c != '=' && c != ',')
             || (scope.statements && !goal.accepts_operand() && goal != .Member
                 && (c == '{' || js_name_start(c)) && !js_keyword_at(b, i, "in")
@@ -523,14 +527,18 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             scope.variables = false
         }
         let operand = goal.accepts_operand()
-        if depth > 0u64 && (c == ')' || c == ']' || c == '}') {
-            if incomplete || scope.questions > 0u64 {
-                fail JsxError { at: i, message: "Incomplete expression before closing delimiter" }
+        let closing = c == ')' || c == ']' || c == '}'
+        if depth > 0u64 && (closing || c == ',' || c == ';') && (incomplete || scope.questions > 0u64) {
+            fail JsxError { at: i, message: "Incomplete expression before delimiter" }
+        }
+        if depth > 0u64 && closing {
+            if scope.kind == .Interpolation && operand && goal != .Yield {
+                fail JsxError { at: i, message: "Expected a template substitution expression" }
             }
-            if goal == .Operand && scope.list == .Index {
+            if goal == .Operand && scope.kind == .Index {
                 fail JsxError { at: i, message: "Expected a computed property expression" }
             }
-            if goal == .Operand && scope.list == .Group {
+            if goal == .Operand && scope.kind == .Group {
                 let end = js_trivia(b, i + 1u64)
                 // Empty or trailing parameters can precede an arrow or a
                 // method body (a method name can be a keyword).
@@ -545,8 +553,7 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 break
             }
         }
-        if depth > 0u64 && c == ',' && (incomplete || scope.questions > 0u64
-            || (goal == .Operand && scope.list != .Array)) {
+        if depth > 0u64 && c == ',' && goal == .Operand && scope.kind != .Array {
             fail JsxError { at: i, message: "Missing operand before comma" }
         }
         incomplete = false
@@ -568,8 +575,9 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
         empty = false
         let construct = goal == .Construct
         let after_value = depth > 0u64 && !scope.statements && !scope.for_header
-            && (scope.close != '}' || scope.template) && scope.head == .None
-            && (goal == .Value || goal == .Paren)
+            && (scope.close != '}' || scope.kind == .Interpolation)
+            && scope.function == .None && scope.classes == 0u64
+            && (goal == .Value || goal == .Paren || goal == .ArrowEnd)
         if c == '`' {
             p.pos += 1u64
             literal = true
@@ -632,53 +640,54 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
             if after_value && word != "in" && word != "instanceof" {
                 fail JsxError { at: i, message: "Missing operator between expressions" }
             }
-            let before = goal
-            goal = js_word(mut scope, before, word, b, p.pos)
-            // A keyword operator needs a right operand just like punctuation.
-            // Member names and bare class fields are not operators.
-            incomplete = before != .Statement && (goal == .Operand || goal == .Construct)
+            goal = js_word(mut scope, goal, word, b, p.pos)
+            incomplete = goal == .Operand || goal == .Construct
         } else {
             p.pos += 1u64
             if goal == .Module && (c == ',' || c == '*') { continue }
             if c == '(' || c == '[' {
-                let params = c == '(' && (scope.head == .FunctionValue || scope.head == .FunctionDecl)
+                let params = c == '(' && scope.function != .None
                 let control = c == '(' && (goal == .Control || goal == .For || goal == .Catch)
-                let list: JsList = if c == '[' {
+                let kind: JsGroupKind = if c == '[' {
                     if operand && goal != .Member { .Array } else { .Index }
                 } else if operand && goal != .Member && !params && !control {
                     .Group
                 } else { .Other }
                 let after: JsGoal = if control { .Statement }
-                    else if params && scope.head == .FunctionValue { .Body }
+                    else if params && scope.function == .Expression { .FunctionBody }
                     else if c == '(' { .Paren } else { .Value }
-                if params { scope.head = .None }
+                if params { scope.function = .None }
                 parents.push(scope)
                 scope = JsGroup {
                     close: if c == '(' { ')' } else { ']' },
-                    after, list, for_header: c == '(' && goal == .For,
+                    after, kind, for_header: c == '(' && goal == .For,
                 }
                 goal = .Operand
             } else if c == '{' {
-                let class_body = scope.head == .ClassDecl || scope.head == .ClassValue
-                let block = if class_body { scope.heritage_bodies == 0u64 && scope.head == .ClassDecl }
+                // A base can start with an object literal or a function.
+                // Consume a pending class only after the base is complete.
+                let class_body = scope.classes > 0u64 && goal != .Operand
+                    && goal != .Construct && goal != .FunctionBody
+                if class_body { scope.classes -= 1u64 }
+                let block = if class_body { scope.classes == 0u64 && scope.class_decl }
                     else { goal == .Statement || goal == .Catch || goal == .Paren }
-                let statements = block || class_body || goal == .Body
-                if scope.heritage_bodies > 0u64 { scope.heritage_bodies -= 1u64 }
-                else { scope.head = .None }
+                let statements = block || class_body || goal == .FunctionBody || goal == .Arrow
                 parents.push(scope)
-                let after: JsGoal = if goal == .Module { .ModuleEnd } else if block { .Statement } else { .Value }
-                scope = JsGroup { close: '}', statements, after }
+                let after: JsGoal = if goal == .Module { .ModuleEnd }
+                    else if goal == .Arrow { .ArrowEnd }
+                    else if block { .Statement } else { .Value }
+                scope = JsGroup { close: '}', statements, after, kind: if class_body { .Class } else { .Other } }
                 goal = if statements { .Statement } else { .Operand }
-            } else if c == ')' || c == ']' || c == '}' {
+            } else if closing {
                 if scope.close != c && depth > 0u64 {
                     fail JsxError { at: i, message: "Mismatched delimiter in JSX expression" }
                 }
                 goal = scope.after
-                literal = scope.template
+                literal = scope.kind == .Interpolation
                 scope = parents.try_pop() ?? JsGroup { statements: true }
             } else if c == '=' && next == '>' {
                 p.pos += 1u64
-                goal = .Body
+                goal = .Arrow
                 incomplete = true
             } else if c == '.' {
                 let spread = next == '.' && js_at(b, i + 2u64) == '.'
@@ -691,7 +700,10 @@ priv fn jsx_js(mut p: JsxParser, b: [u8], depth: u64, opening: u64) -> str fails
                 incomplete = operand
             } else {
                 if c == ',' && parents.is_empty() { comma = true }
-                if c == ':' || c == ';' || c == ',' || c == '=' { scope.head = .None }
+                if c == ':' || c == ';' || c == ',' || c == '=' {
+                    scope.function = .None
+                    scope.classes = 0u64
+                }
                 let statement = c == ';' && !scope.for_header
                 if c == '?' && next == '?' || c == '<' && next == '<' {
                     p.pos += 1u64
@@ -797,18 +809,17 @@ priv fn jsx_name(mut p: JsxParser, b: [u8], tag: bool) -> str fails { JsxError }
             }
         }
         name.push_str(part)
-        let dot = js_trivia(b, p.pos)
-        if tag && !colon && !dashed && js_at(b, dot) == '.' {
+        let separator = js_trivia(b, p.pos)
+        let mark = js_at(b, separator)
+        if tag && mark == '.' && !colon && !dashed {
             dotted = true
-            name.push_byte('.')
-            p.pos = js_trivia(b, dot + 1u64)
-        } else if js_at(b, p.pos) == ':' && !colon && !dotted {
+        } else if mark == ':' && !colon && !dotted {
             colon = true
-            name.push_byte(':')
-            p.pos += 1u64
         } else {
             break
         }
+        name.push_byte(mark)
+        p.pos = js_trivia(b, separator + 1u64)
     }
     name.into_str_lossy()
 }

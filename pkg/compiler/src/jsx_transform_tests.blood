@@ -551,3 +551,69 @@ test "jsx keyword operators require operands in groups, lists and calls" {
         assert jsx_case("<p>{$expr}</p>", "_jsx(\"p\", { children: $expr })")
     }
 }
+
+test "jsx starts a statement after a block arrow or class declaration across line breaks" {
+    let declarations: Vec<str> = [
+        "const fn = () => {}", "const fn = async () => {}", "let fn = async a => {return a}",
+        "const fn = a => b => {}", "const fn = true ? () => {} : () => {}", "(x) => {}",
+        "export default () => {}", "export default async () => {}",
+        "class A extends { B: Object }.B {}", "class A extends { B: class {} }.B {}",
+        "class A extends { get B(){return class {}} }.B {}", "class A extends ({ B: Object }).B {}",
+        "class A extends class extends { B: class {} }.B {} {}",
+        "class A extends new {Factory: class { constructor(){return class {}} }}.Factory() {}",
+    ]
+    let breaks: Vec<str> = ["\n", "/*\n*/"]
+    for decl in declarations {
+        for gap in breaks {
+            let prefix = "$decl$gap"
+            assert js_identity("${prefix}/[<x/>]/.test(\"j\") ? console.log(true) : console.log(false);")
+            assert jsx_case("${prefix}<div/>;", "${prefix}_jsx(\"div\", {});")
+        }
+    }
+}
+
+test "jsx preserves division and continuations within arrow and class expressions" {
+    let values: Vec<str> = [
+        "(()=>{})", "(async()=>{})", "function(){}", "async function(){}", "{}", "class {}",
+        "class extends {B:class{}}.B {}", "{valueOf(){return 8}}", "(()=>{})()", "()=>({v:8}).v",
+    ]
+    for value in values {
+        let init = "const n = $value"
+        assert jsx_case("$init\n/2; <p/>;", "$init\n/2; _jsx(\"p\", {});")
+        assert jsx_case("$init/*\n*/<2; <p/>;", "$init/*\n*/<2; _jsx(\"p\", {});")
+    }
+    assert jsx_case("const f=()=>{}\n,g=<X/>;", "const f=()=>{}\n,g=_jsx(X, {});")
+    assert jsx_case("const f=true ? ()=>{}\n: <X/>;", "const f=true ? ()=>{}\n: _jsx(X, {});")
+    assert jsx_case("<i onClick={()=>{}\n}/>", "_jsx(\"i\", { onClick: ()=>{}\n })")
+}
+
+test "jsx requires operands in statement blocks and expressions in template substitutions" {
+    let ops: Vec<str> = ["delete", "typeof", "void", "new", "a in", "a instanceof", "x +", "throw"]
+    for op in ops {
+        assert jsx_error("<X onClick={() => {$op}}/>", "BD_JSX_INVALID_SYNTAX")
+        assert jsx_error("<X onClick={() => {$op;}}/>", "BD_JSX_INVALID_SYNTAX")
+    }
+    let missing: Vec<str> = [
+        r#"`${}`"#, r#"`${ /*only*/ }`"#, r#"`a${1}b${}`"#, r#"`${`${}`}`"#, r#"`${x,}`"#,
+        "function(){delete;}", "class extends function(){delete;} {}", "() => { if (true) { delete; } }",
+    ]
+    for expr in missing { assert jsx_error("<p>{$expr}</p>", "BD_JSX_INVALID_SYNTAX") }
+    let valid: Vec<str> = [
+        "()=>{}", "()=>{;}", "()=>{delete obj.a;}", "()=>{for(;;){return 1}}", "class { delete; new; typeof }",
+        r#"``"#, r#"`${``}`"#, r#"`a${`b${x}`}`"#, r#"`\${}`"#, r#"`${({})}`"#,
+    ]
+    for expr in valid { assert jsx_case("<p>{$expr}</p>", "_jsx(\"p\", { children: $expr })") }
+    let template = r#"<p>{`${<i/>.type}`}</p>"#
+    assert jsx_case(template, r#"_jsx("p", { children: `${_jsx("i", {}).type}` })"#)
+}
+
+test "jsx permits trivia around a single namespace separator" {
+    let compact = jsx_bare("<svg:path xml:lang=\"en\">hi</svg:path>")
+    assert compact.code == r#"_jsx("svg:path", { "xml:lang": "en", children: "hi" })"#
+    assert jsx_bare("<svg : path xml : lang=\"en\">hi</svg: path>") == compact
+    assert jsx_bare("<svg\n:\npath xml /* c */ : lang=\"en\">hi</svg :path>") == compact
+    assert jsx_case("<svg : path/>", "_jsx(\"svg:path\", {})")
+    assert jsx_error("<svg : />", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<svg : path : more/>", "BD_JSX_INVALID_SYNTAX")
+    assert jsx_error("<A.B : path/>", "BD_JSX_INVALID_SYNTAX")
+}
