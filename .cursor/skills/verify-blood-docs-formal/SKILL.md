@@ -17,11 +17,11 @@ python3 .cursor/skills/verify-blood-docs-formal/scripts/verify.py
 
 Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies every member of `workspace.blood` and the lockfile to a temporary directory through the end-to-end skill's `stage` command. It uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here.
 
-Expect `PASS 72960 cases`, eight caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
+Expect `PASS 111360 cases`, nine caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
 
 ## What the bound means
 
-[The fixture](fixtures/rollback.blood) crosses every integer output limit from 0 through 163 bytes, or 279 for the two highlighted documents, with heading limits 0–3, link limits 0–4 and diagnostic limits 0–2 for each row. All documents start with an H2 and an image. The largest unrestricted rendering is 162 bytes without highlighting and 257 with it.
+[The fixture](fixtures/rollback.blood) crosses every integer output limit from 0 through 163 bytes, or 239 for Code and RawCode and 359 for Lines and RawLines, with heading limits 0–3, link limits 0–4 and diagnostic limits 0–2 for each row. All documents start with an H2 and an image. The largest unrestricted rendering is 162 bytes without highlighting, 229 for a highlighted block and 353 with wrapped lines.
 
 | Document | Mode and suffix | Required behavior |
 | --- | --- | --- |
@@ -29,8 +29,10 @@ Expect `PASS 72960 cases`, eight caught mutations, then the same clean pass. Eac
 | Heading | The same content in an H3 | Drop an incomplete heading with all its metadata. |
 | Raw | An allowed raw div surrounding the H3 across blocks | Roll back to the last clean block until the div closes. |
 | Deferred | An allowed raw div containing an H3, a link, an image and an unresolved reference | With zero deferred bytes, reaching the reference at 142 output bytes restores the prefix before the div. |
-| Code | A highlighted `js` fence with a title, a keyword and an escaped operator | From 179 bytes keep the titled block with no code. Keep the code only when all of it fits, at 244 bytes. |
+| Code | A highlighted `js` fence with a title, a keyword and an escaped operator | From 179 bytes keep the titled block with no code. Keep the code only when all of it fits, at 216 bytes. |
 | RawCode | The same fence inside an allowed raw div | Roll back to the prefix until the div closes. |
+| Lines | A titled fence with line numbers, a plain line and a highlighted line | From 194 bytes keep the titled block with no lines. Keep the lines only when all of them fit, at 340 bytes. |
+| RawLines | The Lines fence inside an allowed raw div | Roll back to the prefix until the div closes. |
 
 The other rows allow 512 deferred bytes. Inputs use GFM at `d/index.md`, default TOC depths and one feed chunk. The UTF-8 label is `é` and the destination `go%2Emd#x` must resolve to `/d/go` with anchor `x`.
 
@@ -53,12 +55,13 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 | Skip reserving closing bytes in `open_tag` | Paragraph, 46 bytes, final HTML exceeds the budget |
 | Skip rollback after deferred overflow | Deferred, 142 bytes, unclosed div retained |
 | Skip the local rollback in `write_highlighted` | Code, 210 bytes, only the first token kept |
-| Let highlighted code use the bytes reserved for closing tags | Code, 221 bytes, final HTML exceeds the budget |
+| Let highlighted code use the bytes reserved for closing tags | Code, 193 bytes, final HTML exceeds the budget |
+| Skip the size check after a line wrapper closes in `write_highlighted_code` | Lines, 333 bytes, final HTML exceeds the budget |
 | Shorten every nonempty `SourceSpan.new` result by one byte | Paragraph, 18 bytes, heading cap 1, link and diagnostic caps 0. `heading-span` fails because `K` has range `[3, 3)` instead of `[3, 4)`. |
 
 ## Keep in sync
 
-Last verified compiler commit `bbe2e50a2cb2f1a2a8cae9d69da48ff32786d43e`. Both sweeps and all eight controls ran on this commit.
+Last verified compiler commit `83f5251d19afc942dffb7b66f7112958ac4be059`. Both sweeps and all nine controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 

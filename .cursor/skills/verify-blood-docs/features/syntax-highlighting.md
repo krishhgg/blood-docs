@@ -4,8 +4,17 @@ Color fenced code at build time, with titles, highlighted lines and line numbers
 
 ## Sub-features
 
-- Token spans from Blood's `syntax` package. An unknown language falls back to plain escaped code.
-- Fence settings after the language, in any order: `title="x.js"` or `filename="x.js"`, `{2}` or `{1,3-5}`, `highlight={2}`, and `showLineNumbers`. Malformed settings are ignored.
+- Token spans from Blood's `syntax` package, for these fence languages in any letter case:
+  - JavaScript and TypeScript: `js`, `jsx`, `mjs`, `cjs`, `ts`, `tsx`, `mts`, `cts`, `javascript`, `typescript`
+  - `blood`, `rust`, `rs`, `swift`, `kotlin`, `kt`, `kts`
+  - `python`, `python3`, `py`, `py3`
+  - Shell: `bash`, `sh`, `zsh`, `ksh`, `fish`, `shell`, `console`
+  - C, C++ and Objective-C: `c`, `h`, `cc`, `cpp`, `cxx`, `c++`, `hpp`, `hxx`, `m`, `mm`, `objc`, `obj-c`, `objectivec`, `objective-c`
+  - SQL: `sql`, `mysql`, `plsql`, `tsql`, `sqlite`, `sqlite3`, `postgres`, `postgresql`
+  - `json`, `jsonc`, `json5`, `yaml`, `yml`, `toml`, `diff`, `patch`, `udiff`
+  - `generic`, for simple coloring of anything else
+- Any other language, including `html`, `css`, `go` and `java`, stays plain escaped code with its `language-` class.
+- Fence settings after the language, in any order: `title="x.js"` or `filename="x.js"`, `{2}` or `{1,3-5}`, `highlight={2}`, and `showLineNumbers`. An unknown or malformed setting is skipped whole, so nothing inside it takes effect. An unclosed quote or brace takes the rest of the line with it. A blank title is ignored.
 - `line_numbers` numbers every block on the page.
 - Removing the tags gives back exactly the escaped code, for every language and fence style.
 - An output limit reached inside a block never leaves part of its code on the page.
@@ -16,7 +25,7 @@ Color fenced code at build time, with titles, highlighted lines and line numbers
 | Title | The block inside `<figure class="bdocs-figure"><figcaption>x.js</figcaption>…</figure>` |
 | Line numbers | `bdocs-numbered` on the `pre`. CSS counters draw the numbers. |
 | Lines | `<span class="bdocs-line">`, plus `bdocs-line-hl` when highlighted. Present only in blocks with numbers or highlighted lines. |
-| Tokens | `tok-kw`, `tok-str`, `tok-cmt`, `tok-num`, `tok-ty`, `tok-fn`, `tok-prop`, `tok-param`, `tok-var`, `tok-const`, `tok-op`, `tok-punc`, `tok-add`, `tok-del`, `tok-info` |
+| Tokens | `tok-kw`, `tok-str`, `tok-cmt`, `tok-num`, `tok-ty`, `tok-fn`, `tok-prop`, `tok-param`, `tok-const`, `tok-add`, `tok-del`, `tok-info`. Punctuation, operators and variables have no span. |
 
 ## How to get to it (user POV)
 
@@ -65,27 +74,31 @@ cat > "$SCRATCH/check_highlight.py" <<'PY'
 import html, re, subprocess
 
 NASTY = '</script><img onerror=1>\nlet s = "<b>&amp;"; // é \'q\'\n\n\tif (a<b && c>d) return `x`\n'
+ADDED = '+ added "x" 1\n'
 LONG = 'let a = "</script>" + ' * 9000 + '1\nend()\n'
-LANGS = "js jsx ts tsx python bash json html css rust blood go c yaml toml sql diff what".split()
+SUPPORTED = "js jsx ts tsx python bash json rust blood swift kotlin c yaml toml sql diff".split()
+PLAIN = "html css go java what".split()
 # Name, Markdown, exact code, language class, title, highlighted lines, numbered.
 CASES = [
     ("plain", "```js\nlet a\n```\n", "let a\n", "js", None, [], False),
-    ("glued range", "```js{2}\na\nb\n```\n", "a\nb\n", "js", None, [2], False),
+    ("glued range", "```js{2}\nlet a\nb\n```\n", "let a\nb\n", "js", None, [2], False),
     ("ranges", "```js {1,3-5}\n1\n2\n3\n4\n5\n6\n```\n", "1\n2\n3\n4\n5\n6\n", "js", None, [1, 3, 4, 5], False),
-    ("highlight=", "```js highlight={2}\na\nb\n```\n", "a\nb\n", "js", None, [2], False),
-    ("title", '```js title="x.js"\na\n```\n', "a\n", "js", "x.js", [], False),
-    ("filename", '```js filename="<a>&.js" {1}\na\n```\n', "a\n", "js", "<a>&.js", [1], False),
-    ("numbers", "```js showLineNumbers\na\n\nb\n```\n", "a\n\nb\n", "js", None, [], True),
+    ("highlight=", "```js highlight={2}\nlet a\nb\n```\n", "let a\nb\n", "js", None, [2], False),
+    ("title", '```js title="x.js"\nlet a\n```\n', "let a\n", "js", "x.js", [], False),
+    ("filename", '```js filename="<a>&.js" {1}\nlet a\n```\n', "let a\n", "js", "<a>&.js", [1], False),
+    ("numbers", "```js showLineNumbers\nlet a\n\nb\n```\n", "let a\n\nb\n", "js", None, [], True),
     ("tilde", "~~~ts\n```\n~~~\n", "```\n", "ts", None, [], False),
     ("nested", "````md\n```js\nlet a\n```\n````\n", "```js\nlet a\n```\n", "md", None, [], False),
     ("unclosed", "```js\nlet a = '<", "let a = '<\n", "js", None, [], False),
     ("no language", "```\n<a>\n```\n", "<a>\n", None, None, [], False),
-    ("list", "- x\n\n  ```js {2}\n  a\n    b\n  ```\n", "a\n  b\n", "js", None, [2], False),
+    ("list", "- x\n\n  ```js {2}\n  let a\n    b\n  ```\n", "let a\n  b\n", "js", None, [2], False),
     ("quote", "> ```js\n> /* a\n> b */ c\n> ```\n", "/* a\nb */ c\n", "js", None, [], False),
     ("long line", f"```js\n{LONG}```\n", LONG, "js", None, [], False),
-    ("bad settings", "```js {0} {3-1} title=\"x\na\n```\n", "a\n", "js", None, [], False),
-] + [(f"payload {l}", f"```{l} {{2}}\n{NASTY}```\n", NASTY, l, None, [2], False) for l in LANGS]
-CLASSES = {"tok-" + c for c in "kw str cmt num ty fn prop param var const op punc add del info".split()}
+] + [(f"skipped {i}", f"```js {bad}\nlet a\nb\n```\n", "let a\nb\n", "js", None, [], False) for i, bad in enumerate([
+    "{0} {3-1}", 'title="open {2} showLineNumbers', "{1, showLineNumbers }", '{1, title="x" }', "{1,{2}}",
+    "foo=bar{2}", "highlight=bar{2}", "showLineNumbers=1{2}", 'title="  "',
+])] + [(f"payload {l}", f"```{l} {{2}}\n{ADDED}{NASTY}```\n", ADDED + NASTY, l, None, [2], False) for l in SUPPORTED + PLAIN]
+CLASSES = {"tok-" + c for c in "kw str cmt num ty fn prop param const add del info".split()}
 CLASSES |= {"bdocs-line", "bdocs-line bdocs-line-hl"}
 
 
@@ -113,7 +126,8 @@ for mode in ("on", "numbers"):
         assert re.sub(r'<span class="[^"]*">|</span>', "", inner) == text, (mode, name, "tags")
         assert inner.count("<span ") == inner.count("</span>"), (mode, name, "balance")
         tokens = len(re.findall('class="tok-', inner))
-        assert tokens == 0 if lang in (None, "what") else name != "plain" or tokens == 2, (mode, name, "tokens")
+        assert (tokens > 0) == (lang in SUPPORTED), (mode, name, "tokens")
+        assert name != "long line" or 'class="tok-' not in inner.split("\n")[0], (mode, name, "long line")
         pre = '<pre class="bdocs-code%s"><code%s>' % (
             " bdocs-numbered" if numbered else "", f' class="language-{lang}"' if lang else "")
         assert page.count(pre) == 1, (mode, name, "block")
@@ -129,7 +143,7 @@ for mode in ("on", "numbers"):
 print(f"PASS {len(CASES)} pages, two modes")
 PY
 "$SCRIPT" drive syntax-highlighting -- python3 check_highlight.py
-grep -Fxq 'PASS 33 pages, two modes' "/tmp/blood-docs-verify-evidence-${RUN_ID}/syntax-highlighting.stdout"
+grep -Fxq 'PASS 44 pages, two modes' "/tmp/blood-docs-verify-evidence-${RUN_ID}/syntax-highlighting.stdout"
 )
 ```
 
@@ -140,5 +154,6 @@ Run the [formal check](../../verify-blood-docs-formal/SKILL.md) for output limit
 - The program exits 4 for any diagnostic and 5 when a page fails `is_strict_zero_js_html`.
 - With highlighting off, `js{2}` still yields the class `language-js2` and all settings are ignored, including `line_numbers`.
 - Each `bdocs-line` span contains its own newline so copied text keeps it. `display: block` gives a full-width line without doubling the break, because the newline ends the box.
+- A line over 16,384 bytes has no token spans. Later lines are colored again. A string or comment that was open before the long line is still open after it, but one that opens or closes inside it goes unnoticed.
 - Neighboring tokens of one class share a span. Blanks between them can sit inside it.
 - The title joins `plain_text`, so search can find it.
