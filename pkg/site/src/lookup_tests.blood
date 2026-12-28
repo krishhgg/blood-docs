@@ -111,7 +111,7 @@ test "configured links are resolved, marked or refused" {
         "the sidebar links to ' ', which is empty",
         "the sidebar links to '//x.test/a', which is another host's address, so it needs 'external = true'",
         "the sidebar links to '/\\x.test', which is another host's address, so it needs 'external = true'",
-        "the sidebar links to 'javascript:alert(1)', which is not a kind of address a sidebar can open",
+        "the sidebar links to 'javascript:alert(1)', which is not a kind of address a link can open",
         "the sidebar links to '#top', which means something else on every page",
         "the sidebar links to '?a=1', which means something else on every page",
         "the sidebar links to '/later', which is the draft 'later.md'",

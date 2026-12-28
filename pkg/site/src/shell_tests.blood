@@ -1,0 +1,210 @@
+namespace bdocs.site
+
+priv struct Rendered {
+    priv plan: Plan,
+    /// Finished documents by page index. Drafts are empty.
+    priv documents: Vec<str>,
+}
+
+/// Renders a site held in memory and holds every page to the NoScripts policy.
+priv fn render(config: bdocs.core.SiteConfig, files: [(str, str)], assets: [str]) -> Rendered {
+    let pages = [bdocs.compiler.compile_markdown(f.0, f.1, bdocs.compiler.CompileOptions.default()) for f in files]
+    let plan = Plan.new(config, [PageSummary.from_page(p) for p in pages], assets)
+    let documents: Vec<str> = []
+    let out = html.Buffer.new()
+    for i in 0u64..pages.len() {
+        out.clear()
+        if plan.site.pages[i].address.is_some() {
+            plan.render_page(i, pages[i], mut out)
+            assert bdocs.compiler.verify_html_script_policy(out.to_str(), .NoScripts).is_empty()
+        }
+        documents.push(out.to_str())
+    }
+    Rendered { plan, documents }
+}
+
+priv fn messages(plan: Plan) -> Vec<str> {
+    [i.diagnostic.message.clone() for i in plan.issues]
+}
+
+/// The document from the first `from` up to the next `to`.
+priv fn part(document: str, from: str, to: str) -> str {
+    let start = document.find(from) ?? document.len()
+    let rest = document[start..document.len()]
+    rest[0u64..rest.find(to) ?? rest.len()].clone()
+}
+
+test "a page has one title, landmarks, a skip link, trail, outline and neighbours" {
+    let config = bdocs.core.SiteConfig.default()
+    config.title = "Kestrel"
+    let site = render(config, [
+        ("index.md", "# Kestrel"),
+        ("guide/index.md", "# Guide"),
+        ("guide/a.md", "---\ntitle: First\ndescription: What it is.\n---\n## One\n\n### Two\n"),
+        ("guide/b.md", "# Second"),
+    ], [])
+    let page = site.documents[2u64]
+    assert page.starts_with("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+    assert page.contains("<title>First · Kestrel</title><meta name=\"description\" content=\"What it is.\">")
+    assert page.contains("<body><a class=\"bdocs-skip\" href=\"#bdocs:content\">") && page.contains("<main id=\"bdocs:content\" tabindex=\"-1\">")
+    assert page.contains("<h1>First</h1>\n<p class=\"bdocs-lead\">What it is.</p>")
+    assert page.contains("<li><a href=\"/guide/a/\" aria-current=\"page\">First</a></li>")
+    assert part(page, "<nav class=\"bdocs-trail\"", "</nav>").ends_with("<ol><li><a href=\"/guide/\">Guide</a></li><li><span aria-current=\"page\">First</span></li></ol>")
+    assert part(page, "<ol><li><a href=\"#one\"", "</details>") == "<ol><li><a href=\"#one\">One</a><ol><li><a href=\"#two\">Two</a></li></ol></li></ol>"
+    assert page.contains("<a rel=\"prev\" href=\"/guide/\"><span>Previous</span>Guide</a><a rel=\"next\" href=\"/guide/b/\"><span>Next</span>Second</a>")
+    // The page's own h1 is used when there is one, and the home page does not repeat its name.
+    assert !site.documents[3u64].contains("<h1>Second</h1>\n<h1") && site.documents[3u64].split("<h1").len() == 2u64
+    assert site.documents[0u64].contains("<title>Kestrel</title>")
+}
+
+test "one page alone has no menu, sidebar, trail or pager" {
+    let page = render(bdocs.core.SiteConfig.default(), [("index.md", "Hello")], []).documents[0u64]
+    assert !page.contains("popover") && !page.contains("bdocs-trail") && !page.contains("bdocs-pager") && !page.contains("bdocs-outline")
+}
+
+test "drafts have no output and hidden pages ask not to be indexed" {
+    let site = render(bdocs.core.SiteConfig.default(), [("index.md", "# A"), ("d.md", "---\ndraft: true\n---\n"), ("h.md", "---\nhidden: true\n---\n")], [])
+    assert site.documents[1u64].is_empty()
+    assert site.documents[2u64].contains("<meta name=\"robots\" content=\"noindex\">") && !site.documents[0u64].contains("noindex")
+}
+
+test "names cannot add markup, attributes or NUL" {
+    let hostile = "</title><b x=\"1\">&\x00"
+    let config = bdocs.core.SiteConfig.default()
+    config.title = hostile.clone()
+    config.nav.header_links = [bdocs.core.NavLink { label: hostile.clone(), href: "https://x.test/\"><b>", external: true }]
+    config.nav.footer_links = [bdocs.core.NavLink { label: hostile.clone(), href: "/a.md" }]
+    let site = render(config, [
+        ("index.md", "# Home"),
+        ("a.md", "---\ntitle: '</title><b x=\"1\">&'\ndescription: '\"><b>'\nsidebar_badge: '<b>'\n---\n## <b>\n"),
+    ], [])
+    assert messages(site.plan).is_empty()
+    for page in site.documents {
+        assert !page.contains("<b>") && !page.contains("<b ") && !page.contains("\x00") && page.split("</title>").len() == 2u64
+    }
+    assert site.documents[1u64].contains("&lt;/title&gt;&lt;b x=")
+}
+
+test "theme files and links resolve under the base path or are reported" {
+    let config = bdocs.core.SiteConfig.default()
+    config.base_path = "/docs"
+    config.theme.custom_css = ["brand.css"]
+    config.theme.favicon = .Some("icon.svg")
+    config.theme.logo_light = .Some("logo.svg")
+    config.theme.logo_dark = .Some("logo-dark.svg")
+    config.nav.edit_link_base = .Some("https://x.test/edit/")
+    let files = [("index.md", "# Home"), ("my page.md", "# A")]
+    let site = render(config, files, ["brand.css", "icon.svg", "logo.svg", "logo-dark.svg"])
+    let page = site.documents[1u64]
+    assert messages(site.plan).is_empty()
+    assert page.contains("<link rel=\"stylesheet\" href=\"/docs/${site.plan.stylesheet.path}\"><link rel=\"stylesheet\" href=\"/docs/brand.css\">")
+    assert page.contains("<link rel=\"icon\" href=\"/docs/icon.svg\">")
+    assert page.contains("<source media=\"(prefers-color-scheme: dark)\" srcset=\"/docs/logo-dark.svg\"><img src=\"/docs/logo.svg\"")
+    assert page.contains("<a href=\"https://x.test/edit/my%20page.md\">Edit this page</a>")
+
+    config.nav.edit_link_base = .Some("javascript:alert(1)")
+    config.nav.footer_links = [bdocs.core.NavLink { label: "Gone", href: "/gone.md" }]
+    let broken = render(config, files, ["logo.svg"])
+    assert messages(broken.plan) == [
+        "theme.custom_css is 'brand.css', but there is no such file",
+        "theme.favicon is 'icon.svg', but there is no such file",
+        "theme.logo_dark is 'logo-dark.svg', but there is no such file",
+        "nav.edit_link_base is 'javascript:alert(1)', but it must start with https:// or http://",
+        "the link 'Gone' goes to '/gone.md', which is not a page, an asset or a web address",
+    ]
+    assert !broken.documents[0u64].contains("javascript:")
+}
+
+test "each locale sets its language, direction and links" {
+    let config = versioned()
+    config.i18n.locales[1u64].dir = .Rtl
+    config.i18n.locales[1u64].header_links = [bdocs.core.NavLink { label: "Aide", href: "https://x.test/", external: true }]
+    let site = render(config, [("index.md", "# A"), ("fr/index.md", "# B")], [])
+    assert site.documents[0u64].contains("<html lang=\"en\">") && !site.documents[0u64].contains("Aide")
+    assert site.documents[1u64].contains("<html lang=\"fr\" dir=\"rtl\">") && site.documents[1u64].contains(">Aide</a>")
+    assert site.documents[1u64].contains("<a class=\"bdocs-brand\" href=\"/fr/\">")
+}
+
+test "each scope's own links and theme files are checked, and each problem is told once" {
+    let config = versioned()
+    config.i18n.locales[1u64].header_links = [bdocs.core.NavLink { label: "Aide", href: "/perdu.md" }]
+    config.nav.footer_links = [bdocs.core.NavLink { label: "Gone", href: "/gone.md" }, bdocs.core.NavLink { label: "Setup", href: "/setup.md" }]
+    config.theme.logo_light = .Some("setup.md")
+    config.theme.favicon = .Some("icon.svg")
+    config.theme.custom_css = ["https://x.test/a.css"]
+    let site = render(config, [("index.md", "# A"), ("setup.md", "# S"), ("fr/index.md", "# B"), ("fr/setup.md", "# T")], ["icon.svg", "fr/icon.svg"])
+    assert messages(site.plan) == [
+        "theme.logo is 'setup.md', but there is no such file",
+        "the link 'Gone' goes to '/gone.md', which is not a page, an asset or a web address",
+        "the link 'Aide' goes to '/perdu.md', which is not a page, an asset or a web address",
+    ]
+    // A shared link opens each locale's own page and file.
+    assert site.documents[0u64].contains("<a href=\"/setup/\">Setup</a>") && site.documents[0u64].contains("rel=\"icon\" href=\"/icon.svg\"")
+    assert site.documents[2u64].contains("<a href=\"/fr/setup/\">Setup</a>") && site.documents[2u64].contains("rel=\"icon\" href=\"/fr/icon.svg\"")
+    assert site.documents[2u64].contains("<link rel=\"stylesheet\" href=\"https://x.test/a.css\">")
+}
+
+test "tables get their own scroll box" {
+    let page = render(bdocs.core.SiteConfig.default(), [("a.md", "| a |\n|---|\n| `<table>` |\n\nText\n\n| b |\n|---|\n")], []).documents[0u64]
+    assert page.split("<div class=\"bdocs-scroll\"><table>").len() == 3u64 && page.split("</table></div>").len() == 3u64
+    // Raw HTML is the author's own, so nothing is added to it.
+    let options = bdocs.compiler.CompileOptions.default()
+    options.allow_raw_html = true
+    let raw = bdocs.compiler.compile_markdown("a.md", "<!-- <table> -->\n\n<p title=\"<table>\">x</p>\n", options)
+    assert !raw.html.contains("bdocs-scroll") && raw.html.contains("title=\"<table>\"")
+}
+
+/// `folders` sections of `each` pages, after a home page.
+priv fn big_site(folders: u64, each: u64) -> Rendered {
+    let files: Vec<(str, str)> = [("index.md", "# Home")]
+    for f in 0u64..folders {
+        for p in 0u64..each {
+            files.push(("s$f/p$p.md", "Text"))
+        }
+    }
+    render(bdocs.core.SiteConfig.default(), files.view_of(), [])
+}
+
+test "a small sidebar is fully open" {
+    let bar = part(big_site(3u64, 4u64).documents[1u64], "<nav class=\"bdocs-sidebar\"", "</nav>")
+    assert bar.split("<a href=").len() == 14u64 && !bar.contains("bdocs-more")
+}
+
+test "a large sidebar opens the current section and links to the rest" {
+    let bar = part(big_site(40u64, 5u64).documents[6u64], "<nav class=\"bdocs-sidebar\"", "</nav>")
+    // Home, 39 closed sections and the 5 pages of the open one.
+    assert bar.split("<a href=").len() == 46u64
+    assert bar.contains("<li class=\"bdocs-more\"><a href=\"/s0/p0/\">S0</a></li><li class=\"bdocs-open\"><span class=\"bdocs-group\">S1</span><ul><li><a href=\"/s1/p0/\" aria-current=\"page\">")
+}
+
+test "a very long section shows a window around the current page" {
+    let site = big_site(1u64, 200u64)
+    let windows = [part(site.documents[i], "<nav class=\"bdocs-sidebar\"", "</nav>") for i in [1u64, 101u64, 200u64]]
+    for bar in windows {
+        assert bar.split("aria-current=\"page\"").len() == 2u64
+    }
+    assert !windows[0u64].contains(" earlier") && windows[0u64].contains("<a href=\"/s0/p40/\">160 later</a>")
+    assert windows[1u64].contains("<a href=\"/s0/p79/\">80 earlier</a>") && windows[1u64].contains("<a href=\"/s0/p120/\">80 later</a>")
+    assert windows[2u64].contains("<a href=\"/s0/p159/\">160 earlier</a>") && !windows[2u64].contains(" later")
+}
+
+priv fn keys(config: bdocs.core.SiteConfig, home: str, other: str) -> Vec<u64> {
+    let plan = render(config, [("index.md", home.clone()), ("b.md", other.clone()), ("c.md", "# C")], []).plan
+    [plan.page_key(i).value for i in 0u64..3u64]
+}
+
+priv fn changed(before: [u64], after: [u64]) -> Vec<bool> {
+    [before[i] != after[i] for i in 0u64..before.len()]
+}
+
+test "editing text changes one page key and editing a title changes them all" {
+    let config = bdocs.core.SiteConfig.default()
+    let before = keys(config, "# A\n\nold", "# B")
+    assert before == keys(config, "# A\n\nold", "# B")
+    assert changed(before, keys(config, "# A\n\nnew", "# B")) == [true, false, false]
+    assert changed(before, keys(config, "---\ntoc_depth: 2\n---\n# A\n\nold", "# B")) == [true, false, false]
+    assert changed(before, keys(config, "# A\n\nold", "# Bee")) == [true, true, true]
+    assert changed(before, keys(config, "# A\n\nold", "---\nslug: x\n---\n# B")) == [true, true, true]
+    config.theme.accent_light = "teal"
+    assert changed(before, keys(config, "# A\n\nold", "# B")) == [true, true, true]
+}

@@ -1,0 +1,304 @@
+namespace bdocs.site
+
+// The colon keeps these ids apart from heading ids, which the compiler never gives a colon.
+priv const CONTENT_ID: str = "bdocs:content"
+priv const SIDEBAR_ID: str = "bdocs:pages"
+
+priv fn put_config_links(mut out: html.Buffer, site: Site, lookup: Lookup, scope: u64, links: [bdocs.core.NavLink], mut issues: Vec<Issue>) {
+    for link in links {
+        match config_href(site, lookup, scope, link.href, link.external) {
+            .Ok(target) => {
+                out.raw_trusted("<li><a href=\"")
+                put(mut out, target.href)
+                out.raw_trusted("\">")
+                put(mut out, link.label)
+                out.raw_trusted("</a></li>")
+            },
+            .Err(why) => report(mut issues, "the link '${link.label}' goes to '${link.href}', which $why"),
+        }
+    }
+}
+
+/// Every scope has its own header and footer, so the same problem can turn up in each. Say it once.
+priv fn report(mut issues: Vec<Issue>, message: str) {
+    for issue in issues {
+        if issue.diagnostic.message == message { return }
+    }
+    issues.push(theme_issue(.Error, message))
+}
+
+/// Finds a file named in the theme settings, or reports it. A web address is allowed, and a page is not.
+priv fn theme_file(site: Site, lookup: Lookup, scope: u64, name: str, path: str, mut issues: Vec<Issue>) -> Option<str> {
+    let link = bdocs.compiler.classify_and_resolve_link("index.md", path, true)
+    if link.kind is .External {
+        return .Some(link.target.clone())
+    }
+    if link.resolved_route is .Some(route) {
+        let own = lookup.scoped_assets[scope].get_cloned(route.path)
+        let found = if own.is_some() { own } else { lookup.find_asset(route.path) }
+        if found is .Some(i) {
+            return .Some("${site.assets[i].address.href}${url_suffix(path)}")
+        }
+    }
+    report(mut issues, "theme.$name is '$path', but there is no such file")
+    .None
+}
+
+/// The home page of a scope, or the site root when it has none.
+priv fn home_href(config: bdocs.core.SiteConfig, site: Site, s: u64) -> str {
+    for page in site.pages {
+        if page.scope == s && is_index_name(page.scoped_path) && page.address is .Some(at) {
+            return at.href.clone()
+        }
+    }
+    let root = if config.clean_urls { "/" } else { "/index.html" }
+    "${base_prefix(config)}$root"
+}
+
+/// A sidebar that would only list the page you are on is left out.
+priv fn has_sidebar(tree: NavTree) -> bool {
+    tree.nodes.len() > 2u64
+}
+
+priv fn scope_shell(
+    config: bdocs.core.SiteConfig, site: Site, lookup: Lookup, tree: NavTree, s: u64,
+    stylesheet: OutputFile, mut issues: Vec<Issue>,
+) -> ScopeShell {
+    let scope = site.scopes[s]
+    let lang = config.i18n.default_locale.clone()
+    let rtl = false
+    let header_links = config.nav.header_links.clone()
+    if scope.locale is .Some(l) {
+        let locale = config.i18n.locales[l]
+        lang = locale.code.clone()
+        rtl = locale.dir == .Rtl
+        if !locale.header_links.is_empty() { header_links = locale.header_links.clone() }
+    }
+    if scope.version is .Some(v) && !config.versions.versions[v].header_links.is_empty() {
+        header_links = config.versions.versions[v].header_links.clone()
+    }
+
+    let out = html.Buffer.new()
+    out.raw_trusted("<!doctype html>\n<html lang=\"")
+    put(mut out, lang)
+    out.raw_trusted(if rtl { "\" dir=\"rtl\">" } else { "\">" })
+    out.raw_trusted("<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    let opening = out.to_str()
+
+    out.clear()
+    out.raw_trusted("<link rel=\"stylesheet\" href=\"")
+    put(mut out, "${base_prefix(config)}/${stylesheet.path}")
+    out.raw_trusted("\">")
+    for path in config.theme.custom_css {
+        if theme_file(site, lookup, s, "custom_css", path, mut issues) is .Some(href) {
+            out.raw_trusted("<link rel=\"stylesheet\" href=\"")
+            put(mut out, href)
+            out.raw_trusted("\">")
+        }
+    }
+    if config.theme.favicon is .Some(path) && theme_file(site, lookup, s, "favicon", path, mut issues) is .Some(href) {
+        out.raw_trusted("<link rel=\"icon\" href=\"")
+        put(mut out, href)
+        out.raw_trusted("\">")
+    } else if config.theme.favicon.is_none() {
+        // Stops the browser from asking for /favicon.ico, which is not there.
+        out.raw_trusted("<link rel=\"icon\" href=\"data:,\">")
+    }
+    out.raw_trusted("</head>\n<body><a class=\"bdocs-skip\" href=\"#$CONTENT_ID\">Skip to content</a>\n<header class=\"bdocs-top\"><a class=\"bdocs-brand\" href=\"")
+    put(mut out, home_href(config, site, s))
+    out.raw_trusted("\">")
+    let light = config.theme.logo_light.clone() ?? config.theme.logo_dark.clone() ?? ""
+    let logo: Option<str> = if light.is_empty() { .None } else { theme_file(site, lookup, s, "logo", light, mut issues) }
+    if logo is .Some(src) {
+        out.raw_trusted("<picture>")
+        if config.theme.logo_dark is .Some(dark) && dark != light && config.theme.dark_mode != "light" {
+            if theme_file(site, lookup, s, "logo_dark", dark, mut issues) is .Some(dark_src) {
+                out.raw_trusted(if config.theme.dark_mode == "dark" { "<source srcset=\"" } else { "<source media=\"(prefers-color-scheme: dark)\" srcset=\"" })
+                put(mut out, dark_src)
+                out.raw_trusted("\">")
+            }
+        }
+        out.raw_trusted("<img src=\"")
+        put(mut out, src)
+        out.raw_trusted("\" alt=\"")
+        put(mut out, config.title)
+        out.raw_trusted("\"></picture>")
+    } else {
+        put(mut out, config.title)
+    }
+    out.raw_trusted("</a>")
+    if config.nav.repo_url is .Some(repo) {
+        header_links.push(bdocs.core.NavLink { label: "Source", href: repo.clone(), external: true })
+    }
+    let links = html.Buffer.new()
+    put_config_links(mut links, site, lookup, s, header_links.view_of(), mut issues)
+    let has_menu = has_sidebar(tree)
+    if !links.is_empty() {
+        // On a small screen these move into the menu, unless there is no menu to hold them.
+        out.raw_trusted(if has_menu { "<nav class=\"bdocs-links\" aria-label=\"Site\"><ul>" } else { "<nav aria-label=\"Site\"><ul>" })
+        out.raw_trusted(links.to_str())
+        out.raw_trusted("</ul></nav>")
+    }
+    if has_menu {
+        out.raw_trusted("<button class=\"bdocs-menu\" type=\"button\" popovertarget=\"$SIDEBAR_ID\">Menu</button>")
+    }
+    out.raw_trusted("</header>\n<div class=\"bdocs-frame\">")
+    if has_menu {
+        out.raw_trusted("<nav class=\"bdocs-sidebar\" id=\"$SIDEBAR_ID\" popover aria-label=\"Pages\"><button class=\"bdocs-close\" type=\"button\" popovertarget=\"$SIDEBAR_ID\" popovertargetaction=\"hide\">Close</button>")
+        if !links.is_empty() {
+            out.raw_trusted("<ul class=\"bdocs-menu-links\">")
+            out.raw_trusted(links.to_str())
+            out.raw_trusted("</ul>")
+        }
+    }
+    let masthead = out.to_str()
+
+    if config.nav.edit_link_base is .Some(base) && !is_web_address(base) {
+        report(mut issues, "nav.edit_link_base is '$base', but it must start with https:// or http://")
+    }
+    out.clear()
+    if !config.nav.footer_links.is_empty() {
+        out.raw_trusted("<ul>")
+        put_config_links(mut out, site, lookup, s, config.nav.footer_links.view_of(), mut issues)
+        out.raw_trusted("</ul>")
+    }
+    ScopeShell { opening, masthead, footer: out.to_str(), sidebar: build_sidebar(tree) }
+}
+
+priv fn put_outline(mut out: html.Buffer, entries: [bdocs.compiler.TocEntry]) {
+    out.raw_trusted("<ol>")
+    for entry in entries {
+        out.raw_trusted("<li><a href=\"#")
+        put(mut out, entry.id)
+        out.raw_trusted("\">")
+        put(mut out, if entry.text.trim().is_empty() { "Section" } else { entry.text.clone() })
+        out.raw_trusted("</a>")
+        if !entry.children.is_empty() {
+            put_outline(mut out, entry.children.view_of())
+        }
+        out.raw_trusted("</li>")
+    }
+    out.raw_trusted("</ol>")
+}
+
+priv fn put_breadcrumbs(mut out: html.Buffer, trail: [Crumb]) {
+    if trail.len() < 2u64 {
+        return
+    }
+    out.raw_trusted("<nav class=\"bdocs-trail\" aria-label=\"Breadcrumb\"><ol>")
+    for i in 0u64..trail.len() {
+        out.raw_trusted("<li>")
+        if i + 1u64 == trail.len() {
+            out.raw_trusted("<span aria-current=\"page\">")
+            put(mut out, trail[i].label)
+            out.raw_trusted("</span>")
+        } else if trail[i].href is .Some(href) {
+            out.raw_trusted("<a href=\"")
+            put(mut out, href)
+            out.raw_trusted("\">")
+            put(mut out, trail[i].label)
+            out.raw_trusted("</a>")
+        } else {
+            put(mut out, trail[i].label)
+        }
+        out.raw_trusted("</li>")
+    }
+    out.raw_trusted("</ol></nav>\n")
+}
+
+priv fn put_neighbour(mut out: html.Buffer, site: Site, page: Option<u64>, rel: str, label: str) {
+    if page is .Some(i) && site.pages[i].address is .Some(at) {
+        out.raw_trusted("<a rel=\"$rel\" href=\"")
+        put(mut out, at.href)
+        out.raw_trusted("\"><span>$label</span>")
+        put(mut out, site.pages[i].title)
+        out.raw_trusted("</a>")
+    }
+}
+
+/// Replaces the contents of `out` with the finished HTML document for page `i`.
+///
+/// `page` is the compiled page that `summaries[i]` was made from. Pages can be rendered in any
+/// order or on different workers, each with its own buffer. Drafts have no address and must be
+/// skipped. The compiler already checked `page.html` against the script policy, and the shell
+/// adds no scripts.
+pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, mut out: html.Buffer) {
+    let entry = plan.site.pages[i]
+    assert entry.address.is_some() && clean_source_path(page.source_path) == entry.source_path
+    let shell = plan.shells[entry.scope]
+    let place = plan.nav.places[i]
+    let description = non_blank(page.frontmatter.description)
+
+    out.clear()
+    out.raw_trusted(shell.opening)
+    put(mut out, entry.title)
+    if entry.title != plan.config.title {
+        out.raw_trusted(" · ")
+        put(mut out, plan.config.title)
+    }
+    out.raw_trusted("</title>")
+    if description is .Some(text) {
+        out.raw_trusted("<meta name=\"description\" content=\"")
+        put(mut out, text)
+        out.raw_trusted("\">")
+    }
+    if entry.hidden {
+        out.raw_trusted("<meta name=\"robots\" content=\"noindex\">")
+    }
+    out.raw_trusted(shell.masthead)
+    let tree = plan.nav.trees[entry.scope]
+    if has_sidebar(tree) {
+        put_sidebar(mut out, shell.sidebar, tree, place.node)
+        out.raw_trusted("</nav>\n")
+    }
+
+    let outline = page_outline(plan.config, page)
+    if !outline.is_empty() {
+        out.raw_trusted("<nav class=\"bdocs-outline\" aria-label=\"On this page\"><details><summary>On this page</summary><p class=\"bdocs-outline-title\">On this page</p>")
+        put_outline(mut out, outline.view_of())
+        out.raw_trusted("</details></nav>\n")
+    }
+
+    out.raw_trusted("<main id=\"$CONTENT_ID\" tabindex=\"-1\">")
+    put_breadcrumbs(mut out, plan.nav.breadcrumbs(plan.site, plan.summaries.view_of(), plan.lookup, i).view_of())
+    out.raw_trusted("<article>")
+    let has_title = false
+    for heading in page.headings {
+        has_title = has_title || heading.level == 1u64
+    }
+    if !has_title {
+        out.raw_trusted("<h1>")
+        put(mut out, entry.title)
+        out.raw_trusted("</h1>\n")
+        if description is .Some(text) {
+            out.raw_trusted("<p class=\"bdocs-lead\">")
+            put(mut out, text)
+            out.raw_trusted("</p>\n")
+        }
+    }
+    write_article(mut out, page, plan.site, plan.lookup)
+    out.raw_trusted("</article>\n")
+    if place.prev.is_some() || place.next.is_some() {
+        out.raw_trusted("<nav class=\"bdocs-pager\" aria-label=\"Previous and next\">")
+        put_neighbour(mut out, plan.site, place.prev, "prev", "Previous")
+        put_neighbour(mut out, plan.site, place.next, "next", "Next")
+        out.raw_trusted("</nav>\n")
+    }
+    if plan.config.nav.edit_link_base.is_some() || !shell.footer.is_empty() {
+        out.raw_trusted("<footer class=\"bdocs-foot\">")
+        if plan.config.nav.edit_link_base is .Some(base) && is_web_address(base) {
+            let bare = if base.ends_with("/") { base[0u64..base.len() - 1u64].clone() } else { base.clone() }
+            out.raw_trusted("<a href=\"")
+            put(mut out, "$bare${file_route(entry.source_path)}")
+            out.raw_trusted("\">Edit this page</a>")
+        }
+        out.raw_trusted(shell.footer)
+        out.raw_trusted("</footer>\n")
+    }
+    out.raw_trusted("</main></div></body></html>\n")
+}
+
+priv fn is_web_address(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.starts_with("https://") || lower.starts_with("http://")
+}

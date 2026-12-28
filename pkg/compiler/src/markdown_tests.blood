@@ -127,7 +127,7 @@ const ok = true;
     assert !page.html.contains("onclick=")
 
     // Table with alignment, escaped pipes, code pipes, and padded ragged row
-    assert page.html.contains("<table>\n<thead>\n<tr>\n<th>Plain</th>\n<th style=\"text-align:left\">Left</th>\n<th style=\"text-align:center\">Center</th>\n<th style=\"text-align:right\">Right</th>\n</tr>\n</thead>\n<tbody>\n")
+    assert page.html.contains("<div class=\"bdocs-scroll\"><table>\n<thead>\n<tr>\n<th>Plain</th>\n<th style=\"text-align:left\">Left</th>\n<th style=\"text-align:center\">Center</th>\n<th style=\"text-align:right\">Right</th>\n</tr>\n</thead>\n<tbody>\n")
     assert page.html.contains("<td>a</td>\n<td style=\"text-align:left\"><code>x|y</code></td>\n<td style=\"text-align:center\">p|q</td>\n<td style=\"text-align:right\"><strong>9</strong></td>\n")
     assert page.html.contains("<td>short</td>\n<td style=\"text-align:left\"></td>\n<td style=\"text-align:center\"></td>\n<td style=\"text-align:right\"></td>\n")
 }

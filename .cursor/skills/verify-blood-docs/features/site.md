@@ -13,7 +13,9 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Breadcrumbs, previous and next pages, and an outline that follows `toc` and `toc_depth`.
 - Broken pages, `#anchors` and assets, each with file, line and column. They are errors when `strict_links` is on.
 - Links and image sources in compiled HTML rewritten to their final URLs.
+- Finished pages that need no JavaScript: skip link, sidebar, breadcrumbs, outline, previous and next, light and dark.
 - One shared stylesheet with light and dark colors, named after its contents.
+- A key per page that changes only when that page's output does.
 
 ## How to get to it (user POV)
 
@@ -27,7 +29,11 @@ A listed path or a configured link may name a file (`guide.md`), a folder (`guid
 
 Call `check_links(config, site, lookup, summaries)` for every link problem, or `check_page_links` for one page. Both return issues to pass through `locate`. For many issues on one page, use one `Locator`, which reads the source once. An image must point at an asset, never at a page. `write_article(out, page, site, lookup)` copies a page's compiled HTML with its links rewritten, at the positions the compiler recorded in `html_start`. The compiled page itself keeps the links as written, so it stays valid when the base path, a slug or a prefix changes.
 
-`build_stylesheet(config.theme, issues)` returns the stylesheet's output path and contents. It also colors the `tok-*` classes of highlighted code. A color or font that is not a plain CSS value is an error, and the default is used in its place.
+`Plan.new(config, summaries, assets)` does all of the above in one call. Then, for each page with an address, call `plan.render_page(i, page, out)` with one reused `html.Buffer` and write the result to `output_path`. Write `plan.stylesheet` too, and copy the assets. A color or font in the theme that is not a plain CSS value is an error. `plan.issues` holds every problem except broken links, which come from `plan.link_issues(i)`. The plan never holds page HTML, so pages can be compiled, rendered and released one at a time.
+
+To skip work on a rebuild, keep each `plan.page_key(i)`. An unchanged key means the file on disk is still right. Editing text changes one key. Changing a title, a route, the order or the configuration changes them all.
+
+A sidebar of up to 150 entries is fully open. A larger one opens only the sections around the current page, and a section of more than 80 pages shows 40 with links to the rest. On small screens the sidebar opens from the Menu button through the Popover API. Browsers without it list the pages after the text.
 
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
@@ -63,8 +69,23 @@ diff "$SKILL/fixtures/broken-site/expected/check.txt" "$EV/site-broken.stdout"
 
 "$SCRIPT" drive site-html -- site-driver html "$SKILL/fixtures/site"
 diff "$SKILL/fixtures/site/expected/html.txt" "$EV/site-html.stdout"
+
+# Fails if any finished page breaks the NoScripts policy.
+"$SCRIPT" drive site-build -- site-driver build "$SKILL/fixtures/site" "$EV/site-out"
+(cd "$EV/site-out" && find . -name '*.html' | sed 's|^\./||' | LC_ALL=C sort) > "$EV/site-html.txt"
+sed -n 's|.* -> \(.*\.html\)$|\1|p' "$SKILL/fixtures/site/expected/routes.txt" | LC_ALL=C sort | diff - "$EV/site-html.txt"
 )
 ```
+
+Then open the pages in Chromium. This needs Node and `playwright-core`. Without a browser, say so and skip it.
+
+```sh
+PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
+  node .cursor/skills/verify-blood-docs/scripts/check-site.mjs \
+  "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-out" /kestrel "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-shots"
+```
+
+It turns JavaScript off and visits every page at 320, 768 and 1280 pixels in both color schemes. It fails on sideways page scroll, text below 4.5:1 contrast, a request to another host, a console message, a dead link or anchor, a duplicate id, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
 ## Gotchas
 
@@ -74,5 +95,6 @@ diff "$SKILL/fixtures/site/expected/html.txt" "$EV/site-html.stdout"
 - `pkg/site/src/path_key_tables.blood` is generated. To move to a newer Unicode version, run `python3 tools/unicode_tables.py` in `pkg/site` with a Python that has it.
 - The compiler records the block around a link, not the link itself. `locate` searches that block for the destination. A reference link, or one written with escapes, is reported at the start of its block. A copy of the same link inside a code span earlier in the block can take its place.
 - The compiler resolves a link without an extension against the page's route. From `guides/index.md`, write `setup.md` rather than `setup`, which means `/setup`.
+- Wide code blocks scroll by keyboard only where the browser makes scroll areas focusable, as Chromium and Firefox do.
 - `theme.preset` accepts only `default`, and `dark_mode = "toggle"` follows the system setting. Both warn.
 - Links inside raw HTML are not in the compiler's link list. They are neither checked nor rewritten, so write them as final URLs with the base path.
