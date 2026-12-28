@@ -41,6 +41,7 @@ pub struct Scope {
 @derive(Eq, Show)
 pub struct Site {
     pub pages: Vec<Page>,
+    /// Also in input order, without the ones whose path was refused.
     pub assets: Vec<Asset>,
     pub scopes: Vec<Scope>,
     pub issues: Vec<Issue>,
@@ -117,7 +118,8 @@ priv fn strip_folder(path: str, folder: str) -> Option<str> {
 }
 
 /// Content is laid out as `[locale/][version/]page.md`. A path outside those folders belongs to
-/// the default locale and version. Defaults get no URL prefix unless the version sets a path.
+/// the default locale and version. Defaults get no URL prefix unless the version sets a path,
+/// which then applies to every page of that version, inside its folder or not.
 priv fn scope_path(config: bdocs.core.SiteConfig, path: str) -> ScopedPath {
     let rest = path.clone()
     let locale = default_locale(config)
@@ -134,20 +136,22 @@ priv fn scope_path(config: bdocs.core.SiteConfig, path: str) -> ScopedPath {
             break
         }
     }
-    if version is .Some(_) {
+    if version is .Some(default) {
+        let chosen = default
         for i in 0u64..config.versions.versions.len() {
-            let entry = config.versions.versions[i]
-            if strip_folder(rest, entry.id) is .Some(inner) {
-                if !entry.path.is_empty() {
-                    options.version_prefix = .Some(entry.path.clone())
-                } else if version != .Some(i) {
-                    options.version_prefix = .Some(entry.id.clone())
-                }
-                version = .Some(i)
+            if strip_folder(rest, config.versions.versions[i].id) is .Some(inner) {
+                chosen = i
                 rest = inner
                 break
             }
         }
+        let entry = config.versions.versions[chosen]
+        if !entry.path.is_empty() {
+            options.version_prefix = .Some(entry.path.clone())
+        } else if chosen != default {
+            options.version_prefix = .Some(entry.id.clone())
+        }
+        version = .Some(chosen)
     }
     let width = if version is .Some(_) { config.versions.versions.len() } else { 1u64 }
     let scope = (locale ?? 0u64) * width + (version ?? 0u64)
@@ -186,13 +190,30 @@ priv fn asset_address(base: str, scoped: ScopedPath) -> Address {
     })
     let folder = if prefix.path == "/" { "" } else { prefix.path.clone() }
     let route = "$folder${file_route(scoped.rest)}"
-    let output_path = if folder.is_empty() {
-        scoped.rest.clone()
-    } else {
-        let dir = prefix.to_output_rel_path(true)
-        "${dir[0u64..dir.len() - 10u64]}${scoped.rest}"
-    }
+    // Decode the route, so the file and the URL cannot disagree.
+    let page = bdocs.core.RoutePath.from_raw(route).to_output_rel_path(true)
+    let output_path = page[0u64..page.len() - "/index.html".len()].clone()
     Address { href: "$base$route", output_path, route }
+}
+
+/// Why an asset or page path cannot be used, if it can't.
+priv fn path_problem(raw: str, clean: str) -> Option<str> {
+    if leaves_root(clean) {
+        return .Some("'$raw' is outside the content folder")
+    }
+    let (_, name) = split_folder(raw.replace("\\", "/"))
+    if clean.is_empty() || file_route(name) == "/" {
+        return .Some("'$raw' does not name a file")
+    }
+    .None
+}
+
+priv fn path_issue(file: str, message: str, page: Option<u64>) -> Issue {
+    let line = if page.is_some() { 1u64 } else { 0u64 }
+    Issue {
+        diagnostic: bdocs.core.Diagnostic.error("BD_SITE_SOURCE_PATH", message).with_location(file, line, line),
+        page,
+    }
 }
 
 /// Assigns every page and asset its URL and output file, and reports outputs that would
@@ -207,6 +228,9 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
     }
     for i in 0u64..pages.len() {
         let page = pages[i]
+        if path_problem(page.source_path, page.source_path) is .Some(problem) {
+            site.issues.push(path_issue(page.source_path, problem, .Some(i)))
+        }
         let scoped = scope_path(config, page.source_path)
         let address: Option<Address> = if page.draft {
             .None
@@ -230,6 +254,10 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
     }
     for asset in assets {
         let path = clean_source_path(asset)
+        if path_problem(asset, path) is .Some(problem) {
+            site.issues.push(path_issue(asset, problem, .None))
+            continue
+        }
         let address = asset_address(base, scope_path(config, path))
         site.assets.push(Asset { source_path: path, address })
     }

@@ -145,10 +145,58 @@ test "pages and assets cannot overwrite or nest inside each other" {
         == "'logo.svg' writes the file 'logo.svg', but 'logo.svg.md' needs a folder with that name"
 }
 
-test "outputs that differ only in case are a warning" {
-    let site = plan_paths(bdocs.core.SiteConfig.default(), ["Guide.md", "guide.md"])
-    assert site.issues.len() == 1u64 && !site.has_errors()
-    assert site.issues[0u64].diagnostic.severity == .Warning
+test "outputs that are one file on macOS or Windows collide" {
+    let pairs = [
+        ("Guide.md", "guide.md"), ("Über.md", "über.md"), ("caf\u{E9}.md", "cafe\u{301}.md"),
+        ("CAF\u{C9}.md", "cafe\u{301}.md"), ("\u{AC01}.md", "\u{1100}\u{1161}\u{11A8}.md"),
+        ("a\u{302}\u{323}.md", "\u{1EAD}.md"),
+    ]
+    for (a, b) in pairs {
+        let site = plan_paths(bdocs.core.SiteConfig.default(), [a.clone(), b.clone()])
+        assert site.issues.len() == 1u64 && site.has_errors()
+        assert site.issues[0u64].diagnostic.message.ends_with("which are the same file on macOS or Windows")
+    }
+    let nested = plan_site(bdocs.core.SiteConfig.default(), [page_at("guide/setup.md", "# Setup")], ["Guide"])
+    assert nested.issues.len() == 1u64 && nested.has_errors()
+    let apart = plan_paths(bdocs.core.SiteConfig.default(), [
+        "e.md", "é.md", "è.md", "m2.md", "m².md", "각.md", "가.md", "ß.md", "ss.md",
+    ])
+    assert apart.issues.is_empty()
+}
+
+test "asset files match their URLs, and equal paths collide" {
+    let site = plan_site(bdocs.core.SiteConfig.default(), [], ["/./a//x/../b c.png", "img\\d.png", "e%2F..%2Ff.png"])
+    assert site.issues.is_empty()
+    assert [a.source_path.clone() for a in site.assets] == ["a/b c.png", "img/d.png", "e%2F..%2Ff.png"]
+    assert [a.address.output_path.clone() for a in site.assets] == ["a/b c.png", "img/d.png", "e%2F..%2Ff.png"]
+    assert [a.address.href.clone() for a in site.assets] == ["/a/b%20c.png", "/img/d.png", "/e%252F..%252Ff.png"]
+    let same = plan_site(bdocs.core.SiteConfig.default(), [], ["a/b.png", "a/./b.png", "a//b.png", "a/x/../b.png", "a/ b.png"])
+    assert same.issues.len() == 4u64 && same.has_errors()
+}
+
+test "paths outside the content folder or without a file name are refused" {
+    for path in ["../s.txt", "a/../../s.txt", "fr/../../s.txt", "/./../s.txt", "\\..\\s.txt", "C:\\s.txt",
+        "", "/", "fr/", "a/.", "a/..", "a/ "] {
+        let site = plan_site(versioned(), [], [path.clone()])
+        assert site.assets.is_empty() && site.issues.len() == 1u64
+        assert site.issues[0u64].diagnostic.code == "BD_SITE_SOURCE_PATH" && site.has_errors()
+    }
+    let page = plan_paths(bdocs.core.SiteConfig.default(), ["../guide.md"])
+    assert page.issues.len() == 1u64
+    assert bdocs.core.format_diagnostic(page.issues[0u64].locate("# Page"))
+        == "error[BD_SITE_SOURCE_PATH] ../guide.md:1:1: '../guide.md' is outside the content folder"
+}
+
+test "the path of the default version covers pages outside its folder" {
+    let config = versioned()
+    config.versions.versions[0u64].path = "/v2"
+    let pages = [page_at(p, "# Page") for p in ["guide.md", "v2/setup.md", "fr/guide.md", "/./fr/v2/setup.md"]]
+    let site = plan_site(config, pages, ["logo.svg", "v2/a.svg"])
+    assert site.issues.is_empty()
+    assert [href_of(site, i) for i in 0u64..4u64] == ["/v2/guide/", "/v2/setup/", "/fr/v2/guide/", "/fr/v2/setup/"]
+    assert [p.scope for p in site.pages] == [0u64, 0u64, 3u64, 3u64]
+    assert [a.address.output_path.clone() for a in site.assets] == ["v2/logo.svg", "v2/a.svg"]
+    assert plan_paths(config, ["guide.md", "v2/guide.md"]).has_errors()
 }
 
 test "pages that did not compile completely cannot be published" {

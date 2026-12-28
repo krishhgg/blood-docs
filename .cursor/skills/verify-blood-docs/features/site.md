@@ -7,13 +7,14 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Routes from `index.md`, `README.md`, nested folders, Unicode names and the frontmatter `slug`.
 - Base path, clean or `.html` URLs, and locale and version prefixes.
 - Drafts are never written. Hidden pages are written but kept out of navigation.
+- Paths outside the content folder, and asset paths that name no file, are errors.
 - Output collisions name both sources and point at the `slug` line when a slug caused them.
 
 ## How to get to it (user POV)
 
 Compile each page, keep `bdocs.site.PageSummary.from_page(page)` and release the page. Then call `bdocs.site.plan_site(config, summaries, assets)`. Each entry in `site.pages` has an `address` with its canonical `route`, the `href` to link to and the `output_path` to write. A draft has no address. `site.issues` lists the problems. Call `issue.locate(src)` with the source of `issue.page` to add the line and column.
 
-Lay content out as `[locale/][version/]page.md`. The version folder is the version `id`. Pages outside those folders belong to the default locale and version. Defaults have no URL prefix unless the version sets a `path`. A slug replaces the whole path below the prefixes.
+Lay content out as `[locale/][version/]page.md`. The version folder is the version `id`. Pages outside those folders belong to the default locale and version. Defaults have no URL prefix unless the version sets a `path`, which then applies to every page of that version. A slug replaces the whole path below the prefixes.
 
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
@@ -41,4 +42,5 @@ diff "$SKILL/fixtures/broken-site/expected/routes.txt" "$EV/site-collisions.stdo
 
 - The driver is built in a temporary copy of the workspace with one extra package. Nothing in the repository depends on it.
 - `RoutePath.to_output_rel_path` would include a base path if the route had one. The site builder adds the base path to links only.
-- Two outputs that differ only in case are a warning, because they overwrite each other on default macOS and Windows disks but not on Linux.
+- Two outputs that differ only in case, or in how an accent is encoded, are an error on every system. Default macOS and Windows disks would keep only one of them.
+- `pkg/site/src/path_key_tables.blood` is generated. To move to a newer Unicode version, run `python3 tools/unicode_tables.py` in `pkg/site` with a Python that has it.

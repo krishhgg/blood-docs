@@ -21,15 +21,27 @@ priv fn non_blank(text: Option<str>) -> Option<str> {
     .None
 }
 
+/// `path` with `/` separators and without empty, `.` or resolvable `..` parts. A path that climbs
+/// out of the content root keeps its leading `..`.
 priv fn clean_source_path(path: str) -> str {
-    let out = path.replace("\\", "/")
-    while out.starts_with("./") {
-        out = out[2u64..out.len()].clone()
+    let parts: Vec<str> = []
+    for part in path.replace("\\", "/").split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." && !parts.is_empty() && parts[parts.len() - 1u64] != ".." {
+            parts.truncate(parts.len() - 1u64)
+        } else {
+            parts.push(part.clone())
+        }
     }
-    while out.starts_with("/") {
-        out = out[1u64..out.len()].clone()
-    }
-    out
+    std.text.join(parts, "/")
+}
+
+/// Whether a clean path starts outside the content root: `../x`, or a Windows drive such as `C:/x`.
+priv fn leaves_root(path: str) -> bool {
+    path == ".." || path.starts_with("../") || path.len() == 2u64 && path.byte(1u64) == ':'
+        || path.len() > 2u64 && path.byte(1u64) == ':' && path.byte(2u64) == '/'
 }
 
 /// Splits `a/b/c.md` into its folder `a/b` and file name `c.md`.
