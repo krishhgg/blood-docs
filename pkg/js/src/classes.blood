@@ -114,7 +114,7 @@ priv fn parse_member(mut p: Parser, derived: bool) -> u64 fails { SyntaxError } 
     }
     let list = Children {}
     add(mut p, mut list, key)
-    if p.token.kind == .LParen || flags & (FLAG_GET | FLAG_SET | FLAG_ASYNC | FLAG_GENERATOR) != 0u16 {
+    if p.token.kind == .LParen || p.typescript && p.token.kind == .Lt || flags & (FLAG_GET | FLAG_SET | FLAG_ASYNC | FLAG_GENERATOR) != 0u16 {
         let constructs = !is_static && name == "constructor"
         if constructs && flags != 0u16 {
             fail syntax_error(node_start(p, key), "A constructor cannot be async, a generator or an accessor")

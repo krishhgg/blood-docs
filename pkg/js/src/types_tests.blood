@@ -144,6 +144,103 @@ test "a line break ends a type or keeps an operator out" {
     }
 }
 
+test "a colon after a condition ends its branch" {
+    // Each first branch is the text before ` : e => f`, not an arrow function that returns `e`.
+    for branch in [
+        "x = (d)", "x += (d)", "b = c = (d)", "x = async (d)", "x = <T>(d)", "(x ? 1 : 2) ? c : (d)", "(b = x ? 1 : 2) => (d)",
+        "b<{ [x ? 1 : 2]: T } < y ? c : (d)", "b ? c : (d)", "x => (d)", "x => y = b ? c : (d)", "async x => (d)",
+    ] {
+        assert show_ts("a ? $branch : e => f").contains(" (Arrow _ (Params e) f)")
+        // With one more colon, the last list in parentheses begins an arrow function.
+        assert show_ts("a ? $branch: e => f : g").contains("(TypeAnnotation (TypeRef e))")
+    }
+    assert show_typed("a ? x = (d) : e => f") == "(Conditional a (Assign:Eq x (Paren d)) (Arrow _ (Params e) f))"
+    assert show_typed("a ? x = (d): e => f : g") == "(Conditional a (Assign:Eq x (Arrow _ (Params d) (TypeAnnotation (TypeRef e)) f)) g)"
+}
+
+test "nested guesses take linear time" {
+    for (head, before, inner, after) in [
+        ("", "a ? (b) : c => ", "d", ""), ("", "a ? <T>(b) : c => ", "d", ""), ("", "a ? async (b) : c => ", "d", ""), ("", "a ? (", "b", ") : c => d"),
+        ("type T = ", "({ [x as ", "a", "]: A })"), ("type T = ", "({ [x as ", "a", "]: A }) => B"), ("", "<T>(x = ", "1", ")"), ("", "async <T>(x = ", "1", ")"),
+        ("type T = A extends ", "(infer U extends (", "B", ") ? 1 : 2) ? 1 : 2"), ("x = ", "a < {[", "b", "]: c}"),
+    ] {
+        let tail = if before.starts_with("(infer") { " ? 1 : 2" } else { "" }
+        let end = if before.starts_with("(infer") { ") ? 1 : 2)" } else { after }
+        assert show_ts("$head${before.repeat(40u64)}$inner${end.repeat(40u64)}$tail").starts_with("(Program (")
+    }
+}
+
+test "reading the same code again and again has a limit" {
+    let src = "${"a ? (".repeat(40u64)}${"b, ".repeat(40_000u64)}b${") : c => d".repeat(40u64)}"
+    assert show_ts(src).ends_with(" Code is too ambiguous to parse")
+}
+
+test "functions and methods without a name take type parameters" {
+    for (src, expected) in [
+        ("export default function <T>(a: T) {}",
+            "(Program (ExportDefault (Function _ (TypeParams (TypeParam T _ _)) (Params (Typed a (TypeAnnotation (TypeRef T)))) (Block))))"),
+        ("export default async function* <T>() {}", "(Program (ExportDefault (Function!3 _ (TypeParams (TypeParam T _ _)) (Params) (Block))))"),
+        ("class A { a<T>() {} static b<T>() {} get<T>() {} }",
+            "(Program (Class A _ (ClassBody (Method a (Function _ (TypeParams (TypeParam T _ _)) (Params) (Block))) (Method!4 b (Function _ (TypeParams (TypeParam T _ _)) (Params) (Block))) (Method get (Function _ (TypeParams (TypeParam T _ _)) (Params) (Block))))))"),
+        ("class A { constructor<T>() {} }", "1:22 This method takes no type parameters"),
+    ] {
+        assert show_ts(src) == expected
+    }
+}
+
+test "words are operators, modifiers or names by what follows" {
+    for (src, expected) in [
+        ("type A<out> = out", "(Program (TypeAlias!16384 A (TypeParams (TypeParam out _ _)) (TypeRef out)))"),
+        ("type A = any.b", "(Program (TypeAlias!16384 A (TypeRef (QualifiedName any b))))"),
+        ("type A = () => asserts is", "1:26 Expected a type"),
+        ("type A = (asserts: b) => asserts is c", "(Program (TypeAlias!16384 A (FunctionType (Params (Typed asserts (TypeAnnotation (TypeRef b)))) (TypePredicate asserts (TypeRef c)))))"),
+        ("type A = () => asserts a\nis b", "(Program (TypeAlias!16384 A (FunctionType (Params) (TypePredicate asserts a (TypeRef b)))))"),
+        ("interface A { b(): asserts\nc: d }",
+            "(Program (Interface!16384 A (ObjectType (MethodSignature b (Params) (TypeAnnotation (TypeRef asserts))) (PropertySignature c (TypeAnnotation (TypeRef d))))))"),
+        ("interface A { get\nb(): c; readonly\nd: e }",
+            "(Program (Interface!16384 A (ObjectType (PropertySignature get) (MethodSignature b (Params) (TypeAnnotation (TypeRef c))) (PropertySignature readonly) (PropertySignature d (TypeAnnotation (TypeRef e))))))"),
+        ("a\nas\nb", "(Program (ExpressionStatement a) (ExpressionStatement as) (ExpressionStatement b))"),
+        ("type A = B extends C extends D ? E : F ? G : H", "1:22 Expected `?`"),
+        ("type A<in\nout B> = C", "2:1 Unexpected `out`"),
+        ("function a(this: b): asserts \\u0074his {}", "1:30 Expected `{`"),
+        ("let a\n!: b", "2:2 Unexpected `:`"),
+        ("for (let a: b = c in d;;);", "1:6 A loop variable cannot have an initializer"),
+        ("for (let a!: b of c);", "1:11 Unexpected `!`"),
+        ("(a?: b = 1) => c", "1:3 A parameter with a default is already optional"),
+        ("a as const & b", "1:12 Put parentheses around the `as const` expression before this operator"),
+        ("a as const.b", "1:11 Put parentheses around the `as const` expression before this operator"),
+        ("a as const[0]", "1:11 Put parentheses around the `as const` expression before this operator"),
+        ("++<a>b", "1:3 Unexpected `<`"),
+        ("class A { #a; b() { c<d>?.#a } }", "1:25 Wrap `f<T>` in parentheses before reading a member"),
+        ("class A { constructor(private a) {} }", "1:23 Parameters cannot have modifiers. Declare a field and assign it in the constructor"),
+        ("type A = typeof this.#a", "1:22 Expected a name"),
+        ("type A = typeof import(\"a\").b<c><d>", "1:33 Unexpected `<`"),
+        ("type A = import(\"a\",)", "1:21 Expected `{`"),
+        ("type A = import(\"a\", { with: 1 })", "1:22 Expected `with` in the import options"),
+        ("interface A { readonly get a(): b }", "1:28 Expected `;`"),
+        ("interface A { get a?(): b }", "1:20 Expected `(`"),
+    ] {
+        assert show_ts(src) == expected
+    }
+    let script = ParseOptions { module: false, typescript: true }
+    for (src, expected) in [("a + await as b", "1:11 Unexpected `as`"), ("!await as b", "1:8 Unexpected `as`"), ("a ? yield as b : c", "1:11 Unexpected `as`")] {
+        assert show_options(src, script) == expected
+    }
+    assert show_options("a + yield as b", script) == "(Program (ExpressionStatement (As (Binary:Plus a yield) (TypeRef b))))"
+}
+
+test "TypeScript ends an expression after a JSX element" {
+    let options = ParseOptions { typescript: true, jsx: true }
+    for after in ["(b)", "[b]", ".b", "?.b", "`b`", "!"] {
+        assert show_options("<a/>$after", options) == "1:5 Put `;` before this or parentheses around the JSX element"
+    }
+    assert show_options("<a/>\n!b", options).ends_with("(ExpressionStatement (Unary:Bang b)))")
+    for src in ["<T extends={1}/>", "<T extends/>", "<T extends>a</T>", "<T extends></T>"] {
+        assert show_options(src, options).starts_with("(Program (ExpressionStatement (Jsx")
+    }
+    assert show_options("<a<<T>() => T>/>", options) == "1:3 Expected an attribute, `/>` or `>`"
+}
+
 test "types that are not read yet are refused" {
     for (src, expected) in [
         ("class A { b: C }", "1:12 Unexpected `:`"),

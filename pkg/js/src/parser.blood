@@ -98,6 +98,8 @@ priv struct Parser {
     priv no_conditional: bool = false,
     /// How far failed guesses have gone back in total.
     priv rewound: u64 = 0u64,
+    /// Guesses that need not be made again, as `guess_key` writes them.
+    priv guessed: Set<u64>,
     /// Each `<` before this offset compares, as a guess has shown.
     priv compares_until: u64 = 0u64,
     /// Labels from `label_run_from` on all belong to the statement at `label_run_end`.
@@ -345,8 +347,12 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// twice or writes `/(/` still produces a tree. Decorators and `import.source` are refused.
 ///
 /// Nested code uses the native stack. At the default `max_depth` that takes at most about 2.5 MiB in
-/// a release build and 3.5 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
+/// a release build and 4 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
 /// Lower the limit before parsing on a smaller stack.
+///
+/// Some TypeScript can be read in two ways, such as `a ? (b) : c => d`. The parser tries one and goes
+/// back if it fails. All of that together may cover 16 times the input plus 1 MiB. Code past that
+/// gives `BD_JS_LIMIT`, which takes dozens of such places inside each other around much other code.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
     // Node IDs have 32 bits, and no byte leads to more than four nodes.
@@ -361,6 +367,7 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         jsx: options.jsx,
         typescript: options.typescript,
         max_depth: options.limits.max_depth,
+        guessed: Set.new(),
     }
     match try parse_program(mut p) {
         .Ok(root) => ParseResult { tree: Tree { nodes: move p.nodes, root } },

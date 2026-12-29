@@ -110,7 +110,7 @@ priv fn parse_params(mut p: Parser) -> u64 fails { SyntaxError } {
             continue
         }
         if p.typescript && is_access_word(p.token.word) && is_name(peek(p)?) {
-            fail syntax_error(at, "Parameter properties are not supported. Declare a field and assign it in the constructor")
+            fail syntax_error(at, "Parameters cannot have modifiers. Declare a field and assign it in the constructor")
         }
         let rest = eat(mut p, .Ellipsis)?
         let target = parse_typed(mut p, parse_binding(mut p, false)?, if rest { .None } else { .Question })?

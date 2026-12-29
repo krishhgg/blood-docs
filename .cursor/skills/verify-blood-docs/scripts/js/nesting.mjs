@@ -27,23 +27,23 @@ const simple = `
   try{}finally{→list throw →assign a@:→body var a=→assign var[→binding`;
 // A union takes no bare function type.
 const operand = `A|→operand A&→operand keyof →operand A<→type A.b<A,→type A[→type (→type [→tuple {→members typeof a<→type \`\${→type \`a\${A}\${→type
-  import("a").b<→type A[][→type`;
+  import("a").b<→type typeof import("a").b<→type A[][→type`;
 const type = `${operand} |A|→operand &A&→operand (a:→type (a?:→type (...a:→type ({a}:→type ()=>→type new(a:→type new()=>→type <A →bound <A=→type <A>()=>→type A extends →operand A extends A?→type
   A extends A?A:→type A extends infer A extends →operand`;
-const signatures = `a:→type a?:→type readonly a:→type [a:string]:→type a(a:→type a():→type
+const signatures = `a:→type a?:→type readonly a:→type [a:string]:→type a(a:→type a():→type [a:→type
   a<A →bound (a:→type ():→type new(a:→type new():→type get a():→type set a(a:→type a:A,b:→type a?():→type`;
 const PLACES = {
   made: atom, callee, unary,
   assign: `${unary} a+→unary a< →unary a&&→unary a=>→body_of_arrow a=>{→list async a=>→body_of_arrow async()=>await →unary async()=>{→list (a=→assign async(a=→assign
     ({a=→assign a?→assign a?b:→assign a=→assign a||=→assign [a]=→assign {a}=→assign a**→unary a??→unary a||→unary
-    ${ts ? `a as →type a as A as →type a satisfies →type (a:→type (a?:→type ({a}:→type (a=1,b:→type ():→type (a):a is →type (...a:→type async(a:→type async():→type
+    ${ts ? `a?(→assign a?a=→assign a?(a=→assign a as →type a as A as →type a satisfies →type (a:→type (a?:→type ({a}:→type (a=1,b:→type ():→type (a):a is →type (...a:→type async(a:→type async():→type
     <A,B →bound <A,>(a:→type async<A,B=→type` : ''}`,
   body: simple,
   list: `${simple} a in →unary let{a=→assign let[→binding let{[→assign let a=→assign const{a:→binding {using a=→assign function a(→params function a(){→list
     function*a(){yield*→assign async function a(){await →unary async function a(){for await(a of →assign class A{→member class A extends →callee
     ${ts ? 'type A=→type type A<B →bound interface A{→signatures interface A<B →bound interface A extends B<→type let a:→type const{a}:→type try{}catch(a:→type function a<A →bound function a(a:→type function a():→type' : ''}`,
   member: `a(){→list a(→params get[→assign set a(→params async*a(){yield →assign [→assign a=→assign static{→list static a=→assign static async a(→params
-    #a@=→assign #a@(){→list constructor(){→list`,
+    #a@=→assign #a@(){→list constructor(){→list${ts ? ' a<A →bound a<A>(a:→type static a<A>():→type' : ''}`,
   child: !jsx ? '' : 'a {→assign <a>→child <b/><></>{"c"}<a>→child <a.b c={→assign <a b=<>→child',
   // A method is no pattern, but the parser only finds out after reading it.
   params: 'a=→assign {a=→assign {a:→binding [→binding ...[→binding {[→assign {a(→params',

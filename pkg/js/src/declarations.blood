@@ -21,7 +21,7 @@ priv fn parse_heritage(mut p: Parser) -> u64 fails { SyntaxError } {
         let at = p.token.start
         let parts = Children {}
         if p.token.kind != .Ident { fail expected(p, "a type name") }
-        add(mut p, mut parts, parse_entity_name(mut p, false)?)
+        add(mut p, mut parts, parse_entity_name(mut p)?)
         add_type_args(mut p, mut parts)?
         add(mut p, mut list, finish(mut p, .TypeRef, at, parts, 0u16))
         if !eat(mut p, .Comma)? { break }

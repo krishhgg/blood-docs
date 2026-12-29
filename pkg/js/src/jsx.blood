@@ -48,7 +48,8 @@ priv fn parse_jsx(mut p: Parser) -> u64 fails { SyntaxError } {
         let id = parse_jsx_name(mut p)?
         name = jsx_name_text(p, from, id)
         add(mut p, mut list, id)
-        if p.typescript && p.token.kind == .Lt {
+        // TypeScript does not split `<<` here.
+        if p.typescript && p.token.kind == .Lt && byte_at(p.src, p.token.end) != '<' {
             add(mut p, mut list, parse_type_args(mut p)?)
             // What follows is read again as part of the tag.
             p.token.end = p.last_end

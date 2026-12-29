@@ -82,6 +82,9 @@ priv struct Tail {
 priv fn parse_maybe_pattern(mut p: Parser) -> u64 fails { SyntaxError } {
     enter(mut p)?
     let before = p.pending.object_error
+    // A condition needs a `:` after its first branch, and so after the last operand of that branch.
+    let consequent_at = p.consequent_at
+    let is_consequent = consequent_at == p.token.start
     let tails: Vec<Tail> = []
     let id = 0u64
     loop {
@@ -113,14 +116,13 @@ priv fn parse_maybe_pattern(mut p: Parser) -> u64 fails { SyntaxError } {
         }
         advance(mut p)?
         if op == .Question {
-            let is_consequent = p.consequent_at == start
             p.consequent_at = p.token.start
             let no_in = allow_in(mut p)
             add(mut p, mut operands, parse_assign(mut p)?)
             p.ctx.no_in = no_in
             expect(mut p, .Colon, ":")?
-            if is_consequent { p.consequent_at = p.token.start }
         }
+        if is_consequent { p.consequent_at = p.token.start }
         tails.push(Tail { start, op, operands })
     }
     // Only a whole literal can become a pattern, not the last operand of something else.
@@ -135,6 +137,7 @@ priv fn parse_maybe_pattern(mut p: Parser) -> u64 fails { SyntaxError } {
         }
     }
     if before != NO_POS { p.pending.object_error = before }
+    p.consequent_at = consequent_at
     p.depth -= 1u64
     id
 }
@@ -163,8 +166,6 @@ priv fn parse_binary(mut p: Parser, floor: u64) -> u64 fails { SyntaxError } {
         if p.nodes[left].kind == .Arrow { return left }
         if p.typescript && !p.token.newline && floor < precedence(.Lt) && (at_word(p, .As) || at_word(p, .Satisfies)) {
             refuse_object_error(p)?
-            // TypeScript reads `await as` as an operator and its value here, even in a script.
-            if p.nodes[left].kind == .Ident && (node_text(p, left) == b"await" || node_text(p, left) == b"yield") { fail unexpected(p) }
             let kind: NodeKind = if at_word(p, .As) { .As } else { .Satisfies }
             advance(mut p)?
             let list = Children {}
@@ -231,9 +232,10 @@ priv fn parse_unary_inner(mut p: Parser) -> u64 fails { SyntaxError } {
         return finish(mut p, .Await, start, list, 0u16)
     }
     if op is .Plus | .Minus | .Bang | .Tilde | .Typeof | .Void | .Delete | .PlusPlus | .MinusMinus {
-        advance(mut p)?
-        let operand = parse_operand(mut p)?
         let update = op is .PlusPlus | .MinusMinus
+        advance(mut p)?
+        if update && p.typescript && p.token.kind == .Lt { fail unexpected(p) }
+        let operand = parse_operand(mut p)?
         if update && !is_call_target(p, operand) { check_simple_target(p, operand)? }
         if op == .Delete { check_delete(p, operand)? }
         let list = Children {}
@@ -310,7 +312,7 @@ priv fn parse_links(mut p: Parser, start: u64, base: u64, calls: bool) -> u64 fa
             refuse_object_error(p)?
             add(mut p, mut list, args)
             id = finish(mut p, .Instantiation, start, list, chain)
-            if p.token.kind == .Dot || (p.token.kind == .QuestionDot && is_name(peek(p)?)) { fail syntax_error(p.token.start, "Wrap `f<T>` in parentheses before reading a member") }
+            if p.token.kind == .Dot || (p.token.kind == .QuestionDot && (is_name(peek(p)?) || peek(p)?.kind == .PrivateName)) { fail syntax_error(p.token.start, "Wrap `f<T>` in parentheses before reading a member") }
             if !calls && p.token.kind == .QuestionDot { fail syntax_error(p.token.start, "`new` cannot call through an optional chain") }
             // `new f<T>()` leaves the call to `new`.
             if !calls && p.token.kind != .Backtick { return id }
@@ -396,17 +398,18 @@ priv fn parse_async_call(mut p: Parser, start: u64, callee: u64) -> u64 fails { 
 ///
 /// In `a ? (b) : c => d` the colon can begin a return type or belong to the condition. As in
 /// TypeScript, it is a return type only when another colon follows the arrow function. If none
-/// does, the list is read again without return types. `began` says that an `=>` came after one.
+/// does, the list is read again without a return type. `began` says that an `=>` came after one.
 priv fn guess_arrow(mut p: Parser, start: u64, callee: u64) -> u64 fails { SyntaxError } {
     let began = false
-    if !p.typescript || p.consequent_at != start { return parse_list_or_arrow(mut p, start, callee, true, mut began)? }
+    let returns = p.typescript && !has_failed(p, .Return, start)
+    if !returns || p.consequent_at != start { return parse_list_or_arrow(mut p, start, callee, returns, mut began)? }
     let c = checkpoint(p)
     match try parse_list_or_arrow(mut p, start, callee, true, mut began) {
         .Ok(id) => if !began || p.token.kind == .Colon { return id },
         .Err(error) => if !began || error.code == "BD_JS_LIMIT" { fail error },
     }
     rewind(mut p, c)?
-    p.consequent_at = start
+    note_failure(mut p, .Return, start)
     parse_list_or_arrow(mut p, start, callee, false, mut began)?
 }
 
@@ -492,7 +495,7 @@ priv fn try_arrow(
         let params = finish(mut p, .Params, params_at, list, 0u16)
         return parse_arrow(mut p, start, params, 0u64, before, is_async)?
     }
-    if !p.typescript || !returns || p.token.kind != .Colon { return 0u64 }
+    if !returns || p.token.kind != .Colon { return 0u64 }
     let c = checkpoint(p)
     let params = finish(mut p, .Params, params_at, list, 0u16)
     let result = try {
@@ -500,7 +503,10 @@ priv fn try_arrow(
         if p.token.kind != .Arrow || p.token.newline { fail expected(p, "`=>`") }
         annotation
     }
-    let .Some(annotation) = settle(mut p, c, move result)? else { return 0u64 }
+    let .Some(annotation) = settle(mut p, c, move result)? else {
+        note_failure(mut p, .Return, start)
+        return 0u64
+    }
     began = true
     p.nodes[params].next = annotation.to_u32()
     parse_arrow(mut p, start, params, 0u64, before, is_async)?
@@ -612,7 +618,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
             advance(mut p)?
             if p.token.kind == .Lt { fail syntax_error(p.token.start, "Wrap neighboring JSX elements in a parent or `<>`") }
             // TypeScript ends the expression here, but in JavaScript it goes on.
-            if p.typescript && p.token.kind is .LParen | .LBracket | .Dot | .QuestionDot | .Backtick {
+            if p.typescript && p.token.kind is .LParen | .LBracket | .Dot | .QuestionDot | .Backtick || p.typescript && p.token.kind == .Bang && !p.token.newline {
                 fail syntax_error(p.token.start, "Put `;` before this or parentheses around the JSX element")
             }
             id
@@ -649,9 +655,13 @@ priv fn parse_name_atom(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
     let is_async = at_word(p, .Async)
     let can_arrow = p.arrow_at == start
+    // TypeScript reads `await as` as an operator and its value, even in a script. It does the same
+    // with `yield as`, though only where an assignment expression begins.
+    let operates = p.typescript && (at_word(p, .Await) || can_arrow && at_word(p, .Yield))
     let before = p.pending
     p.pending = Pending {}
     let id = parse_name(mut p)?
+    if operates && !p.token.newline && (at_word(p, .As) || at_word(p, .Satisfies)) { fail unexpected(p) }
     if is_async && !p.token.newline {
         if at_word(p, .Function) {
             p.pending = before

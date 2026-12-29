@@ -166,7 +166,7 @@ priv fn parse_declarators(mut p: Parser, in_for: bool) -> u64 fails { SyntaxErro
         if using != .None && p.token.kind is .LBrace | .LBracket { fail expected(p, "a name") }
         let parts = Children {}
         let target = parse_binding(mut p, op != .Var)?
-        let typed = parse_typed(mut p, target, .Bang)?
+        let typed = parse_typed(mut p, target, if in_for { .None } else { .Bang })?
         add(mut p, mut parts, typed)
         if p.token.kind == .Eq {
             if is_definite(p, typed) { fail expected(p, "no initializer after `!`") }

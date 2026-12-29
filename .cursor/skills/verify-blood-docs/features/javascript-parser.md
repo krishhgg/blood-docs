@@ -9,14 +9,14 @@ Read a JavaScript module or script into a syntax tree with exact source ranges, 
 - TypeScript types when the `typescript` option is on: annotations on parameters, return values and variables, `as`, `satisfies`, `!`, `<T>value`, type arguments, generic functions, interfaces and type aliases. One parser reads every type.
 - Early errors, such as a bad assignment target, `await` in the wrong place, an unknown label or an undeclared private name.
 - One flat list of nodes with integer IDs and byte ranges. Operators, modifiers and missing semicolons are recorded on the node.
-- `BD_JS_SYNTAX` for errors and `BD_JS_LIMIT` for input over 4 MiB or nested more than 512 deep. Both limits are options.
+- `BD_JS_SYNTAX` for errors and `BD_JS_LIMIT` for input over 4 MiB or nested more than 512 deep. Both limits are options. A third limit is fixed: where TypeScript can be read in two ways, the parser goes back at most 16 times the input plus 1 MiB in total. Only dozens of such places inside each other, around much other code, reach it.
 
 | Accepted without a check | Refused |
 | --- | --- |
 | Names declared twice | Decorators |
 | Patterns inside regular expressions | `import source` |
-| Exports that repeat a name or name nothing | JSX elements followed by `(`, `[`, `.` or a template in TypeScript, which JavaScript reads differently |
-| | TypeScript in classes and modules, `declare`, and functions without a body |
+| Exports that repeat a name or name nothing | JSX elements followed by `(`, `[`, `.`, `?.`, `!` or a template in TypeScript, which JavaScript reads differently |
+| | `declare`, `enum`, `namespace`, `import type`, `export type`, functions without a body, and in classes field types, modifiers, `implements` and the class's own type parameters |
 | | JSX spread children, `{...items}` between tags |
 
 ## How to get to it (user POV)
