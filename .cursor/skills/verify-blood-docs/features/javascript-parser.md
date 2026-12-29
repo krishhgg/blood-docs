@@ -78,7 +78,10 @@ export NODE_MODULES="$SCRATCH/npm/node_modules"
 "$SCRIPT" drive js-test262 -- node "$SKILL/scripts/js/test262.mjs" "$SCRATCH/bin/js-driver" "$SCRATCH/test262" "$EV/js-test262.json"
 "$SCRIPT" drive js-fuzz -- node "$SKILL/scripts/js/fuzz.mjs" "$SCRATCH/bin/js-driver" 1 40000
 "$SCRIPT" drive js-recursion -- node "$SKILL/scripts/js/recursion.mjs" "$PWD/pkg/js/src"
-"$SCRIPT" drive js-nesting -- node "$SKILL/scripts/js/nesting.mjs" "$SCRATCH/bin/js-driver"
+"$SCRIPT" drive js-nesting -- node "$SKILL/scripts/js/nesting.mjs" "$SCRATCH/bin/js-driver" m
+"$SCRIPT" drive js-nesting-jsx -- node "$SKILL/scripts/js/nesting.mjs" "$SCRATCH/bin/js-driver" mx
+"$SCRIPT" drive js-nesting-ts -- node "$SKILL/scripts/js/nesting.mjs" "$SCRATCH/bin/js-driver" tm
+"$SCRIPT" drive js-nesting-tsx -- node "$SKILL/scripts/js/nesting.mjs" "$SCRATCH/bin/js-driver" tmx
 "$SCRIPT" drive js-hostile -- node "$SKILL/scripts/js/hostile.mjs" "$SCRATCH/bin/js-driver"
 )
 ```
@@ -88,9 +91,9 @@ The driver reads frames of a mode, a byte length and the source, and answers eac
 - `js-parse` checks eleven answers word for word. The first line is the tree of `π = b * c`, whose ranges count UTF-8 bytes. The next two show that the token after `)` decides between parameters and a group. `await` is a name in a script but not in a module, and the error is on line 2. The next three use TypeScript: type arguments of a call, a colon that belongs to the condition rather than to a return type, and a union type that looks like an operator, which is refused. The last three exceed the nesting and size limits. One of them nests methods inside parameters.
 - `js-test262` compares each verdict with what the test expects and each tree with Acorn's: node kinds, operators, flags, ranges and order. Children must also lie inside their parents, one after another. `wronglyRejected`, `wronglyAccepted` and `differentTree` must be 0. `outOfScope` counts the rows of the table above.
 - `js-fuzz` parses random programs and broken versions of them. One program in four is short and holds one awkward construct, such as an escaped key or a function inside a parameter default, so that no other error hides it. A failure prints its seed. `node fuzz.mjs <driver> <seed> 1` repeats it. A third of the programs use JSX. V8 decides when only Acorn disagrees, or Babel for JSX and `using`, which this V8 does not know, and `acornAlone` counts those programs. Every tree is also damaged once to prove that the comparison notices, so `damageMissed` must be 0.
-- `js-recursion` reads the parser's source and lists every way in which its functions call each other in a circle without counting a level of nesting. There must be none, because such a circle lets input overflow the stack.
-- `js-nesting` nests every construct inside every place that can hold it, and random mixes of them, 3,000 deep on the main thread and on worker tasks. Every input must give `BD_JS_LIMIT`.
-- `js-hostile` nests 64 constructs up to 100,000 deep, on the main thread and on worker tasks, and doubles 47 long inputs. A crash, or a doubling that takes over three times as long, fails.
+- `js-recursion` reads the parser's source and lists every way in which its functions call each other in a circle without counting a level of nesting. There must be none, because such a circle lets input overflow the stack. A mention of a function counts as a call, and code the script cannot follow, such as a function value, is an error. It first proves itself on 16 short samples.
+- `js-nesting` and its three variants for JSX, TypeScript and TSX nest every construct inside every place that can hold it, and random mixes of them, 3,000 deep on the main thread and on worker tasks. Every input must give `BD_JS_LIMIT`, except chains such as `a = a = a =`, which only miss their end.
+- `js-hostile` nests 64 constructs up to 100,000 deep, on the main thread and on worker tasks, and doubles 50 long inputs. A crash, or a doubling that takes over three times the time or memory, fails. It needs GNU time at `/usr/bin/time`.
 
 ## Gotchas
 
@@ -98,7 +101,7 @@ The driver reads frames of a mode, a byte length and the source, and answers eac
 - The driver is built in a temporary copy of the workspace with one extra package. Nothing in the repository depends on it.
 - Offsets are UTF-8 bytes. The scripts convert them to UTF-16 to compare with Acorn. Diagnostic columns count Unicode characters from 1. U+2028 and U+2029 do not begin a new line there, as in editors, although JavaScript ends a line at them.
 - Nodes with `FLAG_TYPE_ONLY` mean nothing at run time.
-- One pair of parentheses counts as two levels of nesting.
-- A long operator or member chain makes a deep tree without counting as nesting. Walk trees with a loop, not with recursion.
+- An expression in brackets, such as `(a)`, `[a]` or `f(a)`, counts as two levels of nesting, and an arrow function with a block body as three.
+- Chains of operators, members, `else if`, `? :` and `=` make a deep tree without counting as nesting. Walk trees with a loop, not with recursion. Only `a ** b ** c` still counts each link, so it stops after about 500.
 - `ID_START` and `ID_EXTRA` in `unicode.blood` hold the Unicode 18 tables of Acorn 8.19.2.
 - Sloppy scripts accept what browsers do, such as `f() = 1` and HTML comments.
