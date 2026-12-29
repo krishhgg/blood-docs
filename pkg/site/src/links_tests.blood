@@ -290,21 +290,50 @@ test "relative links start in the folder of the page's file" {
 }
 
 test "a relative link that ends in a slash can also start at the page's own address" {
-    let targets = ["../basics/", "../basics/#a", "../basics/#no", "../basics", "../basics.md", "./", "../", "/basics/", "../later/", "more/"]
+    let targets = ["../basics/", "../basics/#a", "../basics/#no", "../basics", "../basics.md", "./", "../", "/basics/", "../later/", "more/", "/more/"]
     let files = [
         ("guide/intro.md", ""), ("guide/basics.md", "## A"), ("guide/later.md", "---\ndraft: true\n---\n"), ("guide/intro/more.md", ""),
     ]
     let config = bdocs.core.SiteConfig.default()
-    assert link_hrefs(config, files, targets) == ["/guide/basics/", "/guide/basics/#a", "-", "-", "-", "-", "-", "-", "-", "/guide/intro/more/"]
+    assert link_hrefs(config, files, targets) == ["/guide/basics/", "/guide/basics/#a", "-", "-", "-", "-", "-", "-", "-", "/guide/intro/more/", "-"]
     // Without clean URLs the address is `/guide/intro.html`, and a browser starts in `/guide/`.
     config.clean_urls = false
     assert link_hrefs(config, files, ["../basics/"]) == ["-"]
     // The folder of the file always comes first.
     let both = [files[0u64].clone(), files[1u64].clone(), ("basics.md", "")]
     assert link_hrefs(bdocs.core.SiteConfig.default(), both, ["../basics/"]) == ["/basics/"]
-    // The address counts with the prefix of its version.
-    let old = [("v1/guide/intro.md", ""), ("v1/guide/basics.md", ""), ("guide/basics.md", "")]
-    assert link_hrefs(versioned(), old, ["../basics/"]) == ["/legacy/1/guide/basics/"]
+}
+
+test "a relative link that ends in a slash stays in its version and language when it can" {
+    // The page, its link, the other pages, and where the link leads.
+    let cases: Vec<(str, str, Vec<str>, str)> = [
+        // From the folder in the same scope, also when the address leads to another page of it.
+        ("fr/guide/intro.md", "../basics/", ["fr/basics.md", "fr/guide/basics.md", "basics.md"], "/fr/basics/"),
+        ("v1/guide/intro.md", "../basics/", ["v1/basics.md", "v1/guide/basics.md", "basics.md"], "/legacy/1/basics/"),
+        ("guide/intro.md", "../basics/", ["basics.md", "guide/basics.md", "fr/basics.md"], "/basics/"),
+        // From the address in the same scope, before a page of another scope in the folder.
+        ("fr/intro.md", "../basics/", ["fr/basics.md", "basics.md"], "/fr/basics/"), ("fr/intro.md", "../basics/", ["fr/basics.md"], "/fr/basics/"),
+        ("fr/guide/intro.md", "../../basics/", ["fr/basics.md", "basics.md"], "/fr/basics/"), ("fr/guide/intro.md", "../../basics/", ["fr/basics.md"], "/fr/basics/"),
+        ("v1/intro.md", "../basics/", ["v1/basics.md", "basics.md"], "/legacy/1/basics/"), ("v1/intro.md", "../basics/", ["v1/basics.md"], "/legacy/1/basics/"),
+        ("v1/guide/intro.md", "../basics/", ["v1/guide/basics.md", "guide/basics.md"], "/legacy/1/guide/basics/"),
+        // From the folder in another scope, and last from the address.
+        ("fr/intro.md", "../basics/", ["basics.md"], "/basics/"), ("v1/intro.md", "../basics/", ["basics.md"], "/basics/"),
+        ("a/moved.md", "../basics/", ["fr/deep/basics.md", "basics.md"], "/basics/"), ("a/moved.md", "../basics/", ["fr/deep/basics.md"], "/fr/deep/basics/"),
+        ("fr/intro.md", "../basics/", ["guide/basics.md"], "-"),
+        // A link that names a file means that file.
+        ("fr/intro.md", "../basics.md", ["fr/basics.md", "basics.md"], "/basics/"),
+    ]
+    for (from, target, others, expected) in cases {
+        let slug = if from == "a/moved.md" { "---\nslug: /fr/deep/x\n---\n" } else { "" }
+        let files: Vec<(str, str)> = [(from.clone(), "$slug[x]($target)")]
+        for other in others { files.push((other.clone(), "")) }
+        let shown = article(versioned(), files, [], bdocs.compiler.CompileOptions.default())
+        let broken = !link_report(versioned(), files, []).is_empty()
+        assert (if broken { "-" } else { shown[12u64..shown.len() - 12u64].clone() }) == expected
+    }
+    // The page's own draft is reported, as in a sidebar, and not the page of another language.
+    let drafts = [("fr/guide/intro.md", "[x](../basics/)"), ("fr/basics.md", "---\ndraft: true\n---\n"), ("fr/guide/basics.md", ""), ("basics.md", "")]
+    assert link_report(versioned(), drafts, []) == ["fr/guide/intro.md:1:5 BD_SITE_BROKEN_LINK error"]
 }
 
 test "an image that names a page says that it needs an image file" {

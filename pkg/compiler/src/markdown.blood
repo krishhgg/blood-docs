@@ -1210,15 +1210,16 @@ priv fn note_raw_html(
     // A comment, a declaration or a processing instruction has no name.
     let name = if at < end && raw[at] != '-' { std.text.from_utf8_lossy(raw[at..end]) } else { "" }
     let seen = s.raw_html_notes.get_cloned(name)
-    // A closing tag belongs to the use that its opening tag counted.
+    // A closing tag belongs to the use that its opening tag counted. Without one it is a use itself.
     if closing && seen is .Some(_) { return }
-    let count = if closing { 0u64 } else if seen is .Some(note) { note.count + 1u64 } else { 1u64 }
+    let count = if seen is .Some(note) { note.count + 1u64 } else { 1u64 }
     let what = if name.is_empty() { "an HTML comment or declaration" } else { "the HTML tag '<$name>'" }
     let times = if count > 1u64 { " ($count times on this page)" } else { "" }
     let message = "readers see $what as text, because pages cannot contain HTML$times"
     if seen is .Some(note) {
         // Rendering only adds warnings, and the errors that can push one out come after it.
         let diag = note.diag
+        if diag >= diags.len() || diags[diag].code != "BD_MD_RAW_HTML" { return }
         diags[diag].message = message
         s.raw_html_notes.insert(name, RawHtmlNote { diag, count })
         return

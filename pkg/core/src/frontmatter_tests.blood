@@ -710,7 +710,7 @@ test "fields that no page shows never stop a build, and author takes the usual s
         ("author:\n  - name: Ada\n    twitter: ada\n  - Grace\n  - 7", .Some("Ada, Grace, 7")),
         ("author: &a { name: &n Ada }\nmore: [*a, *n]", .Some("Ada")), ("n: &n Ada\nauthor: [{ name: *n }, *n]", .Some("Ada, Ada")),
         ("author: { url: /ada }", .None), ("author: [[Ada], { name: [Ada] }, ~]", .None), ("author: []", .None),
-        ("author: &a [*a]", .None),
+        ("author: &a [*a]", .None), ("author: [\"\", Ada, \" \", { name: \"\" }, Grace]", .Some("Ada, Grace")), ("author: \"\"", .None),
     ]
     for (yaml_src, expected) in cases {
         assert split_and_parse_frontmatter("---\n$yaml_src\n---\n")?.frontmatter.author == expected
@@ -732,4 +732,23 @@ test "fields that no page shows never stop a build, and author takes the usual s
     for bad in ["author: *nobody", "author: { name: a, name: b }", "title: { a: b }", "badge: [a]"] {
         assert (try split_and_parse_frontmatter("---\n$bad\n---\n")).is_err()
     }
+}
+
+test "author names stop at a limit, the same for a text and a list" {
+    let most = "x".repeat(YAML_MAX_CUSTOM_VALUE_BYTES)
+    let rest = "x".repeat(YAML_MAX_CUSTOM_VALUE_BYTES - 5u64)
+    let cases: Vec<(str, Option<str>)> = [
+        ("\"$most\"", .Some(most.clone())), ("\"${most}x\"", .None), ("[\"$most\", \"Bo\"]", .Some(most.clone())),
+        ("[\"$rest\", \"Ada\"]", .Some("$rest, Ada")),
+        // Nothing comes after a name that does not fit, or the list would have a gap.
+        ("[\"$rest\", \"Anna\", \"Bo\"]", .Some(rest.clone())), ("[\"Ada\", \"${most}x\", \"Bo\"]", .Some("Ada")),
+    ]
+    for (value, expected) in cases {
+        assert split_and_parse_frontmatter("---\nauthor: $value\n---\n")?.frontmatter.author == expected
+        assert split_and_parse_frontmatter("+++\nauthor = $value\n+++\n")?.frontmatter.author == expected
+    }
+    // Aliases can repeat one large author, so what is read has a limit too.
+    let one = "&a { \"${"k".repeat(1000u64)}\": 1, name: A }"
+    let many = split_and_parse_frontmatter("---\nauthor: [$one${", *a".repeat(900u64)}]\n---\n")?.frontmatter.author ?? ""
+    assert many.starts_with("A, A, A") && many.len() > 600u64 && many.len() < 900u64
 }

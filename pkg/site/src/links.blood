@@ -43,7 +43,6 @@ priv fn names_no_file(target: str) -> bool {
 priv fn route_from_address(site: Site, lookup: Lookup, from: str, target: str) -> Option<str> {
     let path = link_path(target)
     let bytes: [u8] = path
-    if path.starts_with("/") || !path.ends_with("/") { return .None }
     let (_, last) = split_folder(path[0u64..bytes.len() - 1u64].clone())
     // `./` and `../` name no page, so they only ever mean the folder of the file.
     if is_folder_name(last) { return .None }
@@ -53,8 +52,26 @@ priv fn route_from_address(site: Site, lookup: Lookup, from: str, target: str) -
     .Some(bdocs.core.normalize_route_path("${address.route}/$path"))
 }
 
+/// What a relative link that ends in a slash points at, given its route from the folder of its file.
+/// The page's own version and language come first, and in each case the folder before the address.
+priv fn resolve_folder_link(site: Site, lookup: Lookup, from: str, target: str, route: str) -> Option<Target> {
+    let ways: Vec<Wanted> = [wanted_link(from, target, route)]
+    if route_from_address(site, lookup, from, target) is .Some(other) { ways.push(Wanted { route: other, landing: true }) }
+    if lookup.all.files.get_cloned(file_route(from)) is .Some(i) {
+        for want in ways {
+            let found = find_in_scope(lookup, site, site.pages[i].scope, want)
+            if found.is_some() { return found }
+        }
+    }
+    for want in ways {
+        let found = find_wanted(lookup, site, want)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
 /// What a link in the page `from` points at. An image only ever points at an asset. A relative link
-/// starts in the folder of its file. Only when nothing is there does [[route_from_address]] count.
+/// starts in the folder of its file, and see [[resolve_folder_link]] for one that ends in a slash.
 priv fn resolve_link(
     site: Site, lookup: Lookup, from: str, target: str, kind: bdocs.compiler.LinkKind, is_image: bool, route: str,
 ) -> Option<Target> {
@@ -69,10 +86,11 @@ priv fn resolve_link(
             return .None
         }
     }
-    let found = find_wanted(lookup, site, wanted_link(from, target, route))
-    if found.is_some() || kind == .Asset { return found }
-    let .Some(other) = route_from_address(site, lookup, from, target) else { return .None }
-    find_wanted(lookup, site, Wanted { route: other, landing: true })
+    let path = link_path(target)
+    if kind == .Asset || path.starts_with("/") || !path.ends_with("/") {
+        return find_wanted(lookup, site, wanted_link(from, target, route))
+    }
+    resolve_folder_link(site, lookup, from, target, route)
 }
 
 /// The fragment as a browser compares it with ids: percent-decoded, without any text directive.
