@@ -176,16 +176,32 @@ test "a build makes a new index only when search sees a change" {
         // Changes that it does.
         put("/p/docs/other.md", "# Other\n\nSome other text.\n")?
         assert makes_index("")?
-        put("/p/docs/other.md", "# Other\n\n## Part\n\nSome other text.\n")?
-        assert makes_index("")?
-        put("/p/docs/other.md", "---\ndescription: more\n---\n# Other\n\n## Part\n\nSome other text.\n")?
-        assert makes_index("")?
+        for page in [
+            "# Other\n\n## Part\n\nSome other text.\n",
+            "# Other\n\n## PART\n\nSome other text.\n",
+            "# Other\n\n### PART\n\nSome other text.\n",
+            "# Other\n\n### PART\n\nSome other text.\n\n```sh\nrun it\n```\n",
+            "# Another\n\n### PART\n\nSome other text.\n",
+            "---\ndescription: more\n---\n# Another\n",
+            "---\ndescription: most\n---\n# Another\n",
+            "---\ndescription: most\ntags: [one]\n---\n# Another\n",
+            "---\ndescription: most\ntags: [two]\n---\n# Another\n",
+            "---\ndescription: most\ntags: [two]\nslug: /fixed\n---\n# Another\n",
+        ] {
+            put("/p/docs/other.md", page)?
+            assert makes_index("")?
+        }
         put("/p/docs/secret.md", "# Secret\n\nzeppelin\n")?
         assert makes_index("")?
         put("/p/docs/secret.md", "---\ndraft: true\n---\n# Secret\n\nzeppelin\n")?
         assert makes_index("")?
         put("/p/blood-docs.toml", "base_path = \"/docs\"\n")?
         assert makes_index("")?
+        for version in ["1", "2"] {
+            // The only version has no part in any address.
+            put("/p/blood-docs.toml", "base_path = \"/docs\"\n[versions]\nenabled = true\ndefault_version = \"$version\"\n\n[[versions.versions]]\nid = \"$version\"\nlabel = \"One\"\n")?
+            assert makes_index("")?
+        }
         std.sys.Fs.rename("/p/docs/other.md", "/p/docs/moved.md")?
         assert makes_index("")?
 
