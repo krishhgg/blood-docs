@@ -310,7 +310,7 @@ test "links between made-up versions and languages follow the four rules" {
     for seed in 0u64..RULE_SITES {
         let wrong = try_site(seed, mut counts)
         // An assertion would cut the text short.
-        if !wrong.is_empty() { let _ = dbg(wrong) }
+        if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
         assert wrong.is_empty()
     }
     // All three answers come up often.

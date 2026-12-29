@@ -66,6 +66,8 @@ priv fn random_page(is_scoped: bool, mut r: std.rand.Rng) -> str {
         let anchor = ["", "", "#part-${r.below(3u64)}", "#nowhere"][r.below(4u64)]
         out.push_str("\n[link](/$target$anchor)\n")
     }
+    // The compiler warns about this.
+    if r.below(4u64) == 0u64 { out.push_str("\n<b>bold ${r.below(2u64)}</b>\n") }
     if r.below(5u64) == 0u64 { out.push_str("\n![image](/img/${r.below(3u64)}.txt)\n") }
     if r.below(3u64) == 0u64 { out.push_str("\n```blood\nlet x = ${r.below(9u64)}\n```\n\n$$a^2$$\n") }
     out.finish()
@@ -734,6 +736,118 @@ test "a page that is damaged in the cache is compiled again" {
     }
 }
 
+/// Adds up what is read from the pack. Other files are read from their start.
+priv layer CountRead(total: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+        let _ = std.sync.Shared.with_mutex<u64, u64>(total, { mut n =>
+            if at > 0u64 { n += got }
+            n
+        })
+        got
+    }
+    ..
+}
+
+/// Builds what a clean build does and returns how many bytes of the pack it read.
+priv fn build_reads() -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let total = std.sync.Shared.new_mutex<u64>(0u64)
+    let (is_ok, lines) = provide { CountRead(total) } { build_with("", "dist", .Some("test")) }
+    let read = std.sync.Shared.with_mutex<u64, u64>(total, { mut n => n })
+    total.release_mutex()
+    assert (is_ok, lines, tree("/dist")?) == clean_build("")?
+    read
+}
+
+@tag("native")
+test "links are checked again without reading the pages that have them" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        for search in ["true", "false"] {
+            put("/p/blood-docs.toml", "[markdown]\nstrict_links = false\n\n[search]\nenabled = $search\n")?
+            put("/p/docs/index.md", "# Home\n\n## Part\n")?
+            let text = std.text.repeat("Some words in a page. ", 400u64)
+            for k in 0u64..12u64 { put("/p/docs/$k.md", "# Page $k\n\n$text\n\n[part](index.md#part)\n")? }
+            let _ = build_reads()?
+            let pages = packed_bytes("")
+            // Any build reads the plan.
+            let idle = build_reads()?
+
+            // Every link to the heading is found, and only an index needs the pages.
+            put("/p/docs/index.md", "# Home\n\n## Changed\n")?
+            let read = build_reads()?
+            assert build_with("", "dist", .Some("test")).1.len() == 12u64
+            if search == "false" { assert read > idle && read - idle < pages / 20u64 } else { assert read < pages * 11u64 / 10u64 }
+            // Every page shows the new title. Each is read once, also for the index.
+            put("/p/docs/index.md", "---\ntitle: New\n---\n\n## Changed\n")?
+            let all = build_reads()?
+            assert all > pages / 2u64 && all < pages * 11u64 / 10u64
+            std.sys.Fs.remove_tree("/p")?
+            std.sys.Fs.remove_tree("/dist")?
+        }
+    }
+}
+
+@tag("native")
+test "what the compiler said about a page is said again while the page is kept" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/blood-docs.toml", "[markdown]\nstrict_links = false\n")?
+        put("/p/docs/index.md", "# Home\n\n## Part\n")?
+        put("/p/docs/a.md", "# A\n\none<br>two\n\n[part](index.md#part)\n")?
+        let (_, first) = build_with("", "dist", .Some("test"))
+        assert first.len() == 1u64 && first[0u64].contains("BD_MD_RAW_HTML")
+        assert build_with("", "dist", .Some("test")).1 == first
+        // The link breaks and is right again, without a change to its page.
+        for (home, count) in [("# Home\n\n## Changed\n", 2u64), ("# Home\n\n## Part\n", 1u64), ("# Other\n\n## Part\n", 1u64)] {
+            put("/p/docs/index.md", home)?
+            for _ in 0u64..2u64 {
+                let (is_ok, lines) = build_with("", "dist", .Some("test"))
+                assert lines.len() == count
+                assert (is_ok, lines, tree("/dist")?) == clean_build("")?
+            }
+        }
+    }
+}
+
+@tag("native")
+test "links that are damaged in the cache are found again" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/blood-docs.toml", "[markdown]\nstrict_links = false\n")?
+        put("/p/docs/index.md", "# Home\n\n## Part\n")?
+        put("/p/docs/a.md", "# A\n\n## Own\n\n[part](index.md#part)\n")?
+        assert build_with("", "dist", .Some("test")) == (true, [])
+        let cache = "/p/.blood-docs/cache"
+        let parts = read_parts(std.sys.Fs.read("$cache/$STATE_NAME")?.view_of())
+        assert parts[1u64] is .Pages(_)
+        if parts[1u64] is .Pages(pages) {
+            let at = pages[0u64].links
+            assert pages[0u64].path == "a.md" && at.len > 0u64
+            let bytes = std.sys.Fs.read("$cache/pages-1")?
+            for i in at.start..at.start + at.len { bytes[i] = 0u8 }
+            put_same_file("$cache/pages-1", bytes.view_of())?
+        }
+        // Nothing reads them while the headings stay.
+        put("/p/docs/index.md", "# Home\n\n## Part\n\nmore\n")?
+        assert build_with("", "dist", .Some("test")) == (true, [])
+        put("/p/docs/index.md", "# Home\n\n## Changed\n")?
+        let (is_ok, lines) = build_with("", "dist", .Some("test"))
+        assert is_ok && lines.len() == 1u64 && lines[0u64].contains("BD_SITE_BROKEN_ANCHOR")
+        assert tree("/dist")? == clean_build("")?.2
+    }
+}
+
+@tag("native")
+test "a cache in the format before is replaced" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home\n")?
+        put("/p/.blood-docs/cache/$STATE_NAME", "blood-docs state 1\nand its bytes")?
+        put("/p/.blood-docs/cache/pages-4", "blood-docs pages 1\nand its bytes")?
+        assert build_with("", "dist", .Some("test")) == (true, [])
+        assert [e.name.clone() for e in std.sys.Fs.list("/p/.blood-docs/cache")? if e.name.starts_with(PACK_PREFIX)] == ["pages-5"]
+        assert std.sys.Fs.read("/p/.blood-docs/cache/pages-5")?.view_of().starts_with(PACK_HEADER)
+        assert build_counts("", "test") == "ok 0 5 0"
+    }
+}
+
 @tag("native")
 test "a page can take the address of one that is gone, and nothing else is compiled" {
     provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
@@ -967,7 +1081,7 @@ test "the program is the file that the system names, or unknown" {
 }
 
 @derive(Copy)
-priv enum Forged { PackStart, PackEnd, Time, Sum, Missing, PageLen }
+priv enum Forged { PackStart, PackEnd, Time, Sum, Missing, PageLen, LinksLen, OtherLinks }
 
 /// Saves the state again with something in it that cannot be, and with digests that match.
 priv fn forge(root: str, what: Forged) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -984,7 +1098,13 @@ priv fn forge(root: str, what: Forged) needs { std.sys.Fs, std.tasks.Tasks } fai
             for page in mut pages {
                 match what {
                     .Time => { page.source.at = std.i64.MIN },
-                    .Sum => { page.packed.len = std.u64.MAX / 2u64 },
+                    .Sum => {
+                        page.packed.len = std.u64.MAX / 2u64
+                        page.links.len = std.u64.MAX / 2u64
+                    },
+                    .LinksLen => { page.links.len = 1u64 << 40u64 },
+                    // Bytes of the pack, but not a list of links.
+                    .OtherLinks => { page.links = page.packed },
                     _ => { page.packed.len = 1u64 << 40u64 },
                 }
             }
@@ -1007,7 +1127,7 @@ priv layer NoHugeReads(root: str): std.sys.Fs needs { std.sys.Fs } {
 @tag("native")
 test "impossible numbers and missing parts in the cache do no harm" {
     provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
-        for what in [Forged.PackStart, Forged.PackEnd, Forged.Time, Forged.Sum, Forged.Missing, Forged.PageLen] {
+        for what in [Forged.PackStart, Forged.PackEnd, Forged.Time, Forged.Sum, Forged.Missing, Forged.PageLen, Forged.LinksLen, Forged.OtherLinks] {
             let temp = std.r#test.TempDir.with_prefix("cache_forged")?
             defer { temp.close_quiet() }
             let root = std.sys.Fs.resolve(temp.path())?
@@ -1017,7 +1137,7 @@ test "impossible numbers and missing parts in the cache do no harm" {
             put("$root/p/docs/b.md", "# b\n\nmore\n")?
             put("$root/p/docs/c.md", "# c\n\nmore\n")?
             // A new title is on every page, so all of them are read back.
-            if what is .Missing || what is .PageLen { put("$root/p/blood-docs.toml", "title = \"New\"\n")? }
+            if what is .Missing | .PageLen | .LinksLen | .OtherLinks { put("$root/p/blood-docs.toml", "title = \"New\"\n")? }
             provide { NoHugeReads(root.clone()) } {
                 for _ in 0u64..2u64 {
                     assert build_with(root, "dist", .Some("test")) == (true, [])

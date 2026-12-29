@@ -35,6 +35,20 @@ pub struct PageSummary {
     pub blocker: Option<str> = .None,
 }
 
+/// The headings and links of a page. They are most of a summary and needed for few pages, so they are
+/// saved apart from the rest.
+@derive(Eq, Show, bind.Pack)
+pub struct PageLinks {
+    pub heading_ids: Vec<str>,
+    pub links: Vec<PageLink>,
+}
+
+/// Writes the bytes of a [[PageLinks]] without making one.
+pub fn PageSummary.pack_links(page: PageSummary, mut out: buf<u8>) {
+    page.heading_ids.pack(mut out)
+    page.links.pack(mut out)
+}
+
 /// Everything but the page's headings and links, which are all that can change without a change to
 /// any other page. Names every field, so that a new one cannot be left out by mistake.
 pub fn PageSummary.outline(page: PageSummary) -> PageSummary {
