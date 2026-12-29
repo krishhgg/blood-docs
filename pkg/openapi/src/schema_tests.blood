@@ -154,7 +154,7 @@ test "a discriminator maps names and files, and a misspelled name is not a file"
 test "counts accept every spelling of a whole number" {
     for (text, value) in [
         ("5", 5u64), ("5.00", 5), ("1e2", 100), ("1E+2", 100), ("1.50e1", 15), ("1200e-2", 12), ("0.0e9", 0),
-        ("-0", 0), ("0e99999999999999999999", 0), ("18446744073709551615", std.u64.MAX),
+        ("-0", 0), ("0e99999999999999999999", 0), ("18446744073709551615", std.u64.MAX), ("0.0000000000000000000000001e25", 1),
     ] {
         assert whole_number(text) == .Some(value)
     }

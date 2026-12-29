@@ -346,8 +346,9 @@ priv fn whole_number(text: str) -> Option<u64> {
         let .Some(value) = (try std.num.parse_i64(if written.starts_with("+") { written[1..] } else { written })).ok() else { return .None }
         exponent = value
     }
-    // More digits than this cannot fit, and the bound keeps the sums below in range.
-    if exponent > 20 || exponent < -text.len().to_i64() { return .None }
+    // Beyond this the value has a fraction or too many digits, and the loops below would be long.
+    let most = text.len().to_i64() + 20
+    if exponent > most || exponent < -most { return .None }
     let shift = exponent - fraction
     for _ in 0..shift { digits.push_byte('0') }
     let end = digits.len()
