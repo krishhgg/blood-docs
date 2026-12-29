@@ -81,7 +81,7 @@ After any edits, an incremental build must leave exactly the outputs and digests
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_graph.py
 ```
 
-It needs the same tools as the check above. [The model](fixtures/graph_model.blood) uses Blood's `verify` package to visit every reachable state of a small site, and every step runs the real graph. Expect `PROVED 28196 states 6595920 edges` and 15 caught variants. Each variant runs in its own copy of the workspace, four checks at a time. The run takes one to two minutes and under 1 GB of memory. Any other counterexample, a build failure or a changed state count stops it.
+It needs the same tools as the check above. [The model](fixtures/graph_model.blood) uses Blood's `verify` package to visit every reachable state of a small site, and every step runs the real graph. Expect 15 caught variants, then `PROVED 28196 states 6595920 edges` for the unchanged code. The run takes two to three minutes. The model itself needs about 200 MB of memory. Any other counterexample, a build failure or a changed state count stops it.
 
 ## What the graph bound means
 

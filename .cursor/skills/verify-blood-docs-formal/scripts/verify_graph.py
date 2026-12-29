@@ -1,6 +1,5 @@
-"""Model-check pkg/graph, then require the check to catch each broken variant."""
+"""Require the model check of pkg/graph to catch each broken variant, then to pass."""
 
-from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -13,9 +12,6 @@ import time
 SKILL = Path(__file__).resolve().parents[1]
 STAGER = SKILL.parent / "verify-blood-docs/scripts/verify-blood-docs.sh"
 BLOOD = os.environ.get("BLOOD_BIN", "blood")
-SOURCE = "pkg/graph/src/graph.blood"
-# Checks that run at the same time. Each needs one core and under 300 MB of memory.
-JOBS = 4
 PROVED = "PROVED 28196 states 6595920 edges"
 TEST = "bdocs.graph.formal: every build of the small site equals a clean build"
 
@@ -115,24 +111,10 @@ def shorten(result):
     return f"{problem} after {', '.join(steps)}"
 
 
-def stage(work):
-    """Copy the workspace, with the model in place of the graph's own tests."""
-    subprocess.run(["bash", STAGER, "stage", work], check=True, stdout=subprocess.DEVNULL)
-    # The staged bench package needs an entry point before the workspace can load.
-    (work / "pkg/bench/src/main.blood").write_text("namespace bdocs.bench\n\npub fn main() -> u8 { 0u8 }\n")
-    source = work / SOURCE
-    for tests in source.parent.glob("*_tests.blood"):
-        tests.unlink()
-    shutil.copyfile(SKILL / "fixtures/graph_model.blood", source.parent / "model_tests.blood")
-
-
-def break_source(original, name, edits):
-    broken = original
-    for before, after in edits:
-        if original.count(before) != 1:
-            raise SystemExit(f"Expected one place to {name}: {before}")
-        broken = broken.replace(before, after)
-    return broken
+def require(label, result, expected):
+    if result != expected:
+        raise SystemExit(f"{label}: expected {expected}\ngot {result}")
+    print(f"{label}: {result}", flush=True)
 
 
 def main():
@@ -141,33 +123,26 @@ def main():
     if version.split()[:2] != ["blood", "0.0.23"]:
         raise SystemExit(f"Expected Blood 0.0.23, got {version}")
     with tempfile.TemporaryDirectory(prefix="bdocs-graph-") as scratch:
-        clean = Path(scratch) / "clean"
-        clean.mkdir()
-        stage(clean)
-        original = (clean / SOURCE).read_text()
-        copy = Path(scratch) / "copy"
-        shutil.copytree(clean, copy, symlinks=True)
-
-        # Every variant gets its own copy, so none can affect another or the clean run.
-        def run(at):
-            if at < 0:
-                return check(clean)
-            name, edits, _ = VARIANTS[at]
-            work = Path(scratch) / f"variant-{at}"
-            shutil.copytree(copy, work, symlinks=True)
-            (work / SOURCE).write_text(break_source(original, name, edits))
-            result = check(work)
-            shutil.rmtree(work)
-            return result
-
-        with ThreadPoolExecutor(JOBS) as pool:
-            results = list(pool.map(run, range(-1, len(VARIANTS))))
-
-        expected = [("clean", PROVED)] + [(f"caught '{name}'", f"VIOLATED {want}") for name, _, want in VARIANTS]
-        for (label, want), result in zip(expected, results):
-            if result != want:
-                raise SystemExit(f"{label}: expected {want}\ngot {result}")
-            print(f"{label}: {result}", flush=True)
+        work = Path(scratch)
+        subprocess.run(["bash", STAGER, "stage", work], check=True)
+        # The staged bench package needs an entry point before the workspace can load.
+        (work / "pkg/bench/src/main.blood").write_text("namespace bdocs.bench\n\npub fn main() -> u8 { 0u8 }\n")
+        source = work / "pkg/graph/src/graph.blood"
+        for tests in source.parent.glob("*_tests.blood"):
+            tests.unlink()
+        shutil.copyfile(SKILL / "fixtures/graph_model.blood", source.parent / "model_tests.blood")
+        original = source.read_text()
+        for name, edits, expected in VARIANTS:
+            broken = original
+            for before, after in edits:
+                if original.count(before) != 1:
+                    raise SystemExit(f"Expected one place to {name}: {before}")
+                broken = broken.replace(before, after)
+            source.write_text(broken)
+            require(f"caught '{name}'", check(work), f"VIOLATED {expected}")
+        # Last, so this also shows that the variants left nothing behind.
+        source.write_text(original)
+        require("clean", check(work), PROVED)
     print(f"Caught {len(VARIANTS)} variants in {time.monotonic() - start:.1f}s")
 
 
