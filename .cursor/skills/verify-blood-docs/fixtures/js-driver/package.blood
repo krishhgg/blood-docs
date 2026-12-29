@@ -1,0 +1,9 @@
+Package {
+    name: "bdocs.js_driver"
+    version: "0.1.0"
+    src: "src"
+    entry: "bdocs.js_driver.main"
+    deps: [
+        Dep { name: "bdocs.js", source: .Path { path: "../js" }, caps: [] }
+    ]
+}

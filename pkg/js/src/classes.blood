@@ -1,0 +1,157 @@
+namespace bdocs.js
+
+/// `named` requires a name, except after `export default`.
+priv fn parse_class(mut p: Parser, named: bool, is_default: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let outer = p.ctx
+    // `class extends class extends ...` nests without passing through an expression.
+    enter(mut p)?
+    advance(mut p)?
+    p.ctx.strict = true
+    p.ctx.no_in = false
+    let list = Children {}
+    if p.token.kind == .Ident && !at_word(p, .Extends) {
+        let name = parse_name(mut p)?
+        check_target_name(p, name, false)?
+        add(mut p, mut list, name)
+    } else {
+        if named && !is_default { fail expected(p, "a class name") }
+        add(mut p, mut list, absent_at(mut p, p.last_end))
+    }
+    let derived = eat_word(mut p, .Extends)?
+    if derived {
+        let base = parse_postfix(mut p)?
+        refuse_object_error(p)?
+        add(mut p, mut list, base)
+    } else {
+        add(mut p, mut list, absent_at(mut p, p.last_end))
+    }
+    add(mut p, mut list, parse_class_body(mut p, derived)?)
+    p.ctx = outer
+    p.depth -= 1u64
+    finish(mut p, .Class, start, list, 0u16)
+}
+
+priv fn parse_class_body(mut p: Parser, derived: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    expect(mut p, .LBrace, "{")?
+    p.class_depth += 1u64
+    // `at` holds the member's node ID here.
+    let members: Vec<NameEntry> = []
+    let has_constructor = false
+    let list = Children {}
+    while p.token.kind != .RBrace {
+        if eat(mut p, .Semicolon)? { continue }
+        let id = parse_member(mut p, derived)?
+        add(mut p, mut list, id)
+        let node = p.nodes[id]
+        let key = first_child(p, id)
+        if node.kind == .StaticBlock { continue }
+        if p.nodes[key].kind == .PrivateName {
+            members.push(NameEntry { name: key_name(p, key), at: id })
+        } else if node.kind == .Method && !node.has(FLAG_STATIC) && key_name(p, key) == "constructor" {
+            if has_constructor { fail syntax_error(node_start(p, id), "A class has one constructor") }
+            has_constructor = true
+        }
+    }
+    for member in members {
+        p.private_names.push(PrivateName { name: member.name.clone(), at: start, end: p.token.start })
+    }
+    check_private_members(p, move members)?
+    advance(mut p)?
+    p.class_depth -= 1u64
+    if p.class_depth == 0u64 { check_private_uses(mut p)? }
+    finish(mut p, .ClassBody, start, list, 0u16)
+}
+
+/// Refuses two private members with one name, except a getter and setter on the same side.
+priv fn check_private_members(p: Parser, move members: Vec<NameEntry>) fails { SyntaxError } {
+    members.sort_by { a, b => a.name.cmp(b.name) }
+    for i in 1u64..std.num.max(members.len(), 1u64) {
+        if members[i].name != members[i - 1u64].name { continue }
+        let accessor = FLAG_GET | FLAG_SET | FLAG_STATIC
+        let both = (p.nodes[members[i].at].flags ^ p.nodes[members[i - 1u64].at].flags) & accessor
+        let third = i > 1u64 && members[i].name == members[i - 2u64].name
+        if both != (FLAG_GET | FLAG_SET) || third {
+            fail syntax_error(node_start(p, members[i].at), "This private name is already declared")
+        }
+    }
+}
+
+/// Once the outermost class ends, checks that a class around each private name declares it. After
+/// sorting, one sweep per name is enough: a use is covered when a body that began before it ends
+/// after it.
+priv fn check_private_uses(mut p: Parser) fails { SyntaxError } {
+    let names = std.mem.take(mut p.private_names)
+    names.sort_by { a, b => match a.name.cmp(b.name) { .Equal => a.at.cmp(b.at), order => order } }
+    let covered = 0u64
+    let missing = NO_POS
+    for i in 0u64..names.len() {
+        if i == 0u64 || names[i].name != names[i - 1u64].name { covered = 0u64 }
+        covered = std.num.max(covered, names[i].end)
+        if covered < names[i].at { missing = std.num.min(missing, names[i].at) }
+    }
+    if missing != NO_POS { fail syntax_error(missing, "No class around this private name declares it") }
+}
+
+priv fn parse_member(mut p: Parser, derived: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let flags = 0u16
+    let key = 0u64
+    if at_word(p, .Static) {
+        let word = leaf(mut p, .Ident)?
+        if p.token.kind == .LBrace { return parse_static_block(mut p, start)? }
+        if at_key(p) || p.token.kind == .Star { flags = FLAG_STATIC } else { key = word }
+    }
+    if key == 0u64 { key = parse_method_modifiers(mut p, mut flags)? }
+    if key == 0u64 {
+        key = if p.token.kind == .PrivateName { leaf(mut p, .PrivateName)? } else { parse_key(mut p)? }
+    }
+    let name = key_name(p, key)
+    let is_static = flags & FLAG_STATIC != 0u16
+    if name == "#constructor" || (is_static && name == "prototype") {
+        fail syntax_error(node_start(p, key), "A class member cannot have this name")
+    }
+    let list = Children {}
+    add(mut p, mut list, key)
+    if p.token.kind == .LParen || flags & (FLAG_GET | FLAG_SET | FLAG_ASYNC | FLAG_GENERATOR) != 0u16 {
+        let constructs = !is_static && name == "constructor"
+        if constructs && flags != 0u16 {
+            fail syntax_error(node_start(p, key), "A constructor cannot be async, a generator or an accessor")
+        }
+        add(mut p, mut list, parse_method(mut p, flags, constructs && derived)?)
+        return finish(mut p, .Method, start, list, flags)
+    }
+    if name == "constructor" { fail syntax_error(node_start(p, key), "A field cannot be named `constructor`") }
+    if p.token.kind == .Eq {
+        let outer = p.ctx
+        p.ctx = Context { strict: true, new_target: true, super_property: true, no_arguments: true, labels_from: p.labels.len() }
+        advance(mut p)?
+        let before = p.pending
+        p.pending = Pending {}
+        add(mut p, mut list, parse_assign(mut p)?)
+        p.pending = before
+        p.ctx = outer
+    } else {
+        add(mut p, mut list, absent_at(mut p, p.last_end))
+    }
+    let semicolon = end_statement(mut p)?
+    finish(mut p, .Field, start, list, flags | semicolon)
+}
+
+priv fn parse_static_block(mut p: Parser, start: u64) -> u64 fails { SyntaxError } {
+    let outer = p.ctx
+    let before = p.pending
+    p.pending = Pending {}
+    p.ctx = Context {
+        strict: true, new_target: true, super_property: true, no_arguments: true, static_block: true,
+        using_allowed: true, labels_from: p.labels.len(),
+    }
+    advance(mut p)?
+    let list = Children {}
+    add_statements(mut p, mut list)?
+    p.ctx = outer
+    p.pending = before
+    advance(mut p)?
+    finish(mut p, .StaticBlock, start, list, FLAG_STATIC)
+}

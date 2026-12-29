@@ -1,0 +1,101 @@
+// Nests every construct of the grammar inside every construct that can hold it, thousands deep, on
+// the main thread and on worker tasks. Each input must give `BD_JS_LIMIT`, never a crash.
+// Usage: node nesting.mjs <driver>
+import { spawnSync } from 'node:child_process';
+
+const binary = process.argv[2];
+const DEEP = 3000;
+// Steps by the place they stand in. Each leaves off at the place named after `→`. `@` is a number
+// that no other step uses.
+const atom = `
+  (→assign [→assign [, →assign [...→assign {a:→assign {[→assign {...→assign {a(){→list {get a(){→list {*[→assign
+  {async *a(→params {set a(→params {"a"(→params {a=→assign function(){→list function(→params function*(){yield →assign
+  function(){return →assign class{→member class{[→assign class extends →callee \`\${→assign a\`\${→assign
+  a(→assign a[→assign a.b(a,→assign new a(→assign new →made`;
+const callee = `${atom} a?.(→assign a?.[→assign import(→assign import.defer(→assign`;
+const unary = `${callee} - →unary !→unary typeof →unary ++a[→assign`;
+const simple = `
+  {→list a=→assign if(→assign if(a) →body if(a);else →body for(a=→assign for(;;) →body for(;→assign for(;;→assign for(a in →assign
+  for(a of →assign for(let a of →assign for(const[a=→assign for(var{a:→binding while(→assign while(a) →body do →body do;while(→assign
+  switch(→assign switch(a){case →assign switch(a){default:→list try{→list try{}catch{→list try{}catch({a=→assign try{}catch([→binding
+  try{}finally{→list throw →assign a@:→body var a=→assign var[→binding`;
+const PLACES = {
+  made: atom, callee, unary,
+  assign: `${unary} a+→unary a<→unary a&&→unary a=>→body_of_arrow a=>{→list async a=>→body_of_arrow async()=>await →unary async()=>{→list (a=→assign async(a=→assign
+    ({a=→assign a?→assign a?b:→assign a=→assign a||=→assign [a]=→assign {a}=→assign a**→unary a??→unary a||→unary`,
+  body: simple,
+  list: `${simple} a in →unary let{a=→assign let[→binding let{[→assign let a=→assign const{a:→binding {using a=→assign function a(→params function a(){→list
+    function*a(){yield*→assign async function a(){await →unary async function a(){for await(a of →assign class A{→member class A extends →callee`,
+  member: `a(){→list a(→params get[→assign set a(→params async*a(){yield →assign [→assign a=→assign static{→list static a=→assign static async a(→params
+    #a@=→assign #a@(){→list constructor(){→list`,
+  // A method is no pattern, but the parser only finds out after reading it.
+  params: 'a=→assign {a=→assign {a:→binding [→binding ...[→binding {[→assign {a(→params',
+  binding: '{a=→assign {a:→binding [→binding [,→binding [...→binding {...→binding {[→assign {a(→params',
+};
+
+// `=> {` begins a block.
+PLACES.body_of_arrow = PLACES.assign.replace(/(?<=\s)\{.*?→\w+/g, '');
+
+const steps = Object.entries(PLACES).flatMap(([from, text]) => [...text.matchAll(/(\S.*?)→(\w+)(?=\s|$)/g)].map(([, open, to]) => ({ from, open, to })));
+const after = Object.groupBy(steps, s => s.from);
+for (const { open, to } of steps) if (!after[to]) throw new Error(`no steps after ${open}`);
+
+// The shortest way from one place to another.
+function way(from, to) {
+  const queue = [[from, []]];
+  const seen = new Set();
+  for (const [place, path] of queue) {
+    if (place === to && path.length + (from === to) > 0) return path;
+    if (seen.has(place)) continue;
+    seen.add(place);
+    for (const s of after[place]) queue.push([s.to, [...path, s]]);
+  }
+  throw new Error(`no way from ${from} to ${to}`);
+}
+
+function write(path) {
+  let n = 0;
+  const [first] = path;
+  const start = { list: '', body: '', member: 'class A{', params: 'function a(', binding: 'let[' }[first.from] ?? 'a=';
+  return start + path.map(s => s.open.replaceAll('@', () => n++)).join('');
+}
+
+const inputs = [];
+for (const a of steps) {
+  for (const b of after[a.to]) {
+    const cycle = b.to === a.from ? [a, b] : [a, b, ...way(b.to, a.from)];
+    inputs.push({ name: cycle.map(s => s.open).join(' '), src: write(Array(Math.ceil(DEEP / cycle.length)).fill(cycle).flat()) });
+  }
+}
+const pairs = inputs.length;
+let state = 1;
+const next = n => { state = (state * 48271) % 2147483647; return state % n; };
+for (let i = 0; i < 2000; i++) {
+  const path = [];
+  let place = 'list';
+  while (path.length < DEEP) {
+    path.push(after[place][next(after[place].length)]);
+    place = path.at(-1).to;
+  }
+  inputs.push({ name: `random ${i}`, src: write(path) });
+}
+
+function answers(batch) {
+  const input = batch.map(({ src }) => `m ${Buffer.byteLength(src)}\n${src}\n`).join('');
+  const r = spawnSync(binary, ['quiet', 'pool'], { input, maxBuffer: 2 ** 28 });
+  if (r.status === 0) return r.stdout.toString().split('\n').slice(0, batch.length);
+  if (batch.length === 1) return [`crashed with ${r.status ?? r.signal}`];
+  const half = batch.length >> 1;
+  return [...answers(batch.slice(0, half)), ...answers(batch.slice(half))];
+}
+
+const wrong = {};
+for (let i = 0; i < inputs.length; i += 200) {
+  const batch = inputs.slice(i, i + 200);
+  answers(batch).forEach((answer, k) => {
+    if (!answer.startsWith('!BD_JS_LIMIT')) (wrong[answer.replace(/\d+:\d+/, '')] ??= []).push(`${batch[k].name}: ${answer} ${batch[k].src.slice(0, 100)}`);
+  });
+}
+for (const [kind, list] of Object.entries(wrong)) console.log(`FAIL ${list.length} times ${kind}\n  ${list.slice(0, 3).join('\n  ')}`);
+console.log(`${steps.length} constructs, ${pairs} pairs and ${inputs.length - pairs} random mixes, each ${DEEP} deep: ${Object.values(wrong).flat().length} without a limit`);
+if (Object.keys(wrong).length) process.exitCode = 1;
