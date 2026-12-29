@@ -13,7 +13,7 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Breadcrumbs, previous and next pages, and an outline that follows `toc` and `toc_depth`.
 - Broken pages, `#anchors` and assets, each with file, line and column. They are errors when `strict_links` is on.
 - Links and image sources in compiled HTML rewritten to their final URLs.
-- Finished pages that need no JavaScript: skip link, sidebar, breadcrumbs, outline, previous and next, light and dark.
+- Finished pages that need no JavaScript: skip link, sidebar, breadcrumbs, outline, previous and next, footer, light and dark.
 - One shared stylesheet with light and dark colors, named after its contents.
 - A key per page that changes only when that page's output does.
 - A benchmark that builds 10,000 pages in memory, times each stage and checks every page. It can also write those pages as a project folder.
@@ -28,7 +28,7 @@ Call `Lookup.new(site)` and `plan_navigation(config, site, summaries, lookup)` f
 
 A listed path or a configured link may name a file (`guide.md`), a folder (`guide/`) or a route (`/guide`). `guide.md` and `guide/index.md` are never mixed up. A file name means that file, wherever a slug has moved it. A route means the page published there, and only without one the page that a slug moved away. A configured link looks in its own locale and version first, also for assets, and is refused when that locale or version has the page as a draft. An empty link, a draft, or an address of another host without `external = true` is refused. Sidebars stop at 64 levels, and a page below that is reported. Problems are in `nav.issues`, and `nav.has_errors()` says whether to stop.
 
-Call `check_links(config, site, lookup, summaries)` for every link problem, or `check_page_links` for one page. Both return issues to pass through `locate`. For many issues on one page, use one `Locator`, which reads the source once. An image must point at an asset, never at a page, a heading or a folder. `write_article(out, page, site, lookup)` copies a page's compiled HTML with its links rewritten, at the positions the compiler recorded in `html_start`. The compiled page itself keeps the links as written, so it stays valid when the base path, a slug or a prefix changes.
+Call `check_links(config, site, lookup, summaries)` for every link problem, or `check_page_links` for one page. Both return issues to pass through `locate`. For many issues on one page, use one `Locator`, which reads the source once. An image must point at an asset, never at a page, a heading or a folder. An address that ends in `/`, `/.` or `/..` names a folder, also when a dot is written `%2e`, or the separator `\`, `%2f` or `%5c`, so it never opens a file of that name. `write_article(out, page, site, lookup)` copies a page's compiled HTML with its links rewritten, at the positions the compiler recorded in `html_start`. The compiled page itself keeps the links as written, so it stays valid when the base path, a slug or a prefix changes.
 
 `Plan.new(config, summaries, assets)` does all of the above in one call. Then, for each page with an address, call `plan.render_page(i, page, out)` with one reused `html.Buffer` and write the result to `output_path`. Write `plan.stylesheet` too, and copy the assets. Colors and fonts in the theme must be plain CSS values. `url()`, an unknown function, an unclosed quote or bracket, or a character that could end the declaration is an error. A logo, favicon or stylesheet must name an asset or a web address. With only one logo set, both color schemes use it. `plan.issues` holds every problem except broken links, which come from `plan.link_issues(i)`. The plan never holds page HTML, so pages can be compiled, rendered and released one at a time.
 
@@ -86,7 +86,7 @@ PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
   "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-out" /kestrel "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-shots"
 ```
 
-It turns JavaScript off and visits every page at 320, 768 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
+It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, a footer that is not below the text, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
 Measure speed and memory when the planner, the shell or the compiler changes. Use a quiet machine and note its load before and after.
 
