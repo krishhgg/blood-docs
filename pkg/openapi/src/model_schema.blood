@@ -66,7 +66,7 @@ pub struct Schema {
     /// The target of a 3.1 `$ref` that has other keywords beside it. Both apply. A `$ref` on its
     /// own is replaced by its target's ID.
     pub reference: Option<SchemaId> = .None,
-    /// The `$ref` text when its target could not be used.
+    /// The `$ref` text when its target could not be used, or `reference loop`.
     pub unresolved: Option<str> = .None,
     /// Empty allows every type.
     pub types: Vec<SchemaType> = [],

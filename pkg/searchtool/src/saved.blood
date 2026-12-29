@@ -1,0 +1,43 @@
+namespace bdocs.searchtool
+
+/// What a visitor's first query gets from the published files alone.
+pub struct SavedAnswer {
+    pub results: Vec<bdocs.search.SearchResult>,
+    /// Whether the download limit left nothing out.
+    pub complete: bool,
+    /// Every file it needed, the root first.
+    pub fetched: Vec<str>,
+}
+
+/// Answer with a new reader that holds nothing yet, handing it only the files it asks for. `.None`
+/// when they are damaged or incomplete, or take more rounds than the reader promises. A reader kept
+/// from an earlier query could hide a file that this one forgot to ask for.
+pub fn answer_from_files(files: [bdocs.search.SavedFile], query: bdocs.search.SearchQuery) -> Option<SavedAnswer> {
+    let .Ok(reader) = try bdocs.search.SearchReader.open(files[0].bytes.view_of()) else { return .None }
+    let fetched: Vec<str> = [bdocs.search.ROOT_FILE.clone()]
+    for _ in 0u64..bdocs.search.SEARCH_ROUNDS {
+        match reader.search(query) {
+            .Ready { results, complete } => return .Some(SavedAnswer { results: results.clone(), complete, fetched }),
+            .Missing { files: wanted } => {
+                for name in wanted {
+                    for file in files {
+                        if file.name == name && (try reader.supply(name, file.bytes.view_of())) is .Ok(_) { fetched.push(name.clone()) }
+                    }
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Whether an index that was saved with `sizes` agrees with that answer. If it is complete, it must
+/// also equal `results`, the answer of `Index.search`.
+pub fn agrees(
+    answer: SavedAnswer, index: bdocs.search.Index, sizes: bdocs.search.SavedSizes, query: bdocs.search.SearchQuery,
+    results: Vec<bdocs.search.SearchResult>,
+) -> bool {
+    let same = index.search_as_saved(query, sizes)
+    let shown = std.text.show(answer.results)
+    answer.complete == same.complete && shown == std.text.show(same.results)
+        && (!answer.complete || shown == std.text.show(results))
+}

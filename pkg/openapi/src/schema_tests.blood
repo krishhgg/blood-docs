@@ -1,7 +1,7 @@
 namespace bdocs.openapi
 
 priv fn wrap(version: str, rest: str) -> str {
-    "{\"openapi\":\"$version\",\"info\":{\"title\":\"T\",\"version\":\"1\"}$rest}"
+    "{\"openapi\":\"$version\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{}$rest}"
 }
 
 priv fn load_text(text: str) -> LoadResult {
@@ -51,18 +51,18 @@ test "a three-schema cycle closes on the first ID" {
 
 test "references that only lead to each other are cut and reported" {
     let bare = load_schemas("\"A\":{\"$$ref\":\"#/components/schemas/B\"},\"B\":{\"$$ref\":\"#/components/schemas/A\"}")
-    assert codes(bare) == ["BD_OAS_REF_CYCLE"]
+    assert codes(bare) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_CYCLE"]
     let bare_spec = spec_of(bare)?
     assert named(bare_spec, "A")? == named(bare_spec, "B")?
     assert bare_spec.schema(named(bare_spec, "A")?).unresolved.is_some()
     // With other keywords beside them each schema exists, so the loop is in `reference`.
     let beside = load_schemas("\"A\":{\"$$ref\":\"#/components/schemas/B\",\"title\":\"a\"},\"B\":{\"$$ref\":\"#/components/schemas/A\",\"title\":\"b\"}")
-    assert codes(beside) == ["BD_OAS_REF_CYCLE"]
+    assert codes(beside) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_CYCLE"]
     let spec = spec_of(beside)?
-    let a = named(spec, "A")?
-    let b = named(spec, "B")?
-    assert spec.schema(a).reference == .Some(b)
-    assert spec.schema(b).reference.is_none() && spec.schema(b).unresolved.is_some()
+    for name in ["A", "B"] {
+        let schema = spec.schema(named(spec, name)?)
+        assert schema.reference.is_none() && schema.unresolved.is_some()
+    }
 }
 
 test "keywords beside a reference count in 3.1 and are reported in 3.0" {
@@ -206,7 +206,7 @@ test "a repeated diagnostic is counted once and leaves room for others" {
     // Information is kept like a warning, but is not counted as one.
     let st = state_new(Limits { max_diagnostics: 2 })
     let _ = add_file(mut st, "a.json", .Some("{}"), .Some(.Json))
-    for message in ["a", "a", "b", "c"] { report(mut st, .Info, ROOT, "X", message.clone(), .None) }
+    for message in ["a", "a", "b", "c"] { report(mut st, .Info, ROOT, "X", message, [], .None) }
     assert st.warnings == 0 && st.errors == 0 && finish_diagnostics(mut st).len() == 2
 }
 
@@ -349,14 +349,14 @@ test "the last of many files is found as fast as the first" {
     assert times[1] < times[0] * 2
 }
 
-@timeout(ms: 20000)
-test "a long chain of bare references is refused, not followed forever" {
+test "a long chain of bare references is one schema" {
     let members = std.bytes.Bytes.new()
     for i in 0..5_000 { members.push_str("\"S$i\":{\"$$ref\":\"#/components/schemas/S${i + 1}\"},") }
     members.push_str("\"S5000\":{\"type\":\"string\"}")
     let r = load_schemas(members.to_str()?)
-    assert r.error_count > 0 && r.spec.is_some()
-    assert r.diagnostics[0].code == "BD_OAS_REF_CYCLE"
+    let spec = spec_of(r)?
+    assert r.diagnostics.is_empty() && spec.schemas.len() == 1
+    assert named(spec, "S0")? == named(spec, "S5000")?
 }
 
 test "each limit is enforced" {

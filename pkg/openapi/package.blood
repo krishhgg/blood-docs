@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "bdocs.core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "yaml", source: .Blood, caps: [] }

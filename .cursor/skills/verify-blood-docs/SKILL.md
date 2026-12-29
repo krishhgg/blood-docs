@@ -60,10 +60,10 @@ Feature journeys currently mapped:
 - [features/javascript-parser.md](features/javascript-parser.md) — release driver compared with Acorn, TypeScript and Test262, random programs and hostile input.
 - [features/build-page.md](features/build-page.md) — publish the Quickstart, inspect the standalone page and recover from failed builds.
 - [features/build-site.md](features/build-site.md) — build a project folder with the release binary, compare every byte, and kill builds at random moments.
-- [features/search.md](features/search.md) — search compiled pages with a release driver.
+- [features/search.md](features/search.md) — judge search ranking with `bdocs-search`, check saved files and measure speed and first-query downloads.
 - [features/syntax-highlighting.md](features/syntax-highlighting.md) — release fixture for highlighted code blocks across languages, fence styles and HTML payloads.
 - [features/site.md](features/site.md) — release driver that builds a fixture site and checks its routes, collisions, navigation and links, then a browser check with JavaScript off.
-- [features/openapi.md](features/openapi.md) — release driver for the OpenAPI model over split files, links and matching JSON and YAML.
+- [features/openapi.md](features/openapi.md) — release driver for the OpenAPI model over fixtures, split files, links and two public API descriptions.
 
 ## Evidence
 
