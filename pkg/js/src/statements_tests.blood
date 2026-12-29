@@ -152,3 +152,35 @@ test "scripts keep the older statement rules" {
         assert show_with(src, false) == expected
     }
 }
+
+test "a private name right after the class that declares it is unknown" {
+    for src in ["class A { b() { class C { #d }#d in this } }", "class A { static { class C { #d }#d\nin this } }"] {
+        assert parse("a.js", src, ParseOptions {}).diagnostics[0u64].message == "No class around this private name declares it"
+    }
+    assert parse("a.js", "class A { #a; b() { class C { #d }#a in this } }", ParseOptions {}).diagnostics.is_empty()
+}
+
+test "an escaped `of` is only a name" {
+    assert show("for (using \\u006ff of a);") == "(Program (ForOf (VariableDeclaration:Using (Declarator \\u006ff _)) a ;))"
+    assert show("for await (using \\u006ff of a);") == "(Program (ForOf!1024 (VariableDeclaration:Using (Declarator \\u006ff _)) a ;))"
+    assert show("for (using of of);") == "(Program (ForOf using of ;))"
+    assert show("for (a \\u006ff b);") == "1:8 Expected `;`"
+}
+
+test "a line break after a backslash does not part a surrogate pair" {
+    for gap in ["\\\n", "\\\r\n", "\\\r", "\\\u{2028}", "\\\u{2029}"] {
+        let pair = "'\\ud800${gap}\\udc00'"
+        for src in ["export { a as $pair } from 'm'", "import { $pair as a } from 'm'", "export * as $pair from 'm'"] {
+            assert parse("a.js", src, ParseOptions {}).diagnostics.is_empty()
+        }
+        let twice = parse("a.js", "import 'm' with { $pair: 'a', '\\u{10000}': 'b' }", ParseOptions {})
+        assert twice.diagnostics[0u64].message == "This import attribute is already set"
+    }
+    assert parse("a.js", "import 'm' with { '\u{10FFFF}55296': 'a', '\\ud800': 'b' }; export { a as '\u{10FFFF}' } from 'm'", ParseOptions {}).diagnostics.is_empty()
+}
+
+test "`do` records a semicolon that was left out" {
+    let tree = parse("a.js", "do a; while (b) do c; while (d);", ParseOptions {}).tree
+    let first = tree.first_child(tree.root())
+    assert tree.node(first).has(FLAG_NO_SEMICOLON) && !tree.node(tree.next_sibling(first)).has(FLAG_NO_SEMICOLON)
+}

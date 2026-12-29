@@ -37,7 +37,7 @@ test "every flag has a bit of its own" {
     let seen = 0u16
     for flag in [
         FLAG_ASYNC, FLAG_GENERATOR, FLAG_STATIC, FLAG_GET, FLAG_SET, FLAG_OPTIONAL, FLAG_CHAIN, FLAG_SHORTHAND, FLAG_PREFIX,
-        FLAG_DELEGATE, FLAG_AWAIT, FLAG_NO_SEMICOLON, FLAG_TRAILING_COMMA,
+        FLAG_DELEGATE, FLAG_AWAIT, FLAG_NO_SEMICOLON, FLAG_TRAILING_COMMA, FLAG_DEFER,
     ] {
         assert flag != 0u16 && flag & (flag - 1u16) == 0u16 && seen & flag == 0u16
         seen = seen | flag

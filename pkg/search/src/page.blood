@@ -1,0 +1,255 @@
+namespace bdocs.search
+
+/// Options the compiled page doesn't carry.
+@derive(Eq, Show)
+pub struct PageOptions {
+    pub page_id: str,
+    pub route: str,
+    pub version: str = "",
+    pub locale: str = "",
+}
+
+/// Split a compiled page into sections. `plain_text` has already merged headings, prose and
+/// code, so this reads the generated HTML instead: each heading keeps its id there, and code
+/// blocks keep their `<pre>`. Inline code stays in the body, as part of its sentence.
+///
+/// Drafts are hidden too. The caller decides whether to publish a page with error diagnostics.
+pub fn SearchDocument.from_compiled_page(page: bdocs.compiler.CompiledPage, options: PageOptions) -> SearchDocument {
+    let fm = page.frontmatter
+    let sections = split_sections(page.html, page.headings.view_of())
+    let title = fm.title.clone() ?? ""
+    if title.is_empty() {
+        for heading in page.headings {
+            if heading.level == 1u64 {
+                title = heading.text.clone()
+                break
+            }
+        }
+    }
+    SearchDocument {
+        page_id: options.page_id.clone(), route: options.route.clone(), title,
+        description: fm.description.clone() ?? "", tags: fm.tags.clone(),
+        version: options.version.clone(), locale: options.locale.clone(),
+        hidden: fm.hidden || fm.draft, sections,
+    }
+}
+
+priv fn split_sections(html: str, headings: [bdocs.compiler.Heading]) -> Vec<SearchSection> {
+    let src: [u8] = html
+    let sections: Vec<SearchSection> = []
+    let body = std.bytes.Bytes.new()
+    let code = std.bytes.Bytes.new()
+    // Headings match in order by level and id, so raw HTML can't invent a section. When it
+    // copies the id of a heading still to come, the text tells them apart. If the text is the same
+    // too, the first one counts, because that is where the link leads.
+    let next: u64 = 0u64
+    let last_tags = Map.new<str, u64>()
+    let in_pre = false
+    let i: u64 = 0u64
+    while i < src.len() {
+        if src[i] != '<' {
+            let end = std.bytes.find_byte(src, i, src.len(), '<')
+            if in_pre { push_unescaped(mut code, src[i..end]) } else { push_unescaped(mut body, src[i..end]) }
+            i = end
+            continue
+        }
+        let end = tag_end(src, i)
+        let tag = src[i..end]
+        i = end
+        // Code blocks escape their text, so a heading inside `<pre>` means raw HTML left it open.
+        if next < headings.len() && is_heading(tag, headings[next]) && !is_copy(src, tag, end, headings[next], mut last_tags) {
+            in_pre = false
+            let empty = next == 0u64 && is_blank(body.view_of()) && code.is_empty()
+            if !empty { push_section(mut sections, headings, next, mut body, mut code) }
+            // The compiler ends the line here. Raw HTML may hold the same tag earlier in the heading.
+            let close = "</h${headings[next].level}>\n"
+            i = std.bytes.find(src, i, src.len(), close)
+            next += 1u64
+            body.clear()
+            code.clear()
+        } else if tag_is(tag, "<pre") {
+            in_pre = true
+            if !code.is_empty() { code.push_byte('\n') }
+        } else if tag_is(tag, "</pre") {
+            in_pre = false
+        } else if tag_is(tag, "<script") || tag_is(tag, "<style") {
+            let close = if tag_is(tag, "<script") { "</script" } else { "</style" }
+            while i < src.len() && !tag_is(src[i..src.len()], close) {
+                i = std.bytes.find_byte(src, i + 1u64, src.len(), '<')
+            }
+        } else if tag_is(tag, "<img") {
+            if !in_pre { push_alt(mut body, tag) }
+        } else if !in_pre && !is_inline(tag) {
+            body.push_byte(' ')
+        }
+    }
+    if next > 0u64 || !is_blank(body.view_of()) || !code.is_empty() {
+        push_section(mut sections, headings, next, mut body, mut code)
+    }
+    sections
+}
+
+/// Store the text gathered under heading `next - 1`, or above the first heading.
+priv fn push_section(
+    mut sections: Vec<SearchSection>,
+    headings: [bdocs.compiler.Heading],
+    next: u64,
+    mut body: std.bytes.Bytes,
+    mut code: std.bytes.Bytes,
+) {
+    let section = SearchSection {
+        body: collapse_spaces(body.view_of()),
+        code: std.text.from_utf8_lossy(code.view_of()),
+    }
+    if next > 0u64 {
+        let heading = headings[next - 1u64]
+        section.heading_id = heading.id.clone()
+        section.heading = heading.text.clone()
+        section.level = heading.level.to_u32()
+    }
+    sections.push(move section)
+}
+
+/// End of the tag at `at`, past any `>` inside a quoted attribute or a comment.
+priv fn tag_end(src: [u8], at: u64) -> u64 {
+    if std.bytes.starts_with(src[at..src.len()], "<!--") {
+        return std.num.min<u64>(std.bytes.find(src, at, src.len(), "-->") + 3u64, src.len())
+    }
+    let quote: u8 = 0u8
+    let i = at + 1u64
+    while i < src.len() {
+        let b = src[i]
+        i += 1u64
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i
+        }
+    }
+    src.len()
+}
+
+priv fn is_heading(tag: [u8], heading: bdocs.compiler.Heading) -> bool {
+    if tag.len() < 10u64 || !std.bytes.starts_with(tag, "<h") || tag[2] != (48u64 + heading.level).to_u8() {
+        return false
+    }
+    if !std.bytes.starts_with(tag[3..tag.len()], " id=\"") || !std.bytes.ends_with(tag, "\">") { return false }
+    let id = std.bytes.Bytes.new()
+    push_unescaped(mut id, tag[8..tag.len() - 2u64])
+    std.bytes.eq(id.view_of(), heading.id)
+}
+
+/// Whether raw HTML wrote this tag: the text of the heading it opens isn't ours, and the same tag
+/// occurs again further on. Reads no further than the next heading tag, so a page full of unclosed
+/// copies still takes linear time.
+priv fn is_copy(src: [u8], tag: [u8], after: u64, heading: bdocs.compiler.Heading, mut last_tags: Map<str, u64>) -> bool {
+    let text = std.bytes.Bytes.new()
+    let close = "</h${heading.level}>\n"
+    let i = after
+    while i < src.len() {
+        if src[i] == '<' {
+            if opens_heading(src[i..src.len()]) || std.bytes.starts_with(src[i..src.len()], close) { break }
+            let end = tag_end(src, i)
+            if tag_is(src[i..end], "<img") { push_alt(mut text, src[i..end]) }
+            i = end
+        } else {
+            let end = std.bytes.find_byte(src, i, src.len(), '<')
+            push_unescaped(mut text, src[i..end])
+            i = end
+        }
+    }
+    if collapse_spaces(text.view_of()) == collapse_spaces(heading.text) { return false }
+    if last_tags.is_empty() { find_last_tags(src, mut last_tags) }
+    (last_tags.get_cloned(std.text.from_utf8_lossy(tag)) ?? 0u64) >= after
+}
+
+priv fn opens_heading(src: [u8]) -> bool {
+    src.len() > 3u64 && src[0] == '<' && (src[1] == 'h' || src[1] == 'H') && src[2] >= '1' && src[2] <= '6'
+}
+
+/// Where each heading tag occurs last.
+priv fn find_last_tags(src: [u8], mut last_tags: Map<str, u64>) {
+    let i = std.bytes.find_byte(src, 0u64, src.len(), '<')
+    while i < src.len() {
+        if opens_heading(src[i..src.len()]) {
+            let end = std.num.min<u64>(std.bytes.find_byte(src, i, src.len(), '>') + 1u64, src.len())
+            let _ = last_tags.insert(std.text.from_utf8_lossy(src[i..end]), i)
+            i = end - 1u64
+        }
+        i = std.bytes.find_byte(src, i + 1u64, src.len(), '<')
+    }
+}
+
+priv fn tag_is(tag: [u8], name: str) -> bool {
+    let n = name.len()
+    if tag.len() <= n || !std.bytes.eq_ignore_ascii_case(tag, 0u64, n, name) { return false }
+    let after = tag[n]
+    after == '>' || after == ' ' || after == '\n' || after == '\t' || after == '/'
+}
+
+/// Tags that don't separate words: `<b>Data</b>base` is one word.
+priv fn is_inline(tag: [u8]) -> bool {
+    for name in ["<a", "</a", "<code", "</code", "<em", "</em", "<strong", "</strong", "<del", "</del",
+        "<b", "</b", "<i", "</i", "<span", "</span", "<sub", "</sub", "<sup", "</sup", "<kbd", "</kbd",
+        "<mark", "</mark"]
+    {
+        if tag_is(tag, name) { return true }
+    }
+    false
+}
+
+priv fn push_alt(mut out: std.bytes.Bytes, tag: [u8]) {
+    let at = std.bytes.find(tag, 0u64, tag.len(), " alt=\"")
+    if at == tag.len() { return }
+    let start = at + 6u64
+    let end = std.bytes.find_byte(tag, start, tag.len(), '"')
+    out.push_byte(' ')
+    push_unescaped(mut out, tag[start..end])
+    out.push_byte(' ')
+}
+
+/// Undo the compiler's escaping. Unknown entities, which only raw HTML contains, stay as text.
+priv fn push_unescaped(mut out: std.bytes.Bytes, text: [u8]) {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let amp = std.bytes.find_byte(text, i, text.len(), '&')
+        out.push_bytes(text[i..amp])
+        if amp == text.len() { return }
+        i = amp + 1u64
+        out.push_byte('&')
+        for (entity, plain) in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"),
+            ("&#x27;", "'"), ("&nbsp;", " ")]
+        {
+            if std.bytes.starts_with(text[amp..text.len()], entity) {
+                out.truncate(out.len() - 1u64)
+                out.push_str(plain)
+                i = amp + entity.len()
+                break
+            }
+        }
+    }
+}
+
+priv fn is_blank(text: [u8]) -> bool {
+    for b in text {
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' { return false }
+    }
+    true
+}
+
+priv fn collapse_spaces(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let gap = false
+    for b in text {
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap { out.push_byte(' ') }
+        gap = false
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
