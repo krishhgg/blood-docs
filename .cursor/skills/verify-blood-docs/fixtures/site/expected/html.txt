@@ -1,0 +1,168 @@
+<!-- concepts/streams/index.html -->
+<h2 id="a-stream-is-a-file">A stream is a file</h2>
+<p>Every stream is one append-only log. Its name is its folder name.</p>
+<h2 id="a-position-is-a-number">A position is a number</h2>
+<p>Positions start at zero and never repeat.</p>
+<!-- concepts/順序と配信/index.html -->
+<p>Kestrel は一つのストリームの中で順序を守ります。<a href="/kestrel/">概要に戻る</a>。</p>
+<h2 id="順序">順序</h2>
+<p>書き込んだ順に読み出されます。ストリームをまたぐ順序は保証されません。</p>
+<h2 id="重複">重複</h2>
+<p>同じメッセージが二度届くことがあります。処理は冪等にしてください。</p>
+<h2 id="順序-1">順序</h2>
+<p>グループを使う場合、<a href="#順序">最初の節</a>の保証は一人の消費者の中だけで成り立ちます。詳しくは<a href="#%E9%A0%86%E5%BA%8F-1">この節</a>を参照してください。</p>
+<!-- guides/consumers/index.html -->
+<p>A consumer reads from a position and keeps going. Kestrel never pushes, so a slow consumer only slows itself.</p>
+<h2 id="reading">Reading</h2>
+<p>Ask for messages after a position. The request waits up to <code>wait</code> seconds when there is nothing new.</p>
+<h2 id="saving-your-position">Saving your position</h2>
+<p>Save the position <strong>after</strong> the work is done. If you save it first and then crash, the message is skipped.</p>
+<h2 id="failures">Failures</h2>
+<h3 id="example">Example</h3>
+<p>Return the message to the stream with a delay.</p>
+<h2 id="groups">Groups</h2>
+<h3 id="example-1">Example</h3>
+<p>Two workers in one group share a stream. Each message goes to one of them. The <a href="#example">first example</a> and the <a href="#example-1">second</a> can be combined.</p>
+<!-- guides/deploy/index.html -->
+<h1 id="deploy-kestrel">Deploy Kestrel</h1>
+<p>Kestrel is one binary and one data folder. Pick the option that matches how you run everything else.</p>
+<ul>
+<li><a href="/kestrel/guides/deploy/docker/">Docker</a></li>
+<li><a href="/kestrel/guides/deploy/bare-metal/">Bare metal</a></li>
+</ul>
+<!-- guides/deploy/bare-metal/index.html -->
+<h2 id="install">Install</h2>
+<p>Copy the binary to <code>/usr/local/bin</code> and create a user that owns the data folder.</p>
+<h2 id="backups">Backups</h2>
+<p>Kestrel&#39;s log files never change after they are closed, so a plain file copy is a valid backup.</p>
+<pre><code class="language-sh">rsync -a --delete /var/lib/kestrel/ backup:/kestrel/
+</code></pre>
+<!-- guides/deploy/docker/index.html -->
+<p><img src="/kestrel/guides/deploy/images/topology.svg" alt="A producer, the log and two consumers"></p>
+<h2 id="run-the-image">Run the image</h2>
+<pre><code class="language-sh">docker run -p 7070:7070 -v kestrel:/data kestrel:1
+</code></pre>
+<h2 id="upgrade">Upgrade</h2>
+<p>Stop the container, pull the new image and start it with the same volume. <a href="/kestrel/guides/deploy/">Back to all options</a>.</p>
+<!-- guides/index.html -->
+<p>Each guide solves one problem and assumes you have finished the <a href="/kestrel/quickstart/">quickstart</a>.</p>
+<ul>
+<li><a href="/kestrel/guides/producers/">Producers</a> covers sending, batching and retries.</li>
+<li><a href="/kestrel/guides/consumers/">Consumers</a> covers positions, groups and failures.</li>
+<li><a href="/kestrel/guides/deploy/">Deploy</a> covers containers and bare metal.</li>
+</ul>
+<!-- guides/producers/index.html -->
+<p>A producer is anything that can make an HTTP request. This guide builds up from one message to a batch that is safe to retry.</p>
+<h2 id="sending">Sending</h2>
+<p>Post a body to a stream. The stream is created on first use, so a typo makes a new stream instead of an error.</p>
+<pre><code class="language-sh">curl -X POST http://127.0.0.1:7070/streams/orders -d &#39;hello&#39;
+</code></pre>
+<h2 id="batching">Batching</h2>
+<p>Send many messages in one request by separating them with newlines. The whole batch is written with one disk flush.</p>
+<div class="bdocs-scroll"><table>
+<thead>
+<tr>
+<th style="text-align:right">Batch size</th>
+<th style="text-align:right">Messages per second</th>
+<th style="text-align:right">Median latency</th>
+<th style="text-align:right">99th percentile</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">1</td>
+<td style="text-align:right">4,100</td>
+<td style="text-align:right">0.2 ms</td>
+<td style="text-align:right">0.9 ms</td>
+</tr>
+<tr>
+<td style="text-align:right">100</td>
+<td style="text-align:right">210,000</td>
+<td style="text-align:right">0.5 ms</td>
+<td style="text-align:right">1.8 ms</td>
+</tr>
+<tr>
+<td style="text-align:right">1,000</td>
+<td style="text-align:right">640,000</td>
+<td style="text-align:right">1.6 ms</td>
+<td style="text-align:right">4.2 ms</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="choosing-a-size">Choosing a size</h3>
+<p>Start with 100. Go higher only if you can afford to lose or resend that many messages at once.</p>
+<h4 id="memory-per-batch">Memory per batch</h4>
+<p>A batch is held in memory until it is flushed.</p>
+<h2 id="retries">Retries</h2>
+<blockquote>
+<p>Give each batch a key. If Kestrel has already stored a batch with that key, it returns the original position and writes nothing.</p>
+</blockquote>
+<pre><code class="language-js">async function send(stream, batch) {
+  const key = crypto.randomUUID();
+  for (let attempt = 0; attempt &lt; 5; attempt++) {
+    const response = await post(stream, batch, { &quot;idempotency-key&quot;: key });
+    if (response.ok) return response.json();
+    await delay(100 * 2 ** attempt);
+  }
+  throw new Error(`could not write ${batch.length} messages to ${stream}`);
+}
+</code></pre>
+<p>Keys are remembered for 24 hours. See <a href="/kestrel/reference/configuration/#idempotency-window"><code>idempotency_window</code></a> to change that.</p>
+<!-- index.html -->
+<p>Kestrel accepts messages over HTTP, writes them to an append-only log and hands them to consumers in order. There is no broker cluster to run and no client library to install.</p>
+<p>Start with the <a href="/kestrel/quickstart/">quickstart</a>. It takes a message from <code>curl</code> to a running consumer. If you already have Kestrel running, the <a href="/kestrel/guides/producers/">producer guide</a> and the <a href="/kestrel/guides/consumers/">consumer guide</a> cover the parts you will touch every day.</p>
+<h2 id="how-it-fits-together">How it fits together</h2>
+<p><img src="/kestrel/guides/deploy/images/topology.svg" alt="A producer sends to the Kestrel log, and two consumers read from it"></p>
+<p>A <strong>producer</strong> appends to a named stream. A <strong>consumer</strong> reads from a position in that stream and moves the position forward when its work is done. Kestrel stores both, so either side can restart without losing its place.</p>
+<h2 id="what-it-does-not-do">What it does not do</h2>
+<ul>
+<li>It does not route or transform messages. One stream in, the same stream out.</li>
+<li>It does not replicate between machines. See <a href="/kestrel/guides/deploy/bare-metal/#backups">bare metal</a> for backups.</li>
+<li>It does not promise exactly-once delivery. Read <a href="/kestrel/concepts/%E9%A0%86%E5%BA%8F%E3%81%A8%E9%85%8D%E4%BF%A1/#重複">ordering and delivery</a> for what it promises instead.</li>
+</ul>
+<!-- quickstart/index.html -->
+<p>You need a Linux or macOS machine and <code>curl</code>. Nothing here needs root.</p>
+<h2 id="start-the-server">Start the server</h2>
+<pre><code class="language-sh">kestrel serve --data ./data --listen 127.0.0.1:7070
+</code></pre>
+<p>The server creates <code>./data</code> if it is missing and prints one line when it is ready. Leave it running and open a second terminal.</p>
+<h2 id="send-a-message">Send a message</h2>
+<pre><code class="language-sh">curl -X POST http://127.0.0.1:7070/streams/orders \
+  -H &#39;content-type: application/json&#39; \
+  -d &#39;{&quot;id&quot;: 1042, &quot;total&quot;: 1890}&#39;
+</code></pre>
+<p>Kestrel answers with the position it wrote:</p>
+<pre><code class="language-json">{&quot;stream&quot;: &quot;orders&quot;, &quot;position&quot;: 0}
+</code></pre>
+<h2 id="read-it-back">Read it back</h2>
+<pre><code class="language-js">const response = await fetch(&quot;http://127.0.0.1:7070/streams/orders?from=0&quot;);
+for (const message of await response.json()) {
+  console.log(message.position, message.body);
+}
+</code></pre>
+<p>The message stays in the stream after you read it. <a href="/kestrel/guides/consumers/#saving-your-position">Consumers</a> explains how to remember where you stopped.</p>
+<h2 id="next-steps">Next steps</h2>
+<ol>
+<li>Learn how <a href="/kestrel/guides/producers/#batching">batching</a> raises throughput.</li>
+<li>Decide <a href="/kestrel/guides/deploy/">where to run it</a>.</li>
+<li>Keep the <a href="/kestrel/errors/">error codes</a> nearby.</li>
+</ol>
+<!-- reference/configuration/index.html -->
+<p>Kestrel reads <code>kestrel.toml</code> from the data folder. Every setting has a default, so an empty file is valid.</p>
+<h2 id="data-dir"><code>data_dir</code></h2>
+<p>Where streams are stored. Defaults to the folder that contains <code>kestrel.toml</code>.</p>
+<h2 id="idempotency-window"><code>idempotency_window</code></h2>
+<p>How long a batch key is remembered. Defaults to <code>24h</code>.</p>
+<pre><code class="language-toml">idempotency_window = &quot;24h&quot;
+</code></pre>
+<h2 id="max-message-bytes"><code>max_message_bytes</code></h2>
+<p>The largest message Kestrel accepts. A larger one gets <a href="/kestrel/errors/#kst-e-message-exceeds-configured-maximum-bytes"><code>KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES</code></a>.</p>
+<!-- errors/index.html -->
+<p>Errors arrive as JSON with a stable <code>code</code>.</p>
+<h2 id="kst-e-message-exceeds-configured-maximum-bytes">KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES</h2>
+<p>The message is larger than <a href="/kestrel/reference/configuration/#max-message-bytes"><code>max_message_bytes</code></a>. Split it, or raise the limit.</p>
+<h2 id="kst-e-stream-locked">KST_E_STREAM_LOCKED</h2>
+<p>Another process has the data folder open.</p>
+<!-- reference/legacy-api/index.html -->
+<h2 id="endpoints">Endpoints</h2>
+<p>New code should use the <a href="/kestrel/reference/configuration/">current settings</a> and the <a href="/kestrel/quickstart/">quickstart</a>.</p>

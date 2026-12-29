@@ -40,8 +40,10 @@ priv fn split_sections(html: str, headings: [bdocs.compiler.Heading]) -> Vec<Sea
     let body = std.bytes.Bytes.new()
     let code = std.bytes.Bytes.new()
     // Headings match in order by level and id, so raw HTML can't invent a section. When it
-    // copies the id of a heading still to come, the text tells them apart.
+    // copies the id of a heading still to come, the text tells them apart. If the text is the same
+    // too, the first one counts, because that is where the link leads.
     let next: u64 = 0u64
+    let last_tags = Map.new<str, u64>()
     let in_pre = false
     let i: u64 = 0u64
     while i < src.len() {
@@ -54,10 +56,13 @@ priv fn split_sections(html: str, headings: [bdocs.compiler.Heading]) -> Vec<Sea
         let end = tag_end(src, i)
         let tag = src[i..end]
         i = end
-        if next < headings.len() && !in_pre && is_heading(tag, headings[next]) && !is_copy(src, tag, end, headings[next]) {
+        // Code blocks escape their text, so a heading inside `<pre>` means raw HTML left it open.
+        if next < headings.len() && is_heading(tag, headings[next]) && !is_copy(src, tag, end, headings[next], mut last_tags) {
+            in_pre = false
             let empty = next == 0u64 && is_blank(body.view_of()) && code.is_empty()
             if !empty { push_section(mut sections, headings, next, mut body, mut code) }
-            let close = "</h${headings[next].level}>"
+            // The compiler ends the line here. Raw HTML may hold the same tag earlier in the heading.
+            let close = "</h${headings[next].level}>\n"
             i = std.bytes.find(src, i, src.len(), close)
             next += 1u64
             body.clear()
@@ -73,7 +78,7 @@ priv fn split_sections(html: str, headings: [bdocs.compiler.Heading]) -> Vec<Sea
                 i = std.bytes.find_byte(src, i + 1u64, src.len(), '<')
             }
         } else if tag_is(tag, "<img") {
-            push_alt(mut body, tag)
+            if !in_pre { push_alt(mut body, tag) }
         } else if !in_pre && !is_inline(tag) {
             body.push_byte(' ')
         }
@@ -100,7 +105,7 @@ priv fn push_section(
         let heading = headings[next - 1u64]
         section.heading_id = heading.id.clone()
         section.heading = heading.text.clone()
-        section.level = heading.level
+        section.level = heading.level.to_u32()
     }
     sections.push(move section)
 }
@@ -136,24 +141,45 @@ priv fn is_heading(tag: [u8], heading: bdocs.compiler.Heading) -> bool {
     std.bytes.eq(id.view_of(), heading.id)
 }
 
-/// Whether raw HTML wrote this tag: the text up to `</h` isn't the heading's, and the same tag
-/// occurs again further on.
-priv fn is_copy(src: [u8], tag: [u8], after: u64, heading: bdocs.compiler.Heading) -> bool {
+/// Whether raw HTML wrote this tag: the text of the heading it opens isn't ours, and the same tag
+/// occurs again further on. Reads no further than the next heading tag, so a page full of unclosed
+/// copies still takes linear time.
+priv fn is_copy(src: [u8], tag: [u8], after: u64, heading: bdocs.compiler.Heading, mut last_tags: Map<str, u64>) -> bool {
     let text = std.bytes.Bytes.new()
-    let close = std.bytes.find(src, after, src.len(), "</h")
+    let close = "</h${heading.level}>\n"
     let i = after
-    while i < close {
+    while i < src.len() {
         if src[i] == '<' {
-            let end = std.num.min<u64>(tag_end(src, i), close)
+            if opens_heading(src[i..src.len()]) || std.bytes.starts_with(src[i..src.len()], close) { break }
+            let end = tag_end(src, i)
             if tag_is(src[i..end], "<img") { push_alt(mut text, src[i..end]) }
             i = end
         } else {
-            let end = std.bytes.find_byte(src, i, close, '<')
+            let end = std.bytes.find_byte(src, i, src.len(), '<')
             push_unescaped(mut text, src[i..end])
             i = end
         }
     }
-    collapse_spaces(text.view_of()) != collapse_spaces(heading.text) && std.bytes.find(src, after, src.len(), tag) < src.len()
+    if collapse_spaces(text.view_of()) == collapse_spaces(heading.text) { return false }
+    if last_tags.is_empty() { find_last_tags(src, mut last_tags) }
+    (last_tags.get_cloned(std.text.from_utf8_lossy(tag)) ?? 0u64) >= after
+}
+
+priv fn opens_heading(src: [u8]) -> bool {
+    src.len() > 3u64 && src[0] == '<' && (src[1] == 'h' || src[1] == 'H') && src[2] >= '1' && src[2] <= '6'
+}
+
+/// Where each heading tag occurs last.
+priv fn find_last_tags(src: [u8], mut last_tags: Map<str, u64>) {
+    let i = std.bytes.find_byte(src, 0u64, src.len(), '<')
+    while i < src.len() {
+        if opens_heading(src[i..src.len()]) {
+            let end = std.num.min<u64>(std.bytes.find_byte(src, i, src.len(), '>') + 1u64, src.len())
+            let _ = last_tags.insert(std.text.from_utf8_lossy(src[i..end]), i)
+            i = end - 1u64
+        }
+        i = std.bytes.find_byte(src, i + 1u64, src.len(), '<')
+    }
 }
 
 priv fn tag_is(tag: [u8], name: str) -> bool {

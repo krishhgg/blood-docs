@@ -27,6 +27,10 @@ MARKDOWN_DELETIONS = {
         "html Doc.Deferred bytes=142 headings=2 links=0 diagnostics=0",
 }
 
+# Record the end of the tag instead of the start of its destination.
+LINK_START = ("html_start: s.link_html_start,", "html_start: s.html_buf.len(),",
+              "links Doc.Paragraph bytes=51 headings=1 links=1 diagnostics=0")
+
 # A highlighted block is one write. Keep the first error but skip its local
 # rollback, then let the block use the bytes reserved for its closing tags. Last, stop
 # counting the end of a line wrapper.
@@ -104,6 +108,7 @@ def main():
         run(work)
         for statement, expected in MARKDOWN_DELETIONS.items():
             check_mutation(work, "markdown.blood", statement, "", expected)
+        check_mutation(work, "markdown.blood", *LINK_START)
         for filename, before, after, expected in HIGHLIGHT_CHANGES:
             check_mutation(work, filename, before, after, expected)
         check_mutation(work, "span.blood", SPAN_NEW, SHORT_SPAN,

@@ -12,7 +12,7 @@ priv fn random_doc(mut t: std.Tape, words: [str]) -> SearchDocument {
     let sections: Vec<SearchSection> = []
     for i in 0u64..t.pick(5u64) {
         sections.push(SearchSection {
-            heading_id: "h$i", heading: pick_words(mut t, words, t.pick(4u64)), level: 1u64 + t.pick(3u64),
+            heading_id: "h$i", heading: pick_words(mut t, words, t.pick(4u64)), level: 1u32 + t.pick(3u64).to_u32(),
             body: pick_words(mut t, words, t.pick(20u64)), code: pick_words(mut t, words, t.pick(6u64)),
         })
     }
@@ -29,6 +29,7 @@ priv fn random_edits(mut t: std.Tape, words: [str]) -> (Index, Vec<SearchDocumen
     let index = Index.new()
     let live: Vec<SearchDocument> = []
     for _ in 0u64..1u64 + t.pick(25u64) {
+        if t.pick(5u64) == 0u64 { compact(mut index) }
         let doc = random_doc(mut t, words)
         live.retain { d => d.page_id != doc.page_id }
         if t.pick(4u64) == 0u64 {
@@ -80,7 +81,7 @@ test "edits and joined parts leave the postings of a full rebuild" {
 test "postings count each field and hidden pages leave nothing behind" {
     let page = SearchDocument {
         page_id: "a", route: "/a", title: "Cache",
-        sections: [SearchSection { heading_id: "x", heading: "Cache rules", level: 2u64, body: "The cache, the CACHE.", code: "cache" }],
+        sections: [SearchSection { heading_id: "x", heading: "Cache rules", level: 2u32, body: "The cache, the CACHE.", code: "cache" }],
     }
     let index = Index.build([page.clone()])?
     // Title: heading 1. Section: heading 1, body 2, code 1. The body's stopwords aren't indexed.
@@ -106,7 +107,7 @@ test "a page that keeps growing reuses its old sections" {
     for n in 1u64..=120u64 {
         for id in ["a", "b"] {
             let doc = SearchDocument { page_id: id.clone(), route: "/$id", title: "Page" }
-            for i in 0u64..n { doc.sections.push(SearchSection { heading: "Part $i", level: 2u64 }) }
+            for i in 0u64..n { doc.sections.push(SearchSection { heading: "Part $i", level: 2u32 }) }
             index.put(doc)?
         }
     }
@@ -114,6 +115,71 @@ test "a page that keeps growing reuses its old sections" {
     assert index.section_count() == 242u64 && index.core.norms.len() < 1_000u64
     assert index.remove("a") && index.remove("b")
     assert index.core.norms.len() == 0u64
+}
+
+test "short pages fill the gaps that long ones leave" {
+    let index = Index.new()
+    let long = SearchDocument { page_id: "", route: "/", title: "Long" }
+    for i in 0u64..500u64 { long.sections.push(SearchSection { heading: "Part $i", level: 2u32 }) }
+    for round in 0u64..40u64 {
+        long.page_id = "long"
+        index.put(long)?
+        // This page holds the end in place, so the gap before it can't simply be cut off.
+        index.put(SearchDocument { page_id: "pin-$round", route: "/p", title: "Pin" })?
+        assert index.remove("long")
+        index.put(SearchDocument { page_id: "short-$round", route: "/s", title: "Short" })?
+    }
+    // Eighty pages of one section. Each round once kept the 501 sections of its long page.
+    assert index.section_count() == 80u64 && index.core.norms.len() < 700u64
+}
+
+test "a page that becomes short gives back the rest at once" {
+    let index = Index.new()
+    let long = SearchDocument { page_id: "a", route: "/", title: "Long" }
+    for i in 0u64..500u64 { long.sections.push(SearchSection { heading: "Part $i", level: 2u32 }) }
+    index.put(long)?
+    index.put(SearchDocument { page_id: "end", route: "/e", title: "End" })?
+    index.put(SearchDocument { page_id: "a", route: "/", title: "Short now" })?
+    index.put(SearchDocument { page_id: "b", sections: long.sections[0u64..400u64].to_vec(), ..long.clone() })?
+    assert index.section_count() == 403u64 && index.core.norms.len() == 502u64
+}
+
+test "words, scopes and sections that no page uses don't pile up" {
+    let index = Index.new()
+    index.put(SearchDocument { page_id: "stays", route: "/s", title: "Stays put" })?
+    for i in 0u64..3_000u64 {
+        index.put(SearchDocument { page_id: "p", route: "/p", title: "word$i", description: "body$i", version: "v$i" })?
+        assert terms_len(index.core.terms) <= 2u64 * index.term_count() + SPARE + 2u64
+    }
+    assert index.term_count() == 4u64 && index.core.scopes.len() <= 3u64 && index.core.lists.len() <= SPARE + 8u64
+    let last = SearchDocument { page_id: "p", route: "/p", title: "word2999", description: "body2999", version: "v2999" }
+    assert dump(index) == dump(Index.build([SearchDocument { page_id: "stays", route: "/s", title: "Stays put" }, last])?)
+}
+
+test "too many sections fail before anything changes" {
+    let page = SearchDocument { page_id: "a", route: "/a", title: "Page", sections: [SearchSection {}, SearchSection { level: 2u32 }, SearchSection { level: 2u32 }] }
+    assert build_within([page.clone(), page.clone()], 6u64)?.norms.len() == 6u64
+    assert (try build_within([page.clone(), page.clone()], 5u64)) is .Err(TooManySections { sections: 6u64 })
+
+    let index = Index.build([page.clone()])?
+    let before = dump(index)
+    // Pretend another page of this scope holds all but one of the remaining sections.
+    index.core.scopes[0].sections = MAX_SECTIONS - 1u64
+    let longer = page.clone()
+    longer.title = "Other"
+    longer.sections.push(SearchSection { level: 2u32 })
+    longer.sections.push(SearchSection { level: 2u32 })
+    assert (try index.put(longer)) is .Err(TooManySections { .. })
+    index.core.scopes[0].sections = 3u64
+    assert dump(index) == before && index.page_count() == 1u64
+}
+
+test "headings count their words without the minor ones" {
+    let index = Index.build([SearchDocument {
+        page_id: "a", route: "/a", title: "Title",
+        sections: [SearchSection { heading: "onTestFailed", level: 2u32 }, SearchSection { heading: "How to use a C API", level: 2u32 }],
+    }])?
+    assert index.core.norms[1] >> 4u8 == 2u8 && index.core.norms[2] >> 4u8 == 2u8
 }
 
 priv fn show(results: [SearchResult]) -> str {

@@ -461,3 +461,16 @@ test "a snapshot continues the build and refuses another layout" {
     let old = Snapshot { version: 0u32, ..saved.clone() }
     assert (try Graph.restore(old)) is .Err(SnapshotVersion { .. })
 }
+
+test "facts from a later revision than the graph's are not trusted" {
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let todo = g.plan_compile()
+    g.record(todo.revision + 100u64, "a", plain("a"))
+    assert (try g.plan_render()) is .Err(NeedsCompile { .. })
+    // An edit that arrives before that revision must not make them current either.
+    g.record(todo.revision + 100u64, "a", plain("a"))
+    g.set_page("a", Digest.from_str("2"))
+    assert g.plan_compile().pages == ["a"]
+    assert (try g.plan_render()) is .Err(NeedsCompile { .. })
+}

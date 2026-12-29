@@ -1,0 +1,191 @@
+namespace bdocs.site
+
+// Every page contains a sidebar, so a sidebar that lists every page grows with the square of the
+// site: 10,000 pages would need 100 million links. Small sites show everything. Large ones open
+// only the sections around the current page, and very long sections show a window of neighbours.
+// Every page stays reachable, because closed sections and window edges are links too.
+
+/// Sidebars with more entries than this open only the current branch.
+priv const OPEN_ALL_LIMIT: u64 = 150u64
+/// Sections with more entries than this are cut to a window.
+priv const LONG_SECTION: u64 = 80u64
+priv const WINDOW: u64 = 40u64
+
+/// A section's entries as rendered when none of them is the current page.
+priv struct SidebarList {
+    priv markup: str,
+    /// Where each entry starts in `markup`, followed by its length.
+    priv starts: Vec<u64>,
+}
+
+/// One scope's sidebar with everything but the current page already rendered.
+priv struct Sidebar {
+    /// Parallel to [[NavTree.nodes]].
+    priv lists: Vec<SidebarList>,
+    /// Each node's index among its siblings.
+    priv slots: Vec<u64>,
+    /// Where each closed section leads: its own page, or the first page inside it. A section with
+    /// neither, such as one that only lists other websites, has none and stays open.
+    priv landings: Vec<Option<str>>,
+    priv open_all: bool,
+}
+
+/// Appends text for an element or a quoted attribute. NUL is not allowed in HTML.
+priv fn put(mut out: html.Buffer, text: str) {
+    if text.contains("\x00") {
+        out.text(text.replace("\x00", "\u{FFFD}"))
+    } else {
+        out.text(text)
+    }
+}
+
+priv fn put_label(mut out: html.Buffer, node: NavNode) {
+    put(mut out, node.label)
+    if node.badge is .Some(badge) {
+        out.raw_trusted("<span class=\"bdocs-badge\">")
+        put(mut out, badge)
+        out.raw_trusted("</span>")
+    }
+}
+
+priv fn put_entry(mut out: html.Buffer, node: NavNode, current: bool) {
+    if node.href is .Some(href) {
+        out.raw_trusted("<a href=\"")
+        put(mut out, href)
+        out.raw_trusted(if current { "\" aria-current=\"page\">" } else { "\">" })
+        put_label(mut out, node)
+        out.raw_trusted("</a>")
+    } else {
+        out.raw_trusted("<span class=\"bdocs-group\">")
+        put_label(mut out, node)
+        out.raw_trusted("</span>")
+    }
+}
+
+/// Whether visitors who open this entry's page see this entry as the current one. A page that is
+/// listed twice only marks its first entry, so a closed section must not lead to the second.
+priv fn marks_page(tree: NavTree, places: [Place], id: u64) -> bool {
+    tree.nodes[id].page is .Some(page) && places[page].node == .Some(id)
+}
+
+priv fn build_sidebar(tree: NavTree, places: [Place]) -> Sidebar {
+    let bar = Sidebar { lists: [], slots: [], landings: [], open_all: tree.nodes.len() <= OPEN_ALL_LIMIT }
+    for _ in tree.nodes {
+        bar.lists.push(SidebarList { markup: "", starts: [] })
+        bar.slots.push(0u64)
+        bar.landings.push(.None)
+    }
+    // Children always come after their parent, so going backwards finishes every list before
+    // the section that contains it.
+    let out = html.Buffer.new()
+    for back in 0u64..tree.nodes.len() {
+        let id = tree.nodes.len() - 1u64 - back
+        if marks_page(tree, places, id) {
+            bar.landings[id] = tree.nodes[id].href.clone()
+        } else {
+            for child in tree.nodes[id].children {
+                if bar.landings[child].is_some() {
+                    bar.landings[id] = bar.landings[child].clone()
+                    break
+                }
+            }
+        }
+        if !tree.nodes[id].is_group {
+            continue
+        }
+        out.clear()
+        let starts: Vec<u64> = []
+        for slot in 0u64..tree.nodes[id].children.len() {
+            let child = tree.nodes[id].children[slot]
+            bar.slots[child] = slot
+            starts.push(out.len())
+            put_resting(mut out, bar, tree, child)
+        }
+        starts.push(out.len())
+        bar.lists[id] = SidebarList { markup: out.to_str(), starts }
+    }
+    bar
+}
+
+/// Renders an entry that is not on the path to the current page.
+priv fn put_resting(mut out: html.Buffer, bar: Sidebar, tree: NavTree, id: u64) {
+    let node = tree.nodes[id]
+    if !node.is_group {
+        out.raw_trusted("<li>")
+        put_entry(mut out, node, false)
+        out.raw_trusted("</li>")
+        return
+    }
+    let closed: Option<str> = if bar.open_all && !node.collapsed { .None } else { bar.landings[id].clone() }
+    if closed is .Some(href) {
+        out.raw_trusted("<li class=\"bdocs-more\"><a href=\"")
+        put(mut out, href)
+        out.raw_trusted("\">")
+        put_label(mut out, node)
+        out.raw_trusted("</a></li>")
+        return
+    }
+    out.raw_trusted("<li class=\"bdocs-open\">")
+    put_entry(mut out, node, false)
+    put_list(mut out, bar, tree, id, [])
+    out.raw_trusted("</li>")
+}
+
+priv fn put_edge(mut out: html.Buffer, bar: Sidebar, id: u64, label: str) {
+    if bar.landings[id] is .Some(href) {
+        out.raw_trusted("<li class=\"bdocs-more\"><a href=\"")
+        put(mut out, href)
+        out.raw_trusted("\">$label</a></li>")
+    }
+}
+
+/// Renders a section's entries. `path` lists the nodes below it that lead to the current page,
+/// nearest last.
+priv fn put_list(mut out: html.Buffer, bar: Sidebar, tree: NavTree, id: u64, path: [u64]) {
+    let list = bar.lists[id]
+    let children = tree.nodes[id].children.view_of()
+    let active: Option<u64> = if path.len() > 0u64 { .Some(bar.slots[path[path.len() - 1u64]]) } else { .None }
+    let from = 0u64
+    let to = children.len()
+    if to > LONG_SECTION {
+        let middle = active ?? 0u64
+        from = std.num.min<u64>(if middle > WINDOW / 2u64 { middle - WINDOW / 2u64 } else { 0u64 }, to - WINDOW)
+        to = from + WINDOW
+        // The link past each edge opens the entry there. Show entries that cannot be opened that way.
+        while from > 0u64 && bar.landings[children[from - 1u64]].is_none() { from -= 1u64 }
+        while to < children.len() && bar.landings[children[to]].is_none() { to += 1u64 }
+    }
+    out.raw_trusted("<ul>")
+    if from > 0u64 {
+        put_edge(mut out, bar, children[from - 1u64], "$from earlier")
+    }
+    if active is .Some(slot) {
+        let child = children[slot]
+        out.raw_trusted(list.markup[list.starts[from]..list.starts[slot]])
+        let below = path[0u64..path.len() - 1u64]
+        out.raw_trusted(if tree.nodes[child].is_group { "<li class=\"bdocs-open\">" } else { "<li>" })
+        put_entry(mut out, tree.nodes[child], below.len() == 0u64)
+        if tree.nodes[child].is_group {
+            put_list(mut out, bar, tree, child, below)
+        }
+        out.raw_trusted("</li>")
+        out.raw_trusted(list.markup[list.starts[slot + 1u64]..list.starts[to]])
+    } else {
+        out.raw_trusted(list.markup[list.starts[from]..list.starts[to]])
+    }
+    if to < children.len() {
+        put_edge(mut out, bar, children[to], "${children.len() - to} later")
+    }
+    out.raw_trusted("</ul>")
+}
+
+/// Appends the sidebar as seen from `node`, or without a current page.
+priv fn put_sidebar(mut out: html.Buffer, bar: Sidebar, tree: NavTree, node: Option<u64>) {
+    let path: Vec<u64> = []
+    let id = node ?? 0u64
+    while id != 0u64 {
+        path.push(id)
+        id = tree.nodes[id].parent
+    }
+    put_list(mut out, bar, tree, 0u64, path.view_of())
+}

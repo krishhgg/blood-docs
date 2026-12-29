@@ -6,6 +6,7 @@ pub const SNAPSHOT_VERSION: u32 = 1u32
 /// Page facts and the key they were compiled for.
 @derive(Eq, Show)
 pub struct CompiledRecord {
+    /// Final only after `plan_render`. Before that it can stand on a page that is not compiled yet.
     pub key: Digest,
     pub facts: PageFacts,
 }
