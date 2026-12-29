@@ -189,16 +189,17 @@ priv fn push_dictionary(mut root: std.bytes.Bytes, c: Core, terms: [u32]) {
     root.push_byte(0u8)
 }
 
-/// In which scopes each term occurs, and how often to a power of two, so a query limited to one
-/// version plans without any postings. Few combinations occur, so each is listed once and terms
-/// refer to them. With one scope the count steps already say it all, and the table is left out.
+/// In which scopes each term occurs, and how often to one of the `SCOPE_FLOORS`, so a query limited
+/// to one version plans without any postings. Few combinations occur, so each is listed once and
+/// terms refer to them, the most used ones by the smallest numbers. With one scope the count steps already say it all, and the table is left out.
 priv fn push_scope_sets(mut root: std.bytes.Bytes, c: Core, terms: [u32], scopes: [u32]) {
     if scopes.len() == 1u64 { return }
     let renumbered = Vec.filled<u32>(c.scopes.len(), NONE)
     for i in 0u64..scopes.len() { renumbered[scopes[i].to_u64()] = i.to_u32() }
     let ids = Map.new<Vec<u32>, u64>()
-    let sets = std.bytes.Bytes.new()
-    let column = std.bytes.Bytes.new()
+    let sets: Vec<Vec<u32>> = []
+    let uses: Vec<u64> = []
+    let column: Vec<u64> = []
     let counts = Vec.filled<u32>(scopes.len(), 0u32)
     for term in terms {
         for posting in core_postings(c, term.to_u64()) {
@@ -207,29 +208,39 @@ priv fn push_scope_sets(mut root: std.bytes.Bytes, c: Core, terms: [u32], scopes
         // A scope and its step as one number, for the scopes that hold the term.
         let set: Vec<u32> = []
         for i in 0u64..counts.len() {
-            if counts[i] > 0u32 { set.push(i.to_u32() * STEPS + count_step(counts[i]).to_u32()) }
+            if counts[i] > 0u32 { set.push(i.to_u32() * STEPS + scope_step(counts[i]).to_u32()) }
             counts[i] = 0u32
         }
         let id = ids.get(set) ?? ids.len()
         if id == ids.len() {
-            push_varint(mut sets, set.len())
-            for entry in set { push_varint(mut sets, entry.to_u64()) }
+            sets.push(set.clone())
+            uses.push(0u64)
             let _ = ids.insert(move set, id)
         }
-        push_varint(mut column, id)
+        uses[id] += 1u64
+        column.push(id)
     }
-    push_varint(mut root, ids.len())
-    root.push_bytes(sets.view_of())
-    root.push_bytes(column.view_of())
+    // Stable, so equally common sets keep the order in which the words use them.
+    let order: Vec<u64> = []
+    for id in 0u64..sets.len() { order.push(id) }
+    order.sort_by { a, b => uses[b].cmp(uses[a]) }
+    let place = Vec.filled<u64>(sets.len(), 0u64)
+    push_varint(mut root, sets.len())
+    for i in 0u64..order.len() {
+        place[order[i]] = i
+        push_varint(mut root, sets[order[i]].len())
+        for entry in sets[order[i]] { push_varint(mut root, entry.to_u64()) }
+    }
+    for id in column { push_varint(mut root, place[id]) }
 }
 
-/// Count steps run from 1 to 22, so a scope and a step share a number: `scope * 32 + step`.
-priv const STEPS: u32 = 32u32
+/// A scope and its step share a number: `scope * 5 + step`.
+priv const STEPS: u32 = 5u32
 
 priv fn read_scope_sets(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
     if c.scopes.len() == 1u64 {
-        for step in 1u8..=MAX_COUNT_STEP { c.scope_sets.push([(0u32, count_floor(step))]) }
-        for t in 0u64..terms_len(c.terms) { c.term_scopes.push(count_step(c.counts[t]).to_u32() - 1u32) }
+        for count in SCOPE_FLOORS { c.scope_sets.push([(0u32, count)]) }
+        for count in c.counts { c.term_scopes.push(scope_step(count).to_u32()) }
         return .Some(())
     }
     // The least and the most sections that the steps of a set can mean together.
@@ -241,13 +252,14 @@ priv fn read_scope_sets(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
         for _ in 0u64..read_count(mut r)? {
             let entry = read_varint(mut r)?.to_u32()
             let scope = entry / STEPS
-            let step = (entry % STEPS).to_u8()
+            let step = (entry % STEPS).to_u64()
             if scope.to_u64() >= c.scopes.len() || !set.is_empty() && scope <= set[set.len() - 1u64].0 { return .None }
-            if !is_possible(step, c.scopes[scope.to_u64()].sections) { return .None }
-            let count = count_floor(step)
+            let sections = c.scopes[scope.to_u64()].sections
+            let count = SCOPE_FLOORS[step]
+            if count.to_u64() > sections { return .None }
             set.push((scope, count))
             least += count.to_u64()
-            most += 2u64 * count.to_u64() - 1u64
+            most += if step + 1u64 < SCOPE_FLOORS.len() { std.num.min<u64>(SCOPE_FLOORS[step + 1u64].to_u64() - 1u64, sections) } else { sections }
         }
         if set.is_empty() { return .None }
         c.scope_sets.push(move set)

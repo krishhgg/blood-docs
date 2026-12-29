@@ -78,6 +78,25 @@ test "neighbors that are common only elsewhere cost no extra rounds" {
     assert want.len() == 20u64 && show(got.view_of()) == show(want.view_of())
 }
 
+test "counts around each step switch correction alike in memory and in files" {
+    for rare in [1u64, 2u64, 3u64, 4u64, 5u64] {
+        for common in [29u64, 31u64, 32u64, 61u64, 90u64, 127u64, 128u64] {
+            let docs: Vec<SearchDocument> = [scoped("other", "", "de", "handlr")]
+            for i in 0u64..rare { docs.push(scoped("rare-$i", "", "en", "handlr")) }
+            for i in 0u64..common { docs.push(scoped("common-$i", "", "en", "handler")) }
+            let index = Index.build(docs.view_of())?
+            let files = index.save()
+            let reader = SearchReader.open(files[0].bytes.view_of())?
+            let query = SearchQuery { text: "handlr", locale: .Some("en") }
+            let want = index.search(query)
+            assert show(search_saved(files.view_of(), mut reader, query)?.view_of()) == show(want.view_of())
+            // A word in one to three sections also finds a neighbor thirty times as common.
+            let corrected = rare < 2u64 && common >= 32u64 || rare < 4u64 && common >= 128u64
+            assert (want.len() == 10u64) == corrected
+        }
+    }
+}
+
 test "every heading level survives saving" {
     let doc = sample("p", "Title", "Heading", "word")
     doc.sections[0].level = std.u32.MAX
@@ -106,7 +125,8 @@ test "a root file that contradicts itself is refused" {
         assert (try SearchReader.open(forged_root(bad).view_of())) is .Err(_)
     }
     // Two scopes with one section each. The word's own step must agree with its scopes.
-    for (step, set, ok) in [(1u8, 1u8, true), (2u8, 1u8, false), (1u8, 2u8, false), (1u8, 0u8, false)] {
+    // The set holds one entry: step 0 of the first scope, of the second, step 1, and a scope too many.
+    for (step, set, ok) in [(1u8, 0u8, true), (1u8, 5u8, true), (2u8, 0u8, false), (1u8, 1u8, false), (1u8, 10u8, false)] {
         let two: [u8] = [2u8, 0u8, 0u8, 1u8, 97u8, 0u8, 2u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, step, 16u8, 97u8, 0u8, 1u8, 1u8, set, 0u8, 1u8, 1u8]
         assert ((try SearchReader.open(forged_root(two).view_of())) is .Ok(_)) == ok
     }
