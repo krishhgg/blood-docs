@@ -1,13 +1,14 @@
 namespace bdocs.cli
 
 /// Wall time of each stage in nanoseconds. Finding files includes reading the last plan, which happens
-/// at the same time. Reading and compiling share one pass, which is split by the time its workers
-/// spent on each half.
+/// at the same time. Reading, compiling and packing share one pass, which is split by the time its
+/// workers spent on each. Packing turns compiled pages into bytes with digests and saves them.
 priv struct Timings {
     cache: u64 = 0u64,
     find: u64 = 0u64,
     read: u64 = 0u64,
     compile: u64 = 0u64,
+    pack: u64 = 0u64,
     plan: u64 = 0u64,
     links: u64 = 0u64,
     render: u64 = 0u64,
@@ -77,6 +78,7 @@ priv struct CompilePart {
     problems: Vec<bdocs.core.Diagnostic>,
     read_ns: u64,
     compile_ns: u64,
+    pack_ns: u64,
 }
 
 /// The compile options for Markdown and for MDX.
@@ -114,7 +116,7 @@ priv fn compile_part(
 ) -> CompilePart needs { std.sys.Fs, std.sys.Clock } {
     let compiler = bdocs.compiler.MarkdownCompiler.new()
     let (markdown, mdx) = page_options(project.config)
-    let part = CompilePart { done: [], same: [], problems: [], read_ns: 0u64, compile_ns: 0u64 }
+    let part = CompilePart { done: [], same: [], problems: [], read_ns: 0u64, compile_ns: 0u64, pack_ns: 0u64 }
     let box = Outbox { bytes: std.buf.new<u8>(), first: 0u64 }
     while claim(next, todo.len()) is .Some((from, to)) {
         for k in from..to {
@@ -138,6 +140,8 @@ priv fn compile_part(
             let options = if bdocs.compiler.DocDialect.from_path(file.path) == .Mdx { mdx } else { markdown }
             let page = compiler.compile_page(file.path, text, options)
             let summary = bdocs.site.PageSummary.from_page(page)
+            let t2 = std.sys.Clock.now()
+            part.compile_ns += t2 - t1
             let packed = PackedAt {}
             if cache.is_some() {
                 let start = box.bytes.len()
@@ -148,10 +152,12 @@ priv fn compile_part(
             let anchors = pack_digest(summary.heading_ids)
             part.done.push(Compiled { at: i, page: Page { source, packed, anchors, searched: bdocs.graph.Digest.none(), problems: [], is_new: true, compiled: .None }, compiled: page, summary })
             if box.bytes.len() >= COPY_BYTES { box.send(cache, mut part.done) }
-            part.compile_ns += std.sys.Clock.now() - t1
+            part.pack_ns += std.sys.Clock.now() - t2
         }
     }
+    let t3 = std.sys.Clock.now()
     if box.bytes.len() != 0u64 { box.send(cache, mut part.done) }
+    part.pack_ns += std.sys.Clock.now() - t3
     part
 }
 
@@ -341,10 +347,12 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
     let problems: Vec<bdocs.core.Diagnostic> = []
     let read_ns = 0u64
     let compile_ns = 0u64
+    let pack_ns = 0u64
     let seen = Vec.filled<Option<Seen>>(files.len(), .None)
     for part in move parts {
         read_ns += part.read_ns
         compile_ns += part.compile_ns
+        pack_ns += part.pack_ns
         problems.append_move(move part.problems)
         for (i, source) in part.same { seen[i] = .Some(source) }
         for Compiled { at, page, compiled: text, summary } in move part.done {
@@ -370,9 +378,11 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
             })
         }
     }
-    let (read, compile) = split_time(std.sys.Clock.now() - begin, read_ns, compile_ns)
+    let (read, rest) = split_time(std.sys.Clock.now() - begin, read_ns, compile_ns + pack_ns)
+    let (compile, pack) = split_time(rest, compile_ns, pack_ns)
     times.read = read
     times.compile = compile
+    times.pack = pack
 
     let t0 = std.sys.Clock.now()
     let asset_at = match_paths(content.assets, last.assets.view_of()) { asset => asset.path }
@@ -888,7 +898,7 @@ priv fn print_problems(mut problems: Vec<bdocs.core.Diagnostic>) -> (u64, u64) n
 priv fn format_timings(times: Timings) -> str {
     let out = std.text.Builder.new()
     let rows: Vec<(str, u64)> = [
-        ("cache", times.cache), ("find", times.find), ("read", times.read), ("compile", times.compile), ("plan", times.plan),
+        ("cache", times.cache), ("find", times.find), ("read", times.read), ("compile", times.compile), ("pack", times.pack), ("plan", times.plan),
         ("check links", times.links), ("render", times.render), ("search", times.search), ("write", times.write),
     ]
     for (name, ns) in rows {
