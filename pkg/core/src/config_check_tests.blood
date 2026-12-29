@@ -1,0 +1,229 @@
+namespace bdocs.core
+
+/// Each problem as `line:column CODE message | hint`.
+priv fn problems(file: str, src: str) -> Vec<str> fails { ConfigError } {
+    [
+        "${d.line}:${d.col} ${d.code} ${d.message}${if d.hint is .Some(hint) { " | $hint" } else { "" }}"
+        for d in load_config(file, src)?.problems
+    ]
+}
+
+priv fn expect(file: str, src: str, want: Vec<str>) needs { std.test.Asserts } fails { ConfigError } {
+    let found = problems(file, src)?
+    if found != want { std.test.fail_msg("$src\nfound $found\nnot $want") }
+}
+
+pub fn unknown_keys(file: str, src: str) -> Vec<str> fails { ConfigError } {
+    [p.clone() for p in problems(file, src)? if p.contains(" BD_CFG_UN")]
+}
+
+test "a key that nothing knows is named with its place" {
+    let cases: Vec<(str, str)> = [
+        ("[site]\ntitle = \"T\"\n", "1:2 BD_CFG_UNKNOWN_KEY unknown key [site], so it changes nothing | 'title' belongs above the first [section] of the file"),
+        ("\n[verions]\nenabled = true\n\n[verions.x]\n", "2:2 BD_CFG_UNKNOWN_KEY unknown key [verions], so it changes nothing | did you mean 'versions'?"),
+        ("[theme]\ntitle = \"T\"\n", "2:1 BD_CFG_UNKNOWN_KEY unknown key 'theme.title', so it changes nothing | 'title' belongs above the first [section] of the file"),
+        ("nav = { sidebar = [{ title = \"é\", itmes = [] }] }\n", "1:35 BD_CFG_UNKNOWN_KEY unknown key 'nav.sidebar[0].itmes', so it changes nothing | did you mean 'items'?"),
+        ("[[i18n.locales]]\ncode = \"en\"\n\n[[i18n.locales.sidebar]]\ntitle = \"G\"\nzzz = 1\n", "6:1 BD_CFG_UNKNOWN_KEY unknown key 'i18n.locales[0].sidebar[0].zzz', so it changes nothing"),
+        // Names from docs.json mean nothing in TOML.
+        ("[navbar]\n", "1:2 BD_CFG_UNKNOWN_KEY unknown key [navbar], so it changes nothing"),
+    ]
+    for (src, want) in cases { expect("blood-docs.toml", src, [want.clone()])? }
+    expect("docs.json", "{\n  \"colours\": {\"primary\": \"red\"},\n  \"theme\": {\"name\": \"x\"}\n}", [
+        "2:3 BD_CFG_UNKNOWN_KEY unknown key 'colours', so it changes nothing | did you mean 'colors'?",
+        "3:13 BD_CFG_UNKNOWN_KEY unknown key 'theme.name', so it changes nothing | 'name' belongs at the top level of the file",
+    ])?
+}
+
+test "a setting of docs.json that is not supported is a warning" {
+    let src = "{\"$$schema\": \"x\", \"name\": \"T\", \"redirects\": [{\"source\": \"/a\"}],\n\"navigation\": {\"groups\": [{\"group\": \"G\", \"tag\": \"new\", \"pages\": [\"a\"]}]}}"
+    expect("docs.json", src, [
+        "1:31 BD_CFG_UNSUPPORTED_KEY Blood Docs does not support 'redirects' from docs.json, so it changes nothing",
+        "2:42 BD_CFG_UNSUPPORTED_KEY Blood Docs does not support 'navigation.groups[0].tag' from docs.json, so it changes nothing",
+    ])?
+}
+
+test "settings without an effect are named once per section, and only when they were written" {
+    expect("blood-docs.toml", "", [])?
+    let src = "description = \"D\"\nbase_url = \"https://a.b\"\n[rss]\nenabled = true\nlimit = 5\n[search]\nenabled = true\nmode = \"lexical\"\nmax_results = 5\n[markdown]\nstrict_links = false\n"
+    expect("blood-docs.toml", src, [
+        "1:1 BD_CFG_NO_EFFECT description, base_url have no effect yet",
+        "3:2 BD_CFG_NO_EFFECT rss has no effect yet",
+        "8:1 BD_CFG_NO_EFFECT search.mode, search.max_results have no effect yet",
+    ])?
+    let groups = "nav = { sidebar = [{ title = \"A\", icon = \"a\" }, { title = \"B\", icon = \"b\" }] }\n[theme]\nzero_js_reading = true\n"
+    expect("blood-docs.toml", groups, [
+        "1:35 BD_CFG_NO_EFFECT nav.sidebar.icon has no effect yet",
+        "3:1 BD_CFG_NO_EFFECT theme.zero_js_reading has no effect yet",
+    ])?
+    expect("blood-docs.json", "{\"seo\": {\"sitemap\": true, \"sitmap\": true}, \"plugins\": [{\"name\": \"a\", \"options\": {\"any\": 1}}]}", [
+        "1:27 BD_CFG_UNKNOWN_KEY unknown key 'seo.sitmap', so it changes nothing | did you mean 'sitemap'?",
+        "1:2 BD_CFG_NO_EFFECT seo has no effect yet",
+        "1:44 BD_CFG_NO_EFFECT plugins has no effect yet",
+    ])?
+}
+
+test "versions that are listed count unless they are turned off" {
+    let list = "[[versions.versions]]\nid = \"v1\"\nlabel = \"1\"\n"
+    assert load_config("a.toml", list)?.config.versions.enabled
+    assert !load_config("a.toml", "[versions]\nenabled = false\n$list")?.config.versions.enabled
+    assert !load_config("a.toml", "[versions]\ndefault_version = \"\"\n")?.config.versions.enabled
+    expect("a.toml", "[versions]\nenabled = true\n", ["2:1 BD_CFG_NO_VERSIONS versions.enabled changes nothing without an entry in versions.versions"])?
+    let json = "\"versions\": [{\"id\": \"v1\", \"label\": \"1\"}]"
+    assert load_config("a.json", "{\"versions\": {$json}}")?.config.versions.enabled
+    assert !load_config("a.json", "{\"versions\": {$json, \"enabled\": false}}")?.config.versions.enabled
+}
+
+test "an error about a value names its line" {
+    let cases: Vec<(str, str, u64, u64)> = [
+        ("a.toml", "title = \"T\"\n\n[search]\nmax_results = \"x\"\n", 4u64, 1u64),
+        ("a.toml", "[[versions.versions]]\nid = \"a\"\nlabel = \"A\"\n[[versions.versions]]\nlabel = \"b\"\n", 4u64, 12u64),
+        ("a.json", "{\n \"nav\": {\n  \"sidebar\": [\n   {\"title\": 1}]}}", 4u64, 5u64),
+        ("a.json", "{\n \"title\": \"T\",\n \"navigation\": {\"dropdowns\": []}}", 3u64, 17u64),
+    ]
+    for (file, src, line, col) in cases {
+        assert (try load_config(file, src)) is .Err(err) && err.line == line && err.col == col
+    }
+    let found = load_config("a.toml", "[theme]\naccent_light = \"red\"\npreset = \"x\"\n[markdown]\ntoc_min_depth = 9\n")?.problems
+    assert [d.line for d in found] == [3u64, 5u64, 5u64]
+}
+
+priv fn setting(is_json: bool, name: str, value: str) -> str {
+    if is_json { "\"$name\": $value" } else { "$name = $value" }
+}
+
+/// Tries every key of `shape` below `path` with a value that no key accepts.
+priv fn check_decoder(is_json: bool, shape: str, before: str, after: str, path: str, depth: u64) needs { std.test.Asserts } {
+    if shape == "item" || shape == "docs_item" {
+        for form in [if shape == "item" { "group" } else { "docs_group" }, "item_link", "item_page"] { check_decoder(is_json, form, before, after, path, depth) }
+        return
+    }
+    // What makes an entry of the sidebar a group, a link or a page.
+    let mark = match shape { "group" | "docs_group" => "group", "item_link" => "href", "item_page" => "path", _ => "" }
+    let quoted = "\"x\""
+    // Any other type than a table is left out here without an error.
+    let lenient: Vec<str> = ["fonts", "fonts.body", "navbar", "footer", "api", "api.playground", "openapi"]
+    let lists: Vec<str> = ["sidebar", "header_links", "footer_links", "items", "pages", "versions", "locales", "plugins", "groups", "tabs", "anchors", "languages", "links"]
+    for key in known_keys(shape) {
+        if (key.state is .Unsupported | .Silent) || (key.json_only && !is_json) { continue }
+        let at = join_path(path, key.name)
+        let more = if mark.is_empty() || mark == key.name { "" } else { ", ${setting(is_json, mark, quoted)}" }
+        if key.name != "options" && !(is_json && lenient.contains(at)) {
+            let src = "$before${setting(is_json, key.name, if is_json { "1.5" } else { "1979-05-27" })}$more$after"
+            let read = if is_json { try parse_json_config(src) } else { try parse_toml_config(src) }
+            let found = if read is .Err(err) { err.path.clone() } else { "not read" }
+            if found != at { std.test.fail_msg("$at: $found") }
+        }
+        if !key.shape.is_empty() && depth < 4u64 {
+            let is_list = lists.contains(key.name) && at != "versions"
+            let (open, close) = if is_list { ("[{ ", " }]") } else { ("{ ", " }") }
+            check_decoder(is_json, key.shape, "$before${setting(is_json, key.name, open)}", "$close$after", if is_list { join_index(at, 0u64) } else { at }, depth + 1u64)
+        }
+    }
+}
+
+test "the decoders read every key that is known" {
+    check_decoder(false, "root", "", "", "", 0u64)
+    check_decoder(true, "root", "{", "}", "", 0u64)
+    check_decoder(true, "docs_group", "{\"navigation\": [{", "}]}", "navigation[0]", 0u64)
+}
+
+/// Fails when a field of the printed struct is missing from `shape`. `S { a: 1, b: T { c: 2 } }` has `a` and `b`.
+priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+    let depth = 0u64
+    let own = std.text.Builder.new()
+    for c: u32 in shown.chars() {
+        if c == 125u32 || c == 93u32 { depth -= 1u64 }
+        if depth == 1u64 { let _ = own.push_scalar(c) }
+        if c == 123u32 || c == 91u32 { depth += 1u64 }
+    }
+    let fields = own.finish()
+    for field in fields.split(", ") {
+        let name = field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim()
+        if find_key(known_keys(shape), name, false).is_none() { std.test.fail_msg("$shape does not know '$name'") }
+    }
+}
+
+// The fields come from the values themselves, so a new one cannot be forgotten in the table.
+test "the table knows every field of a configuration" {
+    must_know("root", "${SiteConfig {}}")
+    must_know("theme", "${ThemeConfig {}}")
+    must_know("nav", "${NavConfig {}}")
+    must_know("search", "${SearchConfig {}}")
+    must_know("versions", "${VersionsConfig {}}")
+    must_know("i18n", "${I18nConfig {}}")
+    must_know("openapi", "${OpenApiConfig {}}")
+    must_know("seo", "${SeoConfig {}}")
+    must_know("rss", "${RssConfig {}}")
+    must_know("llms", "${LlmsConfig {}}")
+    must_know("mcp", "${McpConfig {}}")
+    must_know("markdown", "${MarkdownConfig {}}")
+    must_know("link", "${NavLink { label: "L", href: "/" }}")
+    must_know("group", "${NavGroup { title: "G" }}")
+    let page: NavItem = .Page { path: "p" }
+    must_know("item_page", "$page")
+    let link: NavItem = .Link { label: "L", href: "/" }
+    must_know("item_link", "$link")
+    must_know("version", "${VersionEntry { id: "1", label: "1" }}")
+    must_know("locale", "${LocaleEntry { code: "en", label: "E" }}")
+    must_know("plugin", "${PluginConfig { name: "p" }}")
+}
+
+test "a key that only another place or another kind of entry has is reported" {
+    let cases: Vec<(str, str)> = [
+        ("\"groups\": [{\"group\": \"G\", \"groups\": [], \"pages\": []}]", "1:43 BD_CFG_UNSUPPORTED_KEY Blood Docs does not support 'navigation.groups[0].groups' from docs.json, so it changes nothing"),
+        ("\"tabs\": [{\"tab\": \"T\", \"pages\": [], \"collapsed\": true}]", "1:52 BD_CFG_UNKNOWN_KEY unknown key 'navigation.tabs[0].collapsed', so it changes nothing"),
+        ("\"anchors\": [{\"anchor\": \"T\", \"href\": \"/\", \"external\": true}]", "1:58 BD_CFG_UNKNOWN_KEY unknown key 'navigation.anchors[0].external', so it changes nothing"),
+        ("\"languages\": [{\"language\": \"en\", \"basePath\": \"/en\"}]", "1:50 BD_CFG_UNKNOWN_KEY unknown key 'navigation.languages[0].basePath', so it changes nothing"),
+        ("\"versions\": [{\"version\": \"1\", \"dir\": \"rtl\"}]", "1:47 BD_CFG_UNKNOWN_KEY unknown key 'navigation.versions[0].dir', so it changes nothing"),
+    ]
+    for (navigation, want) in cases { expect("docs.json", "{\"navigation\": {$navigation}}", [want.clone()])? }
+    expect("docs.json", "{\"$$schema\": \"x\", \"version\": 2, \"navigation\": [{\"group\": \"G\", \"tag\": \"new\", \"pages\": [\"a\"]}]}", [
+        "1:62 BD_CFG_UNSUPPORTED_KEY Blood Docs does not support 'navigation[0].tag' from docs.json, so it changes nothing",
+    ])?
+    expect("a.toml", "[[nav.sidebar]]\ntitle = \"G\"\nitems = [\n{ path = \"a\", collapsed = true },\n{ title = \"I\", items = [], badge = \"b\" },\n{ label = \"L\", url = \"/\", badge = \"b\" }]\n", [
+        "4:15 BD_CFG_UNKNOWN_KEY 'nav.sidebar[0].items[0].collapsed' changes nothing, because this entry of the sidebar is a page",
+        "5:28 BD_CFG_UNKNOWN_KEY 'nav.sidebar[0].items[1].badge' changes nothing, because this entry of the sidebar is a group",
+        "6:27 BD_CFG_UNKNOWN_KEY 'nav.sidebar[0].items[2].badge' changes nothing, because this entry of the sidebar is a link",
+    ])?
+    // Two levels down, and a group that has nothing but its name yet.
+    expect("a.toml", "[[nav.sidebar]]\ntitle = \"G\"\nitems = [\n{ group = \"H\", badge = \"b\" },\n{ title = \"I\", items = [\n{ path = \"a\", bagde = \"b\" }] }]\n", [
+        "4:16 BD_CFG_UNKNOWN_KEY 'nav.sidebar[0].items[0].badge' changes nothing, because this entry of the sidebar is a group",
+        "6:15 BD_CFG_UNKNOWN_KEY unknown key 'nav.sidebar[0].items[1].items[0].bagde', so it changes nothing | did you mean 'badge'?",
+    ])?
+}
+
+test "names and banners of versions and languages have an effect, a current label and a fallback do not" {
+    expect("a.toml", "[versions]\ncurrent_label = \"New\"\n[[versions.versions]]\nid = \"1\"\nlabel = \"One\"\nbanner = \"Old\"\ndeprecated = true\n[[i18n.locales]]\ncode = \"en\"\nlabel = \"English\"\nfallback = \"en\"\n", [
+        "2:1 BD_CFG_NO_EFFECT versions.current_label has no effect yet",
+        "11:1 BD_CFG_NO_EFFECT i18n.locales.fallback has no effect yet",
+    ])?
+    expect("docs.json", "{\"navigation\": {\"versions\": [{\"version\": \"1\", \"label\": \"One\", \"banner\": \"Old\", \"deprecated\": true}], \"languages\": [{\"language\": \"en\", \"label\": \"English\"}]}}", [])?
+}
+
+test "equal names in other places do not hide each other or take the blame" {
+    expect("a.toml", "invalid = 1\n\nbase_path = \"bad\"\n", [
+        "3:1 BD_CFG_INVALID_BASE_PATH invalid base_path 'bad': must start with '/' and contain no whitespace, control bytes, '?', '#', '\\', '//', or '.'/'..' segments | use \"/\" for root or a prefix like \"/docs\"",
+        "1:1 BD_CFG_UNKNOWN_KEY unknown key 'invalid', so it changes nothing",
+    ])?
+    assert [d.line for d in load_config("a.toml", "[markdown]\ntoc_max_depth = 1\n")?.problems] == [2u64]
+    expect("a.toml", "\"search.mode\" = \"x\"\n[search]\nmode = \"lexical\"\n", [
+        "1:1 BD_CFG_UNKNOWN_KEY unknown key '\"search.mode\"', so it changes nothing",
+        "3:1 BD_CFG_NO_EFFECT search.mode has no effect yet",
+    ])?
+    assert [d.line for d in load_config("a.json", "{\"theme\": {\"preset\": \"default\"},\n\"theme\": {\n\"preset\": \"bad\"}}")?.problems] == [3u64]
+}
+
+priv fn hint(file: str, src: str) -> str fails { ConfigError } {
+    (load_config(file, src)?.problems[0u64].hint ?? "none").clone()
+}
+
+test "a hint names a key that is really close and works" {
+    assert hint("a.toml", "vresoins = 1\n")? == "did you mean 'versions'?"
+    assert hint("a.toml", "mpc = 1\n")? == "did you mean 'mcp'?"
+    for name in ["css", "set", "map", "is"] { assert hint("a.toml", "$name = 1\n")? == "none" }
+    assert hint("docs.json", "{\"redirect\": []}")? == "none"
+    assert hint("docs.json", "{\"verson\": 2}")? == "did you mean 'versions'?"
+    assert hint("a.toml", "[[site]]\ntitle = \"T\"\n")? == "'title' belongs above the first [section] of the file"
+    // The section says it already.
+    expect("docs.json", "{\"seo\": {\"indexing\": \"all\"}}", ["1:2 BD_CFG_NO_EFFECT seo has no effect yet"])?
+}

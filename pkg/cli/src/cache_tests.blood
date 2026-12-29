@@ -772,6 +772,26 @@ test "a change to any compile option compiles and writes every page again" {
 }
 
 @tag("native")
+test "a warning about the configuration comes every time and costs nothing" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("cache_config")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home\n")?
+        assert build_with(root, "dist", .Some("test")) == (true, [])
+        let packed = packed_bytes(root)
+        put("$root/p/blood-docs.toml", "[verions]\n")?
+        for dir in ["$root/p", "$root/p/docs/..", "$root/p"] {
+            let (is_ok, lines) = build_as(dir, "$root/dist", .Some("test"))
+            let file = std.path.normalize("$dir/blood-docs.toml")
+            assert is_ok && lines == ["$file:1:2: warning: BD_CFG_UNKNOWN_KEY unknown key [verions], so it changes nothing\n  hint: did you mean 'versions'?"]
+            assert packed_bytes(root) == packed
+        }
+        assert build_counts(root, "test").starts_with("ok 0 ")
+    }
+}
+
+@tag("native")
 test "another program starts a new cache" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
         put("/p/docs/index.md", "# Home")?
