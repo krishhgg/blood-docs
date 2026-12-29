@@ -1,17 +1,247 @@
 /// The typed API description. It is the same for OpenAPI 3.0 and 3.1, and for JSON and YAML.
 ///
-/// Schemas live in a list on [[ApiSpec]] and are named by ID. A shared component has one ID, and a
-/// schema that contains itself is a repeated ID. Follow IDs with a visited set.
+/// Schemas, parameters, headers, request bodies and responses live in lists on [[ApiSpec]] and are
+/// named by ID. A shared component has one ID, and a schema that contains itself is a repeated ID.
+/// Follow IDs with a visited set.
 ///
 /// Fields called `*_json`, and every [[Extra]], hold compact JSON text with the original key order.
 namespace bdocs.openapi
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct ParameterId { pub index: u32 }
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct HeaderId { pub index: u32 }
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct RequestBodyId { pub index: u32 }
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct ResponseId { pub index: u32 }
 
 @derive(Eq, Show)
 pub struct ApiSpec {
     pub version: SpecVersion,
     pub info: Info,
+    /// Never empty: the default is one server at `/`.
+    pub servers: Vec<Server> = [],
+    pub tags: Vec<Tag> = [],
+    pub external_docs: Option<ExternalDocs> = .None,
+    pub security: Vec<SecurityRequirement> = [],
+    pub security_schemes: Vec<SecurityScheme> = [],
+    pub paths: Vec<PathItem> = [],
+    /// Each `path` holds the webhook's name.
+    pub webhooks: Vec<PathItem> = [],
     pub components: Components = Components {},
     pub schemas: Vec<Schema> = [],
+    pub parameters: Vec<Parameter> = [],
+    pub headers: Vec<Header> = [],
+    pub request_bodies: Vec<RequestBody> = [],
+    pub responses: Vec<Response> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct Server {
+    pub url: str = "/",
+    pub description: Option<str> = .None,
+    pub variables: Vec<ServerVariable> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct ServerVariable {
+    pub name: str,
+    pub default_value: str = "",
+    pub allowed: Vec<str> = [],
+    pub description: Option<str> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct Tag {
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub external_docs: Option<ExternalDocs> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+/// Schemes that must all be satisfied. An empty list allows anonymous access. A requirement that
+/// could not be read has one scheme with an empty name.
+@derive(Eq, Show)
+pub struct SecurityRequirement {
+    pub schemes: Vec<SecurityUse> = [],
+}
+
+@derive(Eq, Show)
+pub struct SecurityUse {
+    pub name: str,
+    pub scopes: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct SecurityScheme {
+    pub name: str,
+    pub kind: SecurityKind,
+    pub description: Option<str> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub enum SecurityKind {
+    ApiKey { name: str, location: ParameterLocation },
+    Http { scheme: str, bearer_format: Option<str> },
+    OAuth2 { flows: Vec<OAuthFlow>, extras: Vec<Extra> },
+    OpenIdConnect(str),
+    MutualTls,
+}
+
+@derive(Eq, Show)
+pub struct OAuthFlow {
+    /// `implicit`, `password`, `clientCredentials` or `authorizationCode`.
+    pub kind: str,
+    pub authorization_url: Option<str> = .None,
+    pub token_url: Option<str> = .None,
+    pub refresh_url: Option<str> = .None,
+    pub scopes: Vec<OAuthScope> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct OAuthScope {
+    pub name: str,
+    pub description: str,
+}
+
+@derive(Eq, Show)
+pub struct PathItem {
+    pub path: str,
+    pub summary: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub operations: Vec<Operation> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum HttpMethod { Get, Put, Post, Delete, Options, Head, Patch, Trace }
+
+@derive(Eq, Show)
+pub struct Operation {
+    pub method: HttpMethod,
+    pub operation_id: Option<str> = .None,
+    pub summary: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub tags: Vec<str> = [],
+    /// Includes the path's shared parameters that this operation does not replace.
+    pub parameters: Vec<ParameterId> = [],
+    pub request_body: Option<RequestBodyId> = .None,
+    pub responses: Vec<ResponseEntry> = [],
+    /// `.None` uses the spec's security. An empty list means no security.
+    pub security: Option<Vec<SecurityRequirement>> = .None,
+    /// The operation's servers, or its path's. Empty uses the spec's servers.
+    pub servers: Vec<Server> = [],
+    pub deprecated: bool = false,
+    pub external_docs: Option<ExternalDocs> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct ResponseEntry {
+    /// `200`, `4XX` or `default`.
+    pub status: str,
+    pub response: ResponseId,
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ParameterLocation { Path, Query, Header, Cookie }
+
+@derive(Copy, Eq, Show)
+pub enum ParameterStyle { Matrix, Label, Form, Simple, SpaceDelimited, PipeDelimited, DeepObject }
+
+/// How a parameter or header value is described and written on the wire. Defaults are filled in.
+@derive(Eq, Show)
+pub struct ValueShape {
+    pub style: ParameterStyle = .Simple,
+    pub explode: bool = false,
+    pub allow_reserved: bool = false,
+    pub schema: Option<SchemaId> = .None,
+    /// Used instead of `schema` when the value is a serialized document.
+    pub content: Vec<MediaType> = [],
+    pub examples: Vec<Example> = [],
+}
+
+@derive(Eq, Show)
+pub struct Parameter {
+    pub name: str = "",
+    pub location: ParameterLocation = .Query,
+    pub description: Option<str> = .None,
+    pub required: bool = false,
+    pub deprecated: bool = false,
+    pub allow_empty_value: bool = false,
+    pub shape: ValueShape = ValueShape {},
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct Header {
+    pub description: Option<str> = .None,
+    pub required: bool = false,
+    pub deprecated: bool = false,
+    pub shape: ValueShape = ValueShape {},
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct HeaderEntry {
+    pub name: str,
+    pub header: HeaderId,
+}
+
+@derive(Eq, Show)
+pub struct RequestBody {
+    pub description: Option<str> = .None,
+    pub content: Vec<MediaType> = [],
+    pub required: bool = false,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct Response {
+    pub description: str = "",
+    pub headers: Vec<HeaderEntry> = [],
+    pub content: Vec<MediaType> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct MediaType {
+    pub name: str,
+    pub schema: Option<SchemaId> = .None,
+    pub examples: Vec<Example> = [],
+    pub encoding: Vec<Encoding> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+/// How one property of a form or multipart body is sent. Unset fields use OpenAPI's defaults.
+@derive(Eq, Show)
+pub struct Encoding {
+    pub property: str,
+    pub content_type: Option<str> = .None,
+    pub headers: Vec<HeaderEntry> = [],
+    pub style: Option<ParameterStyle> = .None,
+    pub explode: Option<bool> = .None,
+    pub allow_reserved: bool = false,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct Example {
+    /// Empty for a single unnamed `example`.
+    pub name: str = "",
+    pub summary: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub value_json: Option<str> = .None,
+    pub external_value: Option<str> = .None,
     pub extras: Vec<Extra> = [],
 }
 
@@ -19,7 +249,67 @@ pub struct ApiSpec {
 @derive(Eq, Show)
 pub struct Components {
     pub schemas: Vec<NamedSchema> = [],
+    pub parameters: Vec<NamedParameter> = [],
+    pub headers: Vec<HeaderEntry> = [],
+    pub request_bodies: Vec<NamedRequestBody> = [],
+    pub responses: Vec<NamedResponse> = [],
+    pub examples: Vec<Example> = [],
     pub extras: Vec<Extra> = [],
 }
 
+@derive(Eq, Show)
+pub struct NamedParameter { pub name: str, pub parameter: ParameterId }
+
+@derive(Eq, Show)
+pub struct NamedRequestBody { pub name: str, pub request_body: RequestBodyId }
+
+@derive(Eq, Show)
+pub struct NamedResponse { pub name: str, pub response: ResponseId }
+
 pub fn ApiSpec.schema(spec: ApiSpec, id: SchemaId) -> view Schema { spec.schemas[id.index.to_u64()] }
+
+pub fn ApiSpec.parameter(spec: ApiSpec, id: ParameterId) -> view Parameter { spec.parameters[id.index.to_u64()] }
+
+pub fn ApiSpec.header(spec: ApiSpec, id: HeaderId) -> view Header { spec.headers[id.index.to_u64()] }
+
+pub fn ApiSpec.request_body(spec: ApiSpec, id: RequestBodyId) -> view RequestBody {
+    spec.request_bodies[id.index.to_u64()]
+}
+
+pub fn ApiSpec.response(spec: ApiSpec, id: ResponseId) -> view Response { spec.responses[id.index.to_u64()] }
+
+pub fn HttpMethod.label(method: HttpMethod) -> str {
+    match method {
+        .Get => "GET",
+        .Put => "PUT",
+        .Post => "POST",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
+        .Head => "HEAD",
+        .Patch => "PATCH",
+        .Trace => "TRACE",
+    }
+}
+
+/// Finds an operation by the `METHOD /path` form used in page frontmatter, such as
+/// `GET /users/{id}`. The method can be in either case. `webhook NAME` finds a webhook's first
+/// operation.
+pub fn ApiSpec.find_operation(spec: ApiSpec, reference: str) -> Option<view Operation> {
+    let text = reference.trim()
+    let gap = text.find(" ") ?? text.len()
+    let word = text[0..gap]
+    let name = text[gap..].trim()
+    if word.eq("webhook") {
+        for hook in spec.webhooks {
+            if hook.path.eq(name) { return hook.operations.get_view(0) }
+        }
+        return .None
+    }
+    for item in spec.paths {
+        if !item.path.eq(name) { continue }
+        for op in item.operations {
+            if std.bytes.eq_ignore_ascii_case(word, 0, word.len(), op.method.label()) { return .Some(op) }
+        }
+    }
+    .None
+}

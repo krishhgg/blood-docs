@@ -26,6 +26,16 @@ test "titles fall back to the first heading, and drafts and hidden pages hide" {
     for flag in ["hidden: true", "draft: true"] {
         let doc = compiled("---\n$flag\n---\n# Secret plans\n", false)
         assert doc.hidden
+        let index = Index.new()
+        doc.hidden = false
+        index.put(doc)?
+        assert index.search(SearchQuery { text: "secret" }).len() == 1u64
+        doc.hidden = true
+        index.put(doc)?
+        assert index.search(SearchQuery { text: "secret" }).is_empty()
+        // Not even the vocabulary of a hidden page reaches the published files.
+        assert index.save() == Index.new().save()
+        assert !index.remove("guide.md")
     }
 }
 

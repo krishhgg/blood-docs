@@ -1,0 +1,38 @@
+namespace bdocs.search
+
+// Primitives shared by page metadata and saved files: LEB128 numbers and length-prefixed text.
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 128u64 {
+        out.push_byte((v & 127u64 | 128u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    push_varint(mut out, text.len())
+    out.push_str(text)
+}
+
+/// Read a number below 2^32. Rejects longer encodings, so each value has one spelling.
+priv fn read_varint(mut r: std.bytes.Reader) -> Option<u64> {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    while shift < 35u64 {
+        let .Some(byte) = r.u8() else { return .None }
+        value |= (byte & 127u8).to_u64() << shift
+        if byte < 128u8 {
+            return if (byte == 0u8 && shift > 0u64) || value > 0xFFFF_FFFFu64 { .None } else { .Some(value) }
+        }
+        shift += 7u64
+    }
+    .None
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(len) = read_varint(mut r) else { return .None }
+    let .Some(bytes) = r.take(len) else { return .None }
+    (try std.text.from_utf8_slice(bytes)).ok()
+}
