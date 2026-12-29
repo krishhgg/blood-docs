@@ -113,6 +113,16 @@ priv fn Names.find_source(names: Names, site: Site, want: Wanted) -> Option<u64>
     if first.is_some() { first } else { second }
 }
 
+/// The page published at an address, and whether a browser opens it there. `/guide/` does not open
+/// `guide.html`, so then a folder that has moved is the better match.
+priv fn find_public(routes: Map<str, u64>, site: Site, want: Wanted) -> Option<(u64, bool)> {
+    let page = routes.get_cloned(want.route)
+    let landing = routes.get_cloned(landing_key(want.route))
+    let found = if want.landing && landing.is_some() || page.is_none() { landing } else { page }
+    let .Some(i) = found else { return .None }
+    .Some((i, !want.landing || landing.is_some() || (site.href(.Page { index: i }) ?? "").ends_with("/")))
+}
+
 /// What a destination points at. A link that names a file means that file, wherever a slug has
 /// moved it. Any other link is an address, so the page that readers find there wins, and only
 /// then the page whose source path would give that address.
@@ -121,24 +131,21 @@ priv fn Names.resolve(names: Names, site: Site, want: Wanted) -> Option<Target> 
     if want.file.is_some() && source is .Some(i) {
         return .Some(if site.pages[i].address.is_some() { .Page { index: i } } else { .Draft { index: i } })
     }
-    let public: Option<u64> = .None
-    for in_folders in [false, true] {
-        let routes = if in_folders { names.folders } else { names.routes }
-        let page = routes.get_cloned(want.route)
-        let landing = routes.get_cloned(landing_key(want.route))
-        let match_ = if want.landing && landing.is_some() || page.is_none() { landing } else { page }
-        if match_ is .Some(i) {
-            // `/guide/` does not open `guide.html`, so a folder that has moved is the better match.
-            if !want.landing || landing.is_some() || (site.href(.Page { index: i }) ?? "").ends_with("/") {
-                return .Some(.Page { index: i })
-            }
-            if public.is_none() { public = match_ }
-        }
+    let own = find_public(names.routes, site, want)
+    if own is .Some((i, true)) {
+        return .Some(.Page { index: i })
+    }
+    let inside = find_public(names.folders, site, want)
+    if inside is .Some((i, true)) {
+        return .Some(.Page { index: i })
     }
     if source is .Some(i) && site.pages[i].address.is_some() {
         return .Some(.Page { index: i })
     }
-    if public is .Some(i) {
+    if own is .Some((i, _)) {
+        return .Some(.Page { index: i })
+    }
+    if inside is .Some((i, _)) {
         return .Some(.Page { index: i })
     }
     // Assets come last, for extensions the compiler treats as pages. No asset is a folder.

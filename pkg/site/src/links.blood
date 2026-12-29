@@ -1,10 +1,21 @@
 namespace bdocs.site
 
+/// Whether a path has no byte that [[link_path]] or a decoder would change.
+priv fn is_plain(path: [u8]) -> bool {
+    for b in path {
+        if b <= ' ' || b == '%' || b == '\\' || b >= 127u8 { return false }
+    }
+    true
+}
+
 /// The path of a URL as a browser splits it, without its query and fragment. Browsers drop tabs and
 /// line ends and read `\` as `/`. Encoded separators count too, because routes decode them.
 priv fn link_path(target: str) -> str {
     let bytes: [u8] = target
-    let path = target[0u64..std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')].clone()
+    let end = std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')
+    let path = target[0u64..end].clone()
+    // Almost every link is plain, and a large site has hundreds of thousands of them.
+    if is_plain(bytes[0u64..end]) { return path }
     for gone in ["\t", "\n", "\r"] { path = path.replace(gone, "") }
     for slash in ["\\", "%2f", "%2F", "%5c", "%5C"] { path = path.replace(slash, "/") }
     path
@@ -12,6 +23,8 @@ priv fn link_path(target: str) -> str {
 
 /// Whether the last segment of a [[link_path]] means a folder. Routes drop blank segments.
 priv fn is_folder_name(last: str) -> bool {
+    let bytes: [u8] = last
+    if is_plain(bytes) { return last.is_empty() || last == "." || last == ".." }
     let name = ""
     if (try std.url.decode_segment(last, mut name)) is .Err(_) { name = last.clone() }
     name = name.trim()
