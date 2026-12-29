@@ -20,12 +20,30 @@ test "elements, fragments and names become trees" {
             "(JsxFragment (JsxChildren (JsxElement b  _) (JsxExpression _) (JsxElement if  (JsxChildren \\n) if)))"),
         ("<a b c-d='\\' e:f=\"\n\" g={h} {...i} j=<k/> />",
             "(JsxElement a (JsxAttributes (JsxAttribute b _) (JsxAttribute c-d '\\') (JsxAttribute (JsxNamespacedName e f) \"\n\") (JsxAttribute g (JsxExpression h)) (JsxSpread i) (JsxAttribute j (JsxElement k  _))) _)"),
+        ("<a>< /**/ /a>", "(JsxElement a   a)"),
         ("b < <c/>.d", "(Binary:Lt b (Member (JsxElement c  _) d))"),
         ("<a>{b => <c>{d}</c>}</a>",
             "(JsxElement a  (JsxChildren (JsxExpression (Arrow _ (Params b) (JsxElement c  (JsxChildren (JsxExpression d)) c)))) a)"),
     ] {
         assert show_jsx(src) == expected
     }
+}
+
+test "JSX nodes have exact ranges" {
+    let src = "<a b /**/ ><c /> d</ a >"
+    let tree = parse("a.js", src, ParseOptions { jsx: true }).tree
+    let texts: Vec<str> = []
+    for id in 1u64..tree.len() {
+        if tree.node(id).kind is .JsxAttribute | .JsxElement | .JsxText { texts.push(tree.text(id, src).clone()) }
+        if tree.node(id).kind == .JsxAttribute { assert tree.node(tree.child(id, 1u64)).start == 4u32 }
+    }
+    assert texts == ["b", "<c />", " d", src]
+}
+
+test "`in` is an operator between tags" {
+    let options = ParseOptions { jsx: true }
+    assert !show_options("for (let a = <b>{c in d}</b>; ;) ;", options).contains("Unexpected")
+    assert !show_options("for (let a = <b c={d in e} {...f in g} />; ;) ;", options).contains("Expected")
 }
 
 test "JSX errors have a position" {
