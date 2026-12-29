@@ -1156,3 +1156,20 @@ test "a link that starts to mean another page is written again" {
         }
     }
 }
+
+test "a draft that comes and goes in a version changes the links that start at an address" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/blood-docs.toml", "[markdown]\nstrict_links = false\n\n[versions]\nenabled = true\ndefault_version = \"v2\"\n\n[[versions.versions]]\nid = \"v2\"\nlabel = \"2\"\n\n[[versions.versions]]\nid = \"v1\"\nlabel = \"1\"\npath = \"legacy/1\"\n")?
+        put("/p/docs/basics.md", "# Basics\n")?
+        put("/p/docs/v1/intro.md", "[x](../basics/)\n")?
+        for (fields, href) in [("", "/legacy/1/basics/"), ("draft: true\n", "../basics/"), ("slug: /new\n", "/legacy/1/new/"), ("draft: true\n", "../basics/"), ("", "/legacy/1/basics/")] {
+            put("/p/docs/v1/basics.md", "---\ntitle: Old\n$fields---\n")?
+            let (is_ok, lines) = build_with("", "dist", .Some("test"))
+            let (clean_ok, clean_lines, clean_tree) = clean_build("")?
+            assert is_ok && clean_ok && lines == clean_lines && tree("/dist")? == clean_tree
+            let warned = [line.clone() for line in lines if line.contains("'../basics/' links to 'v1/basics.md', which is a draft")]
+            assert warned.is_empty() == (href != "../basics/")
+            assert std.sys.Fs.read_text("/dist/legacy/1/intro/index.html")?.contains("<a href=\"$href\">x</a>")
+        }
+    }
+}
