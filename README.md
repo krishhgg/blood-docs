@@ -1,6 +1,6 @@
 # Blood Docs
 
-Build a standalone HTML reading page from Markdown with a native command written in Blood (`0.0.23`). The page includes a heading index, light and dark styles and no JavaScript.
+Turn a folder of Markdown into a documentation site with a native command written in Blood (`0.0.23`). Pages have a sidebar, an outline, light and dark styles and no JavaScript.
 
 ## Goals
 
@@ -29,6 +29,22 @@ blood build bdocs.cli.main -o ./blood-docs --release
 ./blood-docs --help
 ```
 
+## Build a site
+
+```sh
+./blood-docs build
+```
+
+This reads `docs/` and writes `dist/`. Give a project folder to build another one, and `--out` to write somewhere else: `./blood-docs build website --out public`. Every link is checked. Problems are printed as `file:line:column` with a code, and errors stop the build with exit status `1`.
+
+- **Configuration.** `blood-docs.toml`, `blood-docs.json` or `docs.json` in the project folder, whichever is found first. Without one, every setting has its default. `src_dir` and `out_dir` are relative to the project folder, `--out` to the current one.
+- **Content.** `.md`, `.mdx` and `.markdown` files become pages, and every other file is copied. Names that start with a dot are skipped, except `.well-known` and `.nojekyll`, and so is `node_modules`. Symbolic links must stay inside the content folder. A page may have 4 MiB of Markdown and 8 MiB of HTML, and an asset 1 GiB.
+- **Output folder.** It must be empty or come from an earlier build. The build lists its files in `.blood-docs-files` and stops if it finds a file that is not on the list or was edited since. It cannot hold the content folder, or sit inside it under a name that does not start with a dot.
+- **Failed builds.** The new site is written beside the old one and switched in at the end, so an error leaves the old site as it was. If the process is killed during the switch, the folder can hold old and new pages until the next build.
+- **Power loss.** Files are not synced to disk one by one. After a power loss some can be empty or cut short. Delete the output folder and build again.
+
+Every build compiles every page. Search, OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
+
 ## Build a page
 
 From the checkout root, render the [Quickstart](docs/quickstart.md) with the release binary you just built.
@@ -50,7 +66,9 @@ Open `dist/quickstart.html` directly. This guide works offline and walks through
 
 - `pkg/core`: Shared metadata, configuration, and domain types.
 - `pkg/compiler` compiles Markdown and extracts headings, links and dependencies.
-- `pkg/cli` provides the pure page renderer and the `blood-docs` command.
+- `pkg/site` plans routes, navigation and links, and renders the pages of a site.
+- `pkg/graph` works out what a change affects.
+- `pkg/cli` provides the `blood-docs` command.
 
 ## License
 
