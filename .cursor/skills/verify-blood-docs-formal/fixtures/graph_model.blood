@@ -1,7 +1,11 @@
 namespace bdocs.graph
 
-// Explores every state of a small site with `verify`. Each step runs the real graph code. After
-// each finished build, the disk must hold exactly what `clean_site` derives from the files alone.
+// Explores every state of a small site with `verify`. Each step edits the site and runs a build with
+// the real graph code. After each finished build, the disk must hold exactly what `clean_site`
+// derives from the files alone.
+//
+// The graph hears about edits only when a build starts, so a step goes straight to the edited site.
+// The order of the edits and the sites in between cannot matter.
 //
 // The site: page A, page B, and shared files S and T. Both pages import S, and S imports T.
 // B links to A by output and heading. Only B is in navigation, unless A is `Shown`. A separate
@@ -39,6 +43,7 @@ pub enum FileT {
     Cyclic,
 }
 
+/// The files and the compile options.
 @derive(Copy, Eq, Show)
 pub struct World {
     pub a: PageA,
@@ -49,46 +54,40 @@ pub struct World {
 
 @derive(Copy, Eq, Show)
 pub enum Action {
-    SetA(PageA),
-    SetS(FileS),
-    SetT(FileT),
-    SwitchOptions,
-    Build,
+    Build(World),
     /// Stop after this many file operations, without a commit, and restart from the snapshot.
     /// 9 is more than any plan has.
-    Interrupt(u64),
+    Interrupt(World, u64),
 }
 
-/// Edits allowed between two finished builds.
-priv const MAX_EDITS: u64 = 3u64
+/// Builds in a row that may stop before one finishes.
+priv const MAX_INTERRUPTED: u64 = 1u64
 
 pub struct State {
-    priv world: World,
-    priv edits: u64,
-    priv interrupted: bool,
     priv graph: Graph,
     /// What the caller kept from compiling the pages at `PATHS`.
     priv compiled: Vec<str>,
     priv disk: Vec<(str, str)>,
     priv sitemap: str,
+    /// Builds stopped since the last finished one.
+    priv interrupted: u64,
     /// First problem found by the last finished build.
     priv fault: str,
     /// Digest of the graph, compiled text and disk.
     priv stored: Digest,
 }
 
-// States merge when the world, the disk and every graph field that a later build can read are equal.
-// See `push_graph` for the few fields it leaves out.
+// States merge when the disk, the compiled text and every graph field that a later build can read are
+// equal. See `push_graph` for the few fields it leaves out.
 impl std.Eq for State {
     fn eq(a: Self, b: Self) -> bool {
-        a.world == b.world && a.edits == b.edits && a.interrupted == b.interrupted
-            && a.stored == b.stored && a.fault == b.fault
+        a.stored == b.stored && a.interrupted == b.interrupted && a.fault == b.fault
     }
 }
 
 impl std.Hash for State {
     fn hash(s: Self) -> u64 {
-        std.hash.fnv1a("${s.world} ${s.edits} ${s.interrupted} ${s.stored.to_hex()}")
+        std.hash.fnv1a("${s.interrupted} ${s.stored.to_hex()}")
     }
 }
 
@@ -213,26 +212,21 @@ priv fn report_files(mut g: Graph, w: World) {
     }
 }
 
-priv fn compile_listed(mut s: State) {
+priv fn compile_listed(mut s: State, w: World) {
     let todo = s.graph.plan_compile()
-    let a = page_a(s.world.a)
-    if a is .Some(page) {
-        let bad = page.truncated || s.world.s == .Broken
-        if bad && !todo.pages.contains(PATHS[page.path]) {
+    let a = page_a(w.a)
+    for path in 0u64..PATHS.len() {
+        let exists = path == 1u64 || (a is .Some(page) && page.path == path)
+        let truncated = path != 1u64 && a is .Some(page) && page.truncated
+        if exists && (truncated || w.s == .Broken) && !todo.pages.contains(PATHS[path]) {
             s.fault = "bad-page-reused"
         }
-    }
-    for path in 0u64..PATHS.len() {
         if todo.pages.contains(PATHS[path]) {
-            s.compiled[path] = compile_page(s.world, path)
-            s.graph.record(todo.revision, PATHS[path], facts_of(s.world, path))
+            s.compiled[path] = compile_page(w, path)
+            s.graph.record(todo.revision, PATHS[path], facts_of(w, path))
         }
-    }
-    // Text of a deleted page would only make equal states look different.
-    for path in [0u64, 2u64] {
-        if !(a is .Some(page) && page.path == path) {
-            s.compiled[path] = ""
-        }
+        // Text of a deleted page would only make equal states look different.
+        if !exists { s.compiled[path] = "" }
     }
 }
 
@@ -240,12 +234,12 @@ priv fn drop_output(mut disk: Vec<(str, str)>, output: str) {
     disk.retain { file => file.0 != output }
 }
 
-priv fn apply_plan(mut s: State, plan: RenderPlan, limit: u64) {
+priv fn apply_plan(mut s: State, w: World, plan: RenderPlan, limit: u64) {
     let left = limit
     if plan.navigation_changed {
         if left == 0u64 { return }
         left -= 1u64
-        s.sitemap = navigation_of(s.world)
+        s.sitemap = navigation_of(w)
     }
     for output in plan.delete {
         if left == 0u64 { return }
@@ -261,15 +255,15 @@ priv fn apply_plan(mut s: State, plan: RenderPlan, limit: u64) {
         }
         let path = if job.page == PATHS[0] { 0u64 } else if job.page == PATHS[1] { 1u64 } else { 2u64 }
         drop_output(mut s.disk, job.output)
-        s.disk.push((job.output.clone(), render_page(s.world, s.compiled[path], broken)))
+        s.disk.push((job.output.clone(), render_page(w, s.compiled[path], broken)))
     }
     s.disk.sort_by { x, y => x.0.cmp(y.0) }
 }
 
 /// Names the first difference between the disk and a clean build.
-priv fn compare_disk(s: State) -> str {
-    let clean = clean_site(s.world)
-    if s.sitemap != navigation_of(s.world) {
+priv fn compare_disk(s: State, w: World) -> str {
+    let clean = clean_site(w)
+    if s.sitemap != navigation_of(w) {
         return "wrong-navigation"
     }
     for file in s.disk {
@@ -306,9 +300,9 @@ priv fn push_option(mut buf: std.bytes.Bytes, digest: Option<Digest>) {
 
 /// Everything in the graph that a later build can read, named by path instead of by index.
 ///
-/// Left out: revisions, which only say whether a file changed after a compile in the same build;
-/// `group_of`, which repeats `ends` and `members`; and the render key and broken links of a page
-/// marked `relink`, because `refresh_links` computes both again before anything reads them.
+/// Left out: revisions and `recorded`'s value, which matter only within one build; `group_of`, which
+/// repeats `ends` and `members`; and the render key and broken links of a page marked `relink`,
+/// because `refresh_links` computes both again before anything reads them.
 priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
     let names = g.paths.keys_view()
     let outputs = g.outputs.keys_view()
@@ -316,8 +310,12 @@ priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
     buf.push_bytes(g.navigation.bytes)
     push_option(mut buf, g.built_navigation)
     for flag in [g.edges_changed, g.keys_stale, g.nav_stale] { push_flag(mut buf, flag) }
+    // `by_path` is empty after a restore, so sort the nodes here.
     buf.push_u64_le(g.by_path.len())
-    for at in g.by_path {
+    let nodes = Vec.from_fn<u64>(names.len()) { i => i }
+    nodes.sort_by { a, b => names[a].cmp(names[b]) }
+    buf.push_u64_le(nodes.len())
+    for at in nodes {
         let node = g.nodes[at]
         push_text(mut buf, names[at])
         buf.push_bytes(node.source.bytes)
@@ -341,6 +339,7 @@ priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
             // The other facts never change on this site.
             push_text(mut buf, outputs[facts.target])
             for flag in [facts.hidden, facts.has_errors, facts.is_cacheable] { push_flag(mut buf, flag) }
+            buf.push_u64_le(facts.anchors.len())
             for anchor in facts.anchors { push_text(mut buf, anchor) }
         }
     }
@@ -349,6 +348,7 @@ priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
     for at in g.groups.members { push_text(mut buf, names[at]) }
     let order = Vec.from_fn<u64>(outputs.len()) { i => i }
     order.sort_by { a, b => outputs[a].cmp(outputs[b]) }
+    buf.push_u64_le(order.len())
     for target in order {
         push_text(mut buf, outputs[target])
         push_text(mut buf, if g.owners[target] == UNSEEN { "" } else { names[g.owners[target]].clone() })
@@ -372,9 +372,9 @@ priv fn store(mut s: State) {
     s.stored = Digest.from_bytes(buf.view_of())
 }
 
-priv fn run_build(mut s: State, limit: Option<u64>) {
-    report_files(mut s.graph, s.world)
-    compile_listed(mut s)
+priv fn run_build(mut s: State, w: World, limit: Option<u64>) {
+    report_files(mut s.graph, w)
+    compile_listed(mut s, w)
     let .Ok(plan) = (try s.graph.plan_render()) else {
         s.fault = "unplannable"
         return
@@ -383,22 +383,27 @@ priv fn run_build(mut s: State, limit: Option<u64>) {
         if (try Graph.restore(s.graph.snapshot())) is .Ok(next) {
             s.graph = next
         }
-        apply_plan(mut s, plan, steps)
-        s.interrupted = true
+        apply_plan(mut s, w, plan, steps)
+        s.interrupted += 1u64
     } else {
-        apply_plan(mut s, plan, std.u64.MAX)
+        apply_plan(mut s, w, plan, std.u64.MAX)
         s.graph.commit(plan)
-        s.edits = 0u64
-        s.interrupted = false
+        s.interrupted = 0u64
         if s.fault.is_empty() {
-            s.fault = compare_disk(s)
+            s.fault = compare_disk(s, w)
         }
-        if s.fault.is_empty() && s.graph.snapshot().outputs != clean_digests(s.world) {
+        if s.fault.is_empty() && s.graph.snapshot().outputs != clean_digests(w) {
             s.fault = "digest"
         }
     }
     store(mut s)
 }
+
+priv const PAGES: [PageA; 10] = [
+    .Text, .Absent, .OtherText, .OtherHeading, .Shown, .Truncated, .Partial, .OtherOutput, .Renamed, .RenamedOtherOutput,
+]
+priv const FILES_S: [FileS; 3] = [.Good, .Missing, .Broken]
+priv const FILES_T: [FileT; 3] = [.Good, .Missing, .Cyclic]
 
 pub struct SiteModel {}
 
@@ -406,63 +411,41 @@ impl verify.Model<State, Action> for SiteModel {
     fn init(_m: Self, mut out: Vec<State>) {
         let world = World { a: .Text, s: .Good, t: .Good, other_options: false }
         let s = State {
-            world,
-            edits: 0u64,
-            interrupted: false,
             graph: Graph.new(env_of(world)),
             compiled: ["", "", ""],
             disk: [],
             sitemap: "",
+            interrupted: 0u64,
             fault: "",
             stored: Digest.none(),
         }
-        run_build(mut s, .None)
+        run_build(mut s, world, .None)
         out.push(s)
     }
 
     fn actions(_m: Self, s: State, mut out: Vec<Action>) {
-        if s.edits > 0u64 {
-            out.push(.Build)
-        }
-        if s.edits == 1u64 && !s.interrupted {
-            for steps in [0u64, 1u64, 9u64] {
-                out.push(.Interrupt(steps))
+        for other_options in [false, true] {
+            for t in FILES_T {
+                for file in FILES_S {
+                    for a in PAGES {
+                        let world = World { a, s: file, t, other_options }
+                        out.push(.Build(world))
+                        if s.interrupted < MAX_INTERRUPTED {
+                            for steps in [0u64, 1u64, 9u64] {
+                                out.push(.Interrupt(world, steps))
+                            }
+                        }
+                    }
+                }
             }
         }
-        if s.edits == MAX_EDITS {
-            return
-        }
-        let pages: Vec<PageA> = [
-            .Absent, .Text, .OtherText, .OtherHeading, .Shown, .Truncated, .Partial, .OtherOutput, .Renamed, .RenamedOtherOutput,
-        ]
-        for a in pages {
-            if a != s.world.a { out.push(.SetA(a)) }
-        }
-        let files_s: Vec<FileS> = [.Missing, .Good, .Broken]
-        for file in files_s {
-            if file != s.world.s { out.push(.SetS(file)) }
-        }
-        let files_t: Vec<FileT> = [.Missing, .Good, .Cyclic]
-        for file in files_t {
-            if file != s.world.t { out.push(.SetT(file)) }
-        }
-        out.push(.SwitchOptions)
     }
 
     fn step(_m: Self, s: State, action: Action) -> Option<State> {
         let next = s.clone()
         match action {
-            .Build => run_build(mut next, .None),
-            .Interrupt(steps) => run_build(mut next, .Some(steps)),
-            _ => {
-                next.edits += 1u64
-                match action {
-                    .SetA(a) => { next.world.a = a },
-                    .SetS(file) => { next.world.s = file },
-                    .SetT(file) => { next.world.t = file },
-                    _ => { next.world.other_options = !next.world.other_options },
-                }
-            },
+            .Build(world) => run_build(mut next, world, .None),
+            .Interrupt(world, steps) => run_build(mut next, world, .Some(steps)),
         }
         .Some(next)
     }
@@ -485,7 +468,7 @@ test "formal: every build of the small site equals a clean build" {
         _ => "INCONCLUSIVE",
     }
     // The exact size shows that no part of the site or its actions went missing.
-    if result != "PROVED 881552 states 4926976 edges" {
+    if result != "PROVED 28196 states 6595920 edges" {
         std.test.fail_msg(result)
     }
     assert result.starts_with("PROVED")

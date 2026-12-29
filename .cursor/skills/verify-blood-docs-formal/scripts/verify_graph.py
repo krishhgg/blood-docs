@@ -1,5 +1,6 @@
 """Model-check pkg/graph, then require the check to catch each broken variant."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,10 @@ import time
 SKILL = Path(__file__).resolve().parents[1]
 STAGER = SKILL.parent / "verify-blood-docs/scripts/verify-blood-docs.sh"
 BLOOD = os.environ.get("BLOOD_BIN", "blood")
-PROVED = "PROVED 881552 states 4926976 edges"
+SOURCE = "pkg/graph/src/graph.blood"
+# Checks that run at the same time. Each needs one core and under 300 MB of memory.
+JOBS = 4
+PROVED = "PROVED 28196 states 6595920 edges"
 TEST = "bdocs.graph.formal: every build of the small site equals a clean build"
 
 CACHEABLE = "is_cacheable: facts.is_cacheable && !facts.has_errors,"
@@ -32,10 +36,10 @@ VARIANTS = [
      "wrong-output a.html after SetT(Missing), Build"),
     ("cache a page with errors",
      [(CACHEABLE, "is_cacheable: facts.is_cacheable || facts.has_errors,")],
-     "bad-page-reused after SetS(Broken), Interrupt(0), Build"),
+     "wrong-navigation after SetS(Broken), Build, SetS(Good), Build"),
     ("cache a truncated page",
      [(CACHEABLE, "is_cacheable: !facts.has_errors,")],
-     "bad-page-reused after SetA(Truncated), Interrupt(0), Build"),
+     "bad-page-reused after SetA(Truncated), Build, Build"),
     ("ignore an options change",
      [("    buf.push_bytes(env.options.bytes)\n", "")],
      "wrong-output a.html after SwitchOptions, Build"),
@@ -62,11 +66,11 @@ VARIANTS = [
      "wrong-navigation after SetA(Shown), Build"),
     ("trust navigation that an interrupted build was writing",
      [("        g.built_navigation = .None\n", "")],
-     "wrong-navigation after SetA(Shown), Interrupt(1), SetA(Absent), Build"),
+     "wrong-navigation after SetA(Shown), Interrupt(1), SetA(Text), Build"),
     ("trust facts that may be incomplete",
      [("node.unsure = node.unsure || (node.tainted && node.compiled.is_some())", "node.unsure = false")],
-     "bad-page-reused after SetA(Truncated), Interrupt(0), Build"),
-    ("miss that a page's facts became complete",
+     "bad-page-reused after SetA(Truncated), Build, Build"),
+    ("miss that a page's facts became incomplete",
      [("was_cacheable != next.is_cacheable || g.nodes[at].stale", "g.nodes[at].stale")],
      "digest after SetA(Partial), Build"),
     ("trust outputs that an interrupted build was writing", [(MARK_WRITTEN, "")],
@@ -86,16 +90,49 @@ def check(work):
     found = re.search(r"^(PROVED|VIOLATED) .*$", run.stdout, re.MULTILINE)
     if run.returncode != 1 or not found:
         raise SystemExit(f"Model did not run ({run.returncode})\n{run.stdout}")
-    # `SetT { 0: FileT.Missing }` reads better as `SetT(Missing)`.
-    text = found[0].replace(" AFTER [", " after ").rstrip("]")
-    return re.sub(r"Action\.(\w+)(?: \{ 0: (?:\w+\.)?(\w+) \})?",
-                  lambda m: m[1] + (f"({m[2]})" if m[2] else ""), text)
+    if found[1] == "PROVED":
+        return found[0]
+    return "VIOLATED " + shorten(found[0])
 
 
-def require(label, result, expected):
-    if result != expected:
-        raise SystemExit(f"{label}: expected {expected}\ngot {result}")
-    print(f"{label}: {result}", flush=True)
+# One step of a counterexample: a build of the site with these files.
+STEP = re.compile(r"Action\.(Build|Interrupt) \{ 0: World \{ a: PageA\.(\w+), s: FileS\.(\w+), t: FileT\.(\w+), "
+                  r"other_options: (\w+) \}(?:, 1: (\d+))? \}")
+
+
+def shorten(result):
+    """Write each step as what changed since the last one, such as `SetT(Missing), Build`."""
+    problem, trace = result.removeprefix("VIOLATED ").split(" AFTER ")
+    before = ("Text", "Good", "Good", "false")
+    steps = []
+    for step in STEP.finditer(trace):
+        after = step.group(2, 3, 4, 5)
+        for name, old, new in zip(("SetA", "SetS", "SetT", "SwitchOptions"), before, after):
+            if old != new:
+                steps.append(name if name == "SwitchOptions" else f"{name}({new})")
+        steps.append(step[1] if step[1] == "Build" else f"Interrupt({step[6]})")
+        before = after
+    return f"{problem} after {', '.join(steps)}"
+
+
+def stage(work):
+    """Copy the workspace, with the model in place of the graph's own tests."""
+    subprocess.run(["bash", STAGER, "stage", work], check=True, stdout=subprocess.DEVNULL)
+    # The staged bench package needs an entry point before the workspace can load.
+    (work / "pkg/bench/src/main.blood").write_text("namespace bdocs.bench\n\npub fn main() -> u8 { 0u8 }\n")
+    source = work / SOURCE
+    for tests in source.parent.glob("*_tests.blood"):
+        tests.unlink()
+    shutil.copyfile(SKILL / "fixtures/graph_model.blood", source.parent / "model_tests.blood")
+
+
+def break_source(original, name, edits):
+    broken = original
+    for before, after in edits:
+        if original.count(before) != 1:
+            raise SystemExit(f"Expected one place to {name}: {before}")
+        broken = broken.replace(before, after)
+    return broken
 
 
 def main():
@@ -104,26 +141,33 @@ def main():
     if version.split()[:2] != ["blood", "0.0.23"]:
         raise SystemExit(f"Expected Blood 0.0.23, got {version}")
     with tempfile.TemporaryDirectory(prefix="bdocs-graph-") as scratch:
-        work = Path(scratch)
-        subprocess.run(["bash", STAGER, "stage", work], check=True)
-        # The staged bench package needs an entry point before the workspace can load.
-        (work / "pkg/bench/src/main.blood").write_text("namespace bdocs.bench\n\npub fn main() -> u8 { 0u8 }\n")
-        source = work / "pkg/graph/src/graph.blood"
-        for tests in source.parent.glob("*_tests.blood"):
-            tests.unlink()
-        shutil.copyfile(SKILL / "fixtures/graph_model.blood", source.parent / "model_tests.blood")
-        original = source.read_text()
-        require("clean", check(work), PROVED)
-        for name, edits, expected in VARIANTS:
-            broken = original
-            for before, after in edits:
-                if original.count(before) != 1:
-                    raise SystemExit(f"Expected one place to {name}: {before}")
-                broken = broken.replace(before, after)
-            source.write_text(broken)
-            require(f"caught '{name}'", check(work), f"VIOLATED {expected}")
-        source.write_text(original)
-        require("clean again", check(work), PROVED)
+        clean = Path(scratch) / "clean"
+        clean.mkdir()
+        stage(clean)
+        original = (clean / SOURCE).read_text()
+        copy = Path(scratch) / "copy"
+        shutil.copytree(clean, copy, symlinks=True)
+
+        # Every variant gets its own copy, so none can affect another or the clean run.
+        def run(at):
+            if at < 0:
+                return check(clean)
+            name, edits, _ = VARIANTS[at]
+            work = Path(scratch) / f"variant-{at}"
+            shutil.copytree(copy, work, symlinks=True)
+            (work / SOURCE).write_text(break_source(original, name, edits))
+            result = check(work)
+            shutil.rmtree(work)
+            return result
+
+        with ThreadPoolExecutor(JOBS) as pool:
+            results = list(pool.map(run, range(-1, len(VARIANTS))))
+
+        expected = [("clean", PROVED)] + [(f"caught '{name}'", f"VIOLATED {want}") for name, _, want in VARIANTS]
+        for (label, want), result in zip(expected, results):
+            if result != want:
+                raise SystemExit(f"{label}: expected {want}\ngot {result}")
+            print(f"{label}: {result}", flush=True)
     print(f"Caught {len(VARIANTS)} variants in {time.monotonic() - start:.1f}s")
 
 
