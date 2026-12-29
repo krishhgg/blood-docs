@@ -65,18 +65,25 @@ priv struct Pending {
 
 /// Whether an arrow function that begins without a sure sign may have a return type. TypeScript
 /// passes the same flag down, as `allowReturnTypeInArrowFunction`.
-@derive(Copy)
+///
+/// In `a ? (b) : c => d` TypeScript also tries `(b): c => d`, and keeps that if another `:` follows.
+@derive(Copy, Eq, Hash)
 priv enum Returns {
     Allowed,
     /// In the first branch of a condition, whose `:` comes next.
     Refused,
-    /// After an `=>` at `unsure_at`.
+    /// In the second branch, up to the `=>` at this offset, where TypeScript's return type would end.
+    Before(u64),
+    /// After that `=>`.
     Unsure,
 }
 
 priv struct Label {
     priv name: str,
     priv is_loop: bool,
+    priv start: u64 = NO_POS,
+    /// Where the statement after the colon begins.
+    priv body: u64 = NO_POS,
 }
 
 priv struct NameEntry {
@@ -106,11 +113,6 @@ priv struct Parser {
     /// An arrow function can only begin here, at the start of an assignment expression.
     priv arrow_at: u64 = NO_POS,
     priv arrow_returns: Returns = .Allowed,
-    /// What the next assignment expression allows. Reading one sets it back to `Allowed`.
-    priv returns: Returns = .Allowed,
-    /// The `=>` in `a ? (b) : c => d`, where TypeScript would take `: c` as a return type if another
-    /// `:` came later.
-    priv unsure_at: u64 = NO_POS,
     priv labels: Vec<Label> = [],
     /// Inside `extends` of a conditional type, a further `extends` belongs to the outer one.
     priv no_conditional: bool = false,
@@ -119,9 +121,8 @@ priv struct Parser {
     /// Results of guesses that need not be made again.
     priv guessed: Map<GuessKey, u64>,
     priv remembers: bool,
-    /// Labels from `label_run_from` on all belong to the statement at `label_run_end`.
-    priv label_run_from: u64 = 0u64,
-    priv label_run_end: u64 = NO_POS,
+    /// Each `<` here is never closed, whatever is read. See `find_unclosed`.
+    priv unclosed: Set<u64>,
     priv class_depth: u64 = 0u64,
     priv private_names: Vec<PrivateName> = [],
 }
@@ -370,7 +371,9 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// Some TypeScript can be read in two ways, such as `a < b, c > (d)`. The parser tries one and goes
 /// back if it fails. All of that together may cover 16 times the input plus 1 MiB. Code past that
 /// gives `BD_JS_LIMIT`. Failed guesses are remembered, so flat code of any length stays far below
-/// that. It takes dozens of such places inside each other around much other code.
+/// that. It takes dozens of such places inside each other around much other code. More than 512
+/// comparisons in one list, `a < b, a < b`, look nested too. They are told apart unless JSX or a
+/// regular expression is among them, which gives `BD_JS_LIMIT` as well.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
     // Node IDs have 32 bits, and no byte leads to more than four nodes.
@@ -386,6 +389,7 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         typescript: options.typescript,
         max_depth: options.limits.max_depth,
         guessed: Map.new(),
+        unclosed: Set.new(),
         remembers: options.remember_guesses,
     }
     match try parse_program(mut p) {

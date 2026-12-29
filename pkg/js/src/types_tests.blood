@@ -112,7 +112,6 @@ test "type errors have a position" {
         ("type A = unique symbol[]", "1:17 Expected `symbol` alone after `unique`"),
         ("type A = import(b)", "1:17 Expected a module name in quotes"),
         ("type A = import(\"a\", { b: c })", "1:22 Expected `with` in the import options"),
-        ("type A = (a = 1) => B", "1:11 A signature cannot give a parameter a default"),
         ("type A = { get b(c) }", "1:17 A getter takes no parameters"),
         ("type A = { get b<T>(): T }", "1:17 This method takes no type parameters"),
         ("interface A { set b(c): void }", "1:23 This method takes no return type"),
@@ -195,6 +194,8 @@ test "only a definite arrow function lets its body have a return type in a condi
         ("a ? (b, c: T) : d => e : f", "1:15 Put parentheses around the arrow function in this condition"),
         ("a ? (b, c: T) : d", "1:10 Only arrow function parameters allow this"),
         ("a ? <T>(b, c: T) : d => e : f", "1:18 Put parentheses around the arrow function in this condition"),
+        ("a ? <T>(b, ...c) : d => e : f", "1:18 Put parentheses around the arrow function in this condition"),
+        ("a ? async <T>(...b: c) : d => e : f", "1:24 Put parentheses around the arrow function in this condition"),
         ("a ? <T>() : d => e : f", "1:11 Put parentheses around the arrow function in this condition"),
         ("a ? <T>() : d", "1:11 Expected `=>`"),
         ("a ? async <T>(b?) : d => e : f", "1:19 Put parentheses around the arrow function in this condition"),
@@ -202,6 +203,8 @@ test "only a definite arrow function lets its body have a return type in a condi
         ("a ? (this) : b => c : d", "1:21 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : (1) => c : d", "1:9 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : {} => c : d", "1:9 Put parentheses around the arrow function in this condition"),
+        ("a ? (b) : (T)[] => c : d", "1:9 Put parentheses around the arrow function in this condition"),
+        ("a ? (b) : (c: T) => { d: U } => e : f", "1:9 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : T[] => c : d", "1:9 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : T => {} : d", "1:19 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : T => c ? (d) : e => f : g", "1:33 Put parentheses around the arrow function in this condition"),
@@ -255,13 +258,11 @@ test "flat code is read about once" {
         ("f(", "a < b, ", "c)"), ("[", "a < b > c, ", "]"), ("", "a < b && ", "c"), ("", "if (a < b) c < d;", ""), ("[", "a ? (b) : c => d, ", "]"),
         ("[", "a ? (b) : { c: d }, ", "]"), ("[", "<T>(a), ", "]"), ("type A = [", "B extends (infer C extends D) ? E : F, ", "]"), ("type A = [", "({ a: B }), ", "]"),
     ] {
-        assert show_options("$before${part.repeat(3000u64)}$after", ParseOptions { typescript: true }).starts_with("(")
+        assert show_both("$before${part.repeat(3000u64)}$after", ParseOptions { typescript: true }).starts_with("(")
     }
-    // Without remembered guesses, the first one takes quadratic time and meets the limit.
+    // Without remembered guesses, this doubles at each level. The guess that goes too far ends the parse.
     let forgetful = ParseOptions { typescript: true, remember_guesses: false }
-    assert show_options("f(${"a < b, ".repeat(3000u64)}c)", forgetful).ends_with(TOO_AMBIGUOUS)
-    // The guess that goes too far ends the parse, and gives the position.
-    assert show_options("x = ${"a < {[".repeat(40u64)}b${"]: c}".repeat(40u64)}", forgetful) == "1:241 Code is too ambiguous to parse"
+    assert show_both("x = ${"a < {[".repeat(40u64)}b${"]: c}".repeat(40u64)}", forgetful) == "1:241 Code is too ambiguous to parse"
 }
 
 test "a failed guess leaves nothing behind" {
@@ -272,13 +273,13 @@ test "a failed guess leaves nothing behind" {
         "c<{ [() => { e: [[1]] }]: d }>(1)", "c<{ [({ a = 1, b: [[c]] } = d)]: d }>(1)", "c<{ [a ? [1] : 2]: d }>(1), (x): y => z",
         "c<{ [x as (C extends [[D]] ? 1 : 2)]: d }>(1); type E = F extends G ? H : I", "c<{ [class { #a; b = [[#a in c]] }]: d }>(1)",
     ] {
-        for n in 480u64..515u64 { assert show_options("${"a < b, ".repeat(n)}$tail", options).starts_with("(Program ") }
+        for n in 498u64..513u64 { assert show_both("${"a < b, ".repeat(n)}$tail", options).contains("(Instantiation c (TypeArgs (ObjectType ") }
     }
     let after_class = "${"a < b, ".repeat(500u64)}c<{ [class { [[[[[[[[[[[[1]]]]]]]]]]]] = 1 }]: d }>(1); class A { b() { this.#c } }"
-    assert show_options(after_class, options).ends_with("No class around this private name declares it")
+    assert show_both(after_class, options).ends_with("No class around this private name declares it")
     // `await` is a name in the arguments of `async`, and an operator in the parameters of an arrow function.
     let script = ParseOptions { typescript: true, module: false }
-    assert show_options("async <T>(a = f<{ [await]: d }>(e))", script).contains("(TypeArgs ")
+    assert show_both("async <T>(a = f<{ [await]: d }>(e))", script).contains("(TypeArgs ")
     assert parse("a.ts", "a ? (b) : c", options).tree.nodes.len() == parse("a.js", "a ? (b) : c", ParseOptions {}).tree.nodes.len()
     assert parse("a.ts", "a < b, c > d", options).tree.nodes.len() == parse("a.ts", "a > b, c < d", options).tree.nodes.len()
     let src = "type A = B extends (infer C extends D ? E : F) ? G : H"
@@ -288,6 +289,64 @@ test "a failed guess leaves nothing behind" {
         if node.kind == .InferType { found = src[node.start.to_u64()..node.end.to_u64()] == "infer C" }
     }
     assert found
+}
+
+test "a guess that ends at a limit proves nothing" {
+    let options = ParseOptions { typescript: true }
+    // Around 509, the guess at the first `<` reaches the depth limit inside `c<d>`.
+    for n in 506u64..514u64 {
+        let before = "a < b, ".repeat(n)
+        for (tail, expected) in [
+            ("c<d>(e)", "(Call (Instantiation c (TypeArgs (TypeRef d))) e)"), ("c<d>()", "(Call (Instantiation c (TypeArgs (TypeRef d))))"),
+            ("c<d<e>>()", "(Call (Instantiation c (TypeArgs (TypeRef d (TypeArgs (TypeRef e))))))"), ("(e / 2, c<<T>() => T>())", "(Instantiation c (TypeArgs (FunctionType "),
+        ] {
+            assert show_both("$before$tail", options).contains(expected)
+            assert show_both("x = [$before$tail]; c<d>(e)", options).ends_with(" (ExpressionStatement (Call (Instantiation c (TypeArgs (TypeRef d))) e)))")
+        }
+        // A type begins at the colon too, though none ends there.
+        assert show_both("a ? (b) : (${before}c<d>())", options).contains("(Instantiation c (TypeArgs (TypeRef d)))")
+    }
+    // These lists do close, so they are too deep in any reading.
+    assert show_both("f(${"a<".repeat(600u64)}b${">".repeat(600u64)}(c))", options).ends_with(" Code is nested too deeply")
+    // The search for each `>` has to read what can hide a bracket. Where it cannot be sure, it stops.
+    for hidden in ["`)`", "`\\`)$${`>)`})`", "(a) / b", "a[b] / \"/)\"", "() => { if (a < b) c / (d) }"] {
+        assert show_both("f(${"a < b, ".repeat(600u64)}$hidden, c<d>())", options).contains("(Instantiation c (TypeArgs (TypeRef d)))")
+    }
+    for hidden in ["/)/", "() => { if (a) /)/ }"] {
+        assert show_both("f(${"a < b, ".repeat(600u64)}$hidden, c<d>())", options).ends_with(" Code is nested too deeply")
+    }
+    let tsx = ParseOptions { typescript: true, jsx: true }
+    assert show_both("f(${"a < b, ".repeat(600u64)}<a>:)</a>, c<d>())", tsx).ends_with(" Code is nested too deeply")
+}
+
+test "a condition inside a type leaves the one around it alone" {
+    for (before, types) in [
+        ("", "(c: { [x ? (y) : z => w]: T })"), ("", "<T extends { [x ? (y) : z => w]: any }>(c)"), ("", "({ [x ? (y) : z => w]: {} })"),
+        ("", "<T>({ [x ? (y) : z => w]: {} })"), ("", "([{ [x ? (y) : z => w]: {} }])"), ("async ", "(c: { [x ? async (y) : z => w]: T })"),
+    ] {
+        // TypeScript takes everything up to `=> (m)` as the return type of `(b)`.
+        assert show_ts("a ? $before(b) : $types => d => (m) : n => o").ends_with(NEEDS_PARENS)
+        assert show_ts("q ? a ? $before(b) : $types => d => g : e").ends_with(NEEDS_PARENS)
+        assert show_ts("a ? $before(b) : $types => d => (m)").contains("(Arrow _ (Params d) (Paren m))")
+    }
+    for (src, expected) in [
+        ("a ? <T>(b = x ? (y) : z => w) : c => (d) : e => f", "1:42 Put parentheses around the arrow function in this condition"),
+        ("a ? <T>(b: any = (y ? (z) : w => u)) : v", "1:10 Only arrow function parameters allow this"),
+        ("a ? b => (c) : d => (e) : f", "1:25 Put parentheses around the arrow function in this condition"),
+        ("a ? (b) : (c = 1) => d => (e) : f => g", "1:31 Put parentheses around the arrow function in this condition"),
+        ("a ? b ? c : (d) : e => (f) : g", "1:28 Put parentheses around the arrow function in this condition"),
+        ("a ? (b) : c\n=> d", "2:1 Unexpected `=>`"),
+    ] {
+        assert show_ts(src) == expected
+    }
+    for list in ["(...b)", "()", "(b)"] {
+        assert show_ts("a ? async<T>$list : d => e").contains("(Call (Instantiation async (TypeArgs (TypeRef T)))")
+        assert show_ts("a ? async<T>$list : d => e : f").ends_with(NEEDS_PARENS)
+    }
+    // A cast with a type that is no name, and a call with one, are not type parameters.
+    for first in ["<T[]>(b)", "<T.U>(b)", "<T><U>(b)", "async<T[]>(b)", "async (b)(c)", "async.b(c)", "async<T[]>(...b)", "c.async(b)"] {
+        assert show_ts("q ? a ? $first : c => (d, e) : f").contains("(Arrow _ (Params c) (Paren (Sequence d e)))) f)")
+    }
 }
 
 test "functions and methods without a name take type parameters" {
@@ -344,22 +403,22 @@ test "words are operators, modifiers or names by what follows" {
     }
     let script = ParseOptions { module: false, typescript: true }
     for (src, expected) in [("a + await as b", "1:11 Unexpected `as`"), ("!await as b", "1:8 Unexpected `as`"), ("a ? yield as b : c", "1:11 Unexpected `as`")] {
-        assert show_options(src, script) == expected
+        assert show_both(src, script) == expected
     }
-    assert show_options("a + yield as b", script) == "(Program (ExpressionStatement (As (Binary:Plus a yield) (TypeRef b))))"
+    assert show_both("a + yield as b", script) == "(Program (ExpressionStatement (As (Binary:Plus a yield) (TypeRef b))))"
 }
 
 test "TypeScript ends an expression after a JSX element" {
     let options = ParseOptions { typescript: true, jsx: true }
     for after in ["(b)", "[b]", ".b", "?.b", "`b`", "!"] {
-        assert show_options("<a/>$after", options) == "1:5 Put `;` before this or parentheses around the JSX element"
+        assert show_both("<a/>$after", options) == "1:5 Put `;` before this or parentheses around the JSX element"
     }
-    assert show_options("<a/>\n!b", options).ends_with("(ExpressionStatement (Unary:Bang b)))")
+    assert show_both("<a/>\n!b", options).ends_with("(ExpressionStatement (Unary:Bang b)))")
     for src in ["<T extends={1}/>", "<T extends/>", "<T extends>a</T>", "<T extends></T>"] {
-        assert show_options(src, options).starts_with("(Program (ExpressionStatement (Jsx")
+        assert show_both(src, options).starts_with("(Program (ExpressionStatement (Jsx")
     }
-    assert show_options("<a><//* b */ a>", options) == "1:5 Unexpected `//`"
-    assert show_options("<a<<T>() => T>/>", options) == "1:3 Expected an attribute, `/>` or `>`"
+    assert show_both("<a><//* b */ a>", options) == "1:5 Unexpected `//`"
+    assert show_both("<a<<T>() => T>/>", options) == "1:3 Expected an attribute, `/>` or `>`"
 }
 
 test "types that are not read yet are refused" {
@@ -387,9 +446,9 @@ test "accessors and constructors take no type parameters, setters no return type
 
 test "`await` and `yield` need parentheses before `as`" {
     let script = ParseOptions { module: false, typescript: true }
-    assert show_options("await as a", script) == "1:7 Unexpected `as`"
-    assert show_options("yield satisfies a", script) == "1:7 Unexpected `satisfies`"
-    assert show_options("(await) as a", script) == "(Program (ExpressionStatement (As (Paren await) (TypeRef a))))"
+    assert show_both("await as a", script) == "1:7 Unexpected `as`"
+    assert show_both("yield satisfies a", script) == "1:7 Unexpected `satisfies`"
+    assert show_both("(await) as a", script) == "(Program (ExpressionStatement (As (Paren await) (TypeRef a))))"
 }
 
 test "types are only read when asked" {

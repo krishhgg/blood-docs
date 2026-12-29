@@ -386,13 +386,12 @@ priv fn parse_labeled(mut p: Parser, position: Position) -> u64 fails { SyntaxEr
         if p.labels[i].name == name { fail syntax_error(start, "This label is already in use") }
     }
     // Several labels can stand before one loop, and `continue` accepts each of them.
-    if p.label_run_end != start { p.label_run_from = p.labels.len() }
-    p.label_run_end = p.token.start
-    if at_word(p, .For) || at_word(p, .While) || at_word(p, .Do) {
-        for i in p.label_run_from..p.labels.len() { p.labels[i].is_loop = true }
-        p.labels.push(Label { name, is_loop: true })
-    } else {
-        p.labels.push(Label { name, is_loop: false })
+    let is_loop = at_word(p, .For) || at_word(p, .While) || at_word(p, .Do)
+    p.labels.push(Label { name, is_loop, start, body: p.token.start })
+    let i = p.labels.len() - 1u64
+    while is_loop && i > 0u64 && p.labels[i - 1u64].body == p.labels[i].start {
+        i -= 1u64
+        p.labels[i].is_loop = true
     }
     add(mut p, mut list, parse_statement(mut p, if position is .List | .Label { .Label } else { .Other }, false)?)
     p.labels.truncate(p.labels.len() - 1u64)
