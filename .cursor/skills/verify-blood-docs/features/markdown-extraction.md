@@ -25,7 +25,7 @@ Call `compile_with_components(path, src, opts, registry)` with `dialect: .Mdx` a
 
 Call `compile_with_fences(path, src, opts)` to inventory languages or read the original metadata. Each `CodeFence` in `fences` has half-open UTF-8 spans into `src`. The `block` starts on the first backtick or tilde and stops before the line break of the last line in the parser event. It can include container prefixes on subsequent lines. An unclosed fence can extend to EOF. The compiler makes no claim about a closing marker or a contiguous code body.
 
-Use `info.slice_of(src)` for the exact bytes after the opening run, including leading and trailing spaces and tabs. Empty info has a zero-length span immediately after the run. Whitespace alone has a nonempty span. The separate `language` matches the HTML renderer. It decodes escapes and entities, skips leading bytes through ASCII space, takes the first token and keeps ASCII letters, digits, `_`, `+` and `-`. For example, `js{2}` yields `js2`. No metadata or aliases are interpreted.
+Use `info.slice_of(src)` for the exact bytes after the opening run, including leading and trailing spaces and tabs. Empty info has a zero-length span immediately after the run. Whitespace alone has a nonempty span. The separate `language` matches the HTML renderer. It decodes escapes and entities, skips leading bytes through ASCII space, takes the first token and keeps ASCII letters, digits, `_`, `+` and `-`. For example, `js{2}` yields `js2`. No metadata or aliases are interpreted. With `syntax_highlight` on, the language is read as [Syntax Highlighting](syntax-highlighting.md) describes, so `js{2}` yields `js`.
 
 ## Driving it with verify-blood-docs.sh
 

@@ -1,0 +1,128 @@
+namespace bdocs.compiler
+
+// A longer line stays plain, so one huge line cannot build a token list far larger than
+// the page is allowed to become.
+priv const MAX_HIGHLIGHTED_LINE_BYTES: u64 = 16_384u64
+
+/// Opening tag for a token class, or an empty string when the text needs no span.
+/// Punctuation, operators and variables take the color of the block. They are most of the
+/// tokens on a page, and their tags would outweigh the code itself.
+priv fn tone_open(tone: syntax.Tone) -> str {
+    match tone {
+        .Plain | .Space | .Punctuation | .Operator | .Variable => "",
+        .Keyword => "<span class=\"tok-kw\">",
+        .StringLit => "<span class=\"tok-str\">",
+        .Comment => "<span class=\"tok-cmt\">",
+        .Number => "<span class=\"tok-num\">",
+        .Type => "<span class=\"tok-ty\">",
+        .Function => "<span class=\"tok-fn\">",
+        .Property => "<span class=\"tok-prop\">",
+        .Parameter => "<span class=\"tok-param\">",
+        .Constant => "<span class=\"tok-const\">",
+        .Addition => "<span class=\"tok-add\">",
+        .Deletion => "<span class=\"tok-del\">",
+        .Info => "<span class=\"tok-info\">",
+    }
+}
+
+priv const SPAN_CLOSE: str = "</span>"
+
+/// Writes one block. `run` is the pending text of one tone. Neighbors of the same tone
+/// join it, including across blanks, so a page does not pay for a span per token.
+@derive(Copy)
+priv struct CodeWriter {
+    priv max_len: u64,
+    priv run_start: u64 = 0u64,
+    priv run_end: u64 = 0u64,
+    priv tone: syntax.Tone = .Plain,
+}
+
+// False when the text cannot fit. The caller owns the rollback.
+priv fn CodeWriter.put(w: CodeWriter, mut buf: html.Buffer, code: str, from: u64, to: u64, open: str) -> bool {
+    if from == to { return true }
+    let tags = if open.is_empty() { 0u64 } else { open.len() + SPAN_CLOSE.len() }
+    if buf.len() + tags + (to - from) > w.max_len { return false }
+    buf.raw_trusted(open)
+    buf.text(code[from..to])
+    if !open.is_empty() { buf.raw_trusted(SPAN_CLOSE) }
+    buf.len() <= w.max_len
+}
+
+// Write the pending run and the blanks after it, up to `to`.
+priv fn CodeWriter.flush(mut w: CodeWriter, mut buf: html.Buffer, code: str, to: u64) -> bool {
+    let ok = w.put(mut buf, code, w.run_start, w.run_end, tone_open(w.tone))
+        && w.put(mut buf, code, w.run_end, to, "")
+    w.run_start = to
+    w.run_end = to
+    w.tone = .Plain
+    ok
+}
+
+priv fn CodeWriter.token(mut w: CodeWriter, mut buf: html.Buffer, code: str, start: u64, end: u64, tone: syntax.Tone) -> bool {
+    if tone == .Space { return true }
+    let shown = if tone_open(tone).is_empty() { syntax.Tone.Plain } else { tone }
+    if w.tone != shown || w.run_start == w.run_end {
+        if !w.flush(mut buf, code, start) { return false }
+        w.tone = shown
+    }
+    w.run_end = end
+    true
+}
+
+/// Append `code` as escaped HTML with token spans. Removing the tags gives back exactly
+/// the escaped code. An unknown language and any line over 16,384 bytes get no token spans.
+/// Lines are wrapped only for numbers or highlighted lines, and each wrapper holds its own
+/// newline so that copied text keeps it. Returns false once `buf` would exceed `max_len`
+/// bytes, leaving a partial block for the caller to roll back. `code` must not contain NUL.
+priv fn write_highlighted_code(
+    mut buf: html.Buffer,
+    mut spans: Vec<syntax.Span>,
+    code: str,
+    meta: FenceMeta,
+    numbered: bool,
+    max_len: u64,
+) -> bool {
+    let bytes: [u8] = code
+    let len = bytes.len()
+    let wrap = numbered || !meta.lines.is_empty()
+    let lexer = syntax.start(meta.language)
+    let colored = lexer.language != .Plain
+    let w = CodeWriter { max_len }
+    if !colored && !wrap {
+        return w.put(mut buf, code, 0u64, len, "")
+    }
+    let at = 0u64
+    let number = 1u64
+    let range = 0u64
+    while at < len {
+        let newline = std.bytes.find_byte(bytes, at, len, '\n')
+        let next = if newline < len { newline + 1u64 } else { len }
+        if wrap {
+            while range < meta.lines.len() && meta.lines[range].last < number { range += 1u64 }
+            let marked = range < meta.lines.len() && meta.lines[range].first <= number
+            buf.raw_trusted(if marked { "<span class=\"bdocs-line bdocs-line-hl\">" } else { "<span class=\"bdocs-line\">" })
+        }
+        if colored {
+            let line = code[at..newline]
+            if line.len() <= MAX_HIGHLIGHTED_LINE_BYTES {
+                spans.clear()
+                syntax.lex_line(mut lexer, line, mut spans)
+                for span in spans {
+                    if !w.token(mut buf, code, at + span.start, at + span.end, span.tone) { return false }
+                }
+            } else if !w.token(mut buf, code, at, newline, .Plain) {
+                // The lexer keeps its state, so a string or comment that was open before
+                // this line is still open after it.
+                return false
+            }
+        }
+        if wrap {
+            if !w.flush(mut buf, code, next) { return false }
+            buf.raw_trusted(SPAN_CLOSE)
+            if buf.len() > max_len { return false }
+        }
+        at = next
+        number += 1u64
+    }
+    w.flush(mut buf, code, len)
+}
