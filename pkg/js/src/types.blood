@@ -16,8 +16,6 @@ priv struct Checkpoint {
     priv class_depth: u64,
     priv private_names: u64,
     priv no_conditional: bool,
-    priv arrow_at: u64,
-    priv arrow_returns: Returns,
 }
 
 /// What a guess looked for. Its result is remembered, because nested guesses would otherwise double
@@ -56,8 +54,7 @@ priv fn checkpoint(p: Parser) -> Checkpoint {
     Checkpoint {
         token: p.token, last_end: p.last_end, nodes: p.nodes.len(), depth: p.depth, ctx: p.ctx, pending: p.pending,
         labels: p.labels.len(), class_depth: p.class_depth, private_names: p.private_names.len(),
-        no_conditional: p.no_conditional, arrow_at: p.arrow_at,
-        arrow_returns: p.arrow_returns,
+        no_conditional: p.no_conditional,
     }
 }
 
@@ -78,8 +75,6 @@ priv fn rewind(mut p: Parser, c: Checkpoint) fails { SyntaxError } {
     p.class_depth = c.class_depth
     p.private_names.truncate(c.private_names)
     p.no_conditional = c.no_conditional
-    p.arrow_at = c.arrow_at
-    p.arrow_returns = c.arrow_returns
 }
 
 priv fn is_spent(p: Parser) -> bool { p.rewound > p.src.len() * 16u64 + 1_048_576u64 }
@@ -158,9 +153,15 @@ priv enum Opened {
     Hole,
 }
 
-/// Finds each `<` from `start` on that has no `>` before the bracket, statement or file around it
-/// ends, as every list of type arguments has. Skims tokens up to the end of the first `<` or of what is
-/// around it, and stops where it cannot tell them from a regular expression or from JSX text.
+/// Finds each `<` from `start` on that cannot open a list of type arguments, because the bracket,
+/// statement or file around it ends before a `>` does. A `<` that is not found may have its `>` or not.
+///
+/// This holds in every reading of the text, although the search picks one. Say the list does end in
+/// some reading. Outside brackets it is made of types, which hold no `/` and no JSX, so its tokens are
+/// the same in all readings. Code can only stand in brackets inside it. There the search goes on only
+/// where a `/` surely divides and a `<` surely compares or opens types, and gives up elsewhere, so it
+/// reads those tokens right too. It then has to meet the `>` first. A `>` that compares can only hide
+/// a missing one.
 priv fn find_unclosed(mut p: Parser, start: u64) {
     let open: Vec<Opened> = []
     let last = Token {}
@@ -187,8 +188,9 @@ priv fn find_unclosed(mut p: Parser, start: u64) {
         }
         let t = match try scan_after(p, at) { .Ok(t) => t, .Err(_) => return }
         p.rewound += t.end - at
-        if is_spent(p) || t.kind is .Slash | .SlashEq && !divides { return }
-        if p.jsx && t.kind == .Lt && at != start && !(last.kind is .Ident | .RParen | .RBracket) { return }
+        // After a type, a line break can end the statement.
+        let continues = divides && !t.newline
+        if is_spent(p) || !continues && (t.kind is .Slash | .SlashEq || p.jsx && t.kind == .Lt && at != start) { return }
         at = t.end
         divides = t.kind is .Number | .String | .RBracket || t.kind == .Ident && t.word == .None
         match t.kind {
@@ -837,8 +839,8 @@ priv fn parse_type_assertion(mut p: Parser) -> u64 fails { SyntaxError } {
 /// Reads `<T>(a: T): T => a` from the `<`, or returns 0 when no arrow function is here.
 ///
 /// With JSX, TypeScript decides by the first words. Without it, it guesses, since `<T>(a)` can be a cast.
-priv fn try_generic_arrow(mut p: Parser, start: u64, is_async: bool) -> u64 fails { SyntaxError } {
-    let returns: Returns = if p.jsx { definite_returns(p.arrow_returns) } else { p.arrow_returns }
+priv fn try_generic_arrow(mut p: Parser, start: u64, is_async: bool, arrow: Returns) -> u64 fails { SyntaxError } {
+    let returns: Returns = if p.jsx { definite_returns(arrow) } else { arrow }
     let before = p.pending
     if p.jsx && !begins_type_params(p)? { return 0u64 }
     let key = GuessKey { returns, ..guess_key(p, .GenericArrow, start) }

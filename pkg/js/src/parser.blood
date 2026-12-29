@@ -63,12 +63,14 @@ priv struct Pending {
     priv await_name_at: u64 = NO_POS,
 }
 
-/// Whether an arrow function that begins without a sure sign may have a return type. TypeScript
+/// Whether an arrow function may begin here, and if it does so without a sure sign, have a return type. TypeScript
 /// passes the same flag down, as `allowReturnTypeInArrowFunction`.
 ///
 /// In `a ? (b) : c => d` TypeScript also tries `(b): c => d`, and keeps that if another `:` follows.
 @derive(Copy, Eq, Hash)
 priv enum Returns {
+    /// Only the start of an assignment expression can be an arrow function.
+    NoArrow,
     Allowed,
     /// In the first branch of a condition, whose `:` comes next.
     Refused,
@@ -110,9 +112,6 @@ priv struct Parser {
     priv depth: u64 = 0u64,
     priv ctx: Context = Context {},
     priv pending: Pending = Pending {},
-    /// An arrow function can only begin here, at the start of an assignment expression.
-    priv arrow_at: u64 = NO_POS,
-    priv arrow_returns: Returns = .Allowed,
     priv labels: Vec<Label> = [],
     /// Inside `extends` of a conditional type, a further `extends` belongs to the outer one.
     priv no_conditional: bool = false,
@@ -359,6 +358,20 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
     bdocs.core.Diagnostic.error(error.code, error.message).with_location(path, line, col)
 }
 
+priv fn parser_of(src: str, options: ParseOptions) -> Parser {
+    Parser {
+        src: src.clone(),
+        nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
+        module: options.module,
+        jsx: options.jsx,
+        typescript: options.typescript,
+        max_depth: options.limits.max_depth,
+        guessed: Map.new(),
+        unclosed: Set.new(),
+        remembers: options.remember_guesses,
+    }
+}
+
 /// Parses a JavaScript module or script. `path` only labels the diagnostics.
 ///
 /// Bindings and regular expression patterns are not checked, so a program that declares a name
@@ -372,8 +385,8 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// back if it fails. All of that together may cover 16 times the input plus 1 MiB. Code past that
 /// gives `BD_JS_LIMIT`. Failed guesses are remembered, so flat code of any length stays far below
 /// that. It takes dozens of such places inside each other around much other code. More than 512
-/// comparisons in one list, `a < b, a < b`, look nested too. They are told apart unless JSX or a
-/// regular expression is among them, which gives `BD_JS_LIMIT` as well.
+/// comparisons in one list, `a < b, a < b`, look nested too. They are told apart unless something
+/// among them is or could be JSX or a regular expression, which gives `BD_JS_LIMIT` as well.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
     // Node IDs have 32 bits, and no byte leads to more than four nodes.
@@ -381,17 +394,7 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         let error = SyntaxError { at: 0u64, message: "Input exceeds the byte limit", code: "BD_JS_LIMIT" }
         return ParseResult { diagnostics: [to_diagnostic(path, b, error)] }
     }
-    let p = Parser {
-        src: src.clone(),
-        nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
-        module: options.module,
-        jsx: options.jsx,
-        typescript: options.typescript,
-        max_depth: options.limits.max_depth,
-        guessed: Map.new(),
-        unclosed: Set.new(),
-        remembers: options.remember_guesses,
-    }
+    let p = parser_of(src, options)
     match try parse_program(mut p) {
         .Ok(root) => ParseResult { tree: Tree { nodes: move p.nodes, root } },
         .Err(error) => ParseResult { diagnostics: [to_diagnostic(path, b, error)] },

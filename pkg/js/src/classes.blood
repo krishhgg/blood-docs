@@ -20,7 +20,7 @@ priv fn parse_class(mut p: Parser, named: bool, is_default: bool) -> u64 fails {
     }
     let derived = eat_word(mut p, .Extends)?
     if derived {
-        let base = parse_postfix(mut p)?
+        let base = parse_postfix(mut p, .NoArrow)?
         refuse_object_error(p)?
         add(mut p, mut list, base)
     } else {

@@ -319,6 +319,35 @@ test "a guess that ends at a limit proves nothing" {
     assert show_both("f(${"a < b, ".repeat(600u64)}<a>:)</a>, c<d>())", tsx).ends_with(" Code is nested too deeply")
 }
 
+test "the search for a missing `>` never takes a list that ends for one that does not" {
+    // In `a < b, c<...>()` the first `<` has no `>`, and the second one has. Where the search gives up,
+    // it finds neither. `]})` would end the brackets around the code if it were read as tokens.
+    let sure: [str] = [
+        "{ [']})']: d }", "{ [`]})`]: d }", "{ [`\\`]})`]: d }", "{ [`$${`]})`}]})`]: d }", "{ [a /* ]}) */]: d }", "{ [a // ]})\n]: d }",
+        "{ [a => b]: d }", "{ [a >= b]: d }", "{ [a >> b]: d }", "{ [a >>>= b]: d }", "{ [a << b]: d }", "{ [a <= b]: d }", "{ [a < b]: d }",
+        "{ [a > b]: d }", "{ [a / b > e / f]: d }", "{ [(a) / b]: d }", "{ [a[b] / 2 / e]: d }", "{ [() => { if (a < b) e / (f) }]: d }",
+        "(a: d) => e", "d<e<f>>", "<T>() => T", "{ a: d; b: e }", "d extends e ? f : g", "`)$${d}]`", "')'", "d /* ) */", "typeof d<e>",
+    ]
+    // Here a `/` or `<` is no operator, or might be none.
+    let unsure: [str] = [
+        "{ [/]})/]: d }", "{ [a => /[/\\]})]/]: d }", "{ [() => { if (a) /]})/ }]: d }", "{ [() => { while (a) /]})/ }]: d }",
+        "{ [() => { let a: b\n/]})/ }]: d }", "{ [() => { let a: b[]\n/]})/ }]: d }", "{ [() => { return /]})/ }]: d }", "{ [() => { {} /]})/ }]: d }",
+    ]
+    let unsure_jsx: [str] = [
+        "{ [<a>])</a>]: d }", "{ [<a b='\\' c=\"])\"/>]: d }", "{ [() => { if (a) <b>])</b> }]: d }", "{ [() => { let a: b\n<e>])</e> }]: d }",
+    ]
+    for (rows, jsx, finds) in [(sure, false, true), (sure, true, true), (unsure, false, false), (unsure, true, false), (unsure_jsx, true, false)] {
+        for row in rows {
+            let src = "a < b, c<$row>()"
+            let options = ParseOptions { typescript: true, jsx }
+            assert show_both(src, options).contains("(Call (Instantiation c (TypeArgs ")
+            let p = parser_of(src, options)
+            find_unclosed(mut p, 2u64)
+            assert "$row: ${p.unclosed.contains(2u64)} ${p.unclosed.contains(8u64)}" == "$row: $finds false"
+        }
+    }
+}
+
 test "a condition inside a type leaves the one around it alone" {
     for (before, types) in [
         ("", "(c: { [x ? (y) : z => w]: T })"), ("", "<T extends { [x ? (y) : z => w]: any }>(c)"), ("", "({ [x ? (y) : z => w]: {} })"),
