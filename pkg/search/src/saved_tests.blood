@@ -96,6 +96,26 @@ test "counts around each step switch correction alike in memory and in files" {
     }
 }
 
+test "several forms of a rare word add up alike in memory and in files" {
+    // Two forms in two sections each are four sections exactly, but add up to two when rounded.
+    for locale in ["", "en"] {
+        let docs: Vec<SearchDocument> = [scoped("other", "", "de", "nothing")]
+        for i in 0u64..4u64 { docs.push(scoped("rare-$i", "0", locale, if i < 2u64 { "handlr" } else { "handlrs" })) }
+        for i in 0u64..80u64 { docs.push(scoped("common-$i", "${i / 64u64}", locale, "handler")) }
+        let index = Index.build(docs.view_of())?
+        let files = index.save()
+        let reader = SearchReader.open(files[0].bytes.view_of())?
+        let query = SearchQuery { text: "handlr", locale: .Some(locale.clone()), limit: 20u64 }
+        let want = index.search(query)
+        assert want.len() == 20u64
+        assert show(search_saved(files.view_of(), mut reader, query)?.view_of()) == show(want.view_of())
+    }
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..4u64 { docs.push(scoped("rare-$i", "", "", if i < 2u64 { "handlr" } else { "handlrs" })) }
+    for i in 0u64..64u64 { docs.push(scoped("common-$i", "", "", "handler")) }
+    assert Index.build(docs.view_of())?.search(SearchQuery { text: "handlr", limit: 20u64 }).len() == 20u64
+}
+
 test "every heading level survives saving" {
     let doc = sample("p", "Title", "Heading", "word")
     doc.sections[0].level = std.u32.MAX
