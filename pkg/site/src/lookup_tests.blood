@@ -280,3 +280,76 @@ test "a scope's own assets are found whatever their extension" {
     assert hrefs(nav, 3u64) == ["/fr/LICENSE", "/fr/app.toml", "/fr/logo.svg", "/NOTICE"]
     assert find_wanted(lookup, site, wanted_link("a.md", "/LICENSE/", "/LICENSE")).is_none()
 }
+
+test "a version's folder names never hide the short form of a published address" {
+    let config = versioned()
+    config.clean_urls = false
+    for swap in [false, true] {
+        let old = page_at("v1/setup.md", "")
+        let new = page_at("top.md", "---\nslug: /v1/setup\n---\n")
+        let pages = if swap { [new, old] } else { [old, new] }
+        let site = plan_site(config, pages, [])
+        assert site.issues.is_empty()
+        let lookup = Lookup.new(site)
+        let published = if swap { 0u64 } else { 1u64 }
+        assert lookup.find(site, "/v1/setup.html") == .Some(.Page { index: published })
+        assert lookup.find(site, "/v1/setup") == .Some(.Page { index: published })
+        assert lookup.find(site, "/legacy/1/setup") == .Some(.Page { index: 1u64 - published })
+    }
+}
+
+test "a sidebar link to a folder never opens a file with the folder's name" {
+    let config = configured([link("/kit.zip", true), link("/kit.zip/", false)])
+    let pages = [page_at("index.md", "")]
+    let site = plan_site(config, pages, ["kit.zip"])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert hrefs(nav, 0u64) == ["/kit.zip"]
+    assert nav.issues.len() == 1u64
+}
+
+/// Which source file each route leads to, for the pages in both orders.
+priv fn found_both_ways(config: bdocs.core.SiteConfig, sources: [(str, str)], routes: [str]) -> Vec<Vec<str>> {
+    let orders: Vec<Vec<str>> = []
+    for reversed in [false, true] {
+        let pages = [page_at(s.0, s.1) for s in sources]
+        if reversed { pages.reverse() }
+        let site = plan_site(config, pages, [])
+        assert site.issues.is_empty()
+        let lookup = Lookup.new(site)
+        let found: Vec<str> = []
+        for route in routes {
+            found.push(match find_wanted(lookup, site, wanted_path(route)) {
+                .Some(.Page { index }) => pages[index].source_path.clone(),
+                .Some(.Draft { index }) => "draft ${pages[index].source_path}",
+                _ => "nothing",
+            })
+        }
+        orders.push(found)
+    }
+    orders
+}
+
+test "the order of the pages never changes where a link leads" {
+    let plain = versioned()
+    plain.clean_urls = false
+    let shorter = found_both_ways(plain, [("v1/setup.html.md", ""), ("v1/setup.md", "")], ["/v1/setup.html", "/v1/setup"])
+    assert shorter == [["v1/setup.md", "v1/setup.md"], ["v1/setup.md", "v1/setup.md"]]
+
+    let nested = found_both_ways(versioned(), [("en/v1/setup.md", ""), ("en/other.md", "---\nslug: /v1/setup\n---\n")], ["/en/v1/setup"])
+    assert nested == [["en/v1/setup.md"], ["en/v1/setup.md"]]
+
+    let moved = [("guide/index.md", "---\nslug: /a\n---\n"), ("guide/README.md", "---\nslug: /b\n---\n")]
+    assert found_both_ways(bdocs.core.SiteConfig.default(), moved, ["/guide/"]) == [["guide/index.md"], ["guide/index.md"]]
+}
+
+test "a published page wins over a draft of the same file in either order" {
+    let config = versioned()
+    config.nav = configured([link("guide.md", false)]).nav
+    for reversed in [false, true] {
+        let pages: Vec<PageSummary> = [page_at("en/guide.md", ""), page_at("guide.md", "---\ndraft: true\n---\n")]
+        if reversed { pages.reverse() }
+        let site = plan_site(config, pages, [])
+        let nav = plan_navigation(config, site, pages, Lookup.new(site))
+        assert nav.issues.is_empty() && hrefs(nav, 0u64) == ["/guide/"]
+    }
+}
