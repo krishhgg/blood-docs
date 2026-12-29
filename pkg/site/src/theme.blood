@@ -7,26 +7,45 @@ pub struct OutputFile {
     pub contents: str,
 }
 
-/// Accepts a configured color or font list only when it cannot end its own declaration.
+/// The functions a value may call. Others, such as `url()` and `image-set()`, can load a file.
+priv fn is_value_function(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "" | "calc" | "color" | "color-mix" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "light-dark" | "oklab" | "oklch"
+            | "rgb" | "rgba" | "var" => true,
+        _ => false,
+    }
+}
+
+/// Accepts a configured color or font list only when it can neither end its own declaration nor
+/// load anything. Quotes and brackets must pair up the way CSS reads them.
 priv fn is_css_value(value: str) -> bool {
     let depth = 0u64
-    let double = 0u64
-    let single = 0u64
+    let quote = 0u8
+    let word = 0u64
     let bytes: [u8] = value
-    for b in bytes {
-        if b < 0x20u8 || b == ';' || b == '{' || b == '}' || b == '<' || b == '>' || b == '\\' || b == '@' || b == '!' {
-            return false
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20u8 || b is ';' | ':' | '{' | '}' | '[' | ']' | '<' | '>' | '\\' | '@' | '!' { return false }
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+            word = i + 1u64
+            continue
         }
-        if b == '(' { depth += 1u64 }
-        if b == ')' {
+        if b == '/' && i + 1u64 < bytes.len() && (bytes[i + 1u64] == '/' || bytes[i + 1u64] == '*') { return false }
+        if b == '(' {
+            if !is_value_function(value[word..i].clone()) { return false }
+            depth += 1u64
+        } else if b == ')' {
             if depth == 0u64 { return false }
             depth -= 1u64
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b != ' ' && b != ',' && b != '/' {
+            continue
         }
-        if b == '"' { double += 1u64 }
-        if b == '\'' { single += 1u64 }
+        word = i + 1u64
     }
-    !value.trim().is_empty() && !value.contains("/*") && !value.contains(":")
-        && depth == 0u64 && double % 2u64 == 0u64 && single % 2u64 == 0u64
+    !value.trim().is_empty() && depth == 0u64 && quote == 0u8
 }
 
 priv fn theme_issue(severity: bdocs.core.Severity, message: str) -> Issue {

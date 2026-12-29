@@ -159,3 +159,18 @@ test "an asset wins for image destinations and a page wins for the same text in 
     assert article(bdocs.core.SiteConfig.default(), files, ["b"], bdocs.compiler.CompileOptions.default())
         == "<p><a href=\"/b/\">x</a> <img src=\"/b\" alt=\"x\"></p>\n"
 }
+
+test "an image without a path never points at an asset or a heading" {
+    let src = "---\nslug: /other\n---\n![e]() ![q](?v=1) ![h](#) ![t](#top) ![i](#intro) ![n](#nope)\n\n## Intro\n"
+    let config = bdocs.core.SiteConfig.default()
+    for clean in [true, false] {
+        config.clean_urls = clean
+        assert link_report(config, [("a.md", src.clone())], ["a", "other"]) == [
+            "a.md:4:1 BD_SITE_MISSING_ASSET error", "a.md:4:13 BD_SITE_MISSING_ASSET error",
+            "a.md:4:24 BD_SITE_MISSING_ASSET error", "a.md:4:32 BD_SITE_MISSING_ASSET error",
+            "a.md:4:43 BD_SITE_MISSING_ASSET error", "a.md:4:56 BD_SITE_MISSING_ASSET error",
+        ]
+        assert article(config, [("a.md", "![e]() ![q](?v=1) ![t](#top)")], ["a"], bdocs.compiler.CompileOptions.default())
+            == "<p><img src=\"\" alt=\"e\"> <img src=\"?v=1\" alt=\"q\"> <img src=\"#top\" alt=\"t\"></p>\n"
+    }
+}

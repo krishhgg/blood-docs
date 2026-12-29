@@ -87,12 +87,15 @@ test "dark_mode picks the schemes" {
 }
 
 test "a theme value cannot leave its declaration" {
-    for value in ["#2563eb", "rgb(0 0 0 / 50%)", "\"Inter\", sans-serif", "light-dark(#111, #eee)"] {
+    for value in ["#2563eb", "rgb(0 0 0 / 50%)", "\"Inter\", sans-serif", "light-dark(#111, #eee)",
+        "color-mix(in oklab, var(--brand) 60%, RGB(0 0 0))", "'O (Sans)', \"It's\", 微軟正黑體", "calc(1px * (2 + 3))"] {
         assert is_css_value(value)
     }
     for value in [
         "", "  ", "red; color: blue", "red}", "red{", "</style>", "url(https://x.test/a.png)", "red /* x", "\"open",
-        "rgb(0", ")(", "\\3b", "@import", "red !important", "a\nb", "a\x00b",
+        "rgb(0", ")(", "[", "]", "'\"'\"", "(( \")\" )", "url(//x.test/a.png)", "URL(a.png)", "a,url(b)",
+        "image-set(\"//x.test/a.png\" 1x)", "-webkit-image-set(\"a.png\" 1x)", "src(\"a\")", "\"a\"url(b)", "//x.test",
+        "\\3b", "@import", "red !important", "a\nb", "a\x00b",
     ] {
         assert !is_css_value(value)
     }

@@ -165,3 +165,19 @@ test "very deep folders and groups are reported and never overflow the stack" {
     let over = plan_navigation(config, site, pages, Lookup.new(site))
     assert [i.diagnostic.code.clone() for i in over.issues] == ["BD_SITE_NAV_DEPTH"] && over.trees[0u64].nodes.len() == 1u64
 }
+
+test "a sidebar link to a draft of its own locale is refused" {
+    let config = versioned()
+    config.i18n.locales[1u64].sidebar = [
+        bdocs.core.NavGroup { title: "All", items: [link("/soon", true), link("/soon", false), link("soon.md", true)] },
+    ]
+    let pages = [page_at("index.md", ""), page_at("fr/soon.md", "---\ndraft: true\n---\n")]
+    let site = plan_site(config, pages, [])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert [i.diagnostic.message.clone() for i in nav.issues] == [
+        "the sidebar links to '/soon', which is the draft 'fr/soon.md'",
+        "the sidebar links to '/soon', which is the draft 'fr/soon.md'",
+        "the sidebar links to 'soon.md', which is the draft 'fr/soon.md'",
+    ]
+    assert hrefs(nav, 3u64).is_empty()
+}

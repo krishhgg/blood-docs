@@ -81,8 +81,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
   padding: 1rem var(--bdocs-gutter);
   border-block-end: 1px solid var(--bdocs-rule);
 }
-.bdocs-brand { font-weight: 700; font-size: 1.125rem; letter-spacing: -.01em; color: inherit; text-decoration: none }
-.bdocs-brand img { display: block; height: 1.75rem; width: auto }
+.bdocs-brand { min-width: 0; overflow-wrap: anywhere; font-weight: 700; font-size: 1.125rem; letter-spacing: -.01em; color: inherit; text-decoration: none }
+.bdocs-brand img { display: block; height: 1.75rem; width: auto; max-width: 100%; object-fit: contain }
 .bdocs-top ul { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem }
 .bdocs-top nav a { color: var(--bdocs-soft); font-size: .9375rem; text-decoration: none }
 .bdocs-top nav a:hover { color: var(--bdocs-ink); text-decoration: underline }
@@ -102,8 +102,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
   position: absolute;
   inset-block: .3rem;
   inset-inline-start: calc(-.9rem - 2px);
-  width: 3px;
-  background: var(--bdocs-accent);
+  border-inline-start: 3px solid var(--bdocs-accent);
 }
 .bdocs-more > a::after { content: " \203A" }
 [dir="rtl"] .bdocs-more > a::after { content: " \2039" }
@@ -157,7 +156,10 @@ code { font-family: var(--bdocs-mono); font-size: .86em }
 :is(h1, h2, h3, h4, h5, h6) > code { padding: 0; background: none; font-size: .94em }
 /* Keeps the underline below the underscores of names such as max_bytes. */
 a:has(> code) { text-underline-offset: .34em }
+/* Code reads from left to right in every language. */
 pre {
+  direction: ltr;
+  text-align: left;
   overflow-x: auto;
   padding: 1rem 1.15rem;
   border: 1px solid var(--bdocs-rule);
@@ -200,7 +202,7 @@ pre:not(.bdocs-numbered) .bdocs-line-hl { margin-inline: -1.15rem; padding-inlin
 
 .bdocs-scroll { overflow-x: auto; margin-block: 1.75rem }
 table { border-collapse: collapse; min-width: 100%; font: .9375rem/1.45 var(--bdocs-sans); font-variant-numeric: tabular-nums }
-th, td { padding: .6rem 1.25rem .6rem 0; border-block-end: 1px solid var(--bdocs-rule); text-align: start; vertical-align: top; overflow-wrap: normal }
+th, td { padding-block: .6rem; padding-inline: 0 1.25rem; border-block-end: 1px solid var(--bdocs-rule); text-align: start; vertical-align: top; overflow-wrap: normal }
 :is(th, td):last-child { padding-inline-end: 0 }
 th { border-block-end-color: var(--bdocs-soft); font-weight: 650; vertical-align: bottom }
 
@@ -213,7 +215,7 @@ th { border-block-end-color: var(--bdocs-soft); font-weight: 650; vertical-align
 .bdocs-foot a { color: inherit }
 .bdocs-foot ul { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin-block-start: 1rem }
 
-@media (max-width: 59.99rem) {
+@media (width < 60rem) {
   .bdocs-frame { display: flex; flex-direction: column; padding-inline: var(--bdocs-gutter) }
   .bdocs-top:has(.bdocs-menu) { position: sticky; inset-block-start: 0; z-index: 1; flex-wrap: nowrap; padding-block: 0; background: var(--bdocs-page) }
   .bdocs-links { display: none }
@@ -226,14 +228,14 @@ th { border-block-end-color: var(--bdocs-soft); font-weight: 650; vertical-align
   [dir="rtl"] .bdocs-sidebar[popover] { inset: 0 0 0 auto }
   .bdocs-sidebar::backdrop { background: rgb(0 0 0 / .45) }
 }
-@media (max-width: 79.99rem) {
+@media (width < 80rem) {
   .bdocs-outline { border-block-end: 1px solid var(--bdocs-rule) }
   .bdocs-outline summary { padding-block: .75rem; cursor: pointer }
   .bdocs-outline ol { margin-block-end: .75rem }
   .bdocs-outline a { padding-block: .4rem }
   .bdocs-outline-title { display: none }
 }
-@media (min-width: 60rem) {
+@media (width >= 60rem) {
   .bdocs-menu, .bdocs-menu-links, .bdocs-close { display: none }
   .bdocs-frame { display: grid; grid-template-columns: 15.5rem minmax(0, 42rem); justify-content: center; column-gap: 3.5rem; padding-inline: var(--bdocs-gutter) }
   .bdocs-sidebar[popover] {
@@ -243,30 +245,35 @@ th { border-block-end-color: var(--bdocs-soft); font-weight: 650; vertical-align
   }
   main { grid-column: 2; padding-block-start: 2.5rem }
 }
-@media (min-width: 80rem) {
+@media (width >= 80rem) {
   .bdocs-frame { grid-template-columns: 15.5rem minmax(0, 42rem) 12.5rem }
   main { grid-row: 1 }
   .bdocs-outline { grid-area: 1 / 3; position: sticky; inset-block-start: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding-block: 2.5rem }
 }
 /* Beside the text the outline is always open. A browser without ::details-content keeps the toggle. */
 @supports selector(::details-content) {
-  @media (min-width: 80rem) {
+  @media (width >= 80rem) {
     .bdocs-outline summary { display: none }
     .bdocs-outline-title { margin-block-end: .4rem }
     .bdocs-outline details::details-content { content-visibility: visible; display: block; height: auto }
   }
-  @media (max-width: 79.99rem) { .bdocs-outline-title { display: none } }
+  @media (width < 80rem) { .bdocs-outline-title { display: none } }
 }
 @supports not selector(::details-content) { .bdocs-outline-title { display: none } }
 /* Without popovers, list the pages after the text instead of behind a button that does nothing. */
 @supports not selector(:popover-open) {
-  @media (max-width: 59.99rem) {
+  @media (width < 60rem) {
     .bdocs-menu, .bdocs-close { display: none }
     .bdocs-sidebar[popover] { position: static; order: 1; width: auto; height: auto; border: 0; padding-inline: 0 }
   }
 }
+/* Forced colors drop backgrounds and shadows, which is all that marks a highlighted line. */
+@media (forced-colors: active) {
+  .bdocs-line-hl { outline: 1px solid Highlight; outline-offset: -1px }
+}
 @media print {
   .bdocs-top, .bdocs-sidebar[popover], .bdocs-outline, .bdocs-pager, .bdocs-foot, .bdocs-skip { display: none }
+  .bdocs-frame { display: block }
   main { max-width: none }
   pre { white-space: pre-wrap }
 }
