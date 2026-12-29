@@ -143,7 +143,7 @@ priv struct YamlTree {
 priv fn yaml_error(e: yaml.Error) -> TreeError {
     let limit = e.kind is .DepthLimit | .NodeLimit | .DecodedLimit | .InputTooLarge
     let code = if limit { "BD_OAS_LIMIT" } else if e.kind == .AliasLimit { "BD_OAS_ALIAS_LIMIT" } else { "BD_OAS_SYNTAX" }
-    TreeError { code, at: e.offset, message: "invalid YAML: ${e.msg}" }
+    TreeError { code, at: e.offset, message: "invalid YAML: {}", name: e.msg.clone() }
 }
 
 /// Takes what aliases add from `alias_left`, also when the file turns out to be broken.

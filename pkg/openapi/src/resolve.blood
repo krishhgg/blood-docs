@@ -45,8 +45,7 @@ priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Optio
     file.memo = Vec.filled<u32>(file.tree.nodes.len(), 0)
     st.files.push(file)
     if failure is .Some(e) {
-        // A parser's message can quote the file, so it is shortened like a name.
-        record(mut st, .Error, Place { file: id, at: e.at, in_yaml: false }, e.code, "{}", [.Word(e.message.clone())], .None)
+        record(mut st, .Error, Place { file: id, at: e.at, in_yaml: false }, e.code, e.message, [.Word(e.name.clone())], .None)
     }
     for at in tagged {
         let place = Place { file: id, at: at.to_u64(), in_yaml: true }

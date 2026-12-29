@@ -20,10 +20,10 @@ priv fn json_tree(text: str, limits: Limits) -> Tree fails { TreeError } {
     } catch {
         std.json.Bad { at, field, expected, found } => {
             let e = std.json.Bad { at: at + start, field: field.clone(), expected: expected.clone(), found }
-            fail TreeError { code: "BD_OAS_SYNTAX", at: at + start, message: "invalid JSON: ${e.format()}" }
+            fail TreeError { code: "BD_OAS_SYNTAX", at: at + start, message: "invalid JSON: {}", name: e.format() }
         },
-        TreeError { code, at, message } => {
-            fail TreeError { code: code.clone(), at: at + start, message: message.clone() }
+        TreeError { code, at, message, name } => {
+            fail TreeError { code: code.clone(), at: at + start, message: message.clone(), name: name.clone() }
         },
     }
     if start > 0 {
@@ -116,11 +116,5 @@ priv fn json_values(src: [u8], limits: Limits) -> Tree fails { std.json.Bad, Tre
 }
 
 priv fn duplicate_key(t: Tree, node: u32, at: u64) -> TreeError {
-    let key = ""
-    push_short(tree_key(t, node), mut key)
-    TreeError {
-        code: "BD_OAS_DUPLICATE_KEY",
-        at,
-        message: "duplicate key \"$key\"",
-    }
+    TreeError { code: "BD_OAS_DUPLICATE_KEY", at, message: "duplicate key \"{}\"", name: owned(tree_key(t, node)) }
 }

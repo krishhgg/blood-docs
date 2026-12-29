@@ -62,7 +62,10 @@ priv struct Tree {
 priv struct TreeError {
     code: str,
     at: u64,
+    /// A `{}` stands for `name`.
     message: str,
+    /// Text that can come from the file. It is shortened where the message is written out.
+    name: str = "",
 }
 
 priv fn tree_new(capacity: u64) -> Tree {
