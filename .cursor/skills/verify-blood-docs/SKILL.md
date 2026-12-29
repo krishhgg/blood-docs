@@ -57,6 +57,7 @@ Feature journeys currently mapped:
 - [features/benchmark-cli.md](features/benchmark-cli.md)
 - [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, page error and cache checks, MDX candidate locations, opt-in component registry matching and fenced code inventories.
 - [features/dependency-graph.md](features/dependency-graph.md) — release benchmark that checks build plans for a 10,000-page site.
+- [features/javascript-parser.md](features/javascript-parser.md) — release driver compared with Acorn, TypeScript and Test262, random programs and hostile input.
 - [features/build-page.md](features/build-page.md) — publish the Quickstart, inspect the standalone page and recover from failed builds.
 - [features/search.md](features/search.md) — judge search ranking with `bdocs-search`, check saved files and measure speed and first-query downloads.
 - [features/syntax-highlighting.md](features/syntax-highlighting.md) — release fixture for highlighted code blocks across languages, fence styles and HTML payloads.
