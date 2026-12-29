@@ -55,14 +55,31 @@ priv fn yaml_stop(src: [u8], node: u32, mut budget: u64) -> Option<u64> {
 /// `next`, but an earlier dash is this item's if the source up to it already has the item.
 priv fn empty_item_offset(src: [u8], node: u32, next: u64, mut budget: u64) -> u64 {
     let found = next
-    let i = next
-    while i > 0 {
-        i -= 1
-        if src[i] != '-' { continue }
-        if yaml_stop(src[0..i + 1], node, mut budget).is_none() { break }
-        found = i
+    while dash_before(src, found) is .Some(dash) {
+        if yaml_stop(src[0..dash + 1], node, mut budget).is_none() { break }
+        found = dash
     }
     found
+}
+
+/// The last list dash before `end`. A dash in a comment or a word is not one, and each dash tried
+/// costs a parse.
+priv fn dash_before(src: [u8], end: u64) -> Option<u64> {
+    let stop = end
+    while stop > 0 {
+        let start = stop
+        while start > 0 && !(src[start - 1] is '\n' | '\r') { start -= 1 }
+        let found: Option<u64> = .None
+        for i in start..stop {
+            if i > start && !(src[i - 1] is ' ' | '\t') { continue }
+            if src[i] == '#' { break }
+            if src[i] == '-' && (i + 1 == src.len() || src[i + 1] is ' ' | '\t' | '\r' | '\n') { found = .Some(i) }
+        }
+        if found.is_some() { return found }
+        // Step over the line break.
+        stop = if start > 0 { start - 1 } else { 0 }
+    }
+    .None
 }
 
 /// Moves from a tag or anchor to the quoted text it belongs to, where an untagged value would be found.

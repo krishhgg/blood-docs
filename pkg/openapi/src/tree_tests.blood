@@ -135,6 +135,18 @@ test "empty list items and tagged quoted values are found where they are written
     assert yaml_marks(tagged, 3)? == ["\"\\x", "\"\\x", "b: ", "'',", "\"\\x", "[]]"]
 }
 
+test "dashes in comments and words are not list items" {
+    // Trying each of these dashes would use up the budget and end inside the comment.
+    let rule = "# ${repeat("- ", 100)}${repeat("-", 80)}"
+    let text = "a-b:\n  -\n  $rule\n  # -\n  - 1\n  - !x-y\n  $rule\nz: 1\n"
+    let y = yaml_tree(text, Limits {})?
+    let left = REPARSE_BUDGET
+    let at = [yaml_offset(y.doc, text, node.origin, mut left) for node in y.tree.nodes]
+    assert at[2] == text.find("-\n")? && at[4] == text.find("- !x")?
+    // At most three parses for each of the two empty items.
+    assert REPARSE_BUDGET - left <= 6 * MIN_REPARSE_COST
+}
+
 test "a small file cannot decode to far more than its size" {
     let text = "%TAG !e! ${repeat("a", 10_000)}\n---\n[${repeat("!e!x a, ", 5_000)}{}]\n"
     assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_LIMIT"
