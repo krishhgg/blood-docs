@@ -177,6 +177,33 @@ test "nested guesses take linear time" {
 test "reading the same code again and again has a limit" {
     let src = "${"a ? (".repeat(40u64)}${"b, ".repeat(40_000u64)}b${") : c => d".repeat(40u64)}"
     assert show_ts(src).ends_with(" Code is too ambiguous to parse")
+    // The innermost guess that no longer fits gives the position.
+    let deep = "x = ${"a < {[".repeat(40u64)}[${"b, ".repeat(40_000u64)}b]${"]: c}".repeat(40u64)}"
+    assert show_ts(deep) == "1:97 Code is too ambiguous to parse"
+}
+
+test "a failed guess leaves nothing behind" {
+    // `new.target` is an error while `{ b(…) }` is read as a type, and fine in a method.
+    for (src, expected) in [
+        ("function a() { b < { c([d = new.target]) {} }; return new.target }", "(Program (Function a "),
+        ("function a() { b < { c([d = () => { e: new.target }]) {} }; e: f }", "(Program (Function a "),
+        ("async function a() { async (b = await 1, c = d < { e([f = new.target]) {} }) => g }", "1:33 Parameters cannot use `yield` or `await`"),
+        ("function a() { b < { c([d = class { [new.target] = 1 }]) {} } } class A { b() { this.#c } }", "1:86 No class around this private name declares it"),
+    ] {
+        assert show_ts(src).starts_with(expected)
+    }
+    // In a script `await` is a name among arguments and an operator among parameters.
+    let script = ParseOptions { typescript: true, module: false }
+    assert show_options("async (a<{ [await (b)]: c }>(d))", script).contains("(TypeArgs ")
+    let options = ParseOptions { typescript: true }
+    assert parse("a.ts", "a < b, c > d", options).tree.nodes.len() == parse("a.ts", "a > b, c < d", options).tree.nodes.len()
+    let src = "type A = B extends (infer C extends D ? E : F) ? G : H"
+    let tree = parse("a.ts", src, options).tree
+    let found = false
+    for node in tree.nodes {
+        if node.kind == .InferType { found = src[node.start.to_u64()..node.end.to_u64()] == "infer C" }
+    }
+    assert found
 }
 
 test "functions and methods without a name take type parameters" {

@@ -743,9 +743,7 @@ priv fn try_generic_arrow(mut p: Parser, start: u64, is_async: bool) -> u64 fail
         if at_word_token(name, .Const) { name = scan_after(p, name.end)? }
         if name.kind != .Ident { return 0u64 }
         let next = scan_after(p, name.end)?
-        let after = if next.word == .Extends { scan_after(p, next.end)? } else { Token {} }
-        let generic = next.kind is .Comma | .Eq || next.word == .Extends && !(after.kind is .Eq | .Gt | .Slash)
-        if !generic { return 0u64 }
+        if !(next.kind is .Comma | .Eq || next.word == .Extends) { return 0u64 }
     }
     let c = checkpoint(p)
     let type_params = 0u64
