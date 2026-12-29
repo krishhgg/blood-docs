@@ -1,0 +1,773 @@
+/// Decides what a documentation build must redo after a change.
+///
+/// One build is: `set_page`, `set_shared` and `remove` for every changed file, `plan_compile`,
+/// `record` for each page it lists, `plan_render`, save a snapshot, write the outputs, `commit`,
+/// then save a snapshot again.
+/// Nothing here reads a file. A build that reuses outputs leaves the same outputs as a clean one.
+namespace bdocs.graph
+
+/// First byte of each message hashed under the environment digest.
+priv const FILE_KEY: u8 = 1u8
+priv const CYCLE_KEY: u8 = 2u8
+
+/// Up to this many headings, a scan is faster than sorting and searching.
+priv const SCANNED_ANCHORS: u64 = 32u64
+
+/// Inputs shared by every page. A change to any of them recompiles the whole site.
+@derive(Eq, Show)
+pub struct BuildEnv {
+    /// Digest of the compile options fingerprint.
+    pub options: Digest,
+    /// Digest of the site configuration, theme and templates included.
+    pub config: Digest,
+    pub compiler_version: Digest,
+    /// Reserved for the plugins in use and their settings. `Digest.none()` until there are any.
+    pub plugins: Digest,
+    /// Publish drafts, as a preview server does.
+    pub include_drafts: bool = false,
+}
+
+priv fn BuildEnv.digest(env: BuildEnv) -> Digest {
+    let buf = std.bytes.Bytes.with_capacity(160u64)
+    buf.push_bytes(b"bdocs.graph.env.v1\0")
+    buf.push_bytes(env.options.bytes)
+    buf.push_bytes(env.config.bytes)
+    buf.push_bytes(env.compiler_version.bytes)
+    buf.push_bytes(env.plugins.bytes)
+    push_flag(mut buf, env.include_drafts)
+    Digest.from_bytes(buf.view_of())
+}
+
+/// A link to a page of this site, named by the output file that serves it.
+@derive(Eq, Show)
+pub struct PageLink {
+    pub output: str,
+    /// Heading ID, or empty for the page itself.
+    pub anchor: str = "",
+}
+
+/// What compiling one page revealed.
+@derive(Eq, Show)
+pub struct PageFacts {
+    /// Output file path. It is also the page's identity as a link target.
+    pub output: str,
+    pub title: str = "",
+    pub order: Option<i64> = .None,
+    pub draft: bool = false,
+    pub hidden: bool = false,
+    /// Digest of anything else other pages show about this one, such as a sidebar label or badge.
+    pub nav_extra: Digest = Digest.none(),
+    /// Heading IDs that links can target.
+    pub anchors: Vec<str> = [],
+    /// Links to pages of this site, in page order.
+    pub links: Vec<PageLink> = [],
+    /// Paths of the files this page read or tried to read, whether or not they exist.
+    pub deps: Vec<str> = [],
+    pub has_errors: bool = false,
+    /// False when the facts may be incomplete, as with `CompiledPage.links_truncated`.
+    pub is_cacheable: bool = true,
+}
+
+/// Pages to compile, in path order.
+@derive(Eq, Show)
+pub struct CompilePlan {
+    /// Pass this to `record`, so a file that changes during the build is noticed.
+    pub revision: u64,
+    pub pages: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkProblem {
+    MissingPage,
+    MissingAnchor,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BrokenLink {
+    /// Index into `PageFacts.links`.
+    pub link: u64,
+    pub problem: LinkProblem,
+}
+
+@derive(Eq, Show)
+pub struct RenderJob {
+    pub page: str,
+    pub output: str,
+    /// Covers everything the output is made from. `Digest.none()` if the page's facts may be
+    /// incomplete, because no key can cover a file that was not reported.
+    pub key: Digest,
+    pub broken_links: Vec<BrokenLink>,
+}
+
+/// A published page with broken links.
+@derive(Eq, Show)
+pub struct BrokenPage {
+    pub page: str,
+    pub links: Vec<BrokenLink>,
+}
+
+/// Two pages claim one output. The first path wins and the other is not published.
+@derive(Eq, Show)
+pub struct Collision {
+    pub output: str,
+    pub winner: str,
+    pub loser: str,
+}
+
+/// How to turn the committed outputs into the outputs of a clean build.
+/// Apply `delete` before `render`: a deleted file can sit where a new directory goes. After an
+/// interrupted build, `delete` can name files that do not exist.
+@derive(Eq, Show)
+pub struct RenderPlan {
+    pub render: Vec<RenderJob>,
+    pub reuse: Vec<str>,
+    pub delete: Vec<str>,
+    /// Digest of the navigation that every page shows.
+    pub navigation: Digest,
+    pub navigation_changed: bool,
+    /// Import cycles, each sorted by path. A file that imports itself is a cycle of one.
+    pub cycles: Vec<Vec<str>>,
+    pub collisions: Vec<Collision>,
+    /// Every page with broken links, reused pages included.
+    pub broken: Vec<BrokenPage>,
+}
+
+/// `plan_render` needs current facts for every page, and this one has none. Its facts were never
+/// recorded, or something it uses changed during the build. After `Graph.restore` it can also be a
+/// page whose import had not been compiled yet. Start again from `plan_compile`.
+@derive(Eq, Show)
+pub struct NeedsCompile {
+    pub page: str,
+}
+
+priv struct Link {
+    priv target: u64,
+    priv anchor: str,
+}
+
+priv struct Facts {
+    priv target: u64,
+    priv title: str,
+    priv order: Option<i64>,
+    priv draft: bool,
+    priv hidden: bool,
+    priv nav_extra: Digest,
+    /// Sorted for binary search when there are more than `SCANNED_ANCHORS`.
+    priv anchors: Vec<str>,
+    priv links: Vec<Link>,
+    priv has_errors: bool,
+    priv is_cacheable: bool,
+}
+
+/// A file some page or import names. It stays after deletion because others may still name it.
+priv struct Node {
+    priv present: bool = false,
+    priv page: bool = false,
+    priv source: Digest,
+    /// Sorted by path, without duplicates.
+    priv deps: Vec<u64> = [],
+    /// Revision of the last change to this file.
+    priv touched: u64 = 0u64,
+    /// Covers this file, the environment and every direct and indirect dependency.
+    priv key: Digest,
+    /// Latest `touched` of this file and everything it depends on.
+    priv newest: u64 = 0u64,
+    /// This page or something it depends on may have incomplete facts.
+    priv tainted: bool = false,
+    /// `key` must be computed again.
+    priv stale: bool = true,
+    priv facts: Option<Facts> = .None,
+    /// Revision the facts were compiled at, until `refresh` accepts or rejects them.
+    priv recorded: Option<u64> = .None,
+    /// The key that `facts` belong to.
+    priv compiled: Option<Digest> = .None,
+    /// `compiled` was accepted while this page was tainted. Such facts can miss a change to any
+    /// file, so they last until something changes or the build ends.
+    priv unsure: bool = false,
+    /// Revision that unsure facts were compiled at.
+    priv compiled_at: u64 = 0u64,
+    priv relink: bool = true,
+    priv broken: Vec<BrokenLink> = [],
+    priv render_key: Digest,
+}
+
+/// The dependency graph and the outputs committed so far.
+pub struct Graph {
+    priv env: BuildEnv,
+    priv env_digest: Digest,
+    priv env_touched: u64,
+    priv revision: u64,
+    /// Path to index into `nodes`.
+    priv paths: Map<str, ()>,
+    priv nodes: Vec<Node>,
+    /// Node indices sorted by path, so results never depend on the order of calls.
+    priv by_path: Vec<u64>,
+    priv groups: Groups,
+    priv edges_changed: bool,
+    priv keys_stale: bool,
+    /// Output path to index into `owners`, `moved` and `built`.
+    priv outputs: Map<str, ()>,
+    priv owners: Vec<u64>,
+    /// Outputs whose anchors changed since links were last checked.
+    priv moved: Vec<bool>,
+    /// Render key of each committed output, or `Digest.none()` if its content is unknown.
+    priv built: Vec<Option<Digest>>,
+    priv navigation: Digest,
+    priv nav_stale: bool,
+    priv built_navigation: Option<Digest>,
+}
+
+pub fn Graph.new(env: BuildEnv) -> Graph {
+    Graph {
+        env: env.clone(),
+        env_digest: env.digest(),
+        env_touched: 0u64,
+        revision: 0u64,
+        paths: Map.new(),
+        nodes: [],
+        by_path: [],
+        groups: Groups {},
+        edges_changed: true,
+        keys_stale: true,
+        outputs: Map.new(),
+        owners: [],
+        moved: [],
+        built: [],
+        navigation: Digest.none(),
+        nav_stale: true,
+        built_navigation: .None,
+    }
+}
+
+/// Replaces the shared inputs. An equal environment changes nothing.
+pub fn Graph.set_env(mut g: Graph, env: BuildEnv) {
+    if g.env == env {
+        return
+    }
+    g.env = env.clone()
+    g.env_digest = env.digest()
+    g.revision += 1u64
+    g.env_touched = g.revision
+    g.keys_stale = true
+    for node in mut g.nodes {
+        node.stale = true
+    }
+}
+
+/// Reports a page's current source. Its dependencies come from `record`.
+pub fn Graph.set_page(mut g: Graph, path: str, source: Digest) {
+    let at = node_index(mut g, path)
+    if g.nodes[at].present && g.nodes[at].page && g.nodes[at].source == source {
+        return
+    }
+    touch(mut g, at)
+    g.nodes[at].present = true
+    g.nodes[at].page = true
+    g.nodes[at].source = source
+}
+
+/// Reports a file that pages import, with the paths it imports itself.
+pub fn Graph.set_shared(mut g: Graph, path: str, source: Digest, deps: Vec<str>) {
+    let at = node_index(mut g, path)
+    let changed = set_deps(mut g, at, deps)
+    let node = g.nodes[at]
+    if !changed && node.present && !node.page && node.source == source {
+        return
+    }
+    touch(mut g, at)
+    g.nodes[at].present = true
+    g.nodes[at].source = source
+    forget_page(mut g, at)
+}
+
+/// Reports a deleted file. A rename is a removal and a new file.
+pub fn Graph.remove(mut g: Graph, path: str) {
+    let .Some(at) = g.paths.index_of_str_opt(path) else { return }
+    if !g.nodes[at].present {
+        return
+    }
+    touch(mut g, at)
+    g.nodes[at].present = false
+    g.nodes[at].source = Digest.none()
+    let _ = set_deps(mut g, at, [])
+    forget_page(mut g, at)
+}
+
+/// Lists the pages without current facts. Call it once per build, after reporting every change.
+/// Pages with errors or incomplete facts are listed every time.
+pub fn Graph.plan_compile(mut g: Graph) -> CompilePlan {
+    refresh(mut g)
+    let pages: Vec<str> = []
+    let names = g.paths.keys_view()
+    for at in g.by_path {
+        if !g.nodes[at].page {
+            continue
+        }
+        expire(mut g.nodes[at])
+        if g.nodes[at].compiled != .Some(g.nodes[at].key) {
+            pages.push(names[at].clone())
+        }
+    }
+    CompilePlan { revision: g.revision, pages }
+}
+
+/// Stores what compiling a page at `revision` revealed. If the page or anything it depends on has
+/// changed since that revision, the page is listed again. A page that no longer exists is ignored.
+pub fn Graph.record(mut g: Graph, revision: u64, path: str, facts: PageFacts) {
+    let .Some(at) = g.paths.index_of_str_opt(path) else { return }
+    if !g.nodes[at].page {
+        return
+    }
+    let _ = set_deps(mut g, at, facts.deps)
+    let target = output_index(mut g, facts.output)
+    let anchors = facts.anchors.clone()
+    if anchors.len() > SCANNED_ANCHORS {
+        anchors.sort()
+    }
+    let links = Vec.with_capacity<Link>(facts.links.len())
+    for link in facts.links {
+        links.push(Link { target: output_index(mut g, link.output), anchor: link.anchor.clone() })
+    }
+    let next = Facts {
+        target,
+        title: facts.title.clone(),
+        order: facts.order,
+        draft: facts.draft,
+        hidden: facts.hidden,
+        nav_extra: facts.nav_extra,
+        anchors,
+        links,
+        has_errors: facts.has_errors,
+        is_cacheable: facts.is_cacheable && !facts.has_errors,
+    }
+    let same_anchors = false
+    let same_nav = false
+    let was_cacheable = true
+    if g.nodes[at].facts is .Some(old) {
+        same_anchors = old.anchors == next.anchors
+        same_nav = old.target == next.target
+            && old.title == next.title
+            && old.order == next.order
+            && old.draft == next.draft
+            && old.hidden == next.hidden
+            && old.nav_extra == next.nav_extra
+        was_cacheable = old.is_cacheable
+    }
+    if was_cacheable != next.is_cacheable || g.nodes[at].stale {
+        // This page and its users become cacheable or stop being so, or it has no real key yet.
+        g.keys_stale = true
+    }
+    if !same_anchors {
+        g.moved[target] = true
+    }
+    if !same_nav {
+        g.nav_stale = true
+    }
+    g.nodes[at].facts = .Some(next)
+    g.nodes[at].recorded = .Some(revision)
+    g.nodes[at].relink = true
+}
+
+/// Compares the site with the committed outputs. The answer stays the same until `commit`.
+///
+/// Until then, every output to write or delete counts as unknown, and so does a navigation change,
+/// so an interrupted build repeats them. To survive a crash, save a snapshot after this call and
+/// before the first write or delete, and again after `commit`.
+pub fn Graph.plan_render(mut g: Graph) -> RenderPlan fails { NeedsCompile } {
+    refresh(mut g)
+    for at in g.by_path {
+        if g.nodes[at].page && g.nodes[at].compiled != .Some(g.nodes[at].key) {
+            fail NeedsCompile { page: g.paths.keys_view()[at].clone() }
+        }
+    }
+    let collisions = assign_outputs(mut g)
+    refresh_navigation(mut g)
+    refresh_links(mut g)
+
+    let render: Vec<RenderJob> = []
+    let reuse: Vec<str> = []
+    let delete: Vec<str> = []
+    let broken: Vec<BrokenPage> = []
+    let names = g.paths.keys_view()
+    let outputs = g.outputs.keys_view()
+    for at in g.by_path {
+        let node = g.nodes[at]
+        if node.facts is .Some(facts) && g.owners[facts.target] == at {
+            if node.unsure || g.built[facts.target] != .Some(node.render_key) {
+                g.built[facts.target] = .Some(Digest.none())
+                render.push(RenderJob {
+                    page: names[at].clone(),
+                    output: outputs[facts.target].clone(),
+                    key: if node.unsure { Digest.none() } else { node.render_key },
+                    broken_links: node.broken.clone(),
+                })
+            } else {
+                reuse.push(outputs[facts.target].clone())
+            }
+            if !node.broken.is_empty() {
+                broken.push(BrokenPage { page: names[at].clone(), links: node.broken.clone() })
+            }
+        }
+    }
+    for target in 0u64..g.built.len() {
+        if g.built[target].is_some() && g.owners[target] == UNSEEN {
+            delete.push(outputs[target].clone())
+            g.built[target] = .Some(Digest.none())
+        }
+    }
+    delete.sort()
+    let navigation_changed = g.built_navigation != .Some(g.navigation)
+    if navigation_changed {
+        g.built_navigation = .None
+    }
+    RenderPlan {
+        render,
+        reuse,
+        delete,
+        navigation: g.navigation,
+        navigation_changed,
+        cycles: import_cycles(g),
+        collisions,
+        broken,
+    }
+}
+
+/// Records that every step of `plan`, the latest one, is on disk. If any step failed, do not call
+/// this: the next plan then repeats the work.
+pub fn Graph.commit(mut g: Graph, plan: RenderPlan) {
+    for output in plan.delete {
+        let target = output_index(mut g, output)
+        g.built[target] = .None
+    }
+    for job in plan.render {
+        let target = output_index(mut g, job.output)
+        g.built[target] = .Some(job.key)
+    }
+    g.built_navigation = .Some(plan.navigation)
+    for node in mut g.nodes {
+        expire(mut node)
+    }
+}
+
+priv fn expire(mut node: Node) {
+    if node.unsure {
+        node.compiled = .None
+        node.unsure = false
+    }
+}
+
+priv fn node_index(mut g: Graph, path: str) -> u64 {
+    let at = g.paths.ensure_str(path, ())
+    if at == g.nodes.len() {
+        g.nodes.push(Node { source: Digest.none(), key: Digest.none(), render_key: Digest.none() })
+        g.edges_changed = true
+        g.keys_stale = true
+    }
+    at
+}
+
+priv fn output_index(mut g: Graph, output: str) -> u64 {
+    let at = g.outputs.ensure_str(output, ())
+    if at == g.owners.len() {
+        g.owners.push(UNSEEN)
+        g.moved.push(false)
+        g.built.push(.None)
+    }
+    at
+}
+
+priv fn touch(mut g: Graph, at: u64) {
+    g.revision += 1u64
+    g.nodes[at].touched = g.revision
+    g.nodes[at].stale = true
+    g.keys_stale = true
+}
+
+priv fn forget_page(mut g: Graph, at: u64) {
+    g.nodes[at].page = false
+    g.nodes[at].facts = .None
+    g.nodes[at].recorded = .None
+    g.nodes[at].compiled = .None
+    g.nodes[at].unsure = false
+}
+
+/// Replaces a file's dependencies and reports whether they changed.
+priv fn set_deps(mut g: Graph, at: u64, deps: Vec<str>) -> bool {
+    let next = Vec.with_capacity<u64>(deps.len())
+    for dep in deps {
+        next.push(node_index(mut g, dep))
+    }
+    if next.len() > 1u64 {
+        let names = g.paths.keys_view()
+        next.sort_by { a, b => names[a].cmp(names[b]) }
+        next.dedup()
+    }
+    if g.nodes[at].deps == next {
+        return false
+    }
+    g.nodes[at].deps = next
+    g.nodes[at].stale = true
+    g.edges_changed = true
+    g.keys_stale = true
+    true
+}
+
+priv fn push_flag(mut buf: std.bytes.Bytes, flag: bool) {
+    buf.push_byte(if flag { 1u8 } else { 0u8 })
+}
+
+priv fn push_text(mut buf: std.bytes.Bytes, text: str) {
+    buf.push_u64_le(text.len())
+    buf.push_str(text)
+}
+
+priv fn push_file(mut buf: std.bytes.Bytes, path: str, node: Node) {
+    push_text(mut buf, path)
+    push_flag(mut buf, node.present)
+    push_flag(mut buf, node.page)
+    buf.push_bytes(node.source.bytes)
+    buf.push_u64_le(node.deps.len())
+}
+
+/// Brings every key up to date, then accepts facts compiled from files that have not changed since.
+priv fn refresh(mut g: Graph) {
+    if g.keys_stale {
+        refresh_keys(mut g)
+    }
+    for node in mut g.nodes {
+        if node.recorded is .Some(revision) {
+            let current = node.newest <= revision && g.env_touched <= revision && revision <= g.revision
+            node.compiled = if current { .Some(node.key) } else { .None }
+            node.compiled_at = revision
+            node.unsure = false
+            node.recorded = .None
+        }
+        node.unsure = node.unsure || (node.tainted && node.compiled.is_some())
+        if node.compiled_at != g.revision {
+            expire(mut node)
+        }
+    }
+}
+
+/// Visits groups in dependency order. A key is computed again only if its file or a dependency's
+/// key changed, so an edit reaches its users at any depth and nothing else.
+priv fn refresh_keys(mut g: Graph) {
+    if g.edges_changed {
+        if g.by_path.len() != g.nodes.len() {
+            let names = g.paths.keys_view()
+            g.by_path = Vec.from_fn<u64>(g.nodes.len()) { i => i }
+            g.by_path.sort_by { a, b => names[a].cmp(names[b]) }
+        }
+        g.groups = group_files(g.nodes)
+        g.edges_changed = false
+    }
+    let names = g.paths.keys_view()
+    let changed = Vec.filled<bool>(g.nodes.len(), false)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let start = 0u64
+    for group in 0u64..g.groups.ends.len() {
+        let end = g.groups.ends[group]
+        let stale = false
+        let tainted = false
+        let newest = 0u64
+        for i in start..end {
+            let node = g.nodes[g.groups.members[i]]
+            stale = stale || node.stale
+            newest = std.num.max<u64>(newest, node.touched)
+            if node.facts is .Some(facts) {
+                tainted = tainted || !facts.is_cacheable
+            }
+            for dep in node.deps {
+                // Files in the same group are counted above. Their flags here are still old.
+                if g.groups.group_of[dep] == group { continue }
+                stale = stale || changed[dep]
+                newest = std.num.max<u64>(newest, g.nodes[dep].newest)
+                tainted = tainted || g.nodes[dep].tainted
+            }
+        }
+        let first = g.groups.members[start]
+        if stale && end - start == 1u64 && g.nodes[first].page && g.nodes[first].facts.is_none() {
+            // This page must be compiled whatever its key is, and that can change its dependencies.
+            // The source stands in until then, so pages that import this one still see a change.
+            let source = g.nodes[first].source
+            set_key(mut g.nodes[first], mut changed[first], source)
+            g.nodes[first].stale = true
+        } else if stale {
+            buf.clear()
+            if end - start == 1u64 {
+                let at = first
+                buf.push_byte(FILE_KEY)
+                push_file(mut buf, names[at], g.nodes[at])
+                for dep in g.nodes[at].deps {
+                    if dep != at {
+                        buf.push_bytes(g.nodes[dep].key.bytes)
+                    }
+                }
+                set_key(mut g.nodes[at], mut changed[at], keyed_digest(g.env_digest, buf.view_of()))
+            } else {
+                // Files in a cycle depend on each other, so they share one digest of the whole cycle.
+                let members = g.groups.members.slice(start, end)
+                members.sort_by { a, b => names[a].cmp(names[b]) }
+                buf.push_byte(CYCLE_KEY)
+                buf.push_u64_le(members.len())
+                for at in members {
+                    push_file(mut buf, names[at], g.nodes[at])
+                    for dep in g.nodes[at].deps {
+                        let inside = g.groups.group_of[dep] == group
+                        push_flag(mut buf, inside)
+                        if inside {
+                            push_text(mut buf, names[dep])
+                        } else {
+                            buf.push_bytes(g.nodes[dep].key.bytes)
+                        }
+                    }
+                }
+                let cycle = keyed_digest(g.env_digest, buf.view_of())
+                for at in members {
+                    let key = Digest.combine(cycle, Digest.from_str(names[at]))
+                    set_key(mut g.nodes[at], mut changed[at], key)
+                }
+            }
+        }
+        for i in start..end {
+            let at = g.groups.members[i]
+            g.nodes[at].newest = newest
+            g.nodes[at].tainted = tainted
+        }
+        start = end
+    }
+    g.keys_stale = false
+}
+
+priv fn set_key(mut node: Node, mut changed: bool, key: Digest) {
+    changed = node.key != key
+    node.key = key
+    node.stale = false
+    node.relink = node.relink || changed
+}
+
+/// Gives each output to the first page that claims it. Drafts and pages with errors claim nothing,
+/// so they have no output, no place in navigation, and links to them are broken.
+priv fn assign_outputs(mut g: Graph) -> Vec<Collision> {
+    let collisions: Vec<Collision> = []
+    let owners = Vec.filled<u64>(g.owners.len(), UNSEEN)
+    for at in g.by_path {
+        if g.nodes[at].facts is .Some(facts) {
+            if facts.has_errors || (facts.draft && !g.env.include_drafts) {
+                continue
+            }
+            if owners[facts.target] == UNSEEN {
+                owners[facts.target] = at
+            } else {
+                collisions.push(Collision {
+                    output: g.outputs.keys_view()[facts.target].clone(),
+                    winner: g.paths.keys_view()[owners[facts.target]].clone(),
+                    loser: g.paths.keys_view()[at].clone(),
+                })
+            }
+        }
+    }
+    for target in 0u64..owners.len() {
+        if owners[target] != g.owners[target] {
+            g.moved[target] = true
+            g.nav_stale = true
+        }
+    }
+    g.owners = owners
+    collisions
+}
+
+/// Hashes what navigation shows about every published page. If it changes, every page changes.
+priv fn refresh_navigation(mut g: Graph) {
+    if !g.nav_stale {
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(128u64 * (g.nodes.len() + 1u64))
+    buf.push_bytes(b"bdocs.graph.navigation.v1\0")
+    for at in g.by_path {
+        if g.nodes[at].facts is .Some(facts) && g.owners[facts.target] == at && !facts.hidden {
+            push_text(mut buf, g.paths.keys_view()[at])
+            push_text(mut buf, g.outputs.keys_view()[facts.target])
+            push_text(mut buf, facts.title)
+            push_flag(mut buf, facts.order.is_some())
+            buf.push_u64_le((facts.order ?? 0i64).to_u64())
+            push_flag(mut buf, facts.draft)
+            buf.push_bytes(facts.nav_extra.bytes)
+        }
+    }
+    let navigation = Digest.from_bytes(buf.view_of())
+    if navigation != g.navigation {
+        g.navigation = navigation
+        for node in mut g.nodes {
+            node.relink = true
+        }
+    }
+    g.nav_stale = false
+}
+
+/// Checks links again on pages that changed or link to an output that did, then updates render keys.
+priv fn refresh_links(mut g: Graph) {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    for at in g.by_path {
+        let node = g.nodes[at]
+        let .Some(facts) = node.facts else { continue }
+        if g.owners[facts.target] != at {
+            // Links are not tracked while a page is unpublished, so check them when it returns.
+            g.nodes[at].relink = true
+            continue
+        }
+        if !node.relink && !facts.links.any({ link => g.moved[link.target] }) {
+            continue
+        }
+        let broken: Vec<BrokenLink> = []
+        for i in 0u64..facts.links.len() {
+            let link = facts.links[i]
+            let owner = g.owners[link.target]
+            if owner == UNSEEN {
+                broken.push(BrokenLink { link: i, problem: .MissingPage })
+            } else if !link.anchor.is_empty() && !has_anchor(g.nodes[owner], link.anchor) {
+                broken.push(BrokenLink { link: i, problem: .MissingAnchor })
+            }
+        }
+        buf.clear()
+        buf.push_bytes(node.key.bytes)
+        for entry in broken {
+            buf.push_u64_le(entry.link)
+            push_flag(mut buf, entry.problem == .MissingAnchor)
+        }
+        let render_key = keyed_digest(g.navigation, buf.view_of())
+        g.nodes[at].broken = broken
+        g.nodes[at].render_key = render_key
+        g.nodes[at].relink = false
+    }
+    for flag in mut g.moved {
+        flag = false
+    }
+}
+
+priv fn has_anchor(node: Node, anchor: str) -> bool {
+    match node.facts {
+        .Some(facts) if facts.anchors.len() > SCANNED_ANCHORS => (try facts.anchors.binary_search(anchor)).is_ok(),
+        .Some(facts) => facts.anchors.contains(anchor),
+        .None => false,
+    }
+}
+
+priv fn import_cycles(g: Graph) -> Vec<Vec<str>> {
+    let cycles: Vec<Vec<str>> = []
+    let start = 0u64
+    for end in g.groups.ends {
+        let first = g.groups.members[start]
+        if end - start > 1u64 || g.nodes[first].deps.contains(first) {
+            let cycle: Vec<str> = []
+            for i in start..end {
+                cycle.push(g.paths.keys_view()[g.groups.members[i]].clone())
+            }
+            cycle.sort()
+            cycles.push(cycle)
+        }
+        start = end
+    }
+    cycles.sort_by { a, b => a[0].cmp(b[0]) }
+    cycles
+}
