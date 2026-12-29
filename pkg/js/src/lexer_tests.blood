@@ -8,7 +8,7 @@ priv fn tokens(src: str, html: bool) -> str fails { SyntaxError } {
         let t = scan_token(src, at, html)?
         if t.kind == .Eof { return out.into_str_lossy() }
         if at > 0u64 { out.push_str(if t.newline { " ^" } else { " " }) }
-        out.push_str("${t.kind}(${std.text.from_utf8_lossy(src[t.start..t.end])})".replace("TokenKind.", ""))
+        out.push_str("${t.kind}(${src[t.start..t.end]})".replace("TokenKind.", ""))
         at = t.end
     }
 }
@@ -29,7 +29,17 @@ test "names, reserved words and escapes" {
     assert lex_error("a\\u0020") == "1 Unexpected character"
     assert lex_error("\\u{110000}") == "0 Unexpected character"
     assert lex_error("a # b") == "2 Unexpected character"
+    assert lex_error("\\uD835\\uDC9C") == "0 Unexpected character"
+    // A name keeps its word when escaped, but no longer counts as the plain word.
+    for (text, kind, word) in [("\\u006cet", TokenKind.Ident, Word.Let), ("\\u0069n", .EscapedKeyword, .In)] {
+        let t = scan_token(text, 0u64, false)?
+        assert t.escaped && t.kind == kind && t.word == word
+    }
+    assert !scan_token("let", 0u64, false)?.escaped && scan_token("#\\u0061", 0u64, false)?.escaped
+    assert tokens("#if", false)? == "PrivateName(#if)"
 }
+
+priv fn spells(found: Word, text: str) -> bool { std.text.ascii_lower_str("$found") == "word.$text" }
 
 test "every reserved and contextual word is found" {
     for word in [
@@ -37,18 +47,18 @@ test "every reserved and contextual word is found" {
         "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
         "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
     ] {
-        assert find_word(word) != .None
+        assert spells(find_word(word), word)
         assert !(name_token(word, 0u64, word.len(), false).kind is .Ident | .EscapedKeyword)
         assert find_word("${word}s") == .None
     }
     for word in ["implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"] {
-        assert is_strict_reserved(find_word(word))
+        assert spells(find_word(word), word) && is_strict_reserved(find_word(word))
         assert name_token(word, 0u64, word.len(), false).kind == .Ident
     }
     for word in [
         "arguments", "as", "async", "await", "constructor", "defer", "eval", "from", "get", "meta", "of", "set", "target", "using",
     ] {
-        assert find_word(word) != .None && !is_strict_reserved(find_word(word))
+        assert spells(find_word(word), word) && !is_strict_reserved(find_word(word))
         assert name_token(word, 0u64, word.len(), false).kind == .Ident
     }
 }
@@ -60,7 +70,10 @@ test "numbers in every notation" {
     for text in ["0n", "1_0n", "0xfn", "0b1n"] { assert tokens(text, false)? == "BigInt($text)" }
     assert tokens("017.a", false)? == "Number(017) Dot(.) Ident(a)"
     assert tokens("1..a", false)? == "Number(1.) Dot(.) Ident(a)"
-    for text in ["1_", "1__0", "0_1", "0x", "0b2", "0xg", "1e", "1e+", "1a", "1.5n", "1e3n", "017n", "08n", "3in", "0x_1", "1\\u0061"] {
+    for text in ["017", "08", "08.1", "08e1", "00"] { assert scan_token(text, 0u64, false)?.octal }
+    for text in ["0", "0.5", "10", "0x1", "0\u{7F}"] { assert !scan_token(text, 0u64, false)?.octal }
+    assert tokens("1.e5 08.e1 017.e1 0X1 0O7n", false)? == "Number(1.e5) Number(08.e1) Number(017) Dot(.) Ident(e1) Number(0X1) BigInt(0O7n)"
+    for text in ["08.1_2n", "08_1", "1_", "1__0", "0_1", "0x", "0b2", "0xg", "1e", "1e+", "1a", "1.5n", "1e3n", "017n", "08n", "3in", "0x_1", "1\\u0061"] {
         assert (try tokens(text, false)) is .Err(_)
     }
 }
@@ -68,7 +81,14 @@ test "numbers in every notation" {
 test "strings keep their escapes and stop at line breaks" {
     assert tokens("'a\\'\\\nb' \"\\u{1F600}\\x41\u{2028}\"", false)? == "String('a\\'\\\nb') String(\"\\u{1F600}\\x41\u{2028}\")"
     assert scan_token("'\\07'", 0u64, false)?.octal && scan_token("'\\8'", 0u64, false)?.octal
-    assert !scan_token("'\\0'", 0u64, false)?.octal
+    assert scan_token("'\\08'", 0u64, false)?.octal && scan_token("'\\1'", 0u64, false)?.octal
+    assert !scan_token("'\\0'", 0u64, false)?.octal && !scan_token("'\\0a'", 0u64, false)?.octal
+    // A backslash takes the whole line break or character after it.
+    for text in ["'\\\r\nb'", "'\\\rb'", "'\\\u{2028}'", "'\\\u{2029}'", "'\\π'", "'\\😀'", "'\\uD800'", "'\0'"] {
+        assert scan_token(text, 0u64, false)?.end == text.len()
+    }
+    assert escape_end("\\π", 0u64) == (3u64, false) && escape_end("\\\r\n", 0u64) == (3u64, false)
+    assert lex_error("'\\\n\r'") == "0 Unterminated string"
     assert lex_error("a 'b\n'") == "2 Unterminated string"
     assert lex_error("'\\u00g0'") == "1 Invalid escape sequence"
     assert lex_error("'\\x4'") == "1 Invalid escape sequence"
@@ -87,9 +107,78 @@ test "operators take the longest match, except after >" {
     }
 }
 
+test "every operator and punctuator" {
+    let table = [
+        ("{", TokenKind.LBrace), ("}", .RBrace), ("(", .LParen), (")", .RParen), ("[", .LBracket), ("]", .RBracket),
+        (";", .Semicolon), (",", .Comma), (".", .Dot), ("...", .Ellipsis), ("?.", .QuestionDot), ("?", .Question),
+        (":", .Colon), ("=>", .Arrow), ("@", .At), ("`", .Backtick), ("<", .Lt), (">", .Gt), ("<=", .LtEq),
+        ("==", .EqEq), ("!=", .NotEq), ("===", .EqEqEq), ("!==", .NotEqEq), ("+", .Plus), ("-", .Minus),
+        ("*", .Star), ("**", .StarStar), ("/", .Slash), ("%", .Percent), ("++", .PlusPlus), ("--", .MinusMinus),
+        ("<<", .Shl), ("&", .Amp), ("|", .Pipe), ("^", .Caret), ("!", .Bang), ("~", .Tilde), ("&&", .AmpAmp),
+        ("||", .PipePipe), ("??", .QuestionQuestion), ("=", .Eq), ("+=", .PlusEq), ("-=", .MinusEq), ("*=", .StarEq),
+        ("**=", .StarStarEq), ("/=", .SlashEq), ("%=", .PercentEq), ("<<=", .ShlEq), ("&=", .AmpEq), ("|=", .PipeEq),
+        ("^=", .CaretEq), ("&&=", .AmpAmpEq), ("||=", .PipePipeEq), ("??=", .QuestionQuestionEq), ("in", .In),
+        ("instanceof", .Instanceof), ("typeof", .Typeof), ("void", .Void), ("delete", .Delete),
+    ]
+    for (text, kind) in table {
+        // Once at the end of the source and once with a token after it.
+        for src in [text.clone(), "$text a"] {
+            let t = scan_token(src, 0u64, false)?
+            assert t.kind == kind && t.start == 0u64 && t.end == text.len()
+        }
+    }
+}
+
 test "comments, spaces and line breaks" {
     assert tokens("a/*\n*/b // c\u{2028}d\u{FEFF}\u{3000}e/**/f\r\ng", false)? == "Ident(a) ^Ident(b) ^Ident(d) Ident(e) Ident(f) ^Ident(g)"
     assert lex_error("a /* b") == "2 Unterminated comment"
+    for space in [
+        "\t", "\u{B}", "\u{C}", " ", "\u{A0}", "\u{1680}", "\u{2000}", "\u{2005}", "\u{200A}", "\u{202F}", "\u{205F}", "\u{3000}", "\u{FEFF}",
+    ] {
+        assert tokens("${space}a${space}b", false)? == "Ident(a) Ident(b)"
+    }
+    for line in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        for src in ["a${line}b", "a//x${line}b", "a/*${line}*/b"] { assert tokens(src, false)? == "Ident(a) ^Ident(b)" }
+        assert (try regex_end("/a${line}/", 0u64)) is .Err(_)
+    }
+    for other in ["\0", "\u{180E}", "\u{200B}", "\u{2027}", "\u{202A}"] { assert lex_error("a $other") == "2 Unexpected character" }
+}
+
+test "a hashbang line is a comment only at the very start" {
+    for html in [false, true] {
+        assert scan_token("#!/usr/bin/env node\n1", 0u64, html)?.newline
+        assert tokens("#!/usr/bin/env node\n1", html)? == "Number(1)"
+        assert tokens("#!π", html)? == ""
+        for src in [" #!a", "\n#!a", "\u{FEFF}#!a", "/**/#!a", "a\n#!a", "a#!a"] { assert (try tokens(src, html)) is .Err(_) }
+    }
+}
+
+test "source can end inside any token" {
+    let src = "a\\u{3c0}π #π 0x1f 1_0.5e+1 08n 'π\\\u{2028}\\u{1F600}\\x41\\\r\n😀' /*π\u{2029}*/ //\u{FEFF}\n>>>= ??= \u{3000}`"
+    for end in 0u64..src.len() + 1u64 {
+        if !src.is_char_boundary(end) { continue }
+        let at = 0u64
+        loop {
+            match try scan_token(src[0u64..end], at, true) {
+                .Ok(t) => {
+                    assert t.start >= at && t.end <= end
+                    if t.kind == .Eof { break }
+                    assert t.end > at
+                    at = t.end
+                },
+                .Err(e) => {
+                    assert e.at <= end
+                    break
+                },
+            }
+        }
+    }
+    for i in 0u64..4u64 {
+        let text = ["\\", "`\\", "'\\", "π\\"][i]
+        assert escape_end(text, text.len() - 1u64) == (text.len(), false)
+    }
+    assert lex_error("'\\") == "0 Unterminated string"
+    for text in ["/", "/π", "/\\", "/[π", "/[\\"] { assert (try regex_end(text, 0u64)) is .Err(_) }
 }
 
 test "HTML comments exist only in scripts" {
@@ -100,6 +189,14 @@ test "HTML comments exist only in scripts" {
 
 test "regular expressions end at the slash outside a class" {
     assert regex_end("/a[/]\\/b/gimsuyd + 1", 0u64)? == 16u64
+    for text in ["/a/", "/a/v", "/[\\]/]/", "/\\//", "/π/u"] { assert regex_end(text, 0u64)? == text.len() }
+    // Characters that can only continue a name are read as flags too.
+    for flag in ["٣", "\u{200C}", "\u{200D}", "\u{301}", "·", "\\u0030", "\\u200C", "π", "1"] {
+        match try regex_end("/a/$flag", 0u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.at == 3u64 && e.message == "Invalid regular expression flags",
+        }
+    }
     for text in ["/a", "/a\n/", "/[/", "/a\\\n/", "/a/gg", "/a/uv", "/a/x", "/a/1", "/a/\\u0067"] {
         assert (try regex_end(text, 0u64)) is .Err(_)
     }

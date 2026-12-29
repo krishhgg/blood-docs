@@ -1,15 +1,19 @@
 namespace bdocs.js
 
+// The parser enters through `scan_token` and `regex_end`, which take a `str`. Blood guarantees that
+// a `str` is valid UTF-8, so the `[u8]` helpers below never meet a character cut short. Offsets
+// always lie between characters.
+
 /// Token kinds. `>` is always one byte until an operator position joins it with what follows, so
 /// nested type arguments can close with `>>`.
 @derive(Copy, Eq, Show)
 pub enum TokenKind {
-    None, Eof, Invalid,
+    None, Eof,
     /// Any name that is not reserved. `Token.word` says which one the grammar knows.
     Ident, PrivateName,
     /// A reserved word without its own kind below.
     Keyword,
-    /// A reserved word spelled with a Unicode escape, valid only as a property name.
+    /// A reserved word spelled with a Unicode escape, valid only where any name is, as after a dot.
     EscapedKeyword,
     Number, BigInt, String, Regex, Backtick,
     LBrace, RBrace, LParen, RParen, LBracket, RBracket,
@@ -161,6 +165,7 @@ priv fn space_len(b: [u8], i: u64) -> u64 {
 priv fn break_len(b: [u8], i: u64) -> u64 {
     let c = byte_at(b, i)
     if c == '\n' || c == '\r' { return 1u64 }
+    // U+2028 and U+2029.
     if c == 0xE2u8 && b[i + 1u64] == 0x80u8 && (b[i + 2u64] == 0xA8u8 || b[i + 2u64] == 0xA9u8) { return 3u64 }
     0u64
 }
@@ -171,11 +176,11 @@ priv fn line_end(b: [u8], start: u64) -> u64 {
     i
 }
 
-/// Skips space and comments from `at`. Returns the next offset and whether a line break was
-/// crossed. An unterminated comment fails at its start.
+/// Skips space and comments from `at`, and a `#!` line at the very start. Returns the next offset
+/// and whether a line break was crossed. An unterminated comment fails at its start.
 priv fn skip_trivia(b: [u8], at: u64, html: bool) -> (u64, bool) fails { SyntaxError } {
-    let i = at
     let newline = at == 0u64
+    let i = if newline && std.bytes.starts_with(b, "#!") { line_end(b, 0u64) } else { at }
     loop {
         let c = byte_at(b, i)
         let next = byte_at(b, i + 1u64)
@@ -220,18 +225,25 @@ priv fn unicode_escape(b: [u8], i: u64) -> (u32, u64) {
     if j == first + 4u64 { (value, j) } else { (0u32, i) }
 }
 
-/// The offset after the identifier characters at `start`, or `start` when none begin there.
+/// The offset after the name at `start`, or `start` when none begins there.
 priv fn name_end(b: [u8], start: u64) -> u64 {
+    let c = byte_at(b, start)
+    let (value, end) = if c == '\\' { unicode_escape(b, start) } else if c < 128u8 { (c.to_u32(), start + 1u64) } else { scalar_at(b, start) }
+    if end > start && is_id_start(value) { name_part_end(b, end) } else { start }
+}
+
+/// The offset after the characters at `start` that can continue a name.
+priv fn name_part_end(b: [u8], start: u64) -> u64 {
     let i = start
     while i < b.len() {
         let c = b[i]
         if c < 128u8 && c != '\\' {
-            if !(std.text.is_ascii_alnum(c) || c == '_' || c == '$') || (i == start && std.text.is_ascii_digit(c)) { break }
+            if !(std.text.is_ascii_alnum(c) || c == '_' || c == '$') { break }
             i += 1u64
             continue
         }
         let (value, end) = if c == '\\' { unicode_escape(b, i) } else { scalar_at(b, i) }
-        if end == i || !(if i == start { is_id_start(value) } else { is_id_part(value) }) { break }
+        if end == i || !is_id_part(value) { break }
         i = end
     }
     i
@@ -263,8 +275,10 @@ priv fn name_token(b: [u8], start: u64, end: u64, newline: bool) -> Token {
 }
 
 /// Checks the escape at `i` in a string or template. Returns the offset after it and whether it
-/// is a legacy octal escape. An invalid escape returns `i`.
+/// is a legacy octal escape. An invalid escape returns `i`. A backslash that ends the source
+/// returns the end, which leaves the caller to report what is unterminated.
 priv fn escape_end(b: [u8], i: u64) -> (u64, bool) {
+    if i + 1u64 >= b.len() { return (b.len(), false) }
     let c = byte_at(b, i + 1u64)
     if c == 'u' {
         let (_, end) = unicode_escape(b, i)
@@ -316,7 +330,7 @@ priv fn digits_end(b: [u8], start: u64, radix: u8) -> u64 fails { SyntaxError } 
 priv fn number_token(b: [u8], start: u64, newline: bool) -> Token fails { SyntaxError } {
     let prefix = byte_at(b, start + 1u64) | 32u8
     let radix = if b[start] != '0' { 10u8 } else if prefix == 'x' { 16u8 } else if prefix == 'o' { 8u8 } else if prefix == 'b' { 2u8 } else { 10u8 }
-    let legacy = radix == 10u8 && b[start] == '0' && (std.text.is_ascii_digit(byte_at(b, start + 1u64)) || prefix == 127u8)
+    let legacy = radix == 10u8 && b[start] == '0' && (std.text.is_ascii_digit(byte_at(b, start + 1u64)) || byte_at(b, start + 1u64) == '_')
     let i = start
     let kind = TokenKind.Number
     let bad = false
@@ -352,7 +366,8 @@ priv fn number_token(b: [u8], start: u64, newline: bool) -> Token fails { Syntax
 }
 
 /// Reads a regular expression that starts at `start`. The pattern itself is not checked.
-priv fn regex_end(b: [u8], start: u64) -> u64 fails { SyntaxError } {
+priv fn regex_end(src: str, start: u64) -> u64 fails { SyntaxError } {
+    let b: [u8] = src
     let i = start + 1u64
     let class = false
     while i < b.len() && break_len(b, i) == 0u64 {
@@ -366,9 +381,8 @@ priv fn regex_end(b: [u8], start: u64) -> u64 fails { SyntaxError } {
         } else if c == ']' {
             class = false
         } else if c == '/' && !class {
-            let end = name_end(b, i)
-            // name_end stops at a leading digit, which can never be a flag.
-            if std.text.is_ascii_digit(byte_at(b, i)) { end = i + 1u64 }
+            // The grammar takes every character that can continue a name as a flag.
+            let end = name_part_end(b, i)
             let seen = 0u32
             for flag in b[i..end] {
                 let bit: u32 = match flag {
@@ -446,7 +460,8 @@ priv fn join_gt(b: [u8], at: u64) -> (TokenKind, u64) {
 
 /// Reads the token at or after `at`. A slash is always an operator and a backtick stands alone:
 /// the parser reads regular expressions and template text itself where the grammar allows them.
-priv fn scan_token(b: [u8], at: u64, html: bool) -> Token fails { SyntaxError } {
+priv fn scan_token(src: str, at: u64, html: bool) -> Token fails { SyntaxError } {
+    let b: [u8] = src
     let (start, newline) = skip_trivia(b, at, html)?
     if start >= b.len() { return Token { kind: .Eof, start, end: start, newline } }
     let c = b[start]
@@ -461,7 +476,7 @@ priv fn scan_token(b: [u8], at: u64, html: bool) -> Token fails { SyntaxError } 
     }
     if c == '#' {
         let end = name_end(b, start + 1u64)
-        if end > start + 1u64 { return Token { kind: .PrivateName, start, end, newline } }
+        if end > start + 1u64 { return Token { kind: .PrivateName, start, end, newline, escaped: is_escaped(b[start..end]) } }
     }
     let (kind, len) = punctuator(b, start)
     if kind == .None { fail SyntaxError { at: start, message: "Unexpected character" } }

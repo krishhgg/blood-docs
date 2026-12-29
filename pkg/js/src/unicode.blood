@@ -21,7 +21,7 @@ priv fn in_table(table: [u8], c: u32) -> bool {
     low % 2u64 == 1u64
 }
 
-/// Decodes the scalar at `at` in valid UTF-8 and returns it with the offset after it.
+/// Decodes the scalar that begins at `at` in the bytes of a `str` and returns it with the offset after it.
 priv fn scalar_at(b: [u8], at: u64) -> (u32, u64) {
     let lead = b[at].to_u32()
     if lead < 0x80u32 { return (lead, at + 1u64) }
@@ -38,5 +38,5 @@ priv fn is_id_start(c: u32) -> bool {
 
 priv fn is_id_part(c: u32) -> bool {
     if c < 128u32 { return is_id_start(c) || std.text.is_ascii_digit(c.to_u8()) }
-    c == 0x200Cu32 || c == 0x200Du32 || in_table(ID_START, c) || in_table(ID_EXTRA, c)
+    in_table(ID_START, c) || in_table(ID_EXTRA, c)
 }
