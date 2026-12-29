@@ -75,12 +75,12 @@ priv fn page_problem(corpus: Corpus, document: str, i: u64, stylesheet: str) -> 
     r.problem
 }
 
-/// Everything after the article. When the shell moves its footer, change only this.
+/// Everything after the article.
 priv fn page_end(corpus: Corpus, i: u64) -> str {
     let pager = "<nav class=\"bdocs-pager\" aria-label=\"Previous and next\">${neighbour(corpus, corpus.prev[i], "prev", "Previous")}${neighbour(corpus, corpus.next[i], "next", "Next")}</nav>\n"
     let path = page_path(i).replace("été", "%C3%A9t%C3%A9").replace("配信", "%E9%85%8D%E4%BF%A1")
     let footer = "<footer class=\"bdocs-foot\"><a href=\"$EDIT_BASE/$path\">Edit this page</a></footer>\n"
-    "</article>\n$pager$footer</main></div></body></html>\n"
+    "</article>\n$pager</main>\n$footer</div></body></html>\n"
 }
 
 priv fn neighbour(corpus: Corpus, page: Option<u64>, rel: str, label: str) -> str {
