@@ -1,0 +1,13 @@
+Package {
+    name: "bdocs.search"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "bdocs.core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "bdocs.compiler", source: .Path { path: "../compiler" }, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
