@@ -7,7 +7,7 @@ Find the section of a documentation site that answers a query, despite typos, ac
 - Results point to a section, name its page and rank in the same order every time.
 - Queries match exact words, inflections, prefixes, one or two typos, compounds, accented text and Chinese, Japanese and Korean.
 - A version or locale limits results and spelling corrections to that scope. Hidden and draft pages never appear.
-- `Index.save` gives files to publish. `SearchReader` opens the first one, names the others a query needs, answers exactly as the index does and refuses changed files.
+- `Index.save` gives files to publish. `SearchReader` opens the first one, names the others a query needs, answers exactly as the index does by its third call and refuses changed files.
 
 ## How to get to it (user POV)
 
@@ -38,7 +38,7 @@ fn page(id: str, version: str, src: str) -> bdocs.search.SearchDocument {
 
 fn saved_answer(files: [bdocs.search.SavedFile], query: bdocs.search.SearchQuery) -> str fails { bdocs.search.DamagedIndex } {
     let reader = bdocs.search.SearchReader.open(files[0].bytes.view_of())?
-    for _ in 0u64..5u64 {
+    for _ in 0u64..bdocs.search.SEARCH_ROUNDS {
         match reader.search(query) {
             .Ready { results } => return std.text.show(results),
             .Missing { files: wanted } => {
@@ -99,7 +99,7 @@ TEXT
 )
 ```
 
-`legacy` occurs only in version 1 and `zeppelin` only on a hidden page, so both stay empty. The driver exits 3 if the saved files answer differently, and 5 if a changed file is accepted.
+`legacy` occurs only in version 1 and `zeppelin` only on a hidden page, so both stay empty. The driver exits 3 if the saved files answer differently or need more than `SEARCH_ROUNDS` calls, and 5 if a changed file is accepted.
 
 ## Gotchas
 
