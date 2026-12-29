@@ -35,12 +35,12 @@
 <p>Copy the binary to <code>/usr/local/bin</code> and create a user that owns the data folder.</p>
 <h2 id="backups">Backups</h2>
 <p>Kestrel&#39;s log files never change after they are closed, so a plain file copy is a valid backup.</p>
-<pre><code class="language-sh">rsync -a --delete /var/lib/kestrel/ backup:/kestrel/
+<pre class="bdocs-code"><code class="language-sh">rsync -a --delete /var/lib/kestrel/ backup:/kestrel/
 </code></pre>
 <!-- guides/deploy/docker/index.html -->
 <p><img src="/kestrel/guides/deploy/images/topology.svg" alt="A producer, the log and two consumers"></p>
 <h2 id="run-the-image">Run the image</h2>
-<pre><code class="language-sh">docker run -p 7070:7070 -v kestrel:/data kestrel:1
+<pre class="bdocs-code"><code class="language-sh">docker run -p <span class="tok-num">7070</span>:<span class="tok-num">7070</span> -v kestrel:/data kestrel:<span class="tok-num">1</span>
 </code></pre>
 <h2 id="upgrade">Upgrade</h2>
 <p>Stop the container, pull the new image and start it with the same volume. <a href="/kestrel/guides/deploy/">Back to all options</a>.</p>
@@ -55,7 +55,7 @@
 <p>A producer is anything that can make an HTTP request. This guide builds up from one message to a batch that is safe to retry.</p>
 <h2 id="sending">Sending</h2>
 <p>Post a body to a stream. The stream is created on first use, so a typo makes a new stream instead of an error.</p>
-<pre><code class="language-sh">curl -X POST http://127.0.0.1:7070/streams/orders -d &#39;hello&#39;
+<pre class="bdocs-code"><code class="language-sh">curl -X POST http://<span class="tok-num">127.0.0.1</span>:<span class="tok-num">7070</span>/streams/orders -d <span class="tok-str">&#39;hello&#39;</span>
 </code></pre>
 <h2 id="batching">Batching</h2>
 <p>Send many messages in one request by separating them with newlines. The whole batch is written with one disk flush.</p>
@@ -97,14 +97,14 @@
 <blockquote>
 <p>Give each batch a key. If Kestrel has already stored a batch with that key, it returns the original position and writes nothing.</p>
 </blockquote>
-<pre><code class="language-js">async function send(stream, batch) {
-  const key = crypto.randomUUID();
-  for (let attempt = 0; attempt &lt; 5; attempt++) {
-    const response = await post(stream, batch, { &quot;idempotency-key&quot;: key });
-    if (response.ok) return response.json();
-    await delay(100 * 2 ** attempt);
+<pre class="bdocs-code"><code class="language-js"><span class="tok-kw">async function</span> <span class="tok-fn">send</span>(stream, batch) {
+  <span class="tok-kw">const</span> key = crypto.<span class="tok-fn">randomUUID</span>();
+  <span class="tok-kw">for</span> (<span class="tok-kw">let</span> attempt = <span class="tok-num">0</span>; attempt &lt; <span class="tok-num">5</span>; attempt++) {
+    <span class="tok-kw">const</span> response = <span class="tok-kw">await</span> <span class="tok-fn">post</span>(stream, batch, { <span class="tok-str">&quot;idempotency-key&quot;</span>: key });
+    <span class="tok-kw">if</span> (response.<span class="tok-prop">ok</span>) <span class="tok-kw">return</span> response.<span class="tok-fn">json</span>();
+    <span class="tok-kw">await</span> <span class="tok-fn">delay</span>(<span class="tok-num">100</span> * <span class="tok-num">2</span> ** attempt);
   }
-  throw new Error(`could not write ${batch.length} messages to ${stream}`);
+  <span class="tok-kw">throw new</span> <span class="tok-fn">Error</span>(<span class="tok-str">`could not write ${batch.length} messages to ${stream}`</span>);
 }
 </code></pre>
 <p>Keys are remembered for 24 hours. See <a href="/kestrel/reference/configuration/#idempotency-window"><code>idempotency_window</code></a> to change that.</p>
@@ -123,21 +123,21 @@
 <!-- quickstart/index.html -->
 <p>You need a Linux or macOS machine and <code>curl</code>. Nothing here needs root.</p>
 <h2 id="start-the-server">Start the server</h2>
-<pre><code class="language-sh">kestrel serve --data ./data --listen 127.0.0.1:7070
+<pre class="bdocs-code"><code class="language-sh">kestrel serve --data ./data --listen <span class="tok-num">127.0.0.1</span>:<span class="tok-num">7070</span>
 </code></pre>
 <p>The server creates <code>./data</code> if it is missing and prints one line when it is ready. Leave it running and open a second terminal.</p>
 <h2 id="send-a-message">Send a message</h2>
-<pre><code class="language-sh">curl -X POST http://127.0.0.1:7070/streams/orders \
-  -H &#39;content-type: application/json&#39; \
-  -d &#39;{&quot;id&quot;: 1042, &quot;total&quot;: 1890}&#39;
+<pre class="bdocs-code"><code class="language-sh">curl -X POST http://<span class="tok-num">127.0.0.1</span>:<span class="tok-num">7070</span>/streams/orders \
+  -H <span class="tok-str">&#39;content-type: application/json&#39;</span> \
+  -d <span class="tok-str">&#39;{&quot;id&quot;: 1042, &quot;total&quot;: 1890}&#39;</span>
 </code></pre>
 <p>Kestrel answers with the position it wrote:</p>
-<pre><code class="language-json">{&quot;stream&quot;: &quot;orders&quot;, &quot;position&quot;: 0}
+<pre class="bdocs-code"><code class="language-json">{<span class="tok-prop">&quot;stream&quot;</span>: <span class="tok-str">&quot;orders&quot;</span>, <span class="tok-prop">&quot;position&quot;</span>: <span class="tok-num">0</span>}
 </code></pre>
 <h2 id="read-it-back">Read it back</h2>
-<pre><code class="language-js">const response = await fetch(&quot;http://127.0.0.1:7070/streams/orders?from=0&quot;);
-for (const message of await response.json()) {
-  console.log(message.position, message.body);
+<pre class="bdocs-code"><code class="language-js"><span class="tok-kw">const</span> response = <span class="tok-kw">await</span> <span class="tok-fn">fetch</span>(<span class="tok-str">&quot;http://127.0.0.1:7070/streams/orders?from=0&quot;</span>);
+<span class="tok-kw">for</span> (<span class="tok-kw">const</span> message <span class="tok-kw">of await</span> response.<span class="tok-fn">json</span>()) {
+  console.<span class="tok-fn">log</span>(message.<span class="tok-prop">position</span>, message.<span class="tok-prop">body</span>);
 }
 </code></pre>
 <p>The message stays in the stream after you read it. <a href="/kestrel/guides/consumers/#saving-your-position">Consumers</a> explains how to remember where you stopped.</p>
@@ -153,7 +153,7 @@ for (const message of await response.json()) {
 <p>Where streams are stored. Defaults to the folder that contains <code>kestrel.toml</code>.</p>
 <h2 id="idempotency-window"><code>idempotency_window</code></h2>
 <p>How long a batch key is remembered. Defaults to <code>24h</code>.</p>
-<pre><code class="language-toml">idempotency_window = &quot;24h&quot;
+<pre class="bdocs-code"><code class="language-toml"><span class="tok-prop">idempotency_window</span> = <span class="tok-str">&quot;24h&quot;</span>
 </code></pre>
 <h2 id="max-message-bytes"><code>max_message_bytes</code></h2>
 <p>The largest message Kestrel accepts. A larger one gets <a href="/kestrel/errors/#kst-e-message-exceeds-configured-maximum-bytes"><code>KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES</code></a>.</p>
