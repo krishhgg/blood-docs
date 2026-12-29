@@ -75,7 +75,7 @@ priv struct PrivateName {
 }
 
 priv struct Parser {
-    priv src: [u8],
+    priv src: str,
     priv token: Token = Token {},
     priv last_end: u64 = 0u64,
     priv nodes: Vec<Node>,
@@ -210,7 +210,8 @@ priv fn next_sibling(p: Parser, id: u64) -> u64 { p.nodes[id].next.to_u64() }
 
 priv fn node_text(p: Parser, id: u64) -> [u8] {
     let node = p.nodes[id]
-    p.src[node.start.to_u64()..node.end.to_u64()]
+    let b: [u8] = p.src
+    b[node.start.to_u64()..node.end.to_u64()]
 }
 
 /// The name a non-computed key spells, or "" for keys that are not names or plain strings.
@@ -331,12 +332,13 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// twice or writes `/(/` still produces a tree.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
-    if b.len() > options.limits.max_input_bytes || b.len() >= 0xFFFFFFFFu64 {
+    // Node IDs have 32 bits, and no byte leads to more than four nodes.
+    if b.len() > options.limits.max_input_bytes || b.len() >= 0x4000_0000u64 {
         let error = SyntaxError { at: 0u64, message: "Input exceeds the byte limit", code: "BD_JS_LIMIT" }
         return ParseResult { diagnostics: [to_diagnostic(path, b, error)] }
     }
     let p = Parser {
-        src: b,
+        src: src.clone(),
         nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
         module: options.module,
         max_depth: options.limits.max_depth,

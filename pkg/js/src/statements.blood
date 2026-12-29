@@ -5,9 +5,8 @@ namespace bdocs.js
 priv enum Position { List, If, Label, Other }
 
 priv fn parse_program(mut p: Parser) -> u64 fails { SyntaxError } {
-    if std.bytes.starts_with(p.src, "#!") { p.token.end = line_end(p.src, 0u64) }
     p.ctx = Context { strict: p.module, await_expression: p.module, using_allowed: p.module }
-    p.token = scan_after(p, p.token.end)?
+    p.token = scan_after(p, 0u64)?
     let list = Children {}
     parse_directives(mut p, mut list, true)?
     while p.token.kind != .Eof { add(mut p, mut list, parse_statement(mut p, .List, true)?) }

@@ -43,11 +43,11 @@ priv fn write_result(mut out: std.bytes.Bytes, result: bdocs.js.ParseResult, qui
     }
     let tree = result.tree
     if quiet {
-        out.push_str("${tree.nodes.len()}\n")
+        out.push_str("${tree.len()}\n")
         return
     }
-    out.push_str("${tree.root}")
-    for i in 1u64..tree.nodes.len() {
+    out.push_str("${tree.root()}")
+    for i in 1u64..tree.len() {
         let node = tree.node(i)
         out.push_str(";${node.kind},${node.op},${node.flags},${node.start},${node.end},")
         out.push_u64(tree.first_child(i))
@@ -59,6 +59,6 @@ priv fn write_result(mut out: std.bytes.Bytes, result: bdocs.js.ParseResult, qui
 
 priv fn parse_on_workers(src: str, options: bdocs.js.ParseOptions) needs { std.tasks.Tasks } {
     let copies = Vec.filled(8u64, src.clone())
-    let sizes = std.tasks.par_map_dynamic(copies, 1u64) { s => bdocs.js.parse("input", s, options).tree.nodes.len() }
+    let sizes = std.tasks.par_map_dynamic(copies, 1u64) { s => bdocs.js.parse("input", s, options).tree.len() }
     for size in sizes { assert size == sizes[0u64] }
 }
