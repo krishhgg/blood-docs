@@ -127,63 +127,45 @@ test "the decoders read every key that is known" {
     check_decoder(true, "docs_group", "{\"navigation\": [{", "}]}", "navigation[0]", 0u64)
 }
 
-priv fn must_know(shape: str, names: str) needs { std.test.Asserts } {
-    for name in names.split(" ") { if find_key(known_keys(shape), name, false).is_none() { std.test.fail_msg("$shape does not know $name") } }
+/// Fails when a field of the printed struct is missing from `shape`. `S { a: 1, b: T { c: 2 } }` has `a` and `b`.
+priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+    let depth = 0u64
+    let own = std.text.Builder.new()
+    for c: u32 in shown.chars() {
+        if c == 125u32 || c == 93u32 { depth -= 1u64 }
+        if depth == 1u64 { let _ = own.push_scalar(c) }
+        if c == 123u32 || c == 91u32 { depth += 1u64 }
+    }
+    let fields = own.finish()
+    for field in fields.split(", ") {
+        let name = field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim()
+        if find_key(known_keys(shape), name, false).is_none() { std.test.fail_msg("$shape does not know '$name'") }
+    }
 }
 
-// Every field stands in a pattern without `..`, so a new one does not compile until it is added here,
-// and then the table has to know it.
+// The fields come from the values themselves, so a new one cannot be forgotten in the table.
 test "the table knows every field of a configuration" {
-    let SiteConfig {
-        title: _, description: _, base_url: _, base_path: _, src_dir: _, out_dir: _, cache_dir: _, clean_urls: _, theme, nav, search,
-        versions, i18n, openapi, seo, rss, llms, mcp, markdown, plugins: _,
-    } = SiteConfig {}
-    must_know("root", "title description base_url base_path src_dir out_dir cache_dir clean_urls theme nav search versions i18n openapi seo rss llms mcp markdown plugins")
-    let ThemeConfig {
-        preset: _, accent_light: _, accent_dark: _, dark_mode: _, custom_css: _, logo_light: _, logo_dark: _, favicon: _, font_sans: _,
-        font_mono: _, zero_js_reading: _,
-    } = theme
-    must_know("theme", "preset accent_light accent_dark dark_mode custom_css logo_light logo_dark favicon font_sans font_mono zero_js_reading")
-    let NavConfig { auto_sidebar: _, sidebar: _, header_links: _, footer_links: _, repo_url: _, edit_link_base: _ } = nav
-    must_know("nav", "auto_sidebar sidebar header_links footer_links repo_url edit_link_base")
-    let SearchConfig { enabled: _, mode: _, modal: _, max_results: _, typo_tolerance: _, max_edit_distance: _ } = search
-    must_know("search", "enabled mode modal max_results typo_tolerance max_edit_distance")
-    let VersionsConfig { enabled: _, current_label: _, default_version: _, versions: _ } = versions
-    must_know("versions", "enabled current_label default_version versions")
-    let I18nConfig { default_locale: _, locales: _ } = i18n
-    must_know("i18n", "default_locale locales")
-    let OpenApiConfig { specs: _, route_prefix: _, playground: _, proxy_url: _, code_languages: _ } = openapi
-    must_know("openapi", "specs route_prefix playground proxy_url code_languages")
-    let SeoConfig { sitemap: _, robots: _, og_image: _, auto_og_cards: _, twitter_handle: _, json_ld: _ } = seo
-    must_know("seo", "sitemap robots og_image auto_og_cards twitter_handle json_ld")
-    let RssConfig { enabled: _, changelog_dir: _, feed_path: _, limit: _ } = rss
-    must_know("rss", "enabled changelog_dir feed_path limit")
-    let LlmsConfig { enabled: _, full_text: _, raw_markdown: _ } = llms
-    must_know("llms", "enabled full_text raw_markdown")
-    let McpConfig { enabled: _, transport: _, host: _, port: _ } = mcp
-    must_know("mcp", "enabled transport host port")
-    let MarkdownConfig {
-        gfm: _, math: _, mermaid: _, syntax_highlight: _, line_numbers: _, strict_links: _, toc_min_depth: _, toc_max_depth: _,
-    } = markdown
-    must_know("markdown", "gfm math mermaid syntax_highlight line_numbers strict_links toc_min_depth toc_max_depth")
-    let NavLink { label: _, href: _, external: _ } = NavLink { label: "", href: "" }
-    must_know("link", "label href external")
-    let NavGroup { title: _, collapsed: _, icon: _, items: _ } = NavGroup { title: "" }
-    must_know("group", "title collapsed icon items")
-    let item: NavItem = .Page { path: "" }
-    match item {
-        .Page { path: _, label: _, badge: _ } => {},
-        .Link { label: _, href: _, external: _ } => {},
-        .Group { group: _ } => {},
-    }
-    must_know("item_page", "path label badge")
-    must_know("item_link", "label href external")
-    let VersionEntry { id: _, label: _, path: _, banner: _, deprecated: _, sidebar: _, header_links: _ } = VersionEntry { id: "", label: "" }
-    must_know("version", "id label path banner deprecated sidebar header_links")
-    let LocaleEntry { code: _, label: _, dir: _, fallback: _, sidebar: _, header_links: _ } = LocaleEntry { code: "", label: "" }
-    must_know("locale", "code label dir fallback sidebar header_links")
-    let PluginConfig { name: _, command: _, enabled: _, options_json: _ } = PluginConfig { name: "" }
-    must_know("plugin", "name command enabled options_json")
+    must_know("root", "${SiteConfig {}}")
+    must_know("theme", "${ThemeConfig {}}")
+    must_know("nav", "${NavConfig {}}")
+    must_know("search", "${SearchConfig {}}")
+    must_know("versions", "${VersionsConfig {}}")
+    must_know("i18n", "${I18nConfig {}}")
+    must_know("openapi", "${OpenApiConfig {}}")
+    must_know("seo", "${SeoConfig {}}")
+    must_know("rss", "${RssConfig {}}")
+    must_know("llms", "${LlmsConfig {}}")
+    must_know("mcp", "${McpConfig {}}")
+    must_know("markdown", "${MarkdownConfig {}}")
+    must_know("link", "${NavLink { label: "L", href: "/" }}")
+    must_know("group", "${NavGroup { title: "G" }}")
+    let page: NavItem = .Page { path: "p" }
+    must_know("item_page", "$page")
+    let link: NavItem = .Link { label: "L", href: "/" }
+    must_know("item_link", "$link")
+    must_know("version", "${VersionEntry { id: "1", label: "1" }}")
+    must_know("locale", "${LocaleEntry { code: "en", label: "E" }}")
+    must_know("plugin", "${PluginConfig { name: "p" }}")
 }
 
 test "a key that only another place or another kind of entry has is reported" {
