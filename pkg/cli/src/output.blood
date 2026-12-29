@@ -30,7 +30,6 @@ priv enum Source {
     File(str),
 }
 
-@derive(Copy)
 priv struct OldFile {
     digest: bdocs.graph.Digest,
     stamp: Stamp,
@@ -205,8 +204,8 @@ priv fn inspect_output(output: Output, workers: u64) -> OldSite needs { std.sys.
         }
         part
     }
-    for part in parts {
-        for (i, file) in part { old.files.insert(files[i].path.clone(), file) }
+    for part in move parts {
+        for (i, file) in move part { old.files.insert(files[i].path.clone(), file) }
     }
     let problems: Vec<bdocs.core.Diagnostic> = []
     let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
@@ -348,7 +347,7 @@ priv fn publish_site(output: Output, move files: Vec<NewFile>, workers: u64, mut
     let new: Vec<NewFile> = []
     for file in move files {
         current.insert(file.path.clone())
-        let was = old.files.get_cloned(file.path)
+        let was = old.files.get_view(file.path)
         if was is .Some(was) && was.digest != file.digest { both.add(file.path, was.digest) }
         both.add(file.path, file.digest)
         after.add(file.path, file.digest)
@@ -359,7 +358,7 @@ priv fn publish_site(output: Output, move files: Vec<NewFile>, workers: u64, mut
     removed.sort()
     // Also those that are gone already, since their folders can still be there.
     for (path, want) in old.listed.entries() {
-        if !current.contains(path) { both.add(path, if old.files.get_cloned(path) is .Some(was) { was.digest } else { want.now }) }
+        if !current.contains(path) { both.add(path, if old.files.get_view(path) is .Some(was) { was.digest } else { want.now }) }
     }
     done.removed = removed.len()
     let texts = ListTexts { before: old.list.clone(), both: (move both).finish(), after: (move after).finish() }

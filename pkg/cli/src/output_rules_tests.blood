@@ -226,7 +226,6 @@ priv fn try_trouble(root: str, seed: u64, is_plain: bool) -> str needs { std.sys
     write_docs(root, true)?
     let old = files_in(dist)?
     if !std.sys.Fs.exists("$root/clean")? && build(["$root/p", "--out", "$root/clean"]) != "ok" { return "the clean site was not built" }
-    let clean = tree("$root/clean")?
     // Links lead to the same names with the same contents.
     for line in files_in("$root/clean")? {
         let parts = line.split(" = ")

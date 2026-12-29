@@ -191,7 +191,7 @@ priv fn try_undo_new(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tas
             if is_first { std.sys.Fs.make_dir_all("$dist/sub")? } else { assert build(["$root/p"]) == "ok" }
             let old = files_in(dist)?
             write_docs(root, true)?
-            let said = provide { Meddler("/new.txt", dist.clone(), "write $path $text", true) } { build_all(["$root/p"]) }
+            let said = provide { Meddler("/new.txt", "$root/p/dist", "write $path $text", true) } { build_all(["$root/p"]) }
             assert said.result.contains("$dist/${if text == "mine" { path } else { parent_of(path) }}:1:1: error: BD_BUILD_OUTPUT")
             old.push("$path = $text")
             old.sort()
