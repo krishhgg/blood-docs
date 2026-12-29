@@ -38,6 +38,7 @@ test "statements and module items become trees" {
             "(Program (ForOf!1024 a b ;) (ForOf (ArrayPattern (Member a b) c) d ;))"),
         ("while (a) { continue; } do b; while (c) d",
             "(Program (While a (Block (Continue _))) (DoWhile (ExpressionStatement b) c) (ExpressionStatement d))"),
+        ("a: b: c: for (;;) continue a", "(Program (Labeled a (Labeled b (Labeled c (For _ _ _ (Continue a))))))"),
         ("a: b: for (;;) { continue a; break b; break }",
             "(Program (Labeled a (Labeled b (For _ _ _ (Block (Continue a) (Break b) (Break _))))))"),
         ("switch (a) { case 1: b; default: case 2: { c } }",
