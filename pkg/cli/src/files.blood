@@ -24,6 +24,7 @@ priv struct FoundFile {
     path: str,
     /// Where to open it. Differs from the root and `path` below a symbolic link.
     real: str,
+    stamp: Stamp,
 }
 
 priv struct FoundFolder {
@@ -66,7 +67,7 @@ priv fn follow_link(root: Folder, folder: FoundFolder, path: str, real: str, mut
         }
     }
     match st.kind {
-        .File => out.files.push(FoundFile { path: path.clone(), real: target }),
+        .File => out.files.push(FoundFile { path: path.clone(), real: target, stamp: Stamp.from_stat(st) }),
         .Dir => {
             let trail = folder.trail.clone()
             trail.push(folder.real.clone())
@@ -103,11 +104,15 @@ priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out
         let path = if folder.path.is_empty() { entry.name.clone() } else { "${folder.path}/${entry.name}" }
         let real = std.path.join(folder.real, entry.name)
         match entry.kind {
-            .File => out.files.push(FoundFile { path, real }),
+            .File => {
+                // A file that is gone again is reported when it is opened.
+                let stamp = if (try std.sys.Fs.lstat(real)) is .Ok(st) { Stamp.from_stat(st) } else { Stamp {} }
+                out.files.push(FoundFile { path, real, stamp })
+            },
             .Dir => out.folders.push(FoundFolder { path, real, trail: folder.trail.clone() }),
             .Symlink if is_content => follow_link(root, folder, path, real, mut out),
             .Other if is_content => out.problems.push(problem("BD_BUILD_SPECIAL_FILE", "${root.shown}/$path", "this is a pipe, socket or device, not a file")),
-            _ => out.files.push(FoundFile { path, real }),
+            _ => out.files.push(FoundFile { path, real, stamp: Stamp {} }),
         }
     }
 }
@@ -125,7 +130,7 @@ priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { st
             break
         }
         let next = Atomic.new(0u64)
-        let parts = std.tasks.run_workers<Listing>(std.num.min<u64>(workers, (level.len() + BATCH - 1u64) / BATCH)) { _ =>
+        let parts = std.tasks.run_workers<Listing>(batches(level.len(), workers)) { _ =>
             let part = Listing { files: [], folders: [], empty: [], problems: [] }
             while claim(next, level.len()) is .Some((from, to)) {
                 for i in from..to { list_folder(root, level[i], is_content, mut part) }
@@ -145,6 +150,9 @@ priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { st
     all
 }
 
+/// How many of `workers` have something to do.
+priv fn batches(total: u64, workers: u64) -> u64 { std.num.min<u64>(workers, (total + BATCH - 1u64) / BATCH) }
+
 /// Hands out the next batch of `0..total` to whichever worker asks first.
 priv fn claim(next: Atomic<u64>, total: u64) -> Option<(u64, u64)> {
     let from = next.fetch_add(BATCH, .Relaxed)
@@ -152,8 +160,8 @@ priv fn claim(next: Atomic<u64>, total: u64) -> Option<(u64, u64)> {
     .Some((from, std.num.min<u64>(from + BATCH, total)))
 }
 
-/// Opens a regular file of at most `limit` bytes and returns its size.
-priv fn open_regular(path: str, limit: u64) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { PageError } {
+/// Opens a regular file of at most `limit` bytes.
+priv fn open_regular(path: str, limit: u64) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { PageError } {
     // Links were followed while listing, so a link here appeared since then.
     let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
         err => fail PageError { message: "cannot open the file (${err.kind})" },
@@ -164,12 +172,13 @@ priv fn open_regular(path: str, limit: u64) -> (std.os.Fd, u64) needs { std.sys.
     }
     if st.kind != .File { fail PageError { message: "this is ${kind_name(st.kind)}, not a file" } }
     if st.len > limit { fail PageError { message: "the file is ${st.len} bytes. The limit is $limit." } }
-    (move fd, st.len)
+    (move fd, st)
 }
 
 /// Reads a whole page. A page that grows past the limit while it is read is refused too.
-priv fn read_source(path: str, limit: u64) -> str needs { std.sys.Fs } fails { PageError } {
-    let (fd, len) = open_regular(path, limit)?
+priv fn read_source(path: str, limit: u64) -> (str, Stamp) needs { std.sys.Fs } fails { PageError } {
+    let (fd, st) = open_regular(path, limit)?
+    let len = st.len
     let bytes = std.bytes.Bytes.with_capacity(len + 1u64)
     // One byte more than expected: when it does not arrive, this was the whole file.
     let first = try std.sys.Fs.read_at(fd, 0u64, len + 1u64, mut bytes)
@@ -185,7 +194,8 @@ priv fn read_source(path: str, limit: u64) -> str needs { std.sys.Fs } fails { P
         std.sys.Fs.close_quiet(move fd)
         if first is .Err(err) { fail PageError { message: "cannot read the file (${err.kind})" } }
     }
-    try { bytes.into_str()? } catch {
+    let text = try { bytes.into_str()? } catch {
         std.Malformed { at } => fail PageError { message: "invalid UTF-8 at byte $at" },
     }
+    (text, Stamp.from_stat(st))
 }

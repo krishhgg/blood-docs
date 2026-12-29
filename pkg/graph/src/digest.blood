@@ -6,6 +6,18 @@ pub struct Digest {
     pub bytes: [u8; 32],
 }
 
+/// The 32 bytes as they are.
+impl bind.Pack for Digest {
+    fn pack(x: Digest, mut out: buf<u8>) {
+        for b in x.bytes { out.push(b) }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Digest fails { std.Malformed } {
+        let digest = Digest.none()
+        for b in mut digest.bytes { b = bind.byte(bytes, mut r)? }
+        digest
+    }
+}
+
 pub fn Digest.from_bytes(data: [u8]) -> Digest {
     Digest { bytes: std.hash.blake3(data) }
 }

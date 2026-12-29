@@ -1,7 +1,7 @@
 namespace bdocs.site
 
 /// One sidebar entry. Entries live in [[NavTree.nodes]] and refer to each other by index.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct NavNode {
     pub label: str,
     /// Where the entry links to. A group without a landing page has none.
@@ -18,20 +18,20 @@ pub struct NavNode {
 }
 
 /// The sidebar of one scope. Node 0 is an unlabelled root.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct NavTree {
     pub nodes: Vec<NavNode>,
 }
 
 /// A page's place in its scope's sidebar.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct Place {
     pub node: Option<u64> = .None,
     pub prev: Option<u64> = .None,
     pub next: Option<u64> = .None,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Navigation {
     /// Parallel to [[Site.scopes]].
     pub trees: Vec<NavTree>,

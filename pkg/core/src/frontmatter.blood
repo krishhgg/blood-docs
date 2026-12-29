@@ -1,7 +1,7 @@
 namespace bdocs.core
 
 /// Parsed page frontmatter metadata from YAML (`---`) or TOML (`+++`) headers.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Frontmatter {
     pub title: Option<str> = .None,
     pub description: Option<str> = .None,
@@ -28,7 +28,7 @@ pub fn Frontmatter.default() -> Frontmatter {
 }
 
 /// Result of splitting frontmatter from a Markdown/MDX source document without copying the body.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct SplitDocument {
     pub frontmatter: Frontmatter,
     pub body_offset: u64,
@@ -45,7 +45,7 @@ pub fn SplitDocument.body_view(doc: SplitDocument, src: str) -> view str {
 }
 
 /// Failure category returned when splitting or parsing document frontmatter.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum FrontmatterErrorKind {
     Unterminated,
     YamlSyntax,
@@ -58,7 +58,7 @@ pub enum FrontmatterErrorKind {
 }
 
 /// Frontmatter parsing error with 1-based line and column in the source document.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct FrontmatterError {
     pub kind: FrontmatterErrorKind,
     pub line: u64,

@@ -12,7 +12,7 @@ import time
 SKILL = Path(__file__).resolve().parents[1]
 STAGER = SKILL.parent / "verify-blood-docs/scripts/verify-blood-docs.sh"
 BLOOD = os.environ.get("BLOOD_BIN", "blood")
-PROVED = "PROVED 28196 states 6595920 edges"
+PROVED = "PROVED 33583 states 8037760 edges"
 TEST = "bdocs.graph.formal: every build of the small site equals a clean build"
 
 CACHEABLE = "is_cacheable: facts.is_cacheable && !facts.has_errors,"
@@ -38,7 +38,7 @@ VARIANTS = [
      "bad-page-reused after SetA(Truncated), Build, Build"),
     ("ignore an options change",
      [("    buf.push_bytes(env.options.bytes)\n", "")],
-     "wrong-output a.html after SwitchOptions, Build"),
+     "wrong-output a.html after SetSettings(OtherOptions), Build"),
     ("miss an import that appears later",
      [(NEW_SHARED_FILE, NEW_SHARED_FILE.replace("touch(mut g, at)", "if g.nodes[at].present { touch(mut g, at) }"))],
      "wrong-output a.html after SetT(Missing), Build, SetT(Good), Build"),
@@ -60,6 +60,9 @@ VARIANTS = [
     ("miss a navigation change",
      [("    if navigation != g.navigation {", "    if false {")],
      "wrong-navigation after SetA(Shown), Build"),
+    ("miss what pages show about the site",
+     [("    buf.push_bytes(g.site.bytes)\n", "")],
+     "wrong-navigation after SetSettings(OtherTitle), Build"),
     ("trust navigation that an interrupted build was writing",
      [("        g.built_navigation = .None\n", "")],
      "wrong-navigation after SetA(Shown), Interrupt(1), SetA(Text), Build"),
@@ -93,19 +96,19 @@ def check(work):
 
 # One step of a counterexample: a build of the site with these files.
 STEP = re.compile(r"Action\.(Build|Interrupt) \{ 0: World \{ a: PageA\.(\w+), s: FileS\.(\w+), t: FileT\.(\w+), "
-                  r"other_options: (\w+) \}(?:, 1: (\d+))? \}")
+                  r"settings: Settings\.(\w+) \}(?:, 1: (\d+))? \}")
 
 
 def shorten(result):
     """Write each step as what changed since the last one, such as `SetT(Missing), Build`."""
     problem, trace = result.removeprefix("VIOLATED ").split(" AFTER ")
-    before = ("Text", "Good", "Good", "false")
+    before = ("Text", "Good", "Good", "Plain")
     steps = []
     for step in STEP.finditer(trace):
         after = step.group(2, 3, 4, 5)
-        for name, old, new in zip(("SetA", "SetS", "SetT", "SwitchOptions"), before, after):
+        for name, old, new in zip(("SetA", "SetS", "SetT", "SetSettings"), before, after):
             if old != new:
-                steps.append(name if name == "SwitchOptions" else f"{name}({new})")
+                steps.append(f"{name}({new})")
         steps.append(step[1] if step[1] == "Build" else f"Interrupt({step[6]})")
         before = after
     return f"{problem} after {', '.join(steps)}"

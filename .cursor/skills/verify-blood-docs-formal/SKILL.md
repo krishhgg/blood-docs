@@ -62,7 +62,7 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `a34efa4d82a4a7dfe8729989c2591d59c329ffff`. Both sweeps and all ten controls ran on this commit.
+Last verified compiler commit `113c409ebd12fdae46f08cfc85ac57b1bffef327`. Both sweeps and all ten controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
@@ -82,7 +82,7 @@ After any edits, an incremental build must leave exactly the outputs and digests
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_graph.py
 ```
 
-It needs the same tools as the check above. [The model](fixtures/graph_model.blood) uses Blood's `verify` package to visit every reachable state of a small site, and every step runs the real graph. Expect 15 caught variants, then `PROVED 28196 states 6595920 edges` for the unchanged code. The run takes two to five minutes. The model itself needs about 200 MB of memory. Any other counterexample, a build failure or a changed state count stops it.
+It needs the same tools as the check above. [The model](fixtures/graph_model.blood) uses Blood's `verify` package to visit every reachable state of a small site, and every step runs the real graph. Expect 16 caught variants, then `PROVED 33583 states 8037760 edges` for the unchanged code. The run takes four to eight minutes. The model itself needs about 200 MB of memory. Any other counterexample, a build failure or a changed state count stops it.
 
 ## What the graph bound means
 
@@ -91,16 +91,16 @@ It needs the same tools as the check above. [The model](fixtures/graph_model.blo
 | Page A | absent, two texts, another heading, shown in navigation, truncated, truncated but still reporting S, another output, renamed, renamed with another output |
 | Shared file S, imported by both pages | missing, good, or broken so that its users have errors |
 | Shared file T, imported by S | missing, good, or importing S back |
-| Compile options | two values |
+| Settings | two values of the compile options, or another site title, which the graph only gets from `set_site` |
 
-Page B never changes and links to a heading on page A. A separate file, like a sitemap, holds the navigation and is written only when the plan says it changed. That makes 180 sites. Every step switches to one of them and builds it, so any number of files can change between two builds. A build can also stop after zero, one or all file operations and restart from its snapshot. The next build must then finish.
+Page B never changes and links to a heading on page A. A separate file, like a sitemap, holds the navigation and is written only when the plan says it changed. The other title only appears while S and T are good, because all combinations take more than ten minutes. That makes 190 sites. Every step switches to one of them and builds it, so any number of files can change between two builds. A build can also stop after zero, one or all file operations and restart from its snapshot. The next build must then finish.
 
 - `clean_site` derives the expected files from the site alone. It never calls the graph. Each output contains its compiled text, navigation and link problems, so a page that was wrongly reused differs.
 - Digests are compared with a second graph built from nothing.
 - Pages with errors report no dependencies, as an incomplete compile can. A truncated page does so in one of its two forms. Reusing one hides a later change.
 - States merge when the compiled text, the files on disk and every graph field that a later build reads are equal. `push_graph` in the fixture lists the few fields it leaves out and why. A new field in `Graph` or `Node` must be added there, or the check can miss a bug that depends on it.
 
-This proves nothing outside that site. Not covered: pages that import pages, a path that switches between page and shared file, changes to titles, order or `nav_extra`, output collisions, drafts, pages with more than 32 headings, the other `BuildEnv` fields, files that change during a build, a crash before `plan_render`, two interrupted builds in a row, `plan.cycles`, and calling `plan_render` again right after `commit`. The sequences in `pkg/graph/src/sequence_tests.blood` cover most of these at random. `graph_tests.blood` has an example with many headings. No test covers a crash before `plan_render`, where the next build starts again from the last saved snapshot.
+This proves nothing outside that site. Not covered: pages that import pages, a path that switches between page and shared file, changes to page titles, order or `nav_extra`, output collisions, drafts, pages with more than 32 headings, the other `BuildEnv` fields, files that change during a build, a crash before `plan_render`, two interrupted builds in a row, `plan.cycles`, and calling `plan_render` again right after `commit`. The sequences in `pkg/graph/src/sequence_tests.blood` cover most of these at random. `graph_tests.blood` has an example with many headings. No test covers a crash before `plan_render`, where the next build starts again from the last saved snapshot.
 
 ## Read a graph failure
 
@@ -108,4 +108,4 @@ The result names the first problem and the shortest steps to it. `wrong-output` 
 
 Every variant in [the runner](scripts/verify_graph.py) must produce its exact counterexample. If a source edit moves, update the text it replaces. If the model changes, explain the new state count in the pull request.
 
-Last verified graph commit `f7102201cc91e4ea5d918bcf25e225604ab3995a`.
+Last verified graph commit `fdb6cd041b01bc5a401a386ac7e4f91ee446ab4a`.
