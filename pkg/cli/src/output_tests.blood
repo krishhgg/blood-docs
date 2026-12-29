@@ -7,26 +7,35 @@ priv layer PlainPaths: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-/// Someone else changes the output folder in the middle of a build: right before the build makes,
+priv fn is_first(count: std.sync.Shared<std.sync.Mutex<u64>>) -> bool {
+    std.sync.Shared.with_mutex<u64, u64>(count, { mut n =>
+        n += 1u64
+        n
+    }) == 1u64
+}
+
+/// Someone else changes the output folder once in the middle of a build: right before the build makes,
 /// moves or links something whose path ends in `at`. Then that step can fail.
 priv layer Meddler(at: str, root: str, what: str, fails_then: bool): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
-        if path.ends_with(at) { meddle(root, what)? }
+        if path.ends_with(at) && is_first(count) { meddle(root, what)? }
         std.sys.Fs.create_dir_mode(path, mode)?
     }
     fn rename(from: str, to: str) fails { std.sys.IoError } {
-        if from.ends_with(at) {
+        if from.ends_with(at) && is_first(count) {
             meddle(root, what)?
             if fails_then { fail std.sys.io_of(std.os.EIO, from) }
         }
         std.sys.Fs.rename(from, to)?
     }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with(at) && is_first(count) { meddle(root, what)? }
+        std.sys.Fs.exchange(from, to)?
+    }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
-        // Once, another build that made this folder fails and removes it again.
-        if at == "lock" && !std.sys.Fs.exists("$root.gone")? {
-            std.sys.Fs.remove(root)?
-            put("$root.gone", "")?
-        }
+        // Another build that made this folder fails and removes it again.
+        if at == "lock" && is_first(count) { std.sys.Fs.remove(root)? }
         std.sys.Fs.lock(fd, how)?
     }
     ..
@@ -42,6 +51,12 @@ priv fn meddle(root: str, what: str) needs { std.sys.Fs } fails { std.sys.IoErro
     } else {
         put(path, words[2u64])?
     }
+}
+
+/// A disk where a file has only one name.
+priv layer OneName: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, _: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "link") }
+    ..
 }
 
 /// Another build has the lock.
@@ -108,6 +123,20 @@ priv fn try_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     assert build(["$root/p"]) == "ok"
 }
 
+/// The file is saved in the very moment in which the build moves it.
+priv fn try_late_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    small_site(root)?
+    let before = tree("$root/p/dist")?
+    for (path, at) in [("a.txt", "/a.txt"), ("sub/gone/index.html", "/index.html")] {
+        let was = (try std.sys.Fs.read_text("$root/p/dist/$path")).ok() ?? ""
+        let result = provide { Meddler(at, "$root/p/dist", "write $path mine", false) } { build(["$root/p"]) }
+        assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT this file changed while")
+        assert (try std.sys.Fs.read_text("$root/p/dist/$path")).ok() == .Some("mine")
+        put("$root/p/dist/$path", was)?
+        assert tree("$root/p/dist")? == before
+    }
+}
+
 /// The switch fails at its last step, and a file was saved where an old one has to go back.
 priv fn try_put_back(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     for (path, stays) in [("sub/gone/index.html", "old/"), ("a.txt", "swap/")] {
@@ -146,6 +175,65 @@ test "a file saved during a build is never replaced or deleted" {
         on_disk({ root => try try_save(root) })?
         // The way that macOS and Windows take.
         provide { PlainPaths } { on_disk({ root => try try_save(root) })? }
+    }
+}
+
+@tag("native")
+test "a file saved while the build moves it is put back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } { on_disk({ root => try try_late_save(root) })? }
+}
+
+@tag("native")
+test "a file saved during a build stays in its place wherever the build is killed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        for can_swap in [true, false] {
+            for path in ["a.txt", "sub/gone/index.html", "b.txt"] {
+                let saved = "/p/dist/$path"
+                let stopped = 0u64
+                for at in 10u64..45u64 {
+                    if std.sys.Fs.exists("/p")? { std.sys.Fs.remove_tree("/p")? }
+                    small_site("")?
+                    let _ = provide { Meddler("/$STAGE_SWITCHING", "/p/dist", "write $path mine", false) } {
+                        provide { Faults(at, true, can_swap) } { build(["/p"]) }
+                    }
+                    // Killed before the file was saved.
+                    if (try std.sys.Fs.read_text(saved)).ok() != .Some("mine") { continue }
+                    stopped += 1u64
+                    assert build(["/p"]) != "ok"
+                    assert std.sys.Fs.read_text(saved)? == "mine"
+                }
+                assert stopped > 10u64
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a disk without second names works too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        provide { OneName } { on_disk({ root => try try_save(root) })? }
+    }
+}
+
+@tag("native")
+test "an open folder is not another one that took its path" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("site_held")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/a/sub/x", "ours")?
+        put("$root/b/sub/x", "mine")?
+        let direct = Held.open("$root/a")?
+        defer { direct.close() }
+        let plain = provide { PlainPaths } { Held.open("$root/a")? }
+        defer { plain.close() }
+        assert direct.is_direct && !plain.is_direct
+        std.sys.Fs.rename("$root/a", "$root/c")?
+        std.sys.Fs.rename("$root/b", "$root/a")?
+        for path in ["sub/x", "sub"] {
+            assert (try plain.reach(path, { at => .Ok(at.clone()) })).is_err()
+        }
+        assert direct.reach("sub/x", { at => .Ok((try std.sys.Fs.read_text(at)).ok()) })? == .Some("ours")
     }
 }
 
@@ -307,7 +395,6 @@ test "builds that start together do not remove each other's folder" {
         assert std.sys.Fs.exists(out)?
         // It opened the folder, but the other build removes it before the lock is free.
         assert (provide { Meddler("lock", out.clone(), "", false) } { build(["$root/p", "--out", out.clone()]) }) == "ok"
-        assert std.sys.Fs.exists("$out.gone")?
         assert std.sys.Fs.exists("$out/index.html")?
     }
 }

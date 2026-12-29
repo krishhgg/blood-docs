@@ -195,6 +195,37 @@ test "a failed change leaves the old site as it was" {
     }
 }
 
+/// Fails a change of the switch and then another one, mostly on the way back.
+priv fn try_two_faults(can_swap: bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stopped = 0u64
+    for first in 16u64..44u64 {
+        for after in 1u64..10u64 {
+            for dir in ["/p", "/clean"] { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? } }
+            first_site("/p")?
+            assert build(["/p"]) == "ok"
+            second_site("/p")?
+            // The inner count goes on where the outer one stops.
+            let result = provide { Faults(first + after - 1u64, false, true) } { provide { Faults(first, false, can_swap) } { build(["/p"]) } }
+            if result.contains("\n") { stopped += 1u64 }
+            assert build(["/p"]) == "ok"
+            assert build(["/p", "--out", "/clean"]) == "ok"
+            assert tree("/p/dist")? == tree("/clean")?
+        }
+    }
+    // Some of them could not go all the way back.
+    assert stopped > 10u64
+}
+
+@tag("native")
+test "a second fault on the way back is repaired by the next build" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } { try_two_faults(true)? }
+}
+
+@tag("native")
+test "a second fault without a file swap is repaired by the next build" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } { try_two_faults(false)? }
+}
+
 @tag("native")
 test "a build killed at any change is repaired by the next one" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
