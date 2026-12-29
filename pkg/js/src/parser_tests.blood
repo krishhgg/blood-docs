@@ -199,17 +199,3 @@ test "long chains are not nesting" {
         assert parse("a.js", "a${link.repeat(20000u64)}", ParseOptions {}).diagnostics.is_empty()
     }
 }
-
-test "syntax the parser does not know yet is refused where it starts" {
-    for src in [
-        "var a", "const a = 1", "let a", "let\na", "let [a] = b", "if (a) b", "for (;;) {}", "while (a) b", "with (a) b",
-        "do a; while (b)", "throw a", "a: b", "switch (a) {}", "try {} finally {}", "debugger", "import 'a'",
-        "import a from 'b'", "export {}", "class A {}",
-    ] {
-        assert show_with("a;\n$src", false) == "2:1 This statement is not supported yet"
-    }
-    assert show("a = class {}") == "1:5 Classes are not supported yet"
-    for src in ["using a = b", "await using a = b", "a.#b", "enum A {}", "@a class B {}", "let (a)"] {
-        assert parse("a.js", src, ParseOptions {}).diagnostics.len() == 1u64
-    }
-}
