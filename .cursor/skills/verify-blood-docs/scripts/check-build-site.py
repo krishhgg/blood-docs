@@ -81,6 +81,38 @@ os.unlink("a/dist/index.html")
 build(0, "a")
 assert tree("a/dist") == site
 
+# Things that are not regular files. A pipe must not be waited for, or taken for an empty file.
+put("a/docs/.nojekyll", "")
+build(0, "a")
+os.unlink("a/docs/.nojekyll")
+for name in [".nojekyll", LIST]:
+    data = open(f"a/dist/{name}", "rb").read()
+    os.unlink(f"a/dist/{name}")
+    os.mkfifo(f"a/dist/{name}")
+    message = build(1, "a")
+    assert message.startswith(f"a/dist/{name}:1:1: error: BD_BUILD_OUTPUT ") and "Nothing was " in message
+    assert stat.S_ISFIFO(os.lstat(f"a/dist/{name}").st_mode)
+    os.unlink(f"a/dist/{name}")
+    put(f"a/dist/{name}", data)
+build(0, "a")
+assert tree("a/dist") == site
+
+# A stage that no build made, and one that a build left with somebody's file in it.
+for parts in [["notes.txt"], ["made-by-blood-docs/", "notes.txt"], ["made-by-blood-docs/", "switching/", "old/0"]]:
+    for part in parts:
+        os.makedirs(f"a/dist/.blood-docs-stage/{part}") if part.endswith("/") else put(f"a/dist/.blood-docs-stage/{part}", "mine")
+    changed = tree("a/dist")
+    message = build(1, "a")
+    assert message.startswith("a/dist/.blood-docs-stage") and "Nothing was deleted" in message
+    assert tree("a/dist") == changed
+    shutil.rmtree("a/dist/.blood-docs-stage")
+
+# The output may not be a link, and nothing is created behind one.
+os.symlink("../nowhere", "a/linked")
+assert "symbolic link to nowhere" in build(1, "a", "--out", "a/linked")
+assert not os.path.exists("nowhere")
+os.unlink("a/linked")
+
 # Content that is refused, always before the output changes.
 put("secret.txt", "secret")
 os.symlink("../../secret.txt", "a/docs/bad")
@@ -122,6 +154,14 @@ fcntl.flock(fd, fcntl.LOCK_EX)
 assert "another build" in build(1, "a")
 os.close(fd)
 build(0, "a")
+
+# Builds that start together in a folder that does not exist yet: one of them always works.
+for n in range(10):
+    children = [subprocess.Popen([EXE, "build", "a", "--out", f"new{n}/site"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for _ in range(3)]
+    messages = [child.communicate()[1] for child in children]
+    assert any(child.returncode == 0 for child in children), messages
+    assert all(child.returncode == 0 or b"another build" in message for child, message in zip(children, messages)), messages
+    assert tree(f"new{n}/site") == tree("a/dist")
 
 # Killed builds. Each round changes the content, kills a build and compares the next with a clean one.
 seed = int(os.environ.get("SEED", time.time_ns() % 1_000_000))
