@@ -203,7 +203,7 @@ paths:
   /lost: {$$ref: '#/paths/~1none'}
 """)
     let spec = spec_of(r)?
-    assert codes(r) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_SIBLING", "BD_OAS_REF_MISSING"]
+    assert codes(r) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_SIBLING", "BD_OAS_REF_CYCLE", "BD_OAS_REF_MISSING"]
     assert [[o.method for o in p.operations] for p in spec.paths] == [[.Get], [.Get], [.Post], []]
     assert [p.extras.len() for p in spec.paths] == [1u64, 1, 0, 0]
 }
@@ -305,14 +305,12 @@ test "copying a path's servers into its operations is paid for" {
 }
 
 test "what a load remembers is paid for" {
-    // Each reference in the chain keeps the list of all those after it.
-    let described = ""
-    for i in 0..98 { described.push("\"C$i\":{\"$$ref\":\"#/components/headers/C${i + 1}\",\"description\":\"\"},") }
-    let chain = wrap("3.1.0", ",\"components\":{\"headers\":{$described\"C98\":{\"schema\":true}}}")
+    // Each reference in the chain keeps what it leads to.
+    let chain = wrap("3.1.0", ",\"components\":{\"headers\":{${ref_chain("headers", 2_000, "{\"schema\":true}")}}}")
     // Every operation with an ID keeps its path.
     let path = repeat("p", 50_000)
     let paths = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/$path\":{\"get\":{\"operationId\":\"a\"},\"put\":{\"operationId\":\"b\"},\"post\":{\"operationId\":\"c\"}}}}"
-    for (text, enough, short) in [(chain, 170_000u64, 100_000u64), (paths, 260_000, 200_000)] {
+    for (text, enough, short) in [(chain, 300_000u64, 200_000u64), (paths, 260_000, 200_000)] {
         assert !load_with("a.json", text, .Json, Limits { max_output_bytes: enough }, { _ => .None }).has_errors()
         assert codes(load_with("a.json", text, .Json, Limits { max_output_bytes: short }, { _ => .None })) == ["BD_OAS_LIMIT"]
     }

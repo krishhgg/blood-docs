@@ -132,7 +132,7 @@ priv fn lower_security_schemes(mut st: State, components: NodeRef, load: str -> 
         out.push(SecurityScheme {
             name: key_of(mut st, c),
             kind: found,
-            description: nearest_text(mut st, r, "description"),
+            description: text_field(mut st, r.owner, "description"),
             extras: extras_of(mut st, t, known),
         })
     }
@@ -184,40 +184,53 @@ priv fn lower_paths(mut st: State, items: Vec<NodeRef>, load: str -> Option<str>
     let out: Vec<PathItem> = []
     for c in items {
         if st.stopped { break }
-        let layers = chain_at(mut st, c, true, load).layers
-        // A path whose only reference is broken is still listed.
-        if layers.is_empty() && kind_of(st, c) == .Object { layers.push(c) }
-        if layers.is_empty() || !charge(mut st, c, 256) { continue }
-        let item = PathItem {
-            path: key_of(mut st, c),
-            summary: text_field(mut st, layered(st, layers, "summary"), "summary"),
-            description: text_field(mut st, layered(st, layers, "description"), "description"),
+        let after = link_at(mut st, c, load).next
+        if kind_of(st, c) != .Object || !charge(mut st, c, 256) { continue }
+        let item = PathItem { path: key_of(mut st, c) }
+        let fields: Vec<(str, NodeRef)> = []
+        // The object that each field so far comes from.
+        let sources: Map<str, NodeRef> = Map.new()
+        let layer = c
+        loop {
+            for field in children_of(mut st, layer) {
+                let key = key_of(mut st, field)
+                if key == "$$ref" || !charge(mut st, field, key.len() + 64) { continue }
+                if sources.lookup(key).is_none() {
+                    sources.insert(key.clone(), layer)
+                    fields.push((key, field))
+                } else if key == "summary" || key == "description" {
+                    let _ = as_text(mut st, field)
+                } else {
+                    warn_at(mut st, field, "BD_OAS_REF_SIBLING", "`$key` is replaced by the path item that references this one")
+                }
+            }
+            layer = after ?? break
+            after = link_at(mut st, layer, load).next
         }
         // Read here so that mistakes are reported even if every operation has its own servers.
-        let shared_servers = layered(st, layers, "servers")
+        let shared_servers = sources.lookup("servers") ?? c
         let _ = lower_servers(mut st, shared_servers)
-        let shared = parameter_list(mut st, layered(st, layers, "parameters"), load)
-        for depth in 0..layers.len() {
-            for field in children_of(mut st, layers[depth]) {
-                let key = key_of(mut st, field)
-                if one_of(key, ["$$ref", "summary", "description"]) { continue }
-                if layered(st, layers, key) != layers[depth] {
-                    warn_at(mut st, field, "BD_OAS_REF_SIBLING", "`$key` is replaced by the path item that references this one")
-                    continue
-                }
-                if key == "servers" || key == "parameters" { continue }
-                let .Some(method) = method_named(key) else {
-                    keep_extra(mut st, field, mut item.extras)
-                    continue
-                }
-                if !expect_kind(mut st, field, .Object) { continue }
-                let op = lower_operation(mut st, field, method, load)
-                if !charge(mut st, field, shared.len() * 64) { break }
-                op.parameters = merge_parameters(st, shared, op.parameters)
-                // Read again, which charges for each copy.
-                if op.servers.is_empty() { op.servers = lower_servers(mut st, shared_servers) }
-                if child_of(st, field, "operationId") is .Some(c) { claim_operation_id(mut st, c, op, item.path) }
-                item.operations.push(op)
+        let shared = parameter_list(mut st, sources.lookup("parameters") ?? c, load)
+        for entry in fields {
+            let (key, field) = entry
+            match key {
+                "summary" => item.summary = as_text(mut st, field),
+                "description" => item.description = as_text(mut st, field),
+                "servers" | "parameters" => {},
+                _ => {
+                    let .Some(method) = method_named(key) else {
+                        keep_extra(mut st, field, mut item.extras)
+                        continue
+                    }
+                    if !expect_kind(mut st, field, .Object) { continue }
+                    let op = lower_operation(mut st, field, method, load)
+                    if !charge(mut st, field, shared.len() * 64) { break }
+                    op.parameters = merge_parameters(st, shared, op.parameters)
+                    // Read again, which charges for each copy.
+                    if op.servers.is_empty() { op.servers = lower_servers(mut st, shared_servers) }
+                    if child_of(st, field, "operationId") is .Some(id) { claim_operation_id(mut st, id, op, item.path) }
+                    item.operations.push(op)
+                },
             }
         }
         out.push(item)

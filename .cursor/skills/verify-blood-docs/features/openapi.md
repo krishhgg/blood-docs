@@ -163,10 +163,10 @@ components:
 YAML
 "$SCRIPT" drive --expect-exit 1 openapi-operations -- openapi-driver report api/operations.yaml --all
 grep -Fq "warning[BD_OAS_DUPLICATE_PATH] api/operations.yaml:5:3:" "$EV/openapi-operations.stdout"
-for at in TYPE:6:35 REF_CYCLE:6:8 DUPLICATE_OPERATION:11:13; do
+for at in TYPE:6:35 REF_CYCLE:6:8 REF_CYCLE:7:8 DUPLICATE_OPERATION:11:13; do
   grep -Fq "error[BD_OAS_${at%%:*}] api/operations.yaml:${at#*:}:" "$EV/openapi-operations.stdout"
 done
-has openapi-operations 'errors 3 warnings 1'
+has openapi-operations 'errors 4 warnings 1'
 
 # Public descriptions.
 GH=https://raw.githubusercontent.com/github/rest-api-description/969698b2f8d0d511d3ed208a3868d0772d4f5df6
@@ -228,7 +228,8 @@ done
 - A `security` value that cannot be read becomes a requirement for one scheme with an empty name. It never becomes an empty list, which would mean that no authentication is needed.
 - Operations are compared after references and replacements, so two paths that share a path item with an `operationId` are a `BD_OAS_DUPLICATE_OPERATION`.
 - Two paths that differ only in parameter names are a `BD_OAS_DUPLICATE_PATH` warning. OpenAPI forbids them, but public descriptions such as GitHub's have them.
-- Path items that only refer to each other are an error, and each keeps only its own fields.
+- References that only lead back to themselves are an error at every member of the loop. Path items in a loop each keep only their own fields.
+- A chain of references can have any length. The order of keys in a file does not change what a reference leads to or what is reported about it.
 - A description beside a reference makes a separate copy with its own ID. Every use of that reference shares the copy.
 - In 3.0, `nullable` without `type` has no effect. It is kept in `extras` with a `BD_OAS_VALUE` warning, which accounts for every Stripe warning and all but two of GitHub 3.0's.
 - `callbacks`, `links`, `if`, `patternProperties`, `unevaluatedProperties` and similar are kept as JSON. References inside them are not followed, so files used only there are not dependencies.

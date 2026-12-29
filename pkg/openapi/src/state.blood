@@ -57,8 +57,10 @@ priv struct State {
     header_nodes: Vec<Resolved>,
     request_bodies: Vec<RequestBody>,
     responses: Vec<Response>,
-    /// Where each reference that other references lead to ends.
-    chains: Map<NodeRef, Chain>,
+    /// What each `$ref` followed so far leads to, by the object that holds it.
+    links: Map<NodeRef, Link>,
+    /// Objects whose fields beside a `$ref` were checked as those of a component.
+    siblings_checked: Set<NodeRef>,
     /// The first operation to use each `operationId`, such as `GET /pets`.
     operation_ids: Map<str, str>,
 }
@@ -100,7 +102,8 @@ priv fn state_new(wanted: Limits) -> State {
         header_nodes: [],
         request_bodies: [],
         responses: [],
-        chains: Map.new(),
+        links: Map.new(),
+        siblings_checked: Set.new(),
         operation_ids: Map.new(),
     }
 }

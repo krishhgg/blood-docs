@@ -84,7 +84,7 @@ priv fn lower_parameter(mut st: State, r: Resolved, load: str -> Option<str>) ->
         name,
         location,
         required,
-        description: nearest_text(mut st, r, "description"),
+        description: text_field(mut st, r.owner, "description"),
         deprecated: bool_field(mut st, n, "deprecated") ?? false,
         allow_empty_value: bool_field(mut st, n, "allowEmptyValue") ?? false,
         shape: lower_shape(mut st, n, if by_form { .Form } else { .Simple }, load),
@@ -111,11 +111,11 @@ priv fn header_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Option
 priv fn lower_headers(mut st: State, load: str -> Option<str>) {
     let i: u64 = 0
     while i < st.headers.len() && !st.stopped {
-        let r = st.header_nodes[i].clone()
+        let r = st.header_nodes[i]
         let n = r.target
         if charge(mut st, n, 256) {
             let header = Header {
-                description: nearest_text(mut st, r, "description"),
+                description: text_field(mut st, r.owner, "description"),
                 required: bool_field(mut st, n, "required") ?? false,
                 deprecated: bool_field(mut st, n, "deprecated") ?? false,
                 shape: lower_shape(mut st, n, .Simple, load),
@@ -159,8 +159,8 @@ priv fn lower_example(mut st: State, c: NodeRef, load: str -> Option<str>) -> Op
     if child_of(st, t, "value") is .Some(v) { value = .Some(json_at(mut st, v)) }
     .Some(Example {
         name: key_of(mut st, c),
-        summary: nearest_text(mut st, r, "summary"),
-        description: nearest_text(mut st, r, "description"),
+        summary: text_field(mut st, r.summarized, "summary"),
+        description: text_field(mut st, r.owner, "description"),
         value_json: value,
         external_value: text_field(mut st, t, "externalValue"),
         extras: extras_of(mut st, t, ["summary", "description", "value", "externalValue"]),
@@ -199,7 +199,7 @@ priv fn request_body_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> 
     if !charge(mut st, n, 256) { return .None }
     require(mut st, t, "content", "a request body")
     let body = RequestBody {
-        description: nearest_text(mut st, r, "description"),
+        description: text_field(mut st, r.owner, "description"),
         content: lower_content(mut st, t, load),
         required: bool_field(mut st, t, "required") ?? false,
         extras: extras_of(mut st, t, ["description", "content", "required"]),
@@ -218,7 +218,7 @@ priv fn response_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Opti
     // The description can be written beside the reference instead.
     if r.owner == t { require(mut st, t, "description", "a response") }
     let response = Response {
-        description: nearest_text(mut st, r, "description") ?? "",
+        description: text_field(mut st, r.owner, "description") ?? "",
         headers: header_entries(mut st, t, load),
         content: lower_content(mut st, t, load),
         extras: extras_of(mut st, t, ["description", "headers", "content"]),

@@ -1,0 +1,256 @@
+/// Tests that a reference means the same wherever reading starts, and costs what it is worth.
+namespace bdocs.openapi
+
+/// One entry per line, so that lines can change places. A line starting with a space belongs to the
+/// section above it. Every way a reference can go wrong is here, and nothing right may be lost.
+priv const TANGLED: str = """
+paths:
+  /good: {get: {responses: {200: {$$ref: '#/components/responses/R99'}, 201: {$$ref: '#/components/responses/Alias'}}}}
+  /bad: {get: {responses: {200: {$$ref: '#/components/responses/ToLost'}, 201: {$$ref: '#/components/responses/IntoRing'}}}}
+  /as-response: {$$ref: '#/components/responses/Both'}
+  /as-response-too: {get: {parameters: [{$$ref: '#/components/parameters/P0'}], responses: {200: {$$ref: '#/components/responses/Both'}}}}
+  /ring-a: {$$ref: '#/paths/~1ring-b', x-a: 1, summary: a}
+  /ring-b: {$$ref: '#/paths/~1ring-c', x-b: 1}
+  /ring-c: {$$ref: '#/paths/~1ring-bare', x-c: 1}
+  /ring-bare: {$$ref: '#/paths/~1ring-a'}
+  /into-ring: {$$ref: '#/paths/~1ring-bare', x-own: 1}
+  /into-ring-too: {$$ref: '#/paths/~1ring-c', x-c: 2}
+  /top: {$$ref: '#/paths/~1middle', x-top: 1, x-middle: 0}
+  /middle: {$$ref: '#/paths/~1bottom', x-middle: 1, description: middle}
+  /bottom: {x-bottom: 1, description: bottom, parameters: [{name: q, in: query, schema: {}}], get: {responses: {200: {description: ok}}}}
+  /lost: {$$ref: '#/paths/~1none', x-kept: 1}
+components:
+  responses:
+    Real: {description: real}
+    Alias: {$$ref: '#/components/responses/Real', description: alias}
+    ToAlias: {$$ref: '#/components/responses/Alias'}
+    Both: {$$ref: '#/components/responses/Real', x-bad: 1}
+    ToBoth: {$$ref: '#/components/responses/Both', x-worse: 1}
+    BadText: {$$ref: '#/components/responses/Real', description: {}}
+    ToLost: {$$ref: '#/components/responses/Lost'}
+    Lost: {$$ref: '#/components/responses/None'}
+    RingA: {$$ref: '#/components/responses/RingB'}
+    RingB: {$$ref: '#/components/responses/RingC', description: b}
+    RingC: {$$ref: '#/components/responses/RingA'}
+    IntoRing: {$$ref: '#/components/responses/RingB'}
+    R120: {description: far}
+  parameters:
+    P0: {$$ref: '#/components/parameters/P1', summary: 5}
+    P1: {$$ref: '#/components/parameters/P2', description: one}
+    P2: {name: p, in: query, schema: {$$ref: '#/components/schemas/S50'}}
+  headers:
+    H: {$$ref: '#/components/schemas/Object'}
+  schemas:
+    Object: {type: object, schema: {}}
+    LoopA: {$$ref: '#/components/schemas/LoopB'}
+    LoopB: {$$ref: '#/components/schemas/LoopC'}
+    LoopC: {$$ref: '#/components/schemas/LoopA'}
+    IntoLoop: {$$ref: '#/components/schemas/LoopB'}
+    TitledA: {$$ref: '#/components/schemas/TitledB', title: a}
+    TitledB: {$$ref: '#/components/schemas/TitledC', title: b}
+    TitledC: {$$ref: '#/components/schemas/TitledA', title: c}
+    IntoTitled: {$$ref: '#/components/schemas/TitledB', title: d}
+    Gone: {$$ref: '#/components/schemas/None'}
+    ToGone: {$$ref: '#/components/schemas/Gone'}
+    S120: {type: string}
+"""
+
+/// The lines of `text` with each group of siblings in an order that `seed` decides.
+priv fn shuffled(lines: Vec<str>, mut seed: u64) -> Vec<str> {
+    if lines.is_empty() { return [] }
+    let depth = lines[0].len() - lines[0].trim_start().len()
+    let groups: Vec<Vec<str>> = []
+    for line in lines {
+        if line.len() - line.trim_start().len() == depth { groups.push([]) }
+        groups[groups.len() - 1].push(line.clone())
+    }
+    let out: Vec<str> = []
+    while !groups.is_empty() {
+        let group = groups.remove(pick(mut seed, groups.len())) ?? []
+        out.push(group[0].clone())
+        out.append_move(shuffled([line.clone() for line in group[1..]], mut seed))
+    }
+    out
+}
+
+/// One of `count` positions: the first for seed 0, the last for seed 1, and otherwise a random one.
+priv fn pick(mut seed: u64, count: u64) -> u64 {
+    if seed < 2 { return seed * (count - 1) }
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (seed >> 33) % count
+}
+
+/// Everything references decide in a model, without IDs, which follow the order of the file.
+priv fn portrait(spec: ApiSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("${spec.schemas.len()} ${spec.parameters.len()} ${spec.headers.len()} ${spec.responses.len()}")
+    for p in spec.paths {
+        let extras = ["${e.name}=${e.json}" for e in p.extras]
+        extras.sort()
+        out.push("${p.path} ${p.summary ?? "-"} ${p.description ?? "-"} ${std.text.join(extras, " ")}")
+        for op in p.operations {
+            let parameters = ["${spec.parameter(id).name} (${spec.parameter(id).description ?? "-"})" for id in op.parameters]
+            let responses = ["${e.status} (${spec.response(e.response).description})" for e in op.responses]
+            responses.sort()
+            out.push("${op.method.label()} ${p.path} ${std.text.join(parameters, " ")} ${std.text.join(responses, " ")}")
+        }
+    }
+    for c in spec.components.responses { out.push("response ${c.name} ${spec.response(c.response).description}") }
+    for c in spec.components.parameters {
+        let p = spec.parameter(c.parameter)
+        let shape: Option<str> = .None
+        if p.shape.schema is .Some(id) { shape = spec.schema(id).name.clone() }
+        out.push("parameter ${c.name} ${p.name} ${p.description ?? "-"} ${shape ?? "-"}")
+    }
+    for c in spec.components.headers { out.push("header ${c.name}") }
+    for c in spec.components.schemas {
+        let s = spec.schema(c.schema)
+        let reference: Option<str> = .None
+        if s.reference is .Some(id) { reference = spec.schema(id).name.clone() }
+        out.push("schema ${c.name} ${s.name ?? "-"} ${s.title ?? "-"} ${s.types.len()} ${reference ?? "-"} ${s.unresolved ?? "-"}")
+    }
+    out.sort()
+    out
+}
+
+/// Each diagnostic with the line it points into instead of that line's number.
+priv fn placed(r: LoadResult, lines: Vec<str>) -> Vec<str> {
+    let out = ["${d.severity.label()} ${d.code} ${d.message} | ${lines[d.line - 1]} | ${d.col}" for d in r.diagnostics]
+    out.sort()
+    out
+}
+
+test "the order of a file changes neither the model nor the diagnostics" {
+    let body = [line.clone() for line in TANGLED.lines() if !line.trim().is_empty()]
+    let long: Vec<str> = []
+    for line in body {
+        if line.starts_with("    R120:") || line.starts_with("    S120:") {
+            let (letter, kind) = if line.starts_with("    R") { ("R", "responses") } else { ("S", "schemas") }
+            for i in 0..120 { long.push("    $letter$i: {$$ref: '#/components/$kind/$letter${i + 1}'}") }
+        }
+        long.push(line.clone())
+    }
+    for version in ["3.0.4", "3.1.1"] {
+        let first: Option<(Vec<str>, Vec<str>)> = .None
+        for round in 0u64..40 {
+            let seed = round
+            let lines: Vec<str> = ["openapi: $version", "info: {title: T, version: '1'}"]
+            // The first round keeps the order above, and the second turns it around.
+            lines.append_move(shuffled(long, mut seed))
+            let r = load("a.yaml", std.text.join(lines, "\n"), .Yaml, { _ => .None })
+            let got = (portrait(spec_of(r)?), placed(r, lines))
+            if first is .Some(want) {
+                assert got.0 == want.0
+                assert got.1 == want.1
+            } else {
+                first = .Some(got)
+            }
+        }
+        let .Some(want) = first else { fail NotFound {} }
+        assert want.0.contains("GET /good  200 (far) 201 (${if version == "3.1.1" { "alias" } else { "real" }})")
+        assert want.0.contains("/into-ring - - x-own=1")
+        assert want.0.contains("/into-ring-too - - x-c=2")
+        assert want.0.contains("/top - middle x-bottom=1 x-middle=0 x-top=1")
+    }
+}
+
+/// Bytes allocated in total while `text` is loaded, which counts work without a clock.
+priv fn allocated(text: str) -> u64 {
+    let start = std.perf.heap_bytes()
+    let _ = load_with("api.json", text, .Json, Limits {}, { _ => .None })
+    std.perf.heap_bytes() - start
+}
+
+test "a long chain costs the same per reference in any order" {
+    let costs: Vec<u64> = []
+    for count in [500u64, 4_000] {
+        for up in [false, true] {
+            let members: Vec<str> = ["\"C$count\":{\"description\":\"end\"}"]
+            for i in 0..count {
+                let at = if up { count - 1 - i } else { i }
+                members.push("\"C$at\":{\"$$ref\":\"#/components/responses/C${at + 1}\",\"description\":\"d\"}")
+            }
+            let text = wrap("3.1.0", ",\"components\":{\"responses\":{${std.text.join(members, ",")}}}")
+            let spec = spec_of(load_text(text))?
+            assert spec.responses.len() == count + 1 && spec.components.responses.len() == count + 1
+            costs.push(allocated(text) / count)
+        }
+    }
+    // Lists of what follows each reference would make the long chains eight times as expensive.
+    for cost in costs { assert cost < costs[0] * 2 }
+}
+
+test "path items that build on each other are paid for by what they add" {
+    // Each path takes one field from every path before it. References to references hid the length.
+    let members: Vec<str> = ["\"/p0\":{\"x-0\":0}"]
+    for i in 1u64..400 {
+        members.push("\"/a$i\":{\"$$ref\":\"#/paths/~1p${i - 1}\"}")
+        members.push("\"/p$i\":{\"$$ref\":\"#/paths/~1a$i\",\"x-$i\":$i}")
+    }
+    let text = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{${std.text.join(members, ",")}}}"
+    let spec = spec_of(load_text(text))?
+    let fields: u64 = 0
+    for p in spec.paths { fields += p.extras.len() }
+    assert fields == 400 * 401 / 2 + 399 * 400 / 2
+    assert allocated(text) / fields < 1_000
+    assert codes(load_with("a.json", text, .Json, Limits { max_output_bytes: fields * 100 }, { _ => .None })) == ["BD_OAS_LIMIT"]
+}
+
+test "a response takes its description from beside the reference" {
+    let r = load_rest("3.1.0", """
+paths:
+  /x:
+    get:
+      responses:
+        200: {$$ref: '#/components/headers/Bare', description: here}
+components:
+  headers:
+    Bare: {schema: {}}
+""")
+    let spec = spec_of(r)?
+    assert spec.response(spec.paths[0].operations[0].responses[0].response).description == "here"
+    assert codes(r) == ["BD_OAS_UNKNOWN_FIELD"]
+}
+
+test "operation IDs count in a path item that another adds to" {
+    let r = load_rest("3.1.0", """
+paths:
+  /a: {$$ref: '#/components/pathItems/Shared', summary: a}
+  /b: {get: {operationId: same}}
+components:
+  pathItems: {Shared: {get: {operationId: same}}}
+""")
+    assert [d.message.clone() for d in r.diagnostics if d.severity == .Error] == [
+        "operationId `same` of `GET /b` is already used by `GET /a`",
+    ]
+}
+
+test "an extension is not a response" {
+    for version in ["3.0.4", "3.1.1"] {
+        assert shown(load_rest(version, "paths: {/x: {get: {responses: {x-only: 1}}}}\n")) == [
+            "error BD_OAS_MISSING 3:20 `responses` needs at least one response",
+        ]
+    }
+}
+
+test "text beside a reference must be text" {
+    let r = load_rest("3.1.0", """
+paths:
+  /x: {$$ref: '#/components/pathItems/I', summary: x}
+components:
+  pathItems: {I: {summary: []}}
+  parameters: {A: {$$ref: '#/components/parameters/B', summary: {}}, B: {name: b, in: query, schema: {}}}
+  headers: {A: {$$ref: '#/components/headers/B', summary: []}, B: {schema: {}}}
+  requestBodies: {A: {$$ref: '#/components/requestBodies/B', summary: null}, B: {content: {}}}
+  responses: {A: {$$ref: '#/components/responses/B', summary: {}}, B: {description: b}}
+  securitySchemes: {A: {$$ref: '#/components/securitySchemes/B', summary: {}}, B: {type: http, scheme: basic}}
+""")
+    assert ["${d.line} ${d.message}" for d in r.diagnostics if d.severity == .Error] == [
+        "6 `summary` must be a string, not an array",
+        "7 `summary` must be a string, not an object",
+        "8 `summary` must be a string, not an array",
+        "9 `summary` must be a string, not null",
+        "10 `summary` must be a string, not an object",
+        "11 `summary` must be a string, not an object",
+    ]
+}

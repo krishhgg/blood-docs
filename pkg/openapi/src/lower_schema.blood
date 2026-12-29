@@ -16,19 +16,23 @@ priv fn named_schema_at(mut st: State, n: NodeRef, move name: Option<str>, load:
     let cur = n
     // Every reference on the way gets the same ID, so no part of a chain is followed twice.
     let passed: Vec<NodeRef> = []
+    let seen: Set<NodeRef> = Set.new()
     let id: Option<u32> = .None
     loop {
         let alias = ref_of(st, cur)
-        let siblings = node_of(st, cur).count > 1
+        let siblings = says_more(st, cur)
         if st.v31 && siblings { alias = .None }
         if alias.is_some() { name = .None }
         id = memo_get(st, cur, MEMO_SCHEMA)
         if id.is_some() { break }
         let .Some(at) = alias else { break }
-        let hop: Option<Hop> = .None
-        if step_allowed(mut st, cur, at, passed) { hop = follow(mut st, at, load) }
+        if !seen.insert(cur) {
+            let _ = report_loop(mut st, passed, cur)
+            id = .Some(add_schema(mut st, Schema { unresolved: .Some(REFERENCE_LOOP) }, .None).index)
+            break
+        }
         passed.push(cur)
-        let .Some(next) = hop else {
+        let .Some(hop) = follow(mut st, at, load) else {
             id = .Some(add_schema(mut st, Schema { unresolved: .Some(text_of(mut st, at)) }, .None).index)
             break
         }
@@ -39,8 +43,8 @@ priv fn named_schema_at(mut st: State, n: NodeRef, move name: Option<str>, load:
                 warn_at(mut st, c, "BD_OAS_REF_SIBLING", "OpenAPI 3.0 ignores `$key` beside `$$ref`")
             }
         }
-        cur = next.target
-        name = next.name.clone()
+        cur = hop.target
+        name = hop.name.clone()
     }
     let index = id ?? add_schema(mut st, Schema {}, .Some(cur)).index
     if id.is_none() { memo_set(mut st, cur, MEMO_SCHEMA, index) }
@@ -70,7 +74,11 @@ priv fn lower_schemas(mut st: State, load: str -> Option<str>) {
     cut_reference_loops(mut st)
 }
 
-/// A schema whose `reference` chain never ends says nothing, and would hang a reader.
+/// What `unresolved` says when no single reference is at fault.
+priv const REFERENCE_LOOP: str = "reference loop"
+
+/// A schema whose `reference` chain never ends says nothing, and would hang a reader. Every member
+/// of the loop is cut, because which one is read first means nothing.
 priv fn cut_reference_loops(mut st: State) {
     // 0 is unvisited; otherwise the walk that reached the schema.
     let reached: Vec<u64> = Vec.filled<u64>(st.schemas.len(), 0)
@@ -79,16 +87,17 @@ priv fn cut_reference_loops(mut st: State) {
         while reached[i] == 0 {
             reached[i] = start + 1
             let .Some(next) = st.schemas[i].reference else { break }
-            let j = next.index.to_u64()
-            if reached[j] == start + 1 {
-                st.schemas[i].reference = .None
-                st.schemas[i].unresolved = .Some("reference loop")
-                if st.schema_nodes[i] is .Some(n) {
-                    report_error(mut st, n, "BD_OAS_REF_CYCLE", "this schema's references only lead back to itself")
-                }
-                break
+            i = next.index.to_u64()
+        }
+        // Only a walk that came back to itself is still at a schema with a `reference` it reached.
+        if reached[i] != start + 1 { continue }
+        while st.schemas[i].reference is .Some(next) {
+            st.schemas[i].reference = .None
+            st.schemas[i].unresolved = .Some(REFERENCE_LOOP)
+            if st.schema_nodes[i] is .Some(n) {
+                report_error(mut st, n, "BD_OAS_REF_CYCLE", "this schema's references only lead back to itself")
             }
-            i = j
+            i = next.index.to_u64()
         }
     }
 }
