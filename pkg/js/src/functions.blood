@@ -21,8 +21,11 @@ priv fn parse_function_expression(mut p: Parser, start: u64, is_async: bool) -> 
     let generator = eat(mut p, .Star)?
     let outer = p.ctx
     p.ctx = Context { generator, is_async, static_block: false, no_arguments: false, ..outer }
+    // The function's own name does not count against parameters it stands in.
+    let before = p.pending
     let name = if p.token.kind == .LParen { absent(mut p) } else { parse_name(mut p)? }
     if p.nodes[name].kind == .Ident { check_target_name(p, name, false)? }
+    p.pending = before
     p.ctx = outer
     parse_function(mut p, start, name, method_flags(is_async, generator), false)?
 }
