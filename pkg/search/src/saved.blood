@@ -67,8 +67,9 @@ priv fn postings_room(sizes: SavedSizes, results: u64) -> u64 {
 priv const SIZE_UNIT: u64 = 64u64
 
 /// The bytes of `payload` once a server compresses it, rounded up to units. Servers use zlib, commonly
-/// at level 6. The files that `GZIP_LEVEL` makes are at most 2.3% smaller than those, so add 2.5%. The
-/// checksum behind the payload isn't known yet. Its four bytes don't compress and cost at most eight.
+/// at level 6. In the indexes measured, files that
+/// `GZIP_LEVEL` makes were at most 2.3% smaller than those, so add 2.5%. The checksum behind the payload
+/// isn't known yet. Its four bytes don't compress and cost at most eight.
 priv fn size_units(payload: [u8], mut scratch: std.compress.deflate.CompressScratch, mut out: Vec<u8>) -> u32 {
     out.clear()
     let n = std.compress.gzip.compress_level_with_scratch_into(payload, GZIP_LEVEL, mut scratch, mut out) + 8u64
