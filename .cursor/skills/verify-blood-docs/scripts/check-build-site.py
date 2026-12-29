@@ -49,7 +49,7 @@ put("a/docs/index.md", "# Home\n\n[Next](next.md) ![x](x.svg)\n")
 put("a/docs/next.md", "# Next\n")
 put("a/docs/x.svg", "<svg/>")
 os.chmod("a/docs/x.svg", 0o600)
-assert build(0, cwd="a").startswith("Built 2 pages and 1 asset in dist: 4 files written")
+assert build(0, cwd="a").startswith("Built 2 pages and 1 asset in dist: 7 files written")
 for base, folders, names in os.walk("a/dist"):
     assert all(stat.S_IMODE(os.stat(os.path.join(base, n)).st_mode) == 0o755 for n in folders)
     assert all(stat.S_IMODE(os.stat(os.path.join(base, n)).st_mode) == 0o644 for n in names)
@@ -182,12 +182,12 @@ assert "another build" in build(1, "a")
 os.close(fd)
 build(0, "a")
 
-# Only what changed is written, and broken links are reported again although no page is compiled.
+# Only what changed is written, which includes the three files of the search index, and broken links are reported again although no page is compiled.
 cache = "a/.blood-docs/cache"
 site = tree("a/dist")
-assert " 0 files written, 4 unchanged, 0 removed" in build(0, "a")
+assert " 0 files written, 7 unchanged, 0 removed" in build(0, "a")
 put("a/docs/next.md", "# Changed\n\nMore.\n")
-assert " 1 file written, 3 unchanged, 0 removed" in build(0, "a")
+assert " 4 files written, 3 unchanged, 2 removed" in build(0, "a")
 assert tree("a/dist") == clean("a")
 put("a/docs/next.md", "# Changed\n\n## Gone\n")
 put("a/docs/index.md", "# Home\n\n[Next](next.md#gone) ![x](x.svg)\n")
@@ -328,7 +328,10 @@ for _ in range(40):
     left += os.path.exists("k/dist/.blood-docs-stage")
     if rng.random() < 0.5:
         change()
+    # Other work on the computer changes how long a build takes, so the next kill goes by this one.
+    start = time.monotonic()
     result = subprocess.run([EXE, "build", "k"], capture_output=True, timeout=60)
+    usual = time.monotonic() - start
     print(result, flush=True)
     assert result.returncode == 0
     for line in result.stderr.decode().splitlines():

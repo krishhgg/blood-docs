@@ -44,13 +44,14 @@ This reads `docs/` and writes `dist/`. Give a project folder to build another on
 - **What is deleted.** Only files that the list names for exactly that path, after their contents were read again. Anything else in a `.blood-docs-stage` folder stays there with a warning, and the build goes on. That can be a file that a killed build left half written, when its source changed since. Delete it if it is not yours.
 - **Limits of that protection.** On Linux, changes go through open folders, so a folder that becomes a link cannot lead them elsewhere. On macOS and Windows, or without `/proc`, a very short time is left between the check of a folder and its use. On disks without hard links, a file that appears at the path of a new page in that moment can be replaced, and so can the file list where the system cannot swap two files. Do not save files inside `.blood-docs-stage`: one that changes in the moment in which it is deleted is lost.
 - **Folder names.** Folders whose names differ only in the case of the letters A to Z are refused, because macOS and Windows treat them as one. Names that differ in the case of other letters, or in how an accent is stored, are not noticed yet.
+- **Search.** The build writes a search index to `assets/bdocs-search/`, without drafts and hidden pages. The pages have no search box yet. To leave the index out, set `enabled = false` under `[search]`.
 - **Power loss.** Files are not synced to disk one by one. After a power loss some can be empty or cut short. Delete the output folder and build again.
 
 Later builds compile and write only what changed. What they need to know is kept in `.blood-docs/cache` inside the project, or in `cache_dir`. The folder can be deleted at any time. The next build then compiles every page and reads every file in the output folder again. It ignores itself in Git. A cache folder that cannot be used, or that is a symbolic link, is never a reason to fail: the build prints a warning and does all the work. Files in it that are not from Blood Docs are never changed or deleted.
 
 To find edits in the output folder without reading all of it, a build skips files whose size, times and file number are what they were when an earlier build read them. On Windows, and on disks that do not record when a file last changed, it reads every file. An edit that changes none of these goes unnoticed. It stays where it is, because a file is always read before it is replaced or removed. To check every file, delete `.blood-docs/cache` and build. The list of the build's own files is in the output folder, so this never changes which files are yours.
 
-Search, OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
+OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
 
 ## Build a page
 

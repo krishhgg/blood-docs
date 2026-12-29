@@ -12,6 +12,8 @@ A client fetches `search.bin` once, plans a query from it, then fetches the few 
 
 `<i>` counts from zero and `<build>` is the root's build number as eight lowercase hexadecimal digits. The number covers the content of every file, so a new build never reuses a name for different data. Equal documents save to equal bytes. Serve the files compressed. The sizes below hold for gzip at level 6 as zlib writes it, the common setting. Level 1 makes the root file about 20% larger and the others up to 6%, so a query near the limit then exceeds it. Brotli makes them smaller.
 
+A new build replaces every file, so a client with an old root may ask for one that is gone. It must then drop what it has, load `search.bin` again past its cache and repeat the query, once. If a file is missing again, search is unavailable.
+
 ## Conventions
 
 - `u8` is a byte and `u32` is four bytes, little-endian.
