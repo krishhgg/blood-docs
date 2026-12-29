@@ -2,7 +2,7 @@ namespace bdocs.site
 
 /// Where in a page's source an issue belongs. Positions stay symbolic until
 /// [[Issue.locate]] so that planning never needs every source in memory.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub enum IssueAnchor {
     /// The whole file, reported at 1:1.
     Page,
@@ -13,7 +13,7 @@ pub enum IssueAnchor {
 }
 
 /// A problem found while assembling the site.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Issue {
     pub diagnostic: bdocs.core.Diagnostic,
     /// Input index of the page to blame, or `.None` when the configuration is at fault.

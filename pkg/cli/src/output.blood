@@ -132,11 +132,15 @@ priv fn hash_open(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest
     bdocs.graph.Digest { bytes: hash.finish() }
 }
 
-/// Reads what the output folder holds. Refuses the folder when it holds a file that a build did not
-/// write, or no longer as it was written. A file that still looks as it did for the digest in
-/// `saved` is not read again.
-priv fn inspect_output(out: Folder, workers: u64, saved: Vec<SavedOutput>) -> OldSite
-    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+/// The files in the output folder and the ones that a build wrote there.
+priv struct FoundOutput {
+    files: Vec<FoundFile>,
+    listed: Map<str, Listed>,
+    empty: Vec<str>,
+}
+
+/// Lists the output folder. Refuses it when it holds files but no list of them.
+priv fn find_output(out: Folder, workers: u64) -> FoundOutput needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
     let code = "BD_BUILD_OUTPUT"
     let found = walk(out, workers, false)
     if !found.problems.is_empty() { fail BuildStopped { problems: found.problems } }
@@ -146,14 +150,24 @@ priv fn inspect_output(out: Folder, workers: u64, saved: Vec<SavedOutput>) -> Ol
         if file.path == LIST_NAME { has_list = true } else if !file.path.starts_with("$STAGE_NAME/") { files.push(file) }
     }
     if !has_list {
-        if files.is_empty() { return OldSite { files: Map.new(), empty: [] } }
+        if files.is_empty() { return FoundOutput { files, listed: Map.new(), empty: [] } }
         fail stopped(code, out.shown, "the output folder holds files that Blood Docs did not write, such as '${files[0u64].path}'. Choose an empty folder with --out, or move them away.")
     }
     let text = (try std.sys.Fs.read_text(std.path.join(out.path, LIST_NAME))).ok() ?? ""
     let .Some(listed) = parse_list(text) else {
         fail stopped(code, "${out.shown}/$LIST_NAME", "this list of the files in the output folder is damaged or from another version, so nothing here can be replaced safely. Delete '${out.shown}' yourself and build again.")
     }
+    // A killed build leaves its stage behind, which is not part of the old site.
+    let empty = [path.clone() for path in found.empty if path != STAGE_NAME && !path.starts_with("$STAGE_NAME/")]
+    FoundOutput { files, listed, empty }
+}
 
+/// Refuses the output folder when it holds a file that a build did not write, or no longer as it
+/// was written. A file that still looks as it did for the digest in `saved` is not read again.
+priv fn check_output(out: Folder, move found: FoundOutput, workers: u64, saved: Vec<SavedOutput>) -> OldSite
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    let files = move found.files
+    let listed = move found.listed
     let digests = Vec.filled<Option<bdocs.graph.Digest>>(files.len(), .None)
     let expected = Vec.filled<Option<bdocs.graph.Digest>>(files.len(), .None)
     let unread: Vec<u64> = []
@@ -189,15 +203,13 @@ priv fn inspect_output(out: Folder, workers: u64, saved: Vec<SavedOutput>) -> Ol
     for file in files {
         if old.files.contains(file.path) { continue }
         let shown = "${out.shown}/${file.path}"
-        problems.push(problem(code, shown, if listed.contains(file.path) {
+        problems.push(problem("BD_BUILD_OUTPUT", shown, if listed.contains(file.path) {
             "this file changed after Blood Docs wrote it. Move your copy away or delete it, then build again."
         } else {
             "Blood Docs did not write this file. Move it away, or into the content folder to publish it, then build again."
         }))
     }
     if !problems.is_empty() { fail BuildStopped { problems } }
-    // A killed build leaves its stage behind, which is not part of the old site.
-    old.empty = [path.clone() for path in old.empty if path != STAGE_NAME && !path.starts_with("$STAGE_NAME/")]
     old
 }
 

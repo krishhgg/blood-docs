@@ -158,7 +158,7 @@ test "after random edits, failures and kills a build equals a clean one, on disk
 /// How many bytes of compiled pages the cache has taken so far.
 priv fn packed_bytes(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(state) = load_state("$root/p/.blood-docs/cache", "test") else { return 0u64 }
-    state.pack_len
+    state.head.pack_len
 }
 
 @tag("native")
@@ -281,14 +281,27 @@ test "a saved state reads back, and any damage makes it unreadable" {
         first_site("/p")?
         assert build(["/p"]) == "ok"
         let bytes = std.sys.Fs.read("/p/.blood-docs/cache/state")?
-        assert decode_state(bytes.view_of()) is .Some(state) && encode_state(state).view_of() == bytes.view_of()
+        let parts = read_parts(bytes.view_of())
+        assert parts.len() == STATE_PARTS
+        let .Some(state) = load_state("/p/.blood-docs/cache", "test") else { assert false; return }
+        assert encode_state(state.head, parts).view_of() == bytes.view_of()
         for at in 0u64..bytes.len() {
-            assert decode_state(bytes[0u64..at]).is_none()
+            assert read_parts(bytes[0u64..at]).len() < STATE_PARTS
             bytes[at] = bytes[at] ^ 1u8
-            assert decode_state(bytes.view_of()).is_none()
+            assert read_parts(bytes.view_of()).len() < STATE_PARTS
             bytes[at] = bytes[at] ^ 1u8
         }
     }
+}
+
+priv fn read_parts(bytes: [u8]) -> Vec<StatePart> {
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    let found: Vec<StatePart> = []
+    if decode_state(copy) is .Some(state) {
+        for k in 0u64..STATE_PARTS { if state.part(k) is .Some(part) { found.push(part) } }
+    }
+    found
 }
 
 test "a source is trusted only when it was old enough to have settled" {

@@ -1,6 +1,7 @@
 namespace bdocs.site
 
 /// The parts of a page that are the same for every page of one locale and version.
+@derive(bind.Pack)
 priv struct ScopeShell {
     /// Everything before the page title.
     priv opening: str,
@@ -112,6 +113,77 @@ priv fn shared_digest(
         }
     }
     std.hash.blake3(out.view_of())
+}
+
+/// A plan is saved in this many parts, so that they can be written and read at the same time.
+pub const PLAN_PARTS: u64 = 3u64
+
+/// One part of a saved plan.
+pub enum PlanPart {
+    Site(Site),
+    Names(Names),
+    View(PlanView),
+}
+
+/// What pages show around their own content.
+@derive(bind.Pack)
+priv struct PlanView {
+    priv nav: Navigation,
+    priv stylesheet: OutputFile,
+    priv issues: Vec<Issue>,
+    priv shells: Vec<ScopeShell>,
+    priv shared: Vec<u8>,
+}
+
+/// Part `k` of the plan as bytes. The configuration and the summaries are left to the caller.
+pub fn Plan.pack_part(plan: Plan, k: u64) -> buf<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    match k {
+        0u64 => plan.site.pack(mut out),
+        1u64 => plan.lookup.all.pack(mut out),
+        _ => PlanView {
+            nav: plan.nav.clone(), stylesheet: plan.stylesheet.clone(), issues: plan.issues.clone(),
+            shells: plan.shells.clone(), shared: [b for b in plan.shared],
+        }.pack(mut out),
+    }
+    out
+}
+
+/// Part `k` from the bytes that [[Plan.pack_part]] made. Nothing when they are not such bytes.
+pub fn PlanPart.unpack_part(bytes: [u8], k: u64) -> Option<PlanPart> {
+    let part: Option<PlanPart> = try {
+        let r = bind.reader_with_limit(bytes, bytes.len())?
+        let part = match k {
+            0u64 => PlanPart.Site(Site.unpack(bytes, mut r)?),
+            1u64 => PlanPart.Names(Names.unpack(bytes, mut r)?),
+            _ => PlanPart.View(PlanView.unpack(bytes, mut r)?),
+        }
+        bind.finished(bytes, r)?
+        part
+    }
+    part
+}
+
+/// Puts a saved plan together again. `config` and `summaries` must be the ones it was made from,
+/// where links and headings do not matter. Nothing when a part is missing.
+pub fn Plan.from_parts(config: bdocs.core.SiteConfig, move summaries: Vec<PageSummary>, move parts: Vec<PlanPart>) -> Option<Plan> {
+    let site: Option<Site> = .None
+    let names: Option<Names> = .None
+    let view_of: Option<PlanView> = .None
+    for part in move parts {
+        match move part {
+            .Site(found) => { site = .Some(found) },
+            .Names(found) => { names = .Some(found) },
+            .View(found) => { view_of = .Some(found) },
+        }
+    }
+    let site = (move site)?
+    let all = (move names)?
+    let PlanView { nav, stylesheet, issues, shells, shared: saved } = (move view_of)?
+    if saved.len() != 32u64 || summaries.len() != site.pages.len() { return .None }
+    let shared: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { shared[i] = saved[i] }
+    .Some(Plan { config: config.clone(), summaries, site, lookup: Lookup { all, scoped: [] }, nav, stylesheet, issues, shells, shared })
 }
 
 /// Replaces page `i` with a newer version of itself, if the rest of the plan stays right. That is

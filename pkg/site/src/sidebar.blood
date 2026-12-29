@@ -12,6 +12,7 @@ priv const LONG_SECTION: u64 = 80u64
 priv const WINDOW: u64 = 40u64
 
 /// A section's entries as rendered when none of them is the current page.
+@derive(bind.Pack)
 priv struct SidebarList {
     priv markup: str,
     /// Where each entry starts in `markup`, followed by its length.
@@ -19,6 +20,7 @@ priv struct SidebarList {
 }
 
 /// One scope's sidebar with everything but the current page already rendered.
+@derive(bind.Pack)
 priv struct Sidebar {
     /// Parallel to [[NavTree.nodes]].
     priv lists: Vec<SidebarList>,

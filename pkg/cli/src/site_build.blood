@@ -1,8 +1,8 @@
 namespace bdocs.cli
 
-/// Wall time of each stage in nanoseconds. Finding files and planning share one pass, as do reading
-/// and compiling, and rendering and writing. Such a pass is split by the time its workers spent on
-/// each half.
+/// Wall time of each stage in nanoseconds. Finding files includes reading the cache, which happens at
+/// the same time. Reading and compiling share one pass, as do rendering and writing. Such a pass is
+/// split by the time its workers spent on each half.
 @derive(Copy)
 priv struct Timings {
     cache: u64 = 0u64,
@@ -158,88 +158,125 @@ priv struct Site {
     /// What is known about each asset, or an empty `Seen`.
     assets: Vec<Seen>,
     plan: bdocs.site.Plan,
+    /// Where the plan is saved, if the last build made it.
+    saved_plan: Vec<PackedAt>,
     graph: bdocs.graph.Graph,
-    config: bdocs.graph.Digest,
     /// Pages whose links have not been checked against this site.
     unchecked: Vec<u64>,
 }
 
-/// What a build learns before it reads a page.
+/// What the last build knew.
+priv struct Last {
+    pages: Vec<SavedPage>,
+    summaries: Vec<bdocs.site.PageSummary>,
+    assets: Vec<SavedAsset>,
+    outputs: Vec<SavedOutput>,
+}
+
+/// One of the things that can be read at the same time.
 priv enum Opened {
-    Found(Result<Content, BuildStopped>, u64),
-    Old(Result<OldSite, BuildStopped>, u64),
-    /// The site as it would be if no page had changed.
-    Planned(Option<bdocs.site.Plan>, u64),
-    Restored(bdocs.graph.Graph, Vec<str>),
+    Content(Result<Content, BuildStopped>),
+    Output(Result<FoundOutput, BuildStopped>),
+    Graph(bdocs.graph.Graph, Vec<str>),
+    Saved(StatePart),
+    Plan(bdocs.site.PlanPart),
+    /// The cache does not hold what it says it does.
+    Damaged,
+    Nothing,
 }
 
 priv struct Start {
     content: Content,
     old: OldSite,
+    last: Last,
+    /// The plan of the last build, if the configuration is still the same.
     plan: Option<bdocs.site.Plan>,
     graph: bdocs.graph.Graph,
     /// Pages the graph has no facts for, whatever their source is.
     stale: Vec<str>,
 }
 
-/// Lists both folders. While that goes on, assumes that only text changed since `state` and does
-/// the work that would then be left.
-priv fn open_site(project: Project, tool: str, state: Option<State>, workers: u64, mut times: Timings) -> Start
-    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
-    let begin = std.sys.Clock.now()
-    let none: Vec<SavedOutput> = []
-    let jobs = std.tasks.run_workers<Opened>(4u64) { k =>
-        let t0 = std.sys.Clock.now()
-        if k == 0u64 {
-            let plan: Option<bdocs.site.Plan> = if state is .Some(old) {
-                .Some(bdocs.site.Plan.new(project.config, old.summaries.clone(), [a.path.clone() for a in old.assets]))
-            } else {
-                .None
-            }
-            .Planned(plan, std.sys.Clock.now() - t0)
-        } else if k == 1u64 {
-            let graph = open_graph(project.config, tool, state)
-            let stale = graph.plan_compile().pages
-            .Restored(graph, stale)
-        } else if k == 2u64 {
-            let found = try find_content(project, workers)
-            .Found(found, std.sys.Clock.now() - t0)
-        } else {
-            let found = try inspect_output(project.out, workers, if state is .Some(old) { old.outputs } else { none })
-            .Old(found, std.sys.Clock.now() - t0)
+/// Does job `k` of [[open_site]].
+priv fn open_part(project: Project, tool: str, cache: Option<Cache>, state: Option<State>, has_plan: bool, workers: u64, k: u64) -> Opened
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    if k == 0u64 { return .Content(try find_content(project, workers)) }
+    if k == 1u64 { return .Output(try find_output(project.out, workers)) }
+    let .Some(saved) = state else {
+        if k != 2u64 { return .Nothing }
+        let graph = open_graph(project.config, tool, .None)
+        return .Graph(graph, [])
+    }
+    if k < 2u64 + STATE_PARTS {
+        let .Some(part) = saved.part(k - 2u64) else { return .Damaged }
+        return match move part {
+            .Graph(snapshot) => {
+                let graph = open_graph(project.config, tool, .Some(snapshot))
+                let stale = graph.plan_compile().pages
+                .Graph(graph, stale)
+            },
+            other => .Saved(other),
         }
     }
+    if !has_plan { return .Nothing }
+    let part = k - 2u64 - STATE_PARTS
+    let buf = std.bytes.Bytes.new()
+    if part >= saved.head.plan.len() || !read_saved(cache, saved.head.plan[part], mut buf) { return .Damaged }
+    if bdocs.site.PlanPart.unpack_part(buf.view_of(), part) is .Some(found) { return .Plan(found) }
+    .Damaged
+}
+
+/// Lists both folders and reads what the last build saved.
+priv fn open_site(project: Project, tool: str, cache: Option<Cache>, state: Option<State>, workers: u64) -> Start
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    let has_plan = state is .Some(saved) && saved.head.config == pack_digest(project.config)
+    let jobs = std.tasks.run_workers<Opened>(2u64 + STATE_PARTS + bdocs.site.PLAN_PARTS) { k => open_part(project, tool, cache, state, has_plan, workers, k) }
     let start = Start {
         content: Content { pages: [], assets: [] }, old: OldSite { files: Map.new(), empty: [] },
+        last: Last { pages: [], summaries: [], assets: [], outputs: [] },
         plan: .None, graph: open_graph(project.config, tool, .None), stale: [],
     }
-    let find_ns = 0u64
-    let plan_ns = 0u64
+    let output = FoundOutput { files: [], listed: Map.new(), empty: [] }
+    let parts: Vec<bdocs.site.PlanPart> = []
+    let is_damaged = false
     for job in move jobs {
         match move job {
-            .Found(found, ns) => { start.content = found?; find_ns += ns },
-            .Old(found, ns) => { start.old = found?; find_ns += ns },
-            .Planned(made, ns) => { start.plan = made; plan_ns = ns },
-            .Restored(made, pages) => { start.graph = made; start.stale = pages },
+            .Content(found) => { start.content = found? },
+            .Output(found) => { output = found? },
+            .Graph(graph, stale) => {
+                start.graph = graph
+                start.stale = stale
+            },
+            .Saved(part) => match move part {
+                .Graph(_) => {},
+                .Pages(pages) => { start.last.pages = pages },
+                .Summaries(summaries) => { start.last.summaries = summaries },
+                .Files { outputs, assets } => {
+                    start.last.outputs = outputs
+                    start.last.assets = assets
+                },
+            },
+            .Plan(part) => parts.push(part),
+            .Damaged => { is_damaged = true },
+            .Nothing => {},
         }
     }
-    let (find, planned) = split_time(std.sys.Clock.now() - begin, find_ns, plan_ns)
-    times.find += find
-    times.plan += planned
+    if is_damaged { fail bad_cache() }
+    if has_plan { start.plan = bdocs.site.Plan.from_parts(project.config, start.last.summaries.clone(), move parts) }
+    start.old = check_output(project.out, move output, workers, start.last.outputs)?
     start
 }
 
 /// The dependency graph as the last build left it, with today's settings. The configuration is
 /// left out because [[bdocs.graph.Graph.set_site]] covers it: apart from the compile options it
 /// changes how pages are shown, not how they are compiled.
-priv fn open_graph(config: bdocs.core.SiteConfig, tool: str, state: Option<State>) -> bdocs.graph.Graph {
+priv fn open_graph(config: bdocs.core.SiteConfig, tool: str, saved: Option<bdocs.graph.Snapshot>) -> bdocs.graph.Graph {
     let env = bdocs.graph.BuildEnv {
         options: pack_digest(page_options(config)),
         config: bdocs.graph.Digest.none(),
         compiler_version: bdocs.graph.Digest.from_str(tool),
         plugins: bdocs.graph.Digest.none(),
     }
-    if state is .Some(old) && (try bdocs.graph.Graph.restore(old.graph)) is .Ok(restored) {
+    if saved is .Some(snapshot) && (try bdocs.graph.Graph.restore(snapshot)) is .Ok(restored) {
         let graph = restored
         graph.set_env(env)
         return graph
@@ -247,13 +284,13 @@ priv fn open_graph(config: bdocs.core.SiteConfig, tool: str, state: Option<State
     bdocs.graph.Graph.new(env)
 }
 
-/// For each of `paths` its place in `saved`, both in path order.
-priv fn match_paths(paths: Vec<FoundFile>, saved: Vec<str>) -> Vec<Option<u64>> {
-    let found = Vec.with_capacity<Option<u64>>(paths.len())
+/// For each file its place in `saved`. Both are in path order.
+priv fn match_paths<T>(files: Vec<FoundFile>, saved: [T], path_of: T -> view str) -> Vec<Option<u64>> {
+    let found = Vec.with_capacity<Option<u64>>(files.len())
     let k = 0u64
-    for file in paths {
-        while k < saved.len() && saved[k] < file.path { k += 1u64 }
-        found.push(if k < saved.len() && saved[k] == file.path { .Some(k) } else { .None })
+    for file in files {
+        while k < saved.len() && path_of(saved[k]) < file.path { k += 1u64 }
+        found.push(if k < saved.len() && path_of(saved[k]) == file.path { .Some(k) } else { .None })
     }
     found
 }
@@ -265,16 +302,16 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
     let content = move start.content
     let graph = move start.graph
     let files = content.pages
-    let old_pages: Vec<SavedPage> = if state is .Some(old) { old.pages.clone() } else { [] }
-    let old_at = match_paths(files, [p.path.clone() for p in old_pages])
+    let last = move start.last
+    let old_at = match_paths(files, last.pages.view_of()) { page => page.path }
     let is_stale = Set.new<str>()
     for path in start.stale { is_stale.insert(path.clone()) }
     let todo: Vec<u64> = []
     let known = Vec.filled<Option<bdocs.graph.Digest>>(files.len(), .None)
     for i in 0u64..files.len() {
         if old_at[i] is .Some(k) && !is_stale.contains(files[i].path) {
-            known[i] = .Some(old_pages[k].source.digest)
-            if old_pages[k].source.is_same(files[i].stamp) { continue }
+            known[i] = .Some(last.pages[k].source.digest)
+            if last.pages[k].source.is_same(files[i].stamp) { continue }
         }
         todo.push(i)
     }
@@ -309,7 +346,7 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
         if slots[i].take() is .Some(page) {
             pages.push(page)
         } else if old_at[i] is .Some(k) {
-            let was = old_pages[k]
+            let was = last.pages[k]
             pages.push(Page {
                 source: seen[i] ?? was.source, packed: was.packed, anchors: was.anchors, problems: was.problems.clone(), is_new: false, compiled: .None,
             })
@@ -320,29 +357,18 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
     times.compile = compile
 
     let t0 = std.sys.Clock.now()
+    let asset_at = match_paths(content.assets, last.assets.view_of()) { asset => asset.path }
     let assets = Vec.with_capacity<Seen>(content.assets.len())
-    let config = pack_digest(project.config)
-    let is_same_site = false
-    if state is .Some(old) {
-        let known_assets = 0u64
-        let asset_at = match_paths(content.assets, [a.path.clone() for a in old.assets])
-        for i in 0u64..content.assets.len() {
-            let seen_asset = Seen {}
-            if asset_at[i] is .Some(k) {
-                known_assets += 1u64
-                if old.assets[k].source.is_same(content.assets[i].stamp) { seen_asset = old.assets[k].source }
-            }
-            assets.push(seen_asset)
-        }
-        is_same_site = known_assets == assets.len() && known_assets == old.assets.len() && old_pages.len() == files.len() && !old_at.contains(.None)
-        for page in old_pages {
-            // Removing it first lets another page take its place.
-            if is_gone(files, page.path) { graph.remove(page.path) }
-        }
-    } else {
-        for _ in content.assets { assets.push(Seen {}) }
+    for i in 0u64..content.assets.len() {
+        assets.push(if asset_at[i] is .Some(k) && last.assets[k].source.is_same(content.assets[i].stamp) { last.assets[k].source } else { Seen {} })
     }
-    let kept: Option<bdocs.site.Plan> = if is_same_site { finish_plan(move start.plan, fresh, summaries) } else { .None }
+    for page in last.pages {
+        // Removing it first lets another page take its place.
+        if is_gone(files, page.path) { graph.remove(page.path) }
+    }
+    let has_same_files = last.pages.len() == files.len() && !old_at.contains(.None)
+        && last.assets.len() == assets.len() && !asset_at.contains(.None)
+    let kept: Option<bdocs.site.Plan> = if has_same_files { finish_plan(move start.plan, fresh, summaries) } else { .None }
     let has_same_plan = kept.is_some()
     let plan = if move kept is .Some(p) {
         p
@@ -351,20 +377,20 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
         for i in 0u64..files.len() {
             if summaries[i].take() is .Some(summary) {
                 all.push(summary)
-            } else if state is .Some(old) && old_at[i] is .Some(k) {
-                all.push(old.summaries[k].clone())
+            } else if old_at[i] is .Some(k) {
+                all.push(last.summaries[k].clone())
             }
         }
         bdocs.site.Plan.new(project.config, all, [f.path.clone() for f in content.assets])
     }
+    let saved_plan: Vec<PackedAt> = if has_same_plan && state is .Some(saved) { saved.head.plan.clone() } else { [] }
 
     // The graph's names for outputs come from the plan, so a new plan reports every page again.
     let revision = graph.plan_compile().revision
-    let is_same_config = state is .Some(old) && old.config == config
     let same_headings = true
     for i in 0u64..files.len() {
-        if pages[i].is_new { same_headings = same_headings && old_at[i] is .Some(k) && old_pages[k].anchors == pages[i].anchors }
-        if !pages[i].is_new && has_same_plan && is_same_config { continue }
+        if pages[i].is_new { same_headings = same_headings && old_at[i] is .Some(k) && last.pages[k].anchors == pages[i].anchors }
+        if !pages[i].is_new && has_same_plan { continue }
         let address = plan.site.pages[i].address
         let compiled = pages[i].compiled
         graph.record(revision, files[i].path, bdocs.graph.PageFacts {
@@ -375,9 +401,9 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
         })
     }
     graph.set_site(bdocs.graph.Digest { bytes: plan.shared })
-    let unchecked = if has_same_plan && is_same_config && same_headings { fresh } else { Vec.from_fn<u64>(files.len()) { i => i } }
+    let unchecked = if has_same_plan && same_headings { fresh } else { Vec.from_fn<u64>(files.len()) { i => i } }
     times.plan += std.sys.Clock.now() - t0
-    Site { content, pages, assets, plan, graph, config, unchecked }
+    Site { content, pages, assets, plan, saved_plan, graph, unchecked }
 }
 
 /// Puts the changed pages into `guess`. Nothing when that is not enough and the site needs a new
@@ -397,9 +423,14 @@ priv fn is_gone(files: Vec<FoundFile>, path: str) -> bool {
 /// The cache does not hold what it says it does.
 priv fn bad_cache() -> BuildStopped { BuildStopped { problems: [], is_bad_cache: true } }
 
-priv fn read_saved(cache: Option<Cache>, at: PackedAt, mut buf: std.bytes.Bytes) -> Option<bdocs.compiler.CompiledPage> needs { std.sys.Fs } {
+/// Reads bytes from the pack, if there is one and they are the ones that were written.
+priv fn read_saved(cache: Option<Cache>, at: PackedAt, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     if cache is .Some(c) { return c.read(at, mut buf) }
-    .None
+    false
+}
+
+priv fn read_compiled(cache: Option<Cache>, at: PackedAt, mut buf: std.bytes.Bytes) -> Option<bdocs.compiler.CompiledPage> needs { std.sys.Fs } {
+    if read_saved(cache, at, mut buf) { unpack_all<bdocs.compiler.CompiledPage>(buf.view_of()) } else { .None }
 }
 
 priv struct Loaded {
@@ -418,7 +449,7 @@ priv fn load_pages(mut site: Site, wanted: Vec<u64>, cache: Option<Cache>, worke
         let buf = std.bytes.Bytes.new()
         while claim(next, missing.len()) is .Some((from, to)) {
             for k in from..to {
-                if read_saved(cache, packed[k], mut buf) is .Some(page) {
+                if read_compiled(cache, packed[k], mut buf) is .Some(page) {
                     let summary = bdocs.site.PageSummary.from_page(page)
                     part.push(Loaded { at: missing[k], page, summary })
                 }
@@ -617,7 +648,7 @@ priv fn write_part(project: Project, site: Site, todo: Vec<u64>, cache: Option<C
                     shown = "${project.content.shown}/${site.content.pages[i].path}"
                     if site.pages[i].compiled is .Some(page) {
                         plan.render_page(i, page, mut document)
-                    } else if read_saved(cache, site.pages[i].packed, mut buf) is .Some(page) {
+                    } else if read_compiled(cache, site.pages[i].packed, mut buf) is .Some(page) {
                         plan.render_page(i, page, mut document)
                     } else {
                         part.is_bad_cache = true
@@ -695,21 +726,33 @@ priv fn write_site(project: Project, mut site: Site, cache: Option<Cache>, stage
 }
 
 /// Saves what this build learned. It is all still true when the build failed later on.
-priv fn save_site(project: Project, tool: str, mut site: Site, outputs: Vec<SavedOutput>, cache: Cache) -> Option<bdocs.core.Diagnostic> needs { std.sys.Fs } {
-    let state = State {
-        tool: tool.clone(), pack: cache.number, pack_len: cache.pack_len(), config: site.config, graph: site.graph.snapshot(),
-        pages: Vec.with_capacity<SavedPage>(site.pages.len()), summaries: Vec.with_capacity<bdocs.site.PageSummary>(site.pages.len()),
-        assets: [], outputs: outputs.clone(),
+priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec<SavedOutput>, cache: Cache) -> Option<bdocs.core.Diagnostic>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let plan = site.plan
+    if site.saved_plan.is_empty() {
+        site.saved_plan = std.tasks.run_workers<PackedAt>(bdocs.site.PLAN_PARTS) { k => cache.append_value(plan.pack_part(k).view_of()) }
     }
+    let used = 0u64
+    for at in site.saved_plan { used += at.len }
+    let pages = Vec.with_capacity<SavedPage>(site.pages.len())
+    let summaries = Vec.with_capacity<bdocs.site.PageSummary>(site.pages.len())
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
-        state.pages.push(SavedPage {
+        used += page.packed.len
+        pages.push(SavedPage {
             path: site.content.pages[i].path.clone(), source: page.source, packed: page.packed, anchors: page.anchors, problems: page.problems.clone(),
         })
-        state.summaries.push(bdocs.site.PageSummary { heading_ids: [], links: [], ..site.plan.summaries[i].clone() })
+        summaries.push(bdocs.site.PageSummary { heading_ids: [], links: [], ..plan.summaries[i].clone() })
     }
-    for i in 0u64..site.assets.len() { state.assets.push(SavedAsset { path: site.content.assets[i].path.clone(), source: site.assets[i] }) }
-    if (try cache.save(state)) is .Err(err) { return .Some(cache_warning(project, err)) }
+    let assets = [SavedAsset { path: site.content.assets[i].path.clone(), source: site.assets[i] } for i in 0u64..site.assets.len()]
+    let pack_len = cache.pack_len()
+    let head = StateHead {
+        // Without a name, the next build starts a new pack and the state it saves removes this one.
+        tool: if pack_len > 2u64 * used + SPARE_BYTES { "" } else { tool.clone() },
+        pack: cache.number, pack_len, config: pack_digest(project.config), plan: site.saved_plan.clone(), parts: [],
+    }
+    let parts: Vec<StatePart> = [.Graph(site.graph.snapshot()), .Pages(pages), .Summaries(summaries), .Files { outputs, assets }]
+    if (try cache.save(move head, parts)) is .Err(err) { return .Some(cache_warning(project, err)) }
     .None
 }
 
@@ -729,8 +772,11 @@ priv struct Outcome {
 priv fn update_site(project: Project, tool: str, cache: Option<Cache>, state: Option<State>, stage: str, mut problems: Vec<bdocs.core.Diagnostic>, mut times: Timings) -> Outcome
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
     let workers = std.num.clamp<u64>(std.tasks.Tasks.width(), 1u64, 64u64)
-    let start = open_site(project, tool, state, workers, mut times)?
+    let begin = std.sys.Clock.now()
+    let start = open_site(project, tool, cache, state, workers)?
     let old = std.mem.replace<OldSite>(mut start.old, OldSite { files: Map.new(), empty: [] })
+    let last_outputs = std.mem.take<Vec<SavedOutput>>(mut start.last.outputs)
+    times.find += std.sys.Clock.now() - begin
     let site = load_site(project, move start, cache, state, workers, mut times)?
     let t0 = std.sys.Clock.now()
     let found = check_site(project, mut site, cache, workers)?
@@ -754,12 +800,10 @@ priv fn update_site(project: Project, tool: str, cache: Option<Cache>, state: Op
     if cache is .Some(c) {
         let outputs: Vec<SavedOutput> = if written is .Ok((files, _)) {
             [SavedOutput { path: f.path.clone(), stamp: f.stamp, digest: f.digest } for f in files]
-        } else if state is .Some(last) {
-            last.outputs.clone()
         } else {
-            []
+            last_outputs
         }
-        if save_site(project, tool, mut site, outputs, c) is .Some(warning) { problems.push(warning) }
+        if save_site(project, tool, mut site, move outputs, c) is .Some(warning) { problems.push(warning) }
     }
     times.cache += std.sys.Clock.now() - t1
     let (_, published) = written?

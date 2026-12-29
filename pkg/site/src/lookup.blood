@@ -22,7 +22,7 @@ priv struct Wanted {
 /// Pages and assets by every name a link can use, for the whole site or below one scope's folders
 /// and route prefix. `guide.md` and `guide/index.md` are different files, and without clean URLs
 /// they are also different pages, so nothing here may merge them.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 priv struct Names {
     priv files: Map<str, u64>,
     /// Routes that follow from source paths. A folder's landing page is under [[landing_key]].
@@ -36,7 +36,8 @@ priv struct Names {
 @derive(Eq, Show)
 pub struct Lookup {
     priv all: Names,
-    /// Parallel to [[Site.scopes]].
+    /// Parallel to [[Site.scopes]]. Only settings are looked up here, so a plan that was read back
+    /// has none.
     priv scoped: Vec<Names>,
 }
 

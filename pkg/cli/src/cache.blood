@@ -13,7 +13,7 @@ priv const STATE_HEADER: str = "blood-docs state 1\n"
 /// File times are this coarse on some disks, so a file that changed this shortly before it was read
 /// could change again and look the same.
 priv const COARSEST_TIME_NS: i64 = 2_000_000_000i64
-/// Unused bytes that are always allowed in the pack.
+/// Unused bytes that are always allowed in the pack. With more, the next build starts a new one.
 priv const SPARE_BYTES: u64 = 67_108_864u64
 
 /// What shows that a file changed, without reading it.
@@ -89,21 +89,39 @@ pub struct SavedOutput {
     digest: bdocs.graph.Digest,
 }
 
+/// What must be known before anything else in the cache can be used.
 @derive(Eq, Show, bind.Pack)
-pub struct State {
+pub struct StateHead {
     /// Identifies the program that wrote this. Another one may compile or save differently.
     tool: str,
     pack: u64,
     pack_len: u64,
-    /// The configuration that the problems in `pages` were found with.
+    /// The configuration that `plan` was made with.
     config: bdocs.graph.Digest,
-    graph: bdocs.graph.Snapshot,
-    /// In path order, like `summaries`, which leave out links and headings.
-    pages: Vec<SavedPage>,
-    summaries: Vec<bdocs.site.PageSummary>,
-    assets: Vec<SavedAsset>,
-    /// In path order. The keys in `graph` belong to files with these digests.
-    outputs: Vec<SavedOutput>,
+    /// Where the parts of the plan are in the pack.
+    plan: Vec<PackedAt>,
+    /// Where the parts of the state are in its file, after this head.
+    parts: Vec<PackedAt>,
+}
+
+/// The rest of the state, in parts that are written and read at the same time. Everything is in
+/// path order.
+@derive(Eq, Show, bind.Pack)
+pub enum StatePart {
+    Graph(bdocs.graph.Snapshot),
+    Pages(Vec<SavedPage>),
+    /// These leave out links and headings.
+    Summaries(Vec<bdocs.site.PageSummary>),
+    /// The keys in the graph belong to output files with these digests.
+    Files { outputs: Vec<SavedOutput>, assets: Vec<SavedAsset> },
+}
+
+priv const STATE_PARTS: u64 = 4u64
+
+/// A state whose parts have not been read yet.
+pub struct State {
+    head: StateHead,
+    body: std.bytes.Bytes,
 }
 
 /// The cache folder, locked for this build, with its pack: compiled pages in one file that only
@@ -160,9 +178,9 @@ priv fn open_cache(folder: str, tool: str) -> (Option<Cache>, Option<State>) nee
     }
     let state = load_state(folder, tool)
     if state is .Some(old) {
-        match move try std.sys.Fs.open(pack_path(folder, old.pack), .ReadWriteNoFollow) {
+        match move try std.sys.Fs.open(pack_path(folder, old.head.pack), .ReadWriteNoFollow) {
             .Ok(pack) => {
-                let cache = Cache { folder: folder.clone(), lock, pack, number: old.pack, end: std.sync.Shared.new_atomic<u64>(old.pack_len), failures: std.sync.Shared.new_atomic<u64>(0u64) }
+                let cache = Cache { folder: folder.clone(), lock, pack, number: old.head.pack, end: std.sync.Shared.new_atomic<u64>(old.head.pack_len), failures: std.sync.Shared.new_atomic<u64>(0u64) }
                 return (.Some(move cache), state)
             },
             .Err(_) => {},
@@ -179,16 +197,12 @@ priv fn open_cache(folder: str, tool: str) -> (Option<Cache>, Option<State>) nee
     }
 }
 
-/// The last saved state, unless it is damaged, from another program, or its pack is mostly unused.
-/// Then the build starts over with a new pack, and the old one stays until a new state is saved.
+/// The last saved state, unless it is damaged or from another program.
 priv fn load_state(folder: str, tool: str) -> Option<State> needs { std.sys.Fs } {
     let bytes = std.bytes.Bytes.new()
     if (try std.sys.Fs.read_into(std.path.join(folder, STATE_NAME), mut bytes)).is_err() { return .None }
-    let .Some(state) = decode_state(bytes.view_of()) else { return .None }
-    let used = 0u64
-    for page in state.pages { used += page.packed.len }
-    if state.tool != tool || state.pack_len > 2u64 * used + SPARE_BYTES { return .None }
-    .Some(state)
+    let state = decode_state(bytes)?
+    if state.head.tool == tool { .Some(state) } else { .None }
 }
 
 priv fn create_pack(folder: str) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -215,19 +229,27 @@ pub fn Cache.append(cache: Cache, bytes: [u8]) -> u64 needs { std.sys.Fs } {
     start
 }
 
-/// Reads one page back. Nothing when its bytes are not the ones that were written.
-pub fn Cache.read(cache: Cache, at: PackedAt, mut buf: std.bytes.Bytes) -> Option<bdocs.compiler.CompiledPage> needs { std.sys.Fs } {
+/// Adds a value of its own to the pack.
+pub fn Cache.append_value(cache: Cache, bytes: [u8]) -> PackedAt needs { std.sys.Fs } {
+    PackedAt { start: cache.append(bytes), len: bytes.len(), digest: bdocs.graph.Digest.from_bytes(bytes) }
+}
+
+/// Reads bytes back into `buf`, unless they are not the ones that were written.
+pub fn Cache.read(cache: Cache, at: PackedAt, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     buf.clear()
-    if at.len == 0u64 || (try std.sys.Fs.read_at(cache.pack, at.start, at.len, mut buf)) != .Ok(at.len) { return .None }
-    let bytes = buf.view_of()
-    if bdocs.graph.Digest.from_bytes(bytes) != at.digest { return .None }
-    let page: Option<bdocs.compiler.CompiledPage> = try {
+    at.len != 0u64 && (try std.sys.Fs.read_at(cache.pack, at.start, at.len, mut buf)) == .Ok(at.len)
+        && bdocs.graph.Digest.from_bytes(buf.view_of()) == at.digest
+}
+
+/// Reads a value that takes up all of `bytes`.
+priv fn unpack_all<T: bind.Pack>(bytes: [u8]) -> Option<T> {
+    let value: Option<T> = try {
         let r = bind.reader_with_limit(bytes, bytes.len())?
-        let page = bdocs.compiler.CompiledPage.unpack(bytes, mut r)?
+        let value = T.unpack(bytes, mut r)?
         bind.finished(bytes, r)?
-        page
+        value
     }
-    page
+    value
 }
 
 priv fn pack_number(name: str) -> Option<u64> {
@@ -249,40 +271,69 @@ priv fn tool_id() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
-priv fn encode_state(state: State) -> std.bytes.Bytes {
-    let body: buf<u8> = std.buf.new<u8>()
-    state.pack(mut body)
-    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+/// The header, a digest and the length of the head, the head, then the parts.
+priv fn encode_state(move head: StateHead, parts: Vec<StatePart>) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let bodies = std.tasks.run_workers<buf<u8>>(parts.len()) { k =>
+        let out: buf<u8> = std.buf.new<u8>()
+        parts[k].pack(mut out)
+        out
+    }
+    let start = 0u64
+    head.parts = std.tasks.run_workers<PackedAt>(bodies.len()) { k =>
+        PackedAt { start: 0u64, len: bodies[k].len(), digest: bdocs.graph.Digest.from_bytes(bodies[k].view_of()) }
+    }
+    for part in mut head.parts {
+        part.start = start
+        start += part.len
+    }
+    let packed: buf<u8> = std.buf.new<u8>()
+    head.pack(mut packed)
+    let out = std.bytes.Bytes.with_capacity(start + packed.len() + 64u64)
     out.push_str(STATE_HEADER)
-    out.push_bytes(std.hash.blake3(body.view_of()))
-    out.push_bytes(body.view_of())
+    out.push_bytes(std.hash.blake3(packed.view_of()))
+    out.push_u64_le(packed.len())
+    out.push_bytes(packed.view_of())
+    for body in bodies { out.push_bytes(body.view_of()) }
     out
 }
 
-/// Nothing for a file that is damaged or from another version.
-priv fn decode_state(bytes: [u8]) -> Option<State> {
-    let start = STATE_HEADER.len() + 32u64
+/// Nothing for a file whose head is damaged or from another version.
+priv fn decode_state(move bytes: std.bytes.Bytes) -> Option<State> {
+    let all = bytes.view_of()
     let header: [u8] = STATE_HEADER
-    if bytes.len() < start || bytes[0u64..STATE_HEADER.len()] != header { return .None }
-    let body = bytes[start..bytes.len()]
-    let sum: [u8] = std.hash.blake3(body)
-    if sum != bytes[STATE_HEADER.len()..start] { return .None }
-    let state: Option<State> = try {
-        let r = bind.reader_with_limit(body, body.len())?
-        let state = State.unpack(body, mut r)?
-        bind.finished(body, r)?
-        state
-    }
-    state
+    let at = header.len() + 40u64
+    if all.len() < at || all[0u64..header.len()] != header { return .None }
+    let len = 0u64
+    for i in 0u64..8u64 { len = len * 256u64 + all[at - 1u64 - i].to_u64() }
+    if len > all.len() - at { return .None }
+    let packed = all[at..at + len]
+    let sum: [u8] = std.hash.blake3(packed)
+    if sum != all[header.len()..header.len() + 32u64] { return .None }
+    let head = unpack_all<StateHead>(packed)?
+    let body = std.bytes.Bytes.with_capacity(all.len())
+    body.push_bytes(all[at + len..all.len()])
+    .Some(State { head, body })
+}
+
+/// Part `k`, unless it is damaged.
+pub fn State.part(state: State, k: u64) -> Option<StatePart> {
+    if k >= state.head.parts.len() { return .None }
+    let at = state.head.parts[k]
+    let bytes = state.body.view_of()
+    if at.start > bytes.len() || at.len > bytes.len() - at.start { return .None }
+    let part = bytes[at.start..at.start + at.len]
+    if bdocs.graph.Digest.from_bytes(part) != at.digest { return .None }
+    unpack_all<StatePart>(part)
 }
 
 /// Replaces the saved state, then removes packs that it does not name. A failure leaves the old
 /// state, which is still true.
-pub fn Cache.save(cache: Cache, state: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Cache.save(cache: Cache, move head: StateHead, parts: Vec<StatePart>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if cache.failures.with({ n => n.load(.Relaxed) }) != 0u64 { fail std.sys.io(.BrokenPipe, cache.folder) }
-    std.sys.Fs.write_atomic(std.path.join(cache.folder, STATE_NAME), encode_state(state).view_of())?
+    let pack = head.pack
+    std.sys.Fs.write_atomic(std.path.join(cache.folder, STATE_NAME), encode_state(move head, parts).view_of())?
     for entry in std.sys.Fs.list(cache.folder)? {
-        if pack_number(entry.name) is .Some(number) && number != state.pack {
+        if pack_number(entry.name) is .Some(number) && number != pack {
             std.sys.Fs.remove(std.path.join(cache.folder, entry.name))?
         }
     }
