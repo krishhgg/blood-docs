@@ -52,8 +52,47 @@ priv fn print_routes(site: bdocs.site.Site, mut out: std.text.Builder) {
     }
 }
 
-priv fn print_issues(input: Input, site: bdocs.site.Site, mut out: std.text.Builder) {
-    for issue in site.issues {
+priv fn print_sidebar(tree: bdocs.site.NavTree, id: u64, indent: str, mut out: std.text.Builder) {
+    for child in tree.nodes[id].children {
+        let node = tree.nodes[child]
+        out.push_str("$indent${node.label} -> ${node.href.clone() ?? "no link"}\n")
+        print_sidebar(tree, child, "$indent  ", mut out)
+    }
+}
+
+priv fn print_outline(entries: [bdocs.compiler.TocEntry], indent: str, mut out: std.text.Builder) {
+    for entry in entries {
+        out.push_str("$indent${entry.text} -> #${entry.id}\n")
+        print_outline(entry.children.view_of(), "$indent  ", mut out)
+    }
+}
+
+priv fn neighbour(site: bdocs.site.Site, page: Option<u64>) -> str {
+    if page is .Some(i) { site.pages[i].title.clone() } else { "none" }
+}
+
+priv fn print_navigation(
+    input: Input, site: bdocs.site.Site, nav: bdocs.site.Navigation, lookup: bdocs.site.Lookup,
+    summaries: [bdocs.site.PageSummary], pages: [bdocs.compiler.CompiledPage], mut out: std.text.Builder,
+) {
+    out.push_str("sidebar\n")
+    for tree in nav.trees {
+        print_sidebar(tree, 0u64, "  ", mut out)
+    }
+    for i in 0u64..site.pages.len() {
+        if site.pages[i].address.is_none() {
+            continue
+        }
+        let trail = [c.label.clone() for c in nav.breadcrumbs(site, summaries, lookup, i)]
+        let place = nav.places[i]
+        out.push_str("\n${site.pages[i].source_path}\n  trail: ${std.text.join(trail, " > ")}\n")
+        out.push_str("  previous: ${neighbour(site, place.prev)}\n  next: ${neighbour(site, place.next)}\n")
+        print_outline(bdocs.site.page_outline(input.config, pages[i]).view_of(), "  ", mut out)
+    }
+}
+
+priv fn print_issues(input: Input, issues: [bdocs.site.Issue], mut out: std.text.Builder) {
+    for issue in issues {
         let src = if issue.page is .Some(p) { input.sources[p].clone() } else { "" }
         out.push_str(bdocs.core.format_diagnostic(issue.locate(src)))
         out.push_str("\n")
@@ -63,23 +102,34 @@ priv fn print_issues(input: Input, site: bdocs.site.Site, mut out: std.text.Buil
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, bdocs.core.ConfigError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 2u64 || args[0u64] != "routes" {
-            std.sys.Stdio.eprintln("usage: site-driver routes SITE")
+        if args.len() != 2u64 || (args[0u64] != "routes" && args[0u64] != "navigation") {
+            std.sys.Stdio.eprintln("usage: site-driver routes|navigation SITE")
             return 2u8
         }
         let input = read_input(args[1u64])?
         let compiler = bdocs.compiler.MarkdownCompiler.new()
         let options = bdocs.compiler.CompileOptions.default()
-        let pages: Vec<bdocs.site.PageSummary> = []
+        let compiled: Vec<bdocs.compiler.CompiledPage> = []
         for i in 0u64..input.paths.len() {
-            pages.push(bdocs.site.PageSummary.from_page(
-                compiler.compile_page(input.paths[i], input.sources[i], options)))
+            compiled.push(compiler.compile_page(input.paths[i], input.sources[i], options))
         }
+        let pages = [bdocs.site.PageSummary.from_page(p) for p in compiled]
         let site = bdocs.site.plan_site(input.config, pages.view_of(), input.assets.view_of())
+        let lookup = bdocs.site.Lookup.new(site)
+        let nav = bdocs.site.plan_navigation(input.config, site, pages.view_of(), lookup)
         let out = std.text.Builder.new()
-        print_routes(site, mut out)
-        print_issues(input, site, mut out)
+        if args[0u64] == "routes" {
+            print_routes(site, mut out)
+        } else {
+            print_navigation(input, site, nav, lookup, pages.view_of(), compiled.view_of(), mut out)
+        }
+        let failed = site.has_errors()
+        print_issues(input, site.issues.view_of(), mut out)
+        if args[0u64] == "navigation" {
+            failed = failed || nav.has_errors()
+            print_issues(input, nav.issues.view_of(), mut out)
+        }
         std.sys.Stdio.write_out(out.finish())?
-        if site.has_errors() { 1u8 } else { 0u8 }
+        if failed { 1u8 } else { 0u8 }
     }
 }

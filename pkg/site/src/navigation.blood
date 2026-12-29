@@ -1,0 +1,497 @@
+namespace bdocs.site
+
+/// One sidebar entry. Entries live in [[NavTree.nodes]] and refer to each other by index.
+@derive(Eq, Show)
+pub struct NavNode {
+    pub label: str,
+    /// Where the entry links to. A group without a landing page has none.
+    pub href: Option<str> = .None,
+    pub page: Option<u64> = .None,
+    pub badge: Option<str> = .None,
+    /// The link leaves this site's host.
+    pub external: bool = false,
+    pub is_group: bool = false,
+    /// The configuration asked for this group to start closed.
+    pub collapsed: bool = false,
+    pub parent: u64 = 0u64,
+    pub children: Vec<u64> = [],
+}
+
+/// The sidebar of one scope. Node 0 is an unlabelled root.
+@derive(Eq, Show)
+pub struct NavTree {
+    pub nodes: Vec<NavNode>,
+}
+
+/// A page's place in its scope's sidebar.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub node: Option<u64> = .None,
+    pub prev: Option<u64> = .None,
+    pub next: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct Navigation {
+    /// Parallel to [[Site.scopes]].
+    pub trees: Vec<NavTree>,
+    /// Parallel to [[Site.pages]].
+    pub places: Vec<Place>,
+    pub issues: Vec<Issue>,
+}
+
+pub fn Navigation.has_errors(nav: Navigation) -> bool {
+    for issue in nav.issues {
+        if issue.is_error() {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct Crumb {
+    pub label: str,
+    pub href: Option<str> = .None,
+}
+
+/// Levels a sidebar may have. Browsers stop nesting elements at 512, and every level here takes
+/// two. The limit also keeps the functions that walk a tree by recursion within a worker's stack.
+priv const MAX_DEPTH: u64 = 64u64
+
+priv fn NavTree.new() -> NavTree {
+    NavTree { nodes: [NavNode { label: "", is_group: true }] }
+}
+
+priv fn NavTree.add(mut tree: NavTree, parent: u64, move node: NavNode) -> u64 {
+    let id = tree.nodes.len()
+    node.parent = parent
+    tree.nodes.push(move node)
+    tree.nodes[parent].children.push(id)
+    id
+}
+
+priv fn nav_label(page: PageSummary) -> str {
+    page.sidebar_label.clone() ?? page.title.clone()
+}
+
+priv fn page_node(site: Site, pages: [PageSummary], i: u64) -> NavNode {
+    NavNode {
+        label: nav_label(pages[i]),
+        href: site.href(.Page { index: i }),
+        page: .Some(i),
+        badge: pages[i].badge.clone(),
+    }
+}
+
+/// Published and not hidden.
+priv fn in_navigation(site: Site, i: u64) -> bool {
+    site.pages[i].address.is_some() && !site.pages[i].hidden
+}
+
+@derive(Copy)
+priv enum Entry {
+    Page { index: u64 },
+    Folder { index: u64 },
+}
+
+priv struct Folder {
+    priv name: str,
+    /// Its `index.md` or `README.md`, which may be hidden.
+    priv landing: Option<u64>,
+    priv entries: Vec<Entry>,
+}
+
+priv struct SortKey {
+    priv entry: Entry,
+    priv position: Option<i64>,
+    priv name: str,
+}
+
+/// Finds or creates the folder at `path` and every folder above it.
+priv fn open_folder(mut folders: Vec<Folder>, mut ids: Map<str, u64>, path: str) -> u64 {
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while !ids.contains(at) {
+        let (above, _) = split_folder(at)
+        missing.push(at)
+        at = above
+    }
+    let id = ids.get_cloned(at) ?? 0u64
+    for k in 0u64..missing.len() {
+        let folder = missing[missing.len() - 1u64 - k]
+        let (_, name) = split_folder(folder)
+        let child = folders.len()
+        folders.push(Folder { name, landing: .None, entries: [] })
+        folders[id].entries.push(.Folder { index: child })
+        ids.insert(folder.clone(), child)
+        id = child
+    }
+    id
+}
+
+priv fn folder_depth(path: str) -> u64 {
+    let bytes: [u8] = path
+    let depth = if bytes.is_empty() { 0u64 } else { 1u64 }
+    for b in bytes {
+        if b == '/' { depth += 1u64 }
+    }
+    depth
+}
+
+priv fn add_folder(
+    mut tree: NavTree, parent: u64, folders: [Folder], id: u64, site: Site, pages: [PageSummary],
+) {
+    let keys: Vec<SortKey> = []
+    for entry in folders[id].entries {
+        keys.push(match entry {
+            .Page { index } => {
+                let (_, name) = split_folder(site.pages[index].scoped_path)
+                SortKey { entry, position: pages[index].sidebar_position, name: file_stem(name) }
+            },
+            .Folder { index } => {
+                let position: Option<i64> = if folders[index].landing is .Some(p) { pages[p].sidebar_position } else { .None }
+                SortKey { entry, position, name: folders[index].name.clone() }
+            },
+        })
+    }
+    keys.sort_by { (a: SortKey, b: SortKey) -> Ordering =>
+        let by_position = position_cmp(a.position, b.position)
+        if by_position == .Equal { natural_cmp(a.name, b.name) } else { by_position }
+    }
+    for key in keys {
+        match key.entry {
+            .Page { index } => { let _ = tree.add(parent, move page_node(site, pages, index)) },
+            .Folder { index } => {
+                let folder = folders[index]
+                let node = NavNode { label: humanize(folder.name) }
+                if folder.landing is .Some(p) {
+                    if in_navigation(site, p) {
+                        node = page_node(site, pages, p)
+                    } else {
+                        node.label = nav_label(pages[p])
+                    }
+                }
+                node.is_group = !folder.entries.is_empty()
+                let child = tree.add(parent, move node)
+                add_folder(mut tree, child, folders, index, site, pages)
+            },
+        }
+    }
+}
+
+/// Builds a sidebar from folders. The home page comes first. Then entries follow
+/// `sidebar_position` and finally their names. A folder takes its label, link and position from
+/// its landing page.
+priv fn generated_tree(site: Site, pages: [PageSummary], members: [u64], mut issues: Vec<Issue>) -> NavTree {
+    let folders: Vec<Folder> = [Folder { name: "", landing: .None, entries: [] }]
+    let ids = Map.new<str, u64>()
+    ids.insert("", 0u64)
+    for i in members {
+        if !in_navigation(site, i) {
+            continue
+        }
+        let (path, name) = split_folder(site.pages[i].scoped_path)
+        if folder_depth(path) > MAX_DEPTH {
+            issues.push(Issue {
+                diagnostic: bdocs.core.Diagnostic.error(
+                    "BD_SITE_NAV_DEPTH", "the page is more than $MAX_DEPTH folders deep, which is too deep for a sidebar",
+                ).with_location(site.pages[i].source_path, 1u64, 1u64),
+                page: .Some(i),
+            })
+            continue
+        }
+        let id = open_folder(mut folders, mut ids, path)
+        if is_index_name(name) && folders[id].landing.is_none() {
+            folders[id].landing = .Some(i)
+        } else {
+            // With slugs, a folder can publish both index.md and README.md.
+            folders[id].entries.push(.Page { index: i })
+        }
+    }
+    // A hidden landing page still names and orders a folder that has visible pages.
+    for i in members {
+        let (path, name) = split_folder(site.pages[i].scoped_path)
+        if site.pages[i].hidden && site.pages[i].address.is_some() && is_index_name(name) {
+            if ids.get_cloned(path) is .Some(id) && folders[id].landing.is_none() {
+                folders[id].landing = .Some(i)
+            }
+        }
+    }
+    let tree = NavTree.new()
+    if folders[0u64].landing is .Some(home) && in_navigation(site, home) {
+        let _ = tree.add(0u64, move page_node(site, pages, home))
+    }
+    add_folder(mut tree, 0u64, folders.view_of(), 0u64, site, pages)
+    tree
+}
+
+/// Everything needed to turn configured entries into nodes for one scope.
+@derive(Copy)
+priv struct NavContext {
+    priv scope: u64,
+    /// This sidebar was written for this scope, so a missing page is a mistake. A sidebar shared
+    /// with another locale or version simply leaves out what that one does not have.
+    priv owned: bool,
+    priv severity: bdocs.core.Severity,
+}
+
+priv fn nav_issue(cx: NavContext, code: str, message: str) -> Issue {
+    Issue {
+        diagnostic: bdocs.core.Diagnostic {
+            severity: cx.severity, code: code.clone(), file: "", message: message.clone(),
+        },
+    }
+}
+
+priv fn has_scheme(href: str) -> bool {
+    let bytes: [u8] = href
+    for b in bytes {
+        if b == ':' { return true }
+        if b == '/' || b == '?' || b == '#' { return false }
+    }
+    false
+}
+
+/// Whether browsers read this as `//host`. They treat `\\` as `/` and skip tabs and line breaks.
+priv fn names_host(target: str) -> bool {
+    let slashes = 0u64
+    let bytes: [u8] = target
+    for b in bytes {
+        if b == '\t' || b == '\n' || b == '\r' { continue }
+        if b != '/' && b != '\\' { return false }
+        slashes += 1u64
+        if slashes == 2u64 { return true }
+    }
+    false
+}
+
+priv struct ConfigLink {
+    priv href: str,
+    /// It leaves this site's host.
+    priv external: bool,
+}
+
+/// Resolves a link from the configuration for one scope, or says what is wrong with it. Internal
+/// paths start at the content root and gain the base path. `external: true` also allows a path
+/// from the host's root that this site does not own, such as `/blog` beside docs in `/docs`.
+priv fn config_href(site: Site, lookup: Lookup, scope: u64, href: str, external: bool) -> Result<ConfigLink, str> {
+    let link = bdocs.compiler.classify_and_resolve_link("index.md", href, false)
+    let target = link.target
+    if target.is_empty() {
+        return .Err("is empty")
+    }
+    if names_host(target) {
+        if external {
+            return .Ok(ConfigLink { href: target.clone(), external: true })
+        }
+        return .Err("is another host's address, so it needs 'external = true'")
+    }
+    if link.kind is .External | .Mailto {
+        return .Ok(ConfigLink { href: target.clone(), external: true })
+    }
+    if has_scheme(target) {
+        return .Err("is not a kind of address a sidebar can open")
+    }
+    if link.kind is .Anchor && external {
+        return .Ok(ConfigLink { href: target.clone(), external: false })
+    }
+    if target.starts_with("#") || target.starts_with("?") {
+        return .Err("means something else on every page")
+    }
+    if find_configured(lookup, site, scope, link) is .Some(found) {
+        if found is .Draft { index } {
+            return .Err("is the draft '${site.pages[index].source_path}'")
+        }
+        if site.href(found) is .Some(url) {
+            return .Ok(ConfigLink { href: "$url${url_suffix(target)}", external: false })
+        }
+    }
+    if external && target.starts_with("/") {
+        return .Ok(ConfigLink { href: target.clone(), external: false })
+    }
+    .Err("is not a page, an asset or a web address")
+}
+
+/// The `?query#fragment` part of a link, or nothing.
+priv fn url_suffix(target: str) -> str {
+    let bytes: [u8] = target
+    target[std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')..target.len()].clone()
+}
+
+priv fn add_items(
+    mut tree: NavTree, parent: u64, items: [bdocs.core.NavItem], depth: u64, cx: NavContext,
+    site: Site, pages: [PageSummary], lookup: Lookup, mut issues: Vec<Issue>,
+) {
+    for item in items {
+        match item {
+            .Page { path, label, badge } => {
+                if find_listed(lookup, site, cx.scope, path) is .Some(i) {
+                    if in_navigation(site, i) {
+                        let node = page_node(site, pages, i)
+                        if non_blank(label) is .Some(text) { node.label = text }
+                        if non_blank(badge) is .Some(text) { node.badge = .Some(text) }
+                        let _ = tree.add(parent, move node)
+                    }
+                } else if cx.owned {
+                    issues.push(nav_issue(cx, "BD_SITE_NAV_PAGE", "the sidebar lists '$path', but there is no such page"))
+                }
+            },
+            .Link { label, href, external } => {
+                match config_href(site, lookup, cx.scope, href, external) {
+                    .Ok(link) => {
+                        let _ = tree.add(parent, NavNode {
+                            label: label.clone(), external: link.external, href: .Some(link.href.clone()),
+                        })
+                    },
+                    .Err(problem) => if cx.owned {
+                        issues.push(nav_issue(cx, "BD_SITE_NAV_LINK", "the sidebar links to '$href', which $problem"))
+                    },
+                }
+            },
+            .Group { group } => add_group(mut tree, parent, group, depth + 1u64, cx, site, pages, lookup, mut issues),
+        }
+    }
+}
+
+priv fn add_group(
+    mut tree: NavTree, parent: u64, group: bdocs.core.NavGroup, depth: u64, cx: NavContext,
+    site: Site, pages: [PageSummary], lookup: Lookup, mut issues: Vec<Issue>,
+) {
+    if depth > MAX_DEPTH {
+        if cx.owned {
+            issues.push(nav_issue(cx, "BD_SITE_NAV_DEPTH", "the sidebar group '${group.title}' is more than $MAX_DEPTH levels deep"))
+        }
+        return
+    }
+    if group.title.trim().is_empty() {
+        add_items(mut tree, parent, group.items.view_of(), depth, cx, site, pages, lookup, mut issues)
+        return
+    }
+    let id = tree.add(parent, NavNode { label: group.title.trim(), is_group: true, collapsed: group.collapsed })
+    add_items(mut tree, id, group.items.view_of(), depth, cx, site, pages, lookup, mut issues)
+    if tree.nodes[id].children.is_empty() {
+        // Nothing in this group exists in this scope. It is the last node, so drop it.
+        let _ = tree.nodes[parent].children.pop() ?? 0u64
+        tree.nodes.truncate(id)
+    }
+}
+
+/// The configured sidebar for a scope, and whether it was written for that scope.
+/// A version's own sidebar wins over a locale's, which wins over the shared one.
+priv fn configured_sidebar(config: bdocs.core.SiteConfig, scope: Scope) -> (Vec<bdocs.core.NavGroup>, bool) {
+    if scope.version is .Some(v) && !config.versions.versions[v].sidebar.is_empty() {
+        return (config.versions.versions[v].sidebar.clone(), scope.locale == default_locale(config))
+    }
+    if scope.locale is .Some(l) && !config.i18n.locales[l].sidebar.is_empty() {
+        return (config.i18n.locales[l].sidebar.clone(), scope.version == default_version(config))
+    }
+    if config.nav.auto_sidebar {
+        return ([], false)
+    }
+    (config.nav.sidebar.clone(), scope.locale == default_locale(config) && scope.version == default_version(config))
+}
+
+priv fn lists_pages(tree: NavTree) -> bool {
+    for node in tree.nodes {
+        if node.page.is_some() { return true }
+    }
+    false
+}
+
+/// Lists pages in reading order: depth first, a group's landing page before its children.
+priv fn reading_order(tree: NavTree, id: u64, mut places: Vec<Place>, mut order: Vec<u64>) {
+    if tree.nodes[id].page is .Some(p) && places[p].node.is_none() {
+        places[p].node = .Some(id)
+        order.push(p)
+    }
+    for child in tree.nodes[id].children {
+        reading_order(tree, child, mut places, mut order)
+    }
+}
+
+/// Builds every scope's sidebar and each page's neighbours. `pages` must be what `site` was
+/// planned from.
+pub fn plan_navigation(config: bdocs.core.SiteConfig, site: Site, pages: [PageSummary], lookup: Lookup) -> Navigation {
+    let nav = Navigation {
+        trees: [], places: Vec.filled<Place>(site.pages.len(), Place {}), issues: [],
+    }
+    let members: Vec<Vec<u64>> = []
+    for _ in site.scopes {
+        members.push([])
+    }
+    for i in 0u64..site.pages.len() {
+        members[site.pages[i].scope].push(i)
+    }
+    for s in 0u64..site.scopes.len() {
+        let (groups, owned) = configured_sidebar(config, site.scopes[s])
+        let tree = NavTree.new()
+        // A sidebar written for a scope is checked even before that scope has any pages.
+        if !groups.is_empty() && (owned || !members[s].is_empty()) {
+            let cx = NavContext {
+                scope: s, owned, severity: if config.markdown.strict_links { .Error } else { .Warning },
+            }
+            for group in groups {
+                add_group(mut tree, 0u64, group, 1u64, cx, site, pages, lookup, mut nav.issues)
+            }
+        }
+        // A shared sidebar can match nothing here but its web links, which would strand every page.
+        if !lists_pages(tree) && !owned && (config.nav.auto_sidebar || !groups.is_empty()) {
+            tree = generated_tree(site, pages, members[s].view_of(), mut nav.issues)
+        }
+        let order: Vec<u64> = []
+        reading_order(tree, 0u64, mut nav.places, mut order)
+        for k in 1u64..std.num.max<u64>(order.len(), 1u64) {
+            nav.places[order[k]].prev = .Some(order[k - 1u64])
+            nav.places[order[k - 1u64]].next = .Some(order[k])
+        }
+        nav.trees.push(move tree)
+    }
+    nav
+}
+
+/// The trail to page `i`, ending with the page itself. The home page has a trail of one.
+/// A page outside the sidebar, such as a hidden one, gets its trail from its folders.
+pub fn Navigation.breadcrumbs(nav: Navigation, site: Site, pages: [PageSummary], lookup: Lookup, i: u64) -> Vec<Crumb> {
+    let page = site.pages[i]
+    let trail: Vec<Crumb> = [Crumb { label: page.title.clone(), href: site.href(.Page { index: i }) }]
+    if nav.places[i].node is .Some(at) {
+        let tree = nav.trees[page.scope]
+        let id = tree.nodes[at].parent
+        while id != 0u64 {
+            trail.push(Crumb { label: tree.nodes[id].label.clone(), href: tree.nodes[id].href.clone() })
+            id = tree.nodes[id].parent
+        }
+        trail.reverse()
+        return trail
+    }
+    let (folder, name) = split_folder(page.source_path)
+    if is_index_name(name) {
+        let (above, _) = split_folder(folder)
+        folder = above
+    }
+    // Stop at the scope's own folders, which are not sections.
+    let outside = page.source_path.len() - page.scoped_path.len()
+    while folder.len() > outside {
+        let (above, last) = split_folder(folder)
+        if landing_page(lookup, site, folder) is .Some(p) {
+            // A hidden landing page still names its folder, as it does in the sidebar.
+            let href: Option<str> = if site.pages[p].hidden { .None } else { site.href(.Page { index: p }) }
+            trail.push(Crumb { label: nav_label(pages[p]), href })
+        } else {
+            trail.push(Crumb { label: humanize(last) })
+        }
+        folder = above
+    }
+    trail.reverse()
+    trail
+}
+
+/// The headings to list beside the page, following its `toc` and `toc_depth` frontmatter.
+pub fn page_outline(config: bdocs.core.SiteConfig, page: bdocs.compiler.CompiledPage) -> Vec<bdocs.compiler.TocEntry> {
+    if !page.frontmatter.toc {
+        return []
+    }
+    let deepest = page.frontmatter.toc_depth ?? config.markdown.toc_max_depth
+    bdocs.compiler.build_toc(page.headings.view_of(), config.markdown.toc_min_depth, deepest)
+}

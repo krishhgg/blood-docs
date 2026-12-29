@@ -1,0 +1,282 @@
+namespace bdocs.site
+
+priv fn configured(items: [bdocs.core.NavItem]) -> bdocs.core.SiteConfig {
+    bdocs.core.SiteConfig {
+        nav: bdocs.core.NavConfig { auto_sidebar: false, sidebar: [bdocs.core.NavGroup { title: "All", items: items.to_vec() }] },
+        ..bdocs.core.SiteConfig.default()
+    }
+}
+
+priv fn link(href: str, external: bool) -> bdocs.core.NavItem {
+    .Link { label: "x", href: href.clone(), external }
+}
+
+/// Every configured link's address, with a mark for the ones that leave the host.
+priv fn hrefs(nav: Navigation, scope: u64) -> Vec<str> {
+    [
+        "${node.href.clone() ?? ""}${if node.external { " ext" } else { "" }}"
+        for node in nav.trees[scope].nodes if node.href.is_some() && node.page.is_none()
+    ]
+}
+
+priv fn listed_pages(site: Site, nav: Navigation, scope: u64) -> Vec<str> {
+    [site.pages[node.page ?? 0u64].source_path.clone() for node in nav.trees[scope].nodes if node.page.is_some()]
+}
+
+test "a file and a folder of the same name stay two pages without clean URLs" {
+    let config = configured([.Page { path: "guide.md" }, .Page { path: "guide/index.md" }, .Page { path: "guide/" }, .Page { path: "guide" }])
+    config.clean_urls = false
+    for swap in [false, true] {
+        let pages = if swap {
+            [page_at("guide/index.md", ""), page_at("guide.md", "")]
+        } else {
+            [page_at("guide.md", ""), page_at("guide/index.md", "")]
+        }
+        let site = plan_site(config, pages, [])
+        assert site.issues.is_empty()
+        let lookup = Lookup.new(site)
+        let nav = plan_navigation(config, site, pages, lookup)
+        assert listed_pages(site, nav, 0u64) == ["guide.md", "guide/index.md", "guide/index.md", "guide.md"]
+        let file = if swap { 1u64 } else { 0u64 }
+        assert find_wanted(lookup, site, wanted_link("a.md", "guide.md#x", "/guide")) == .Some(.Page { index: file })
+        assert find_wanted(lookup, site, wanted_link("b/a.md", "../guide/README.md", "/guide")) == .Some(.Page { index: 1u64 - file })
+        assert find_wanted(lookup, site, wanted_link("a.md", "guide/", "/guide")) == .Some(.Page { index: 1u64 - file })
+        assert find_wanted(lookup, site, wanted_link("guide/index.md", "?tab=1", "/guide")) == .Some(.Page { index: 1u64 - file })
+        assert lookup.find(site, "/guide") == .Some(.Page { index: file })
+        assert lookup.find(site, "/guide.html") == .Some(.Page { index: file })
+    }
+}
+
+test "a link to a draft file does not land on another page with its route" {
+    let pages = [page_at("a.md", "---\ndraft: true\n---\n"), page_at("a/index.md", "")]
+    let site = plan_site(bdocs.core.SiteConfig.default(), pages, [])
+    let lookup = Lookup.new(site)
+    assert find_wanted(lookup, site, wanted_link("b.md", "a.md", "/a")) == .Some(.Draft { index: 0u64 })
+    assert find_wanted(lookup, site, wanted_link("b.md", "a", "/a")) == .Some(.Page { index: 1u64 })
+}
+
+test "public routes work without their html extension" {
+    let config = versioned()
+    config.clean_urls = false
+    let pages = [
+        page_at("reference/codes.md", "---\nslug: /errors\n---\n"), page_at("v1/guide.md", ""), page_at("v1/index.md", ""),
+        page_at("index.md", ""), page_at("fr/v1/index.md", ""),
+    ]
+    let site = plan_site(config, pages, [])
+    let lookup = Lookup.new(site)
+    let expected = [("/errors", 0u64), ("/errors.html", 0u64), ("/legacy/1/guide", 1u64), ("/legacy/1", 2u64),
+        ("/legacy/1/index.html", 2u64), ("/", 3u64), ("/fr/legacy/1", 4u64)]
+    for (route, i) in expected {
+        assert lookup.find(site, route) == .Some(.Page { index: i })
+    }
+    // With clean URLs, `.html` is only ever part of a name.
+    let clean = [page_at("a.md", "---\nslug: /old.html\n---\n")]
+    let plain = plan_site(bdocs.core.SiteConfig.default(), clean, [])
+    assert Lookup.new(plain).find(plain, "/old.html").is_some() && Lookup.new(plain).find(plain, "/old").is_none()
+}
+
+test "assets are found by their public route too" {
+    let site = plan_site(versioned(), [], ["en/v2/logo.svg", "fr/v1/img/arch.png", "logo.png", "en/logo.png/x.txt"])
+    let lookup = Lookup.new(site)
+    assert lookup.find_asset("/logo.svg") == .Some(0u64) && lookup.find_asset("/en/v2/logo.svg") == .Some(0u64)
+    assert lookup.find_asset("/fr/legacy/1/img/arch.png") == .Some(1u64)
+}
+
+test "configured links are resolved, marked or refused" {
+    let good = [
+        link("https://x.test", false), link("mailto:a@x.test", false), link("//x.test/a", true), link("/\\x.test", true),
+        link("/\t/x.test", true), link("#top", true), link("/blog", true), link("/setup?a=1#b", true), link("setup.md", false),
+        link("a.pdf", false),
+    ]
+    let config = configured(good)
+    config.base_path = "/docs"
+    let pages = [page_at("setup.md", ""), page_at("later.md", "---\ndraft: true\n---\n")]
+    let site = plan_site(config, pages, ["a.pdf"])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert nav.issues.is_empty() && !nav.has_errors()
+    assert hrefs(nav, 0u64) == [
+        "https://x.test ext", "mailto:a@x.test ext", "//x.test/a ext", "/\\x.test ext", "/\t/x.test ext", "#top", "/blog",
+        "/docs/setup/?a=1#b", "/docs/setup/", "/docs/a.pdf",
+    ]
+
+    let bad = [
+        link("", true), link(" ", false), link("//x.test/a", false), link("/\\x.test", false), link("javascript:alert(1)", true),
+        link("#top", false), link("?a=1", true), link("/later", true), link("later.md", true), link("gone.md", true), link("/gone", false),
+    ]
+    let strict = configured(bad)
+    let refused = plan_navigation(strict, site, pages, Lookup.new(site))
+    assert hrefs(refused, 0u64).is_empty() && refused.has_errors()
+    assert [i.diagnostic.message.clone() for i in refused.issues] == [
+        "the sidebar links to '', which is empty",
+        "the sidebar links to ' ', which is empty",
+        "the sidebar links to '//x.test/a', which is another host's address, so it needs 'external = true'",
+        "the sidebar links to '/\\x.test', which is another host's address, so it needs 'external = true'",
+        "the sidebar links to 'javascript:alert(1)', which is not a kind of address a sidebar can open",
+        "the sidebar links to '#top', which means something else on every page",
+        "the sidebar links to '?a=1', which means something else on every page",
+        "the sidebar links to '/later', which is the draft 'later.md'",
+        "the sidebar links to 'later.md', which is the draft 'later.md'",
+        "the sidebar links to 'gone.md', which is not a page, an asset or a web address",
+        "the sidebar links to '/gone', which is not a page, an asset or a web address",
+    ]
+}
+
+test "a scope's links prefer its own pages and assets" {
+    let config = versioned()
+    config.nav = bdocs.core.NavConfig {
+        auto_sidebar: false,
+        sidebar: [bdocs.core.NavGroup { title: "All", items: [
+            link("/guide", false), link("logo.svg", false), link("/only-en.md", false), .Page { path: "guide" },
+        ] }],
+    }
+    let pages = [page_at("guide.md", ""), page_at("fr/guide.md", ""), page_at("only-en.md", "")]
+    let site = plan_site(config, pages, ["logo.svg", "fr/logo.svg"])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert nav.issues.is_empty()
+    assert hrefs(nav, 0u64) == ["/guide/", "/logo.svg", "/only-en/"]
+    assert hrefs(nav, 3u64) == ["/fr/guide/", "/fr/logo.svg", "/only-en/"]
+}
+
+test "a sidebar is checked before its scope has pages" {
+    let config = configured([.Page { path: "gone" }, link("javascript:alert(1)", true)])
+    let site = plan_site(config, [], [])
+    let nav = plan_navigation(config, site, [], Lookup.new(site))
+    assert [i.diagnostic.code.clone() for i in nav.issues] == ["BD_SITE_NAV_PAGE", "BD_SITE_NAV_LINK"]
+}
+
+test "very deep folders and groups are reported and never overflow the stack" {
+    let config = bdocs.core.SiteConfig.default()
+    let deep = std.text.join(["d" for _ in 0u64..20000u64], "/")
+    let edge = std.text.join(["e" for _ in 0u64..64u64], "/")
+    let pages = [page_at("$deep/leaf.md", ""), page_at("$edge/leaf.md", ""), page_at("$edge/e/leaf.md", "")]
+    let site = plan_site(config, pages, [])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert [i.page for i in nav.issues] == [.Some(0u64), .Some(2u64)] && nav.has_errors()
+    assert nav.issues[0u64].diagnostic.code == "BD_SITE_NAV_DEPTH"
+    assert nav.trees[0u64].nodes.len() == 66u64 && nav.places[1u64].node == .Some(65u64)
+
+    let group = bdocs.core.NavGroup { title: "g", items: [.Page { path: "$edge/leaf" }] }
+    for _ in 1u64..64u64 {
+        group = bdocs.core.NavGroup { title: "g", items: [.Group { group }] }
+    }
+    config.nav = bdocs.core.NavConfig { auto_sidebar: false, sidebar: [group.clone()] }
+    assert plan_navigation(config, site, pages, Lookup.new(site)).issues.is_empty()
+    config.nav.sidebar = [bdocs.core.NavGroup { title: "g", items: [.Group { group }] }]
+    let over = plan_navigation(config, site, pages, Lookup.new(site))
+    assert [i.diagnostic.code.clone() for i in over.issues] == ["BD_SITE_NAV_DEPTH"] && over.trees[0u64].nodes.len() == 1u64
+}
+
+test "a sidebar link to a draft of its own locale is refused" {
+    let config = versioned()
+    config.i18n.locales[1u64].sidebar = [
+        bdocs.core.NavGroup { title: "All", items: [link("/soon", true), link("/soon", false), link("soon.md", true)] },
+    ]
+    let pages = [page_at("index.md", ""), page_at("fr/soon.md", "---\ndraft: true\n---\n")]
+    let site = plan_site(config, pages, [])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert [i.diagnostic.message.clone() for i in nav.issues] == [
+        "the sidebar links to '/soon', which is the draft 'fr/soon.md'",
+        "the sidebar links to '/soon', which is the draft 'fr/soon.md'",
+        "the sidebar links to 'soon.md', which is the draft 'fr/soon.md'",
+    ]
+    assert hrefs(nav, 3u64).is_empty()
+}
+
+/// The pages of the "taken route" tests: `old.md` has moved to `/new`, and `rep.md` took its route.
+priv fn moved_pages(folder: str) -> Vec<PageSummary> {
+    [
+        page_at("${folder}index.md", "---\nslug: /overview\n---\n"), page_at("${folder}home.md", "---\nslug: /\n---\n"),
+        page_at("${folder}old.md", "---\nslug: /new\n---\n"), page_at("${folder}rep.md", "---\nslug: /old\n---\n"),
+    ]
+}
+
+test "a link to an address opens the page published there, not one that moved away" {
+    for clean_urls in [true, false] {
+        let config = versioned()
+        config.clean_urls = clean_urls
+        for folder in ["", "en/", "fr/", "v1/", "fr/v1/"] {
+            let pages = moved_pages(folder)
+            let site = plan_site(config, pages, [])
+            assert site.issues.is_empty()
+            let lookup = Lookup.new(site)
+            let from = "${folder}a.md"
+            let home = if folder.is_empty() { "/" } else { "/${folder[0u64..folder.len() - 1u64].clone()}" }
+            assert find_wanted(lookup, site, wanted_link(from, "/$folder", home)) == .Some(.Page { index: 1u64 })
+            assert find_wanted(lookup, site, wanted_link(from, "old", "/${folder}old")) == .Some(.Page { index: 3u64 })
+            assert find_wanted(lookup, site, wanted_link(from, "new", "/${folder}new")) == .Some(.Page { index: 2u64 })
+            // A file is that file, wherever it is published.
+            assert find_wanted(lookup, site, wanted_link(from, "old.md", "/${folder}old")) == .Some(.Page { index: 2u64 })
+            assert find_wanted(lookup, site, wanted_link(from, "index.md", home)) == .Some(.Page { index: 0u64 })
+        }
+        // Without a new page there, the old address still leads to the page that moved.
+        let alone = [page_at("old.md", "---\nslug: /new\n---\n")]
+        let site = plan_site(config, alone, [])
+        assert Lookup.new(site).find(site, "/old") == .Some(.Page { index: 0u64 })
+    }
+}
+
+test "a sidebar link opens the page published at its address in every scope" {
+    let config = versioned()
+    config.i18n.locales[0u64].sidebar = [bdocs.core.NavGroup { title: "All", items: [link("/", false), link("/old", false), link("old.md", false)] }]
+    config.i18n.locales[1u64].sidebar = config.i18n.locales[0u64].sidebar.clone()
+    config.versions.versions[1u64].sidebar = config.i18n.locales[0u64].sidebar.clone()
+    let pages: Vec<PageSummary> = []
+    for folder in ["", "fr/", "v1/"] {
+        for page in move moved_pages(folder) { pages.push(page) }
+    }
+    let site = plan_site(config, pages, [])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert nav.issues.is_empty()
+    assert hrefs(nav, 0u64) == ["/", "/old/", "/new/"]
+    assert hrefs(nav, 3u64) == ["/fr/", "/fr/old/", "/fr/new/"]
+    assert hrefs(nav, 1u64) == ["/legacy/1/", "/legacy/1/old/", "/legacy/1/new/"]
+}
+
+test "without clean URLs a folder link prefers the folder's page over a file that took its name" {
+    let config = bdocs.core.SiteConfig { clean_urls: false, ..bdocs.core.SiteConfig.default() }
+    let pages = [page_at("guide.md", ""), page_at("guide/index.md", "---\nslug: /start\n---\n"), page_at("x.md", "---\nslug: /foo/index\n---\n")]
+    let site = plan_site(config, pages, [])
+    let lookup = Lookup.new(site)
+    assert find_wanted(lookup, site, wanted_link("a.md", "guide/", "/guide")) == .Some(.Page { index: 1u64 })
+    assert find_wanted(lookup, site, wanted_link("a.md", "guide", "/guide")) == .Some(.Page { index: 0u64 })
+    for route in ["/foo", "/foo/index", "/foo/index.html"] {
+        assert lookup.find(site, route) == .Some(.Page { index: 2u64 })
+    }
+}
+
+test "a sidebar link to a scope's own draft is refused even when the default scope has that page" {
+    let items = [link("/soon", true), link("/soon", false), link("soon.md", true), link("/only-en", false)]
+    for folder in ["fr", "v1"] {
+        for draft in [false, true] {
+            let config = versioned()
+            let groups: Vec<bdocs.core.NavGroup> = [bdocs.core.NavGroup { title: "All", items: items.to_vec() }]
+            if folder == "fr" { config.i18n.locales[1u64].sidebar = groups } else { config.versions.versions[1u64].sidebar = groups }
+            let pages = [
+                page_at("index.md", ""), page_at("soon.md", "---\ndraft: $draft\n---\n"), page_at("only-en.md", ""),
+                page_at("$folder/guide.md", ""), page_at("$folder/soon.md", "---\ndraft: true\n---\n"),
+            ]
+            let site = plan_site(config, pages, [])
+            let nav = plan_navigation(config, site, pages, Lookup.new(site))
+            assert [i.diagnostic.message.clone() for i in nav.issues] == [
+                "the sidebar links to '/soon', which is the draft '$folder/soon.md'",
+                "the sidebar links to '/soon', which is the draft '$folder/soon.md'",
+                "the sidebar links to 'soon.md', which is the draft '$folder/soon.md'",
+            ]
+            assert hrefs(nav, if folder == "fr" { 3u64 } else { 1u64 }) == ["/only-en/"]
+        }
+    }
+}
+
+test "a scope's own assets are found whatever their extension" {
+    let config = versioned()
+    config.i18n.locales[1u64].sidebar = [bdocs.core.NavGroup { title: "All", items: [
+        link("/LICENSE", false), link("/app.toml", false), link("/logo.svg", false), link("/NOTICE", false),
+    ] }]
+    let pages = [page_at("index.md", ""), page_at("fr/index.md", "")]
+    let site = plan_site(config, pages, ["LICENSE", "fr/LICENSE", "fr/app.toml", "logo.svg", "fr/logo.svg", "NOTICE"])
+    let lookup = Lookup.new(site)
+    let nav = plan_navigation(config, site, pages, lookup)
+    assert nav.issues.is_empty()
+    assert hrefs(nav, 3u64) == ["/fr/LICENSE", "/fr/app.toml", "/fr/logo.svg", "/NOTICE"]
+    assert find_wanted(lookup, site, wanted_link("a.md", "/LICENSE/", "/LICENSE")).is_none()
+}
