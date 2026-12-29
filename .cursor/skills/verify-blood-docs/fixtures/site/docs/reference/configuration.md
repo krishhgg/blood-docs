@@ -19,4 +19,4 @@ idempotency_window = "24h"
 
 ## `max_message_bytes`
 
-The largest message Kestrel accepts. A larger one gets [`KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES`](error-codes.md#kst-e-message-exceeds-configured-maximum-bytes).
+The largest message Kestrel accepts. A larger one gets [`KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES`](error-codes.md#kst_e_message_exceeds_configured_maximum_bytes).

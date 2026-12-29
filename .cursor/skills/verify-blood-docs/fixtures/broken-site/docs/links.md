@@ -15,3 +15,5 @@ the [missing page](guides/missing.md) and [the draft](later.md).
 | PDF  | [manual](files/manual.pdf) |
 
 ![A missing picture](images/missing.png)
+
+![An install guide](guides/install.md)

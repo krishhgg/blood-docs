@@ -124,7 +124,7 @@ test "pages that don't compile are skipped and named" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("search_skip")?
         defer { temp.close_quiet() }
-        std.sys.Fs.write_atomic(std.path.join(temp.path(), "blog.md"), "---\nauthor:\n  name: Ann\n---\n# Post")?
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "blog.md"), "---\ntitle:\n  name: Ann\n---\n# Post")?
         assert (try load_documents(temp.path())) is .Err(_)
         std.sys.Fs.write_atomic(std.path.join(temp.path(), "good.md"), "# Good")?
         std.sys.Fs.write_atomic(std.path.join(temp.path(), "latin.md"), [35u8, 32u8, 0xE9u8])?

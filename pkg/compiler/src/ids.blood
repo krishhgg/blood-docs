@@ -2,7 +2,7 @@ namespace bdocs.compiler
 
 /// Sanitizes arbitrary UTF-8 text into a lowercase, hyphen-separated HTML ID fragment.
 ///
-/// Preserves ASCII `[a-z0-9]` (lowercasing ASCII uppercase) and valid non-ASCII UTF-8 letters and
+/// Preserves ASCII `[a-z0-9_]` (lowercasing ASCII uppercase) and valid non-ASCII UTF-8 letters and
 /// digits (lowercasing cased Unicode letters), collapses runs of whitespace, punctuation, symbols,
 /// and control characters into a single `-`, and trims leading/trailing `-`. Returns `""` when no
 /// valid alphanumeric scalar is present.
@@ -19,8 +19,8 @@ priv fn slugify_fragment(text: str) -> str {
         if b < 0x80u8 {
             at += 1u64
             let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-            let is_ascii_alnum = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
-            if is_ascii_alnum {
+            // GitHub and other tools keep `_`, so links to `#remote_write` work here too.
+            if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') || lower == '_' {
                 if pending_dash && has_output {
                     out.push_byte('-')
                 }
@@ -61,7 +61,7 @@ priv fn slugify_fragment(text: str) -> str {
 
 /// Deterministically converts heading text into a valid HTML `id` slug.
 ///
-/// - Lowercases ASCII uppercase and cased Unicode letters while preserving ASCII `[a-z0-9]` and
+/// - Lowercases ASCII uppercase and cased Unicode letters while preserving ASCII `[a-z0-9_]` and
 ///   valid non-ASCII UTF-8 letters/digits (including CJK and accented characters).
 /// - Collapses runs of whitespace/punctuation into a single `-` and trims leading/trailing `-`.
 /// - Falls back to `"section"` for empty or punctuation-only input.

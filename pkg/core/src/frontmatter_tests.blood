@@ -703,3 +703,52 @@ test "YAML frontmatter rejects invalid syntax, indicators, and >1024-char implic
     assert split_and_parse_frontmatter("---\ntitle: a}b\n---\nBody")?.frontmatter.title
         == .Some("a}b")
 }
+
+test "fields that no page shows never stop a build, and author takes the usual shapes" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("author: Ada", .Some("Ada")), ("author: { name: Ada, url: /ada }", .Some("Ada")),
+        ("author:\n  - name: Ada\n    twitter: ada\n  - Grace\n  - 7", .Some("Ada, Grace, 7")),
+        ("author: &a { name: &n Ada }\nmore: [*a, *n]", .Some("Ada")), ("n: &n Ada\nauthor: [{ name: *n }, *n]", .Some("Ada, Ada")),
+        ("author: { url: /ada }", .None), ("author: [[Ada], { name: [Ada] }, ~]", .None), ("author: []", .None),
+        ("author: &a [*a]", .None), ("author: [\"\", Ada, \" \", { name: \"\" }, Grace]", .Some("Ada, Grace")), ("author: \"\"", .None),
+    ]
+    for (yaml_src, expected) in cases {
+        assert split_and_parse_frontmatter("---\n$yaml_src\n---\n")?.frontmatter.author == expected
+    }
+    let tomls: Vec<(str, Option<str>)> = [
+        ("author = { name = \"Ada\" }", .Some("Ada")), ("author = [\"Ada\", { name = \"Grace\" }, 7]", .Some("Ada, Grace")),
+        ("[author]\nname = \"Ada\"", .Some("Ada")), ("[[author]]\nname = \"Ada\"\n[[author]]\nurl = \"/\"", .Some("Ada")), ("author = 7", .None),
+    ]
+    for (toml_src, expected) in tomls {
+        assert split_and_parse_frontmatter("+++\n$toml_src\n+++\n")?.frontmatter.author == expected
+    }
+    for key in ["layout", "date", "canonical", "og_image", "openapi"] {
+        let y = split_and_parse_frontmatter("---\n$key: { a: [1] }\ntitle: T\n---\n")?.frontmatter
+        assert y == Frontmatter { title: .Some("T") }
+        let t = split_and_parse_frontmatter("+++\ntitle = \"T\"\n$key = { a = [1] }\n+++\n")?.frontmatter
+        assert t == Frontmatter { title: .Some("T") }
+    }
+    // A mistake in the text itself is still one, and so is a wrong field that pages do show.
+    for bad in ["author: *nobody", "author: { name: a, name: b }", "title: { a: b }", "badge: [a]"] {
+        assert (try split_and_parse_frontmatter("---\n$bad\n---\n")).is_err()
+    }
+}
+
+test "author names stop at a limit, the same for a text and a list" {
+    let most = "x".repeat(YAML_MAX_CUSTOM_VALUE_BYTES)
+    let rest = "x".repeat(YAML_MAX_CUSTOM_VALUE_BYTES - 5u64)
+    let cases: Vec<(str, Option<str>)> = [
+        ("\"$most\"", .Some(most.clone())), ("\"${most}x\"", .None), ("[\"$most\", \"Bo\"]", .Some(most.clone())),
+        ("[\"$rest\", \"Ada\"]", .Some("$rest, Ada")),
+        // Nothing comes after a name that does not fit, or the list would have a gap.
+        ("[\"$rest\", \"Anna\", \"Bo\"]", .Some(rest.clone())), ("[\"Ada\", \"${most}x\", \"Bo\"]", .Some("Ada")),
+    ]
+    for (value, expected) in cases {
+        assert split_and_parse_frontmatter("---\nauthor: $value\n---\n")?.frontmatter.author == expected
+        assert split_and_parse_frontmatter("+++\nauthor = $value\n+++\n")?.frontmatter.author == expected
+    }
+    // Aliases can repeat one large author, so what is read has a limit too.
+    let one = "&a { \"${"k".repeat(1000u64)}\": 1, name: A }"
+    let many = split_and_parse_frontmatter("---\nauthor: [$one${", *a".repeat(900u64)}]\n---\n")?.frontmatter.author ?? ""
+    assert many.starts_with("A, A, A") && many.len() > 600u64 && many.len() < 900u64
+}

@@ -91,16 +91,16 @@ reference/configuration.md
   trail: Reference > Configuration
   previous: 順序と配信
   next: Error codes
-  data_dir -> #data-dir
-  idempotency_window -> #idempotency-window
-  max_message_bytes -> #max-message-bytes
+  data_dir -> #data_dir
+  idempotency_window -> #idempotency_window
+  max_message_bytes -> #max_message_bytes
 
 reference/error-codes.md
   trail: Reference > Error codes
   previous: Configuration
   next: none
-  KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES -> #kst-e-message-exceeds-configured-maximum-bytes
-  KST_E_STREAM_LOCKED -> #kst-e-stream-locked
+  KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES -> #kst_e_message_exceeds_configured_maximum_bytes
+  KST_E_STREAM_LOCKED -> #kst_e_stream_locked
 
 reference/legacy-api.md
   trail: Reference > Legacy API

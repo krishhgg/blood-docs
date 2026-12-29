@@ -270,6 +270,18 @@ priv fn find_wanted(lookup: Lookup, site: Site, want: Wanted) -> Option<Target> 
     lookup.all.resolve(site, want)
 }
 
+/// [[find_wanted]] for the pages of one scope only.
+priv fn find_in_scope(lookup: Lookup, site: Site, scope: u64, want: Wanted) -> Option<Target> {
+    let own = find_public(lookup.all.routes, site, want)
+    let inside = find_public(lookup.all.folders, site, want)
+    let source = lookup.all.find_source(site, want)
+    let moved: Option<(u64, bool)> = if source is .Some(i) && site.pages[i].address.is_some() { .Some((i, true)) } else { .None }
+    for (found, any) in [(own, false), (inside, false), (moved, false), (own, true), (inside, true)] {
+        if found is .Some((i, opens)) && (opens || any) && site.pages[i].scope == scope { return .Some(.Page { index: i }) }
+    }
+    if source is .Some(i) && moved.is_none() && site.pages[i].scope == scope { .Some(.Draft { index: i }) } else { .None }
+}
+
 /// Looks up a canonical route. The page published there wins over a page whose source path would
 /// give that route but whose slug has moved it away.
 pub fn Lookup.find(lookup: Lookup, site: Site, route: str) -> Option<Target> {

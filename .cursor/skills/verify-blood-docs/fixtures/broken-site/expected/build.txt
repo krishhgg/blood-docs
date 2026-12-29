@@ -10,6 +10,8 @@ broken/docs/links.md:11:27: error: BD_SITE_BROKEN_ANCHOR 'guides/install.md#Veri
   hint: did you mean '#verify-it'?
 broken/docs/links.md:15:19: error: BD_SITE_MISSING_ASSET 'files/manual.pdf' does not match any file (looked for '/files/manual.pdf')
 broken/docs/links.md:17:22: error: BD_SITE_MISSING_ASSET 'images/missing.png' does not match any file (looked for '/images/missing.png')
+broken/docs/links.md:19:21: error: BD_SITE_MISSING_ASSET 'guides/install.md' is the page 'guides/install.md', but an image needs an image file
+  hint: to link to the page, leave out the '!'
 broken/docs/setup.md:3:1: error: BD_SITE_OUTPUT_COLLISION 'guides/install.md' and 'setup.md' both write 'guides/install/index.html'
   hint: give one of them a different slug or file name
-Build failed with 11 errors. The output folder was not changed.
+Build failed with 12 errors. The output folder was not changed.
