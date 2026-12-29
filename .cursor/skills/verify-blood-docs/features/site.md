@@ -16,7 +16,7 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Finished pages that need no JavaScript: skip link, sidebar, breadcrumbs, outline, previous and next, light and dark.
 - One shared stylesheet with light and dark colors, named after its contents.
 - A key per page that changes only when that page's output does.
-- A benchmark that builds 10,000 pages in memory, times each stage and checks every page.
+- A benchmark that builds 10,000 pages in memory, times each stage and checks every page. It can also write those pages as a project folder.
 
 ## How to get to it (user POV)
 
@@ -88,7 +88,7 @@ PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
 
 It turns JavaScript off and visits every page at 320, 768 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
-Measure speed and memory when the planner, the shell or the compiler changes. Run this on a quiet machine. The 1,000-page run checks one and four workers. For the numbers to report, run 10,000 pages.
+Measure speed and memory when the planner, the shell or the compiler changes. Use a quiet machine and note its load before and after.
 
 ```sh
 (
@@ -97,24 +97,58 @@ SKILL="$PWD/.cursor/skills/verify-blood-docs"
 SCRIPT="$SKILL/scripts/verify-blood-docs.sh"
 EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
 "$SKILL/scripts/build-site-driver.sh" "/tmp/blood-docs-verify-scratch-${RUN_ID}/bin/site-bench" site-bench
-for pages in 1000 10000; do
-  for workers in 1 4; do
-    "$SCRIPT" drive "site-bench-$pages-$workers" -- site-bench "$pages" "$workers" 7
-    grep '^checksum' "$EV/site-bench-$pages-$workers.stdout" > "$EV/site-bench-$pages-$workers.sum"
-  done
-  cmp "$EV/site-bench-$pages-1.sum" "$EV/site-bench-$pages-4.sum"
+for workers in 1 4; do
+  "$SCRIPT" drive "site-bench-$workers" -- site-bench 10000 "$workers" 7
+  grep '^checksum' "$EV/site-bench-$workers.stdout" > "$EV/site-bench-$workers.sum"
 done
+cmp "$EV/site-bench-1.sum" "$EV/site-bench-4.sum"
+
+# The same pages on disk, for measuring `blood-docs build`. A folder with anything in it is refused.
+"$SCRIPT" drive site-bench-write -- site-bench write 1000 site-bench-project
+test "$(find "/tmp/blood-docs-verify-scratch-${RUN_ID}/site-bench-project" -type f | wc -l)" -eq 1201
+"$SCRIPT" drive --expect-exit 1 site-bench-write-again -- site-bench write 1000 site-bench-project
 )
 ```
 
-`fixtures/site-bench/src/corpus.blood` writes the site and works out by itself what each page must show. The run compares every link on every page, in order and with its text, including the sidebar, outline, breadcrumbs, previous and next. It also checks the title, image, each section's text, the output path and the NoScripts policy. The edits change the text of one page each. Exactly one key may change, and every other page must still equal the clean build. The link check must find three planted mistakes. Any difference prints `FAIL` and exits 1. None of this checking is inside the measured times.
+A run prints `PASS`, or `FAIL` with reasons and exit code 1. It times three things:
+
+- A clean build.
+- An edit of one page's text. Only that page may get a new key.
+- An edit of one page's title. Every page gets a new key and is rendered again, although only a few change.
+
+Each line shows the first run by itself, then the median, fastest and slowest of the other runs. A command-line build is always a first run. Stage medians come from different runs, so they do not add up to the median total.
+
+**The pages.** `fixtures/site-bench/src/corpus.blood` writes them. Their sizes are those of the English Kubernetes docs: half are under 2.5 KB, one in twenty is over 50 KB, two in a thousand are over 150 KB, and the mean is 9.9 KB. The rest is chosen near what these repositories showed on 29 December 2026:
+
+| | Benchmark | Kubernetes docs (`fc02bc0b`) | MDN (`b2fffe04`) | React docs (`3d9862bc`) |
+|---|---|---|---|---|
+| Pages | 10,000 | 1,792 | 14,826 | 227 |
+| Mean page size | 9.9 KB | 9.4 KB | 4.2 KB | 17.8 KB |
+| Share of code | 25% | 6% | 18% | 44% |
+| Internal links per page | 15.6 | 5.3 | 13.0 | 11.6 |
+| Headings per page | 13.6 | 7.3 | 7.3 | 12.2 |
+| Repeated headings | about 1 in 4 | 1 in 4 | 1 in 50 | none |
+| Largest folder | 500 pages | 527 pages | one page per folder | 49 pages |
+
+The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The run fails when the finished Markdown leaves this shape.
+
+**The check.** Outside the clock, every page is rendered again and compared with the HTML it must have. `expect.blood` works that out from the corpus and never calls `bdocs.site`. It covers the sidebar, outline, breadcrumbs, whole article, previous and next, footer, output path and the NoScripts policy. For code it compares the first lines with their colors and the rest as text. The check also covers:
+
+- The stylesheet.
+- Three broken links and two output collisions, by code, file, line and column.
+- An edit that changes a page but not its compiled HTML.
+- That every page which kept its key kept its content.
+- That a clean build of the edited site equals what the edits led to.
+
+When the markup of the shell changes, update `page_problem` and, for everything after the article, `page_end`.
 
 ## Gotchas
 
-- The benchmark reads and writes no files, so it leaves out finding, reading and writing them. It keeps all compiled pages in memory until they are rendered.
+- The benchmark's times leave out finding, reading and writing files. It keeps all compiled pages in memory.
 - `Plan.new` builds the `Site`, `Lookup` and navigation itself. The benchmark times those three again on their own, so do not add them to the total.
-- A benchmark edit changes text only. A changed title gives every page a new key, so it costs about as much as rendering the whole site.
-- `render` includes hashing each page. Peak memory comes from `/proc`, so it is 0 outside Linux.
+- After an edit, the old plan's summaries move into the new plan, which only a program that keeps running can do. Freeing the old plan is on its own line outside the total. A program that starts again for each edit must also load what it saved.
+- The timed render keeps only the length of each page. The check compares that length and does the hashing.
+- Memory is what the system counts as resident, on Linux only. It includes the Markdown and freed memory that the allocator keeps, so an edit can seem to need almost none. The process needs more later, when the check holds a second build.
 - The driver is built in a temporary copy of the workspace with one extra package. Nothing in the repository depends on it.
 - `RoutePath.to_output_rel_path` would include a base path if the route had one. The site builder adds the base path to links only.
 - Two outputs that differ only in case, or in how an accent is encoded, are an error on every system. Default macOS and Windows disks would keep only one of them.

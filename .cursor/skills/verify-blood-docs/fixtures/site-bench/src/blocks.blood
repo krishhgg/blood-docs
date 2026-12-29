@@ -1,0 +1,171 @@
+/// The parts that sections are made of, as Markdown and as the HTML they must become.
+/// `@i` stands for the page number and `@n` for the section number.
+namespace bdocs.site_bench
+
+priv struct Snippet {
+    /// The text after the opening fence.
+    priv info: str,
+    priv text: str,
+    /// How its HTML starts. The rest is compared without its tags.
+    priv opening: str,
+    priv closing: str,
+}
+
+/// Code in the languages that the Kubernetes and MDN docs use most. The compiler colors all of
+/// them but HTML.
+priv fn snippets() -> Vec<Snippet> {
+    [
+        Snippet {
+            info: "js title=\"send-@n.js\" {2}",
+            text: r#"// Send one record and wait for its position.
+import { connect } from "kestrel";
+
+const client = await connect({ host: "localhost", port: 7400 });
+try {
+  const answer = await client.send("orders-@i", { id: @n, total: 1890 });
+  if (answer.position > @i) {
+    console.log(`stored at ${answer.position}`);
+  }
+} finally {
+  await client.close();
+}
+"#,
+            opening: r#"<figure class="bdocs-figure"><figcaption>send-@n.js</figcaption><pre class="bdocs-code"><code class="language-js"><span class="bdocs-line"><span class="tok-cmt">// Send one record and wait for its position.</span>
+</span><span class="bdocs-line bdocs-line-hl"><span class="tok-kw">import</span> "#,
+            closing: "</code></pre></figure>\n",
+        },
+        Snippet {
+            info: "yaml",
+            text: r#"# One writer and two readers for the orders of shop @i.
+stream: orders-@i
+storage:
+  size: 512
+  keep: 30
+  compress: true
+readers:
+  - name: billing-@n
+    limit: 200
+    timeout: "15s"
+  - name: shipping-@n
+    limit: 50
+    timeout: "60s"
+"#,
+            opening: r#"<pre class="bdocs-code"><code class="language-yaml"><span class="tok-cmt"># One writer and two readers for the orders of shop @i.</span>
+"#,
+            closing: "</code></pre>\n",
+        },
+        Snippet {
+            info: "sh",
+            text: r#"# Start with a small limit and watch the log.
+export KESTREL_HOME="/var/lib/kestrel"
+kestrel create orders-@i --size 512 --keep 30
+kestrel send --stream orders-@i --limit @n < records.txt | tee out.log
+if grep "refused" out.log; then
+  echo "raise the limit and send the rest again"
+  kestrel send --stream orders-@i --limit 200 --resume
+fi
+kestrel stats orders-@i --every 60
+"#,
+            opening: r#"<pre class="bdocs-code"><code class="language-sh"><span class="tok-cmt"># Start with a small limit and watch the log.</span>
+"#,
+            closing: "</code></pre>\n",
+        },
+        Snippet {
+            info: "html",
+            text: r#"<form action="/orders/@i" method="post">
+  <label for="amount-@n">Amount</label>
+  <input id="amount-@n" name="amount" type="number" min="1" required>
+  <label for="note-@n">Note for the driver</label>
+  <textarea id="note-@n" name="note" rows="3"></textarea>
+  <p class="hint">Orders before noon arrive on the same day.</p>
+  <button type="submit">Send the order</button>
+</form>
+"#,
+            opening: r#"<pre class="bdocs-code"><code class="language-html">&lt;form action=&quot;/orders/@i&quot; method=&quot;post&quot;&gt;
+"#,
+            closing: "</code></pre>\n",
+        },
+        Snippet {
+            info: "json",
+            text: r#"{
+  "stream": "orders-@i",
+  "position": @n,
+  "record": {
+    "id": 4711,
+    "customer": "c-@i-@n",
+    "items": [
+      { "sku": "tea-250", "count": 2, "price": 890 },
+      { "sku": "cup-300", "count": 1, "price": 1450 }
+    ],
+    "paid": true
+  }
+}
+"#,
+            opening: r#"<pre class="bdocs-code"><code class="language-json">{
+  <span class="tok-prop">&quot;stream&quot;</span>: <span class="tok-str">&quot;orders-@i&quot;</span>,
+"#,
+            closing: "</code></pre>\n",
+        },
+    ]
+}
+
+priv const TABLE: str = r#"| Setting | Default | Meaning |
+|---|---:|---|
+| `size` | @i | Bytes in one segment |
+| `wait` | @n | Seconds before an empty answer |
+| `keep` | 30 | Days until a segment is removed |
+
+"#
+
+priv const TABLE_HTML: str = r#"<div class="bdocs-scroll"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th style="text-align:right">Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>size</code></td>
+<td style="text-align:right">@i</td>
+<td>Bytes in one segment</td>
+</tr>
+<tr>
+<td><code>wait</code></td>
+<td style="text-align:right">@n</td>
+<td>Seconds before an empty answer</td>
+</tr>
+<tr>
+<td><code>keep</code></td>
+<td style="text-align:right">30</td>
+<td>Days until a segment is removed</td>
+</tr>
+</tbody>
+</table></div>
+"#
+
+/// `@far` stands for the address of another page.
+priv const LIST: str = r#"### Details of step @n
+
+- Open the **settings** file of page @i.
+- Change `size` to @n.
+  - Smaller files are removed sooner.
+- Restart the server and [compare](@far).
+
+"#
+
+priv const LIST_HTML: str = r#"<h3 id="details-of-step-@n">Details of step @n</h3>
+<ul>
+<li>Open the <strong>settings</strong> file of page @i.</li>
+<li>Change <code>size</code> to @n.
+<ul>
+<li>Smaller files are removed sooner.</li>
+</ul>
+</li>
+<li>Restart the server and <a href="@far">compare</a>.</li>
+</ul>
+"#
+
+priv const QUOTE: str = "> A segment that is still open is never removed, whatever its age.\n\n"
+priv const QUOTE_HTML: str = "<blockquote>\n<p>A segment that is still open is never removed, whatever its age.</p>\n</blockquote>\n"
