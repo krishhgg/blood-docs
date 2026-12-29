@@ -58,6 +58,11 @@ priv fn parameter_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Opt
     if memo_get(st, r.owner, MEMO_PARAMETER) is .Some(known) { return .Some(ParameterId { index: known }) }
     let .Some(parameter) = lower_parameter(mut st, r, load) else { return .None }
     let id = st.parameters.len().to_u32()
+    let named = (parameter.location, parameter.name.clone())
+    let next = st.parameter_key_ids.len().to_u32()
+    let key = st.parameter_key_ids.lookup(named) ?? next
+    if key == next { st.parameter_key_ids.insert(named, key) }
+    st.parameter_keys.push(key)
     st.parameters.push(parameter)
     memo_set(mut st, r.owner, MEMO_PARAMETER, id)
     .Some(ParameterId { index: id })

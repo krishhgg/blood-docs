@@ -238,50 +238,30 @@ priv fn lower_paths(mut st: State, items: Vec<NodeRef>, load: str -> Option<str>
     out
 }
 
+priv fn parameter_key(st: State, id: ParameterId) -> u32 { st.parameter_keys[id.index.to_u64()] }
+
 /// Reads a `parameters` list and reports two entries with the same name and location.
 priv fn parameter_list(mut st: State, n: NodeRef, load: str -> Option<str>) -> Vec<ParameterId> {
     let out: Vec<ParameterId> = []
-    let sources: Vec<NodeRef> = []
+    let seen: Set<u32> = Set.new()
     for c in elements(mut st, n, "parameters") {
-        if parameter_at(mut st, c, load) is .Some(id) {
-            out.push(id)
-            sources.push(c)
-        }
-    }
-    let keys = parameter_keys(st, out)
-    for i in 1..keys.len() {
-        if keys[i].0 == keys[i - 1].0 {
-            let name = st.parameters[out[keys[i].1].index.to_u64()].name.clone()
-            report_error(mut st, sources[keys[i].1], "BD_OAS_DUPLICATE_PARAMETER", "parameter `$name` is listed twice for the same location")
-        }
+        let .Some(id) = parameter_at(mut st, c, load) else { continue }
+        out.push(id)
+        if seen.insert(parameter_key(st, id)) { continue }
+        // A long name can be listed again many times.
+        if !charge(mut st, c, st.parameters[id.index.to_u64()].name.len()) { break }
+        let name = st.parameters[id.index.to_u64()].name.clone()
+        report_error(mut st, c, "BD_OAS_DUPLICATE_PARAMETER", "parameter `$name` is listed twice for the same location")
     }
     out
 }
 
-/// Sorted `location name` keys, each with its position in `ids`.
-priv fn parameter_keys(st: State, ids: Vec<ParameterId>) -> Vec<(str, u64)> {
-    let keys: Vec<(str, u64)> = []
-    for i in 0..ids.len() {
-        let p = st.parameters.get_view(ids[i].index.to_u64()) ?? continue
-        keys.push(("${p.location} ${p.name}", i))
-    }
-    keys.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering =>
-        let by_name = compare_bytes(a.0, b.0)
-        if by_name == .Equal { a.1.cmp(b.1) } else { by_name }
-    }
-    keys
-}
-
 /// Shared parameters come first, except those the operation defines itself.
 priv fn merge_parameters(st: State, shared: Vec<ParameterId>, own: Vec<ParameterId>) -> Vec<ParameterId> {
-    if shared.is_empty() { return own.clone() }
-    let names = [entry.0.clone() for entry in parameter_keys(st, own)]
-    let out: Vec<ParameterId> = []
-    for id in shared {
-        let p = st.parameters.get_view(id.index.to_u64()) ?? continue
-        if !sorted_contains(names, "${p.location} ${p.name}") { out.push(id) }
-    }
-    for id in own { out.push(id) }
+    let replaced: Set<u32> = Set.new()
+    for id in own { replaced.insert(parameter_key(st, id)) }
+    let out = [id for id in shared if !replaced.contains(parameter_key(st, id))]
+    out.append_copy(own)
     out
 }
 

@@ -52,6 +52,9 @@ priv struct State {
     /// Source of each schema, or `.None` for a placeholder that is already complete.
     schema_nodes: Vec<Option<NodeRef>>,
     parameters: Vec<Parameter>,
+    /// A number for the location and name of each parameter, so comparing two reads no names.
+    parameter_keys: Vec<u32>,
+    parameter_key_ids: Map<(ParameterLocation, str), u32>,
     headers: Vec<Header>,
     /// Source of each header.
     header_nodes: Vec<Resolved>,
@@ -98,6 +101,8 @@ priv fn state_new(wanted: Limits) -> State {
         schemas: [],
         schema_nodes: [],
         parameters: [],
+        parameter_keys: [],
+        parameter_key_ids: Map.new(),
         headers: [],
         header_nodes: [],
         request_bodies: [],
