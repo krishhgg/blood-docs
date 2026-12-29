@@ -1,8 +1,11 @@
-"""Follows docs/site-guide.md word for word in an empty folder. Takes the guide and the folder."""
+"""Follows docs/site-guide.md word for word in an empty folder, and builds every example of docs/reference.md.
+
+Takes the folder with both pages and the empty folder."""
 import os, re, subprocess, sys
 from pathlib import Path
 
-guide, folder = Path(sys.argv[1]).read_text(encoding="utf-8"), Path(sys.argv[2])
+docs, folder = Path(sys.argv[1]), Path(sys.argv[2])
+guide, reference = ((docs / name).read_text(encoding="utf-8") for name in ("site-guide.md", "reference.md"))
 folder.mkdir()
 bin_dir = folder.resolve() / "bin"
 bin_dir.mkdir()
@@ -34,4 +37,29 @@ for i, (kind, text) in enumerate(blocks):
             assert (target / "index.html" if link.endswith("/") else target).is_file(), f"{page}: {link}"
             links += 1
 assert links > 50, "the published site was not checked"
+# Every example of the reference, in a project that has the files it names.
+examples = re.findall(r"^```toml\n(.*?)^```$", reference, re.M | re.S)
+frontmatter = re.search(r"^```yaml\n(.*?)^```$", reference, re.M | re.S)[1]
+fence = re.search(r"```` (```js .*?) ````", reference)[1]
+send = f"# Send\n\n[a](install.md) [b](install) [c](/guides/install) [d](../install/)\n\n{fence}\n" + "let a = 1;\n" * 6 + "```\n"
+files = {name: "# Page\n" for name in ("index.md", "faq.md", "changes.md", "guides/install.md", "guides/limits.md", "v1/index.md", "v1/guides/install.md", "ar/index.md")}
+files |= {"guides/send.md": send, "all-fields.md": f"---\n{frontmatter}---\n# Page\n", "styles/extra.css": "", "images/logo.svg": "<svg/>", "images/logo-dark.svg": "<svg/>", "images/icon.svg": "<svg/>"}
+for i, example in enumerate(examples):
+    project = folder / f"example-{i}"
+    settings = dict(re.findall(r'^(src_dir|out_dir) = "(.*)"$', example, re.M))
+    for name, text in files.items():
+        path = project / settings.get("src_dir", "docs") / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Only an address that ends in a slash can be a folder for links.
+        path.write_text(text.replace(" [d](../install/)", "") if "clean_urls = false" in example else text)
+    (project / "blood-docs.toml").write_text(example, encoding="utf-8")
+    done = subprocess.run([os.environ["BDOCS_BIN"], "build", project], text=True, capture_output=True, timeout=60)
+    assert done.returncode == 0 and not done.stderr, f"{example}\n{done.stderr}"
+    out = project / settings.get("out_dir", "dist")
+    page = next(p for p in out.rglob("*.html") if p.parts[-3:-1] == ("guides", "send") or p.name == "send.html").read_text(encoding="utf-8")
+    assert len(set(re.findall(r'<a href="([^"]*)">[abcd]</a>', page))) == 1, "the four links differ"
+    if "syntax_highlight" in example:
+        assert "<figcaption>send.js</figcaption>" in page and page.count("bdocs-line-hl") == 4 and "bdocs-numbered" in page
+assert len(examples) == 7
+print("PASS", len(examples), "examples")
 print("PASS", len(blocks), "blocks and", links, "links")

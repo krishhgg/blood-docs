@@ -173,7 +173,7 @@ Built 4 pages and 2 assets in dist: 0 files written, 10 unchanged, 0 removed, wi
 mv good.toml blood-docs.toml
 ```
 
-The [reference](reference.md#configuration) lists every setting. A `docs.json` from Mintlify also works, with the settings that [the reference names](reference.md#docsjson-from-mintlify).
+The [reference](reference.md#configuration) lists every setting. A `docs.json` from Mintlify also works, with the settings that [the reference names](reference.md#names-from-mintlify).
 
 ## Write the sidebar yourself
 
