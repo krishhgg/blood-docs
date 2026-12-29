@@ -258,39 +258,187 @@ test "only a changed page is read, compiled and written" {
     }
 }
 
+/// Shows every file of the output folder with the same old times and the same number, so an edit that
+/// keeps the size cannot be seen without reading the file.
+priv layer SameLook: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { same_look(std.sys.Fs.stat(path)?) }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { same_look(std.sys.Fs.stat_fd(fd)?) }
+    ..
+}
+
+priv fn same_look(st: std.sys.Stat) -> std.sys.Stat {
+    if st.kind != .File { return st }
+    let old = std.time.Timestamp { ns: 1_000_000_000_001i64 }
+    std.sys.Stat { modified: old, changed: old, inode: 7u64, ..st }
+}
+
+/// Shows every file as changed at one moment, like edits within one tick of the clock.
+priv layer OneTick(now: std.time.Timestamp): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Stat { modified: now, changed: now, ..std.sys.Fs.stat(path)? } }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Stat { modified: now, changed: now, ..std.sys.Fs.stat_fd(fd)? } }
+    ..
+}
+
+/// "ok" with how many files a build wrote, kept and removed, or its problems.
+priv fn build_counts(root: str, tool: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let problems: Vec<bdocs.core.Diagnostic> = []
+    let times = Timings {}
+    match move try build_site(SiteArgs { dir: "$root/p", out: .Some("$root/dist") }, .Some(tool.clone()), mut problems, mut times) {
+        .Ok((_, done)) => "ok ${done.published.written} ${done.published.unchanged} ${done.published.removed}",
+        .Err(stop) => std.text.join([format_problem(d) for d in stop.problems], "\n"),
+    }
+}
+
+priv const EDITED_HOME: str = "dist/index.html:1:1: error: BD_BUILD_OUTPUT this file changed after Blood Docs wrote it. Nothing was deleted."
+
+/// Changes a word of the page to one of the same length, in the same file.
+priv fn edit_home(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let page = "$root/dist/index.html"
+    let text = (try std.sys.Fs.read_text(page)).ok() ?? ""
+    let mine = std.text.replace(text, "less", "mine")
+    assert mine != text
+    put_same_file(page, mine)?
+    mine
+}
+
 @tag("native")
-test "an output whose time is a whole second is read again" {
-    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
-        let temp = std.r#test.TempDir.with_prefix("site_coarse")?
-        defer { temp.close_quiet() }
-        let root = std.sys.Fs.resolve(temp.path())?
-        put("$root/p/docs/index.md", "# Home\n\nless\n")?
-        assert build_with(root, "dist", .Some("test")).0
-        let page = "$root/dist/index.html"
-        let whole = std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
-        std.sys.Fs.set_times(page, .Omit, .At { value: whole })?
-        assert build_with(root, "dist", .Some("test")).0
-        put_same_file(page, std.text.replace(std.sys.Fs.read_text(page)?, "less", "mine"))?
-        std.sys.Fs.set_times(page, .Omit, .At { value: whole })?
-        let (is_ok, lines) = build_with(root, "dist", .Some("test"))
-        assert !is_ok && std.text.join(lines, "\n").contains("this file changed after Blood Docs wrote it")
+test "an output that only looks unchanged may stay, but is never replaced or removed" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker, SameLook } {
+        put("/p/docs/index.md", "# Home\n\nless\n")?
+        put("/p/docs/other.md", "# Other\n")?
+        assert build_counts("", "test") == "ok 3 0 0"
+        assert build_counts("", "test") == "ok 0 3 0"
+        let first = std.sys.Fs.read_text("/dist/index.html")?
+        let mine = edit_home("")?
+        // Nothing shows this edit, and nothing happens to it.
+        assert build_counts("", "test") == "ok 0 3 0"
+        let before = tree("/dist")?
+        assert before.any({ line => line.contains("mine") })
+        put("/p/docs/index.md", "# Home\n\nmore text\n")?
+        assert build_counts("", "test").contains(EDITED_HOME)
+        assert tree("/dist")? == before
+        std.sys.Fs.remove("/p/docs/index.md")?
+        assert build_counts("", "test").contains(EDITED_HOME)
+        assert tree("/dist")? == before
+        put_same_file("/dist/index.html", first)?
+        assert build_counts("", "test") == "ok 1 1 1"
+        assert !mine.is_empty()
     }
 }
 
 @tag("native")
-test "a folder that takes the place of an output during a build is not replaced" {
-    provide { std.sys.MemFs } {
-        put("/out/a/mine.txt", "mine")?
-        let out = Folder { shown: "out", path: "/out" }
-        let stage = "/out/$STAGE_NAME"
-        create_stage(out, stage)?
-        put("$stage/swap/0", "new")?
-        let old = OldSite { files: Map.new(), list: "", empty: [] }
-        old.files.insert("a", OldFile { digest: bdocs.graph.Digest.from_bytes("old"), stamp: Stamp {}, is_saved: false })
-        let files: Vec<SiteFile> = [SiteFile { path: "a", digest: bdocs.graph.Digest.from_bytes("new"), stamp: Stamp {}, place: .Swap(0u64) }]
-        assert (try replace_site(out, stage, old, files)).is_err()
-        assert std.sys.Fs.read_text("/out/a/mine.txt")? == "mine"
-        assert !std.sys.Fs.exists("/out/$LIST_NAME")?
+test "without a usable cache every output is read, and the list still says whose it is" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker, SameLook } {
+        let state = "/p/.blood-docs/cache/state"
+        for case in ["missing", "damaged", "cut off", "other program"] {
+            put("/p/docs/index.md", "# Home\n\nless\n")?
+            assert build_counts("", "test").starts_with("ok")
+            assert build_counts("", "test") == "ok 0 2 0"
+            let first = std.sys.Fs.read_text("/dist/index.html")?
+            let _ = edit_home("")?
+            assert build_counts("", "test") == "ok 0 2 0"
+            let bytes = std.sys.Fs.read(state)?
+            if case == "missing" { std.sys.Fs.remove_tree("/p/.blood-docs")? }
+            if case == "damaged" {
+                bytes[bytes.len() - 9u64] = bytes[bytes.len() - 9u64] ^ 1u8
+                std.sys.Fs.write_atomic(state, bytes.view_of())?
+            }
+            if case == "cut off" { std.sys.Fs.write_atomic(state, bytes[0u64..bytes.len() / 2u64])? }
+            let tool = if case == "other program" { "other" } else { "test" }
+            assert build_counts("", tool).contains(EDITED_HOME)
+            // Our own files stay ours, and others never become ours.
+            put_same_file("/dist/index.html", first)?
+            put("/dist/notes.txt", "mine")?
+            std.sys.Fs.remove_tree("/p/.blood-docs")?
+            assert build_counts("", "test").contains("dist/notes.txt:1:1: error: BD_BUILD_OUTPUT Blood Docs did not write this file.")
+            std.sys.Fs.remove("/dist/notes.txt")?
+            assert build_counts("", "test") == "ok 0 2 0"
+        }
+    }
+}
+
+@tag("native")
+test "an edit within the same tick as a build is noticed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_tick")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        for k in 0u64..40u64 {
+            put("$root/p/docs/index.md", "# Home $k\n\nless\n")?
+            // The second build keeps the page it reads.
+            for builds in [1u64, 2u64] {
+                let first = ""
+                provide { OneTick(std.sys.Clock.wall()) } {
+                    for _ in 0u64..builds { assert build_counts(root, "test").starts_with("ok") }
+                    first = std.sys.Fs.read_text("$root/dist/index.html")?
+                    let _ = edit_home(root)?
+                    assert build_counts(root, "test").contains(EDITED_HOME)
+                }
+                put_same_file("$root/dist/index.html", first)?
+                // The same with the times that the disk really gives.
+                for _ in 0u64..builds { assert build_counts(root, "test").starts_with("ok") }
+                let _ = edit_home(root)?
+                assert build_counts(root, "test").contains(EDITED_HOME)
+                put_same_file("$root/dist/index.html", first)?
+            }
+        }
+    }
+}
+
+/// Copies a file with its time, like a backup.
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let was = std.sys.Fs.stat(from)?
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? ".")?
+    std.sys.Fs.write_atomic(to, std.sys.Fs.read(from)?.view_of())?
+    std.sys.Fs.set_times(to, .Omit, .At { value: was.modified })?
+}
+
+@tag("native")
+test "restored times, other files, backups, touched files and moved folders are told apart" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_restored")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home\n\nless\n")?
+        let page = "$root/dist/index.html"
+        let backup = "$root/backup/index.html"
+        assert build_counts(root, "test") == "ok 2 0 0"
+        assert build_counts(root, "test") == "ok 0 2 0"
+        copy_file(page, backup)?
+
+        // The same size, file and time, but the system knows that it was written.
+        let was = std.sys.Fs.stat(page)?
+        let mine = edit_home(root)?
+        std.sys.Fs.set_times(page, .Omit, .At { value: was.modified })?
+        assert std.sys.Fs.stat(page)?.modified == was.modified && std.sys.Fs.stat(page)?.inode == was.inode
+        assert build_counts(root, "test").contains(EDITED_HOME)
+
+        // Copied back from a backup, it is ours again, and stays so.
+        copy_file(backup, page)?
+        for _ in 0u64..2u64 { assert build_counts(root, "test") == "ok 0 2 0" }
+
+        // Another file with the same size and time took its place.
+        put("$root/other", mine)?
+        std.sys.Fs.set_times("$root/other", .Omit, .At { value: was.modified })?
+        std.sys.Fs.rename("$root/other", page)?
+        assert build_counts(root, "test").contains(EDITED_HOME)
+        copy_file(backup, page)?
+        assert build_counts(root, "test") == "ok 0 2 0"
+
+        // Touched, but not changed.
+        std.sys.Fs.set_times(page, .Omit, .At { value: std.sys.Clock.wall() })?
+        for _ in 0u64..2u64 { assert build_counts(root, "test") == "ok 0 2 0" }
+
+        // The folder was away for a while, and then it is a copy, like one that was checked out again.
+        std.sys.Fs.rename("$root/dist", "$root/away")?
+        std.sys.Fs.rename("$root/away", "$root/dist")?
+        assert build_counts(root, "test") == "ok 0 2 0"
+        std.sys.Fs.rename("$root/dist", "$root/away")?
+        for name in ["index.html", LIST_NAME] { copy_file("$root/away/$name", "$root/dist/$name")? }
+        for entry in std.sys.Fs.list("$root/away/assets")? { copy_file("$root/away/assets/${entry.name}", "$root/dist/assets/${entry.name}")? }
+        for _ in 0u64..2u64 { assert build_counts(root, "test") == "ok 0 2 0" }
+        let _ = edit_home(root)?
+        assert build_counts(root, "test").contains(EDITED_HOME)
     }
 }
 
@@ -416,7 +564,4 @@ test "a source is trusted only when it was old enough to have settled" {
     for blind in [Stamp { inode: 0u64, ..stamp }, Stamp { modified: 0i64, ..stamp }] {
         assert !(Seen { stamp: blind, ..seen }).is_same(blind)
     }
-    // Whole seconds come from a disk with coarse times.
-    assert !stamp.is_fine()
-    assert (Stamp { modified: 10_000_000_001i64, ..stamp }).is_fine()
 }

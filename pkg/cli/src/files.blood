@@ -59,6 +59,13 @@ priv fn follow_link(root: Folder, folder: FoundFolder, path: str, real: str, mut
         out.problems.push(problem(code, shown, "this symbolic link leads out of the content folder. Copy the file here instead."))
         return
     }
+    let inside = target[root.path.len()..target.len()].clone()
+    for name in inside.split("/") {
+        if !name.is_empty() && is_skipped(name) {
+            out.problems.push(problem(code, shown, "this symbolic link leads to '$name', which is not content. Copy what should be published."))
+            return
+        }
+    }
     match st.kind {
         .File => out.files.push(FoundFile { path: path.clone(), real: target, stamp: Stamp.from_source(st) }),
         .Dir => {
@@ -77,7 +84,8 @@ priv fn follow_link(root: Folder, folder: FoundFolder, path: str, real: str, mut
 }
 
 /// Lists one folder. As content, it follows links, skips what is not content and refuses what
-/// cannot be read. As output, it lists everything that is not a folder and follows nothing.
+/// cannot be read. As output, it lists everything that is not a folder, but not the stage, and
+/// follows nothing.
 priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out: Listing) needs { std.sys.Fs } {
     let shown = if folder.path.is_empty() { root.shown.clone() } else { "${root.shown}/${folder.path}" }
     let listing = try { std.sys.Fs.list_lossless(folder.real)? } catch {
@@ -92,16 +100,13 @@ priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out
     if listing.entries.is_empty() && listing.invalid.is_empty() { out.empty.push(folder.path.clone()) }
     for entry in listing.entries {
         if if is_content { is_skipped(entry.name) } else { is_litter(entry.name) } { continue }
+        if !is_content && folder.path.is_empty() && entry.name == STAGE_NAME { continue }
         let path = if folder.path.is_empty() { entry.name.clone() } else { "${folder.path}/${entry.name}" }
         let real = std.path.join(folder.real, entry.name)
         match entry.kind {
             .File => {
                 // A file that is gone again is reported when it is opened.
-                let stamp = if (try std.sys.Fs.lstat(real)) is .Ok(st) {
-                    if is_content { Stamp.from_source(st) } else { Stamp.from_output(st) }
-                } else {
-                    Stamp {}
-                }
+                let stamp = if (try std.sys.Fs.lstat(real)) is .Ok(st) { Stamp.from_source(st) } else { Stamp {} }
                 out.files.push(FoundFile { path, real, stamp })
             },
             .Dir => out.folders.push(FoundFolder { path, real, trail: folder.trail.clone() }),
@@ -113,12 +118,14 @@ priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out
 }
 
 /// Lists every file below `root`, sorted by path. Folders on one level are listed at the same time.
+/// Only content has limits: addresses can be deeper than their sources, and a site that a build
+/// accepted must stay readable for the next one.
 priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { std.sys.Fs, std.tasks.Tasks } {
     let all = Listing { files: [], folders: [], empty: [], problems: [] }
     let level: Vec<FoundFolder> = [FoundFolder { path: "", real: root.path.clone(), trail: [] }]
-    for depth in 0u64..MAX_DEPTH + 1u64 {
-        if level.is_empty() { break }
-        if depth == MAX_DEPTH || all.files.len() + level.len() > MAX_FILES {
+    let depth = 0u64
+    while !level.is_empty() {
+        if is_content && (depth > MAX_DEPTH || all.files.len() + level.len() > MAX_FILES) {
             all.problems.push(problem("BD_BUILD_LIMIT", root.shown, "there are more than $MAX_FILES files here, or folders more than $MAX_DEPTH deep"))
             break
         }
@@ -137,6 +144,7 @@ priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { st
             all.empty.append_move(move part.empty)
             all.problems.append_move(move part.problems)
         }
+        depth += 1u64
     }
     all.files.sort_unstable_by { a, b => a.path.cmp(b.path) }
     all

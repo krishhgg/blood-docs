@@ -8,8 +8,8 @@ Run `blood-docs build` in a project folder and get a finished static site: linke
 - Reads `docs` and writes `dist`. `src_dir`, `out_dir` and `--out` change that.
 - Prints each problem as `file:line:column: severity: CODE message`, then one summary line. Exits with `1` on errors and `2` on bad arguments.
 - Leaves the output folder as it was when anything fails.
-- Never replaces or deletes a file it did not write. An output folder that holds the content, or that would be read back as content, is refused.
-- Refuses links out of the content folder, link loops, pipes, sockets, devices, file names that are not UTF-8, and output names that Windows cannot store.
+- Never replaces or deletes a file it did not write, even one that appears or changes while the build runs. It stops, names the file and says what to do. An output folder that is a link, that holds the content, or that would be read back as content is refused.
+- Refuses links out of the content folder or to hidden files, link loops, pipes, sockets, devices, file names that are not UTF-8, output names that Windows cannot store, and output folders whose names differ only in letter case.
 - Repairs what a killed build left behind.
 - Compiles and writes only what changed since the last build, and leaves the same files and reports the same problems as a build that starts from nothing.
 - Does without its cache when that is missing, damaged, from another version or in use, and warns when the folder holds other files.
@@ -73,7 +73,7 @@ test ! -e "$ROOT/broken/dist"
 )
 ```
 
-`check-build-site.py` runs the release binary for each case: permissions, configuration order, refused output folders, foreign and edited files, links, pipes, two builds at once, a cache that is old, missing, damaged or from another program, and 40 builds killed at random moments. After each of the last two, the next build must leave the same bytes as a build of a fresh copy of the project, which has no cache.
+`check-build-site.py` runs the release binary for each case: permissions, configuration order, refused output folders, foreign and edited files, links, pipes, stages that are not ours, builds that start together, a cache that is old, missing, damaged or from another program, edits right after a build, and 40 builds killed at random moments. After each of these the next build must leave the same bytes as a build of a fresh copy of the project, which has no cache.
 
 To measure a large site, run `blood-docs build DIR --timings` on it: once without `.blood-docs` and the output folder, then after an edit. A build that starts within two seconds of an edit reads the edited files again next time, so wait before you measure one without changes.
 
@@ -81,8 +81,11 @@ To measure a large site, run `blood-docs build DIR --timings` on it: once withou
 
 - Files are not synced one by one. After a power loss, delete the output folder and build again.
 - A folder with no Markdown is an error, so a wrong path cannot empty a site.
-- A file counts as unchanged when its size, times and file number are what they were. If something changed it less than two seconds before a build read it, or the disk has no such data, the next build reads it again.
+- A content file counts as unchanged when its size, times and file number are what they were when it was read. If something changed it less than two seconds before that, or the disk has no such data, the next build reads it again.
+- The same rule holds for files in the output folder, which are read to find edits. Files that a build wrote are always read by the next one. A file that is about to be replaced or removed is always read first, so a wrong answer can hide an edit but never delete it. To read everything again, delete `.blood-docs/cache`. The list of our files is in the output folder and stays.
 - The cache only holds statements about files with a digest, so it is saved once, at the end. A build that is killed learns nothing, and the next one repeats its work.
 - `blood test pkg/cli -k 'random edits'` makes random edits, failures, kills and damage to the cache, and compares every build with one that has no cache.
+- A build works in `dist/.blood-docs-stage`. The next build deletes one that a killed build left, but only when it knows everything in it. Move out what the message names, then build again.
+- All changes to the output folder are in `pkg/cli/src/output_folder.blood`. On Linux they go through open folders in `/proc/self/fd`. Elsewhere, and without `/proc`, each folder is checked right before it is used. The tests in `output_tests.blood` take both ways on Linux.
 - `blood test pkg/cli -k 'a build killed'` and `-k 'a failed change'` fail or stop the build at every single change to the disk, with and without a system call that swaps two files.
 - `find` includes reading the last build's plan, which happens at the same time. Reading and compiling share one pass, as do rendering and writing. `--timings` splits each pass by the time its workers spent on either half.

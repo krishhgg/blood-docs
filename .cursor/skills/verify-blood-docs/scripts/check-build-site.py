@@ -89,6 +89,38 @@ os.unlink("a/dist/index.html")
 build(0, "a")
 assert tree("a/dist") == site
 
+# Things that are not regular files. A pipe must not be waited for, or taken for an empty file.
+put("a/docs/.nojekyll", "")
+build(0, "a")
+os.unlink("a/docs/.nojekyll")
+for name in [".nojekyll", LIST]:
+    data = open(f"a/dist/{name}", "rb").read()
+    os.unlink(f"a/dist/{name}")
+    os.mkfifo(f"a/dist/{name}")
+    message = build(1, "a")
+    assert message.startswith(f"a/dist/{name}:1:1: error: BD_BUILD_OUTPUT ") and "Nothing was " in message
+    assert stat.S_ISFIFO(os.lstat(f"a/dist/{name}").st_mode)
+    os.unlink(f"a/dist/{name}")
+    put(f"a/dist/{name}", data)
+build(0, "a")
+assert tree("a/dist") == site
+
+# A stage that no build made, and one that a build left with somebody's file in it.
+for parts in [["notes.txt"], ["made-by-blood-docs/", "notes.txt"], ["made-by-blood-docs/", "switching/", "old/0"]]:
+    for part in parts:
+        os.makedirs(f"a/dist/.blood-docs-stage/{part}") if part.endswith("/") else put(f"a/dist/.blood-docs-stage/{part}", "mine")
+    changed = tree("a/dist")
+    message = build(1, "a")
+    assert message.startswith("a/dist/.blood-docs-stage") and "Nothing was deleted" in message
+    assert tree("a/dist") == changed
+    shutil.rmtree("a/dist/.blood-docs-stage")
+
+# The output may not be a link, and nothing is created behind one.
+os.symlink("../nowhere", "a/linked")
+assert "symbolic link to nowhere" in build(1, "a", "--out", "a/linked")
+assert not os.path.exists("nowhere")
+os.unlink("a/linked")
+
 # Content that is refused, always before the output changes.
 put("secret.txt", "secret")
 os.symlink("../../secret.txt", "a/docs/bad")
@@ -184,6 +216,33 @@ for case in ["old", "missing", "no pack", "no state", "damaged pack", "damaged s
     if case == "no state":
         shutil.rmtree("a/.blood-docs")
         build(0, "a")
+# An edit of the output is found right after the build that wrote the file and after one that read it,
+# also when the edit keeps the size and puts the time back. Without the cache it is still found.
+shutil.rmtree("a/.blood-docs", ignore_errors=True)
+page = "a/dist/next/index.html"
+for n in range(20):
+    put("a/docs/next.md", f"# Changed\n\n## Gone\n\nround {n}\n")
+    for _ in range(1 + n % 3):
+        build(0, "a")
+    ours, times = open(page, "rb").read(), os.stat(page)
+    with open(page, "r+b") as file:
+        file.write(ours.replace(b"round", b"mine!"))
+    if n % 2:
+        os.utime(page, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert "this file changed after Blood Docs wrote it" in build(1, "a")
+    shutil.rmtree("a/.blood-docs")
+    assert "this file changed after Blood Docs wrote it" in build(1, "a")
+    with open(page, "r+b") as file:
+        file.write(ours)
+assert " 0 files written, " in build(0, "a")
+
+# Builds that start together in a folder that does not exist yet: one of them always works.
+for n in range(10):
+    children = [subprocess.Popen([EXE, "build", "a", "--out", f"new{n}/site"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for _ in range(3)]
+    messages = [child.communicate()[1] for child in children]
+    assert any(child.returncode == 0 for child in children), messages
+    assert all(child.returncode == 0 or b"another build" in message for child, message in zip(children, messages)), messages
+    assert tree(f"new{n}/site") == tree("a/dist")
 
 # Killed builds. Each round changes the content, kills a build and compares the next with a clean one.
 seed = int(os.environ.get("SEED", time.time_ns() % 1_000_000))

@@ -40,6 +40,10 @@ priv layer Faults(at: u64, stays_down: bool, can_swap: bool): std.sys.Fs needs {
         count_change(count, at, stays_down)?
         std.sys.Fs.rename_os(from, to)?
     }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.link_os(from, to)?
+    }
     fn exchange(from: str, to: str) fails { std.sys.IoError } {
         if !can_swap { fail std.sys.io_of(std.os.ENOSYS, from) }
         count_change(count, at, stays_down)?
@@ -199,6 +203,37 @@ test "a failed change leaves the old site as it was" {
     }
 }
 
+/// Fails a change of the switch and then another one, mostly on the way back.
+priv fn try_two_faults(can_swap: bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stopped = 0u64
+    for first in 16u64..44u64 {
+        for after in 1u64..10u64 {
+            for dir in ["/p", "/clean"] { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? } }
+            first_site("/p")?
+            assert build(["/p"]) == "ok"
+            second_site("/p")?
+            // The inner count goes on where the outer one stops.
+            let result = provide { Faults(first + after - 1u64, false, true) } { provide { Faults(first, false, can_swap) } { build(["/p"]) } }
+            if result.contains("\n") { stopped += 1u64 }
+            assert build(["/p"]) == "ok"
+            assert build(["/p", "--out", "/clean"]) == "ok"
+            assert tree("/p/dist")? == tree("/clean")?
+        }
+    }
+    // Some of them could not go all the way back.
+    assert stopped > 10u64
+}
+
+@tag("native")
+test "a second fault on the way back is repaired by the next build" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } { try_two_faults(true)? }
+}
+
+@tag("native")
+test "a second fault without a file swap is repaired by the next build" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } { try_two_faults(false)? }
+}
+
 @tag("native")
 test "a build killed at any change is repaired by the next one" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
@@ -336,6 +371,42 @@ test "files that a build did not write are never touched" {
 }
 
 @tag("native")
+test "without a file swap, no backup takes the place of a new file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        let names = ["x.txt", "x.txt.old", "x.txt.old.old", "0", "0.old"]
+        put("/p/docs/index.md", "# Home")?
+        for round in ["one", "two"] {
+            for name in names { put("/p/docs/a/$name", "$name $round")? }
+            assert (provide { Faults(1_000_000u64, false, false) } { build(["/p"]) }) == "ok"
+            for name in names { assert std.sys.Fs.read_text("/p/dist/a/$name")? == "$name $round" }
+        }
+        assert build(["/p"]) == "ok"
+    }
+}
+
+@tag("native")
+test "a site can be built again however deep its pages are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_deep")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/docs/index.md", "# Home")?
+        put("$root/docs/${std.text.repeat("d/", MAX_DEPTH)}page.md", "# Deep")?
+        put("$root/docs/slug.md", "---\nslug: ${std.text.repeat("/s", 300u64)}\n---\n# Slug")?
+        assert build([root.clone()]) == "ok"
+        let first = tree("$root/dist")?
+        assert first.len() > 360u64
+        assert build([root.clone()]) == "ok"
+        assert tree("$root/dist")? == first
+        std.sys.Fs.remove("$root/docs/slug.md")?
+        assert build([root.clone()]) == "ok"
+        assert !std.sys.Fs.exists("$root/dist/s")?
+        put("$root/docs/${std.text.repeat("d/", MAX_DEPTH + 1u64)}page.md", "# Too deep")?
+        assert build([root.clone()]).contains("BD_BUILD_LIMIT")
+    }
+}
+
+@tag("native")
 test "any error stops the build before the output folder changes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
         first_site("/p")?
@@ -371,7 +442,7 @@ test "any error stops the build before the output folder changes" {
         // A failed first build leaves no folder behind.
         put("/q/docs/index.md", "# Q")?
         let failed = 0u64
-        for at in 1u64..40u64 {
+        for at in 1u64..80u64 {
             if (provide { Faults(at, false, true) } { build(["/q", "--out", "/new/deep/out"]) }) == "ok" {
                 std.sys.Fs.remove_tree("/new")?
             } else {
