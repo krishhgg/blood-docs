@@ -65,7 +65,7 @@ priv struct Page {
     is_new: bool,
     /// Its place in [[Site.compiled]], for a new page.
     compiled: Option<u64>,
-    /// The plan has its headings and links.
+    /// The plan has its headings and links, until they are checked.
     has_links: bool,
 }
 
@@ -541,6 +541,8 @@ priv fn check_site(project: Project, mut site: Site, cache: Option<Cache>, worke
     for part in move parts {
         for (i, found) in move part { site.pages[i].broken = found }
     }
+    site.plan.drop_links()
+    for page in mut site.pages { page.has_links = false }
 
     let problems: Vec<bdocs.core.Diagnostic> = []
     let by_page = Map.new<u64, Vec<bdocs.site.Issue>>()
