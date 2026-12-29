@@ -328,18 +328,18 @@ test "a chain of references is followed once, however often it is used" {
 
 @timeout(ms: 20000)
 test "the last of many files is found as fast as the first" {
-    // Long names that differ only at the end make comparing them one by one slow.
+    // Names of one length that differ only at the end make comparing them one by one slow.
     let folder = repeat("a", 2_000)
     let times: Vec<u64> = []
-    for wanted in [1u64, 254] {
+    for wanted in [101u64, 354] {
         let refs = ""
-        for i in 1..255 { refs.push("\"k$i\":{\"$$ref\":\"$i.json\"},") }
+        for i in 101..355 { refs.push("\"k$i\":{\"$$ref\":\"$i.json\"},") }
         for i in 0..4_000 { refs.push("\"u$i\":{\"$$ref\":\"$wanted.json\"},") }
         let best = std.u64.MAX
         for _ in 0..3 {
             let start = std.perf.now_ns()
-            let r = load("a.json", wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"$folder/0.json\"}}}"), .Json, { p =>
-                .Some(if p.ends_with("/0.json") { "{\"properties\":{$refs\"z\":true}}" } else { "{}" })
+            let r = load("a.json", wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"$folder/100.json\"}}}"), .Json, { p =>
+                .Some(if p.ends_with("/100.json") { "{\"properties\":{$refs\"z\":true}}" } else { "{}" })
             })
             best = std.num.min<u64>(best, std.perf.now_ns() - start)
             assert !r.has_errors() && r.dependencies.len() == 256
@@ -366,12 +366,13 @@ test "each limit is enforced" {
         Limits { max_nodes: 10 },
         Limits { max_output_bytes: 2_000 },
         Limits { max_files: 1 },
-        Limits { max_files: 0 },
     ] {
         let r = load_with("api.json", text, .Json, limits, { _ => .Some("{}") })
         assert r.spec.is_none()
         assert codes(r) == ["BD_OAS_LIMIT"]
     }
+    // The first file counts too.
+    assert codes(load_with("api.json", wrap("3.1.0", ""), .Json, Limits { max_files: 0 }, { _ => .None })) == ["BD_OAS_LIMIT"]
     // Asking for more than the defaults changes nothing.
     let most: u64 = 0xFFFF_FFFF_FFFF_FFFF
     let raised = Limits {
