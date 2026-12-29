@@ -347,6 +347,7 @@ test "a link from a page's address finds drafts and moved pages where folders an
         ("v1/intro.md", "../more/", "v1/more/README.md", "more.md"),
         // The address belongs to another version or language.
         ("fr/intro.md", "../../guide/basics/", "en/guide/basics.md", "x.md"), ("a.md", "../legacy/1/basics/", "v1/basics.md", "x.md"),
+        ("a.md", "../legacy/1/", "v1/index.md", "x.md"),
         ("v1/intro.md", "../../../fr/legacy/1/basics/", "fr/v1/basics.md", "x.md"),
     ]
     for (from, target, meant, other) in cases {
@@ -361,6 +362,18 @@ test "a link from a page's address finds drafts and moved pages where folders an
         let place = plan_site(config, [page_at(meant, files[1u64].1)], []).pages[0u64].address
         assert place is .Some(address) && link_hrefs(config, files, [target.clone()]) == [address.href]
     }
+    let draft = "---\ndraft: true\n---\n"
+    // Below `fr/`, the folder `v1` is another version, so its draft does not count as the own page.
+    assert link_hrefs(versioned(), [("fr/intro.md", ""), ("fr/v1/basics.md", draft.clone()), ("v1/basics.md", "")], ["../v1/basics/"]) == ["/legacy/1/basics/"]
+    // The default language has two folders, and a page that moved comes before a draft.
+    let two = [("en/guide/intro.md", ""), ("en/guide/basics.md", draft.clone()), ("guide/basics.md", "---\nslug: /new\n---\n")]
+    assert link_hrefs(versioned(), two, ["../basics/"]) == ["/new/"]
+    // A folder of another version does not hide the page of this one.
+    let hidden = [("a.md", ""), ("en/v1/basics.md", ""), ("v2/v1/basics.md", "---\nslug: /new\n---\n")]
+    assert link_hrefs(versioned(), hidden, ["../v1/basics/"]) == ["/new/"]
+    // `/legacy/1/` is the address of `v1/`, so for others it comes before a folder of that name.
+    let deep = [("fr/d/a.md", "---\nslug: /x\n---\n[x](../../legacy/1/basics/)"), ("en/legacy/1/basics.md", draft), ("v1/basics.md", "---\nslug: /new\n---\n")]
+    assert article(versioned(), deep, [], bdocs.compiler.CompileOptions.default()) == "<p><a href=\"/legacy/1/new/\">x</a></p>\n"
     // The folder still comes before the address.
     let both = [("a.md", "[x](../legacy/1/basics/)"), ("legacy/1/basics.md", "---\ndraft: true\n---\n"), ("v1/basics.md", "---\nslug: /new\n---\n")]
     assert link_report(versioned(), both, []) == ["a.md:1:5 BD_SITE_BROKEN_LINK error"]

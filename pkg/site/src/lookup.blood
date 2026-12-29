@@ -274,12 +274,12 @@ priv fn find_wanted(lookup: Lookup, site: Site, want: Wanted) -> Option<Target> 
 /// has to be found this way. The folder of a version can have another name than its address.
 priv fn find_file_at(lookup: Lookup, site: Site, scope: u64, want: Wanted) -> Option<u64> {
     let prefix = site.prefixes[scope]
-    if want.route != prefix && !want.route.starts_with("$prefix/") { return .None }
+    if !want.route.starts_with(prefix) { return .None }
     let rest = below_prefix(want.route, prefix)
     let draft: Option<u64> = .None
     for folder in site.folders[scope] {
-        let route = if rest == "/" && !folder.is_empty() { folder.clone() } else { "$folder$rest" }
-        let found = lookup.all.find_source(site, Wanted { route, landing: want.landing })
+        // For the home of a scope this ends in `/`, which is the key of a landing page.
+        let found = lookup.all.find_source(site, Wanted { route: "$folder$rest", landing: want.landing })
         if found is .Some(i) && site.pages[i].scope == scope {
             if site.pages[i].address.is_some() { return found }
             if draft.is_none() { draft = found }
