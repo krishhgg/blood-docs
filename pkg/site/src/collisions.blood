@@ -85,3 +85,35 @@ priv fn find_collisions(mut site: Site, pages: [PageSummary]) {
         }
     }
 }
+
+/// Whether `output` takes the place of the stylesheet or of the folder it is in.
+priv fn blocks_stylesheet(mut keys: PathKeys, output: str, path: str, folder: str) -> bool {
+    if output.is_ascii() && output.len() != path.len() && output.len() != folder.len() {
+        return false
+    }
+    let key = path_key(mut keys, output)
+    key == path || key == folder
+}
+
+priv fn stylesheet_issue(source: str, output: str, path: str, page: Option<u64>) -> Issue {
+    let issue = path_issue(source, "'$source' writes '$output', but the stylesheet is written to '$path'", page)
+    issue.diagnostic.code = "BD_SITE_OUTPUT_COLLISION"
+    issue
+}
+
+/// The stylesheet's path is known only after every other output has been planned.
+priv fn check_stylesheet(site: Site, path: str, mut issues: Vec<Issue>) {
+    let (folder, _) = split_folder(path)
+    let keys = new_path_keys()
+    for i in 0u64..site.pages.len() {
+        let page = site.pages[i]
+        if page.address is .Some(at) && blocks_stylesheet(mut keys, at.output_path, path, folder) {
+            issues.push(stylesheet_issue(page.source_path, at.output_path, path, .Some(i)))
+        }
+    }
+    for asset in site.assets {
+        if blocks_stylesheet(mut keys, asset.address.output_path, path, folder) {
+            issues.push(stylesheet_issue(asset.source_path, asset.address.output_path, path, .None))
+        }
+    }
+}

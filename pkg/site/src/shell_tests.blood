@@ -368,3 +368,12 @@ test "an asset behind the same URL gets another key when it moves" {
     assert before.site.assets[0u64].address.href == after.site.assets[0u64].address.href
     assert before.page_key(0u64) != after.page_key(0u64)
 }
+
+test "nothing can take the place of the stylesheet or its folder" {
+    let config = bdocs.core.SiteConfig.default()
+    let path = Plan.new(config, [], []).stylesheet.path
+    assert Plan.new(config, [], ["Assets/other.css"]).issues.is_empty()
+    for taken in [path.clone(), "Assets"] {
+        assert messages(Plan.new(config, [], [taken.clone()])) == ["'$taken' writes '$taken', but the stylesheet is written to '$path'"]
+    }
+}

@@ -1,0 +1,46 @@
+namespace bdocs.site
+
+/// Names Windows gives to devices, in any folder and with any extension.
+priv fn is_device_name(name: str) -> bool {
+    let bytes: [u8] = name
+    let stem = std.text.ascii_lower_str(name[0u64..std.bytes.find_byte(bytes, 0u64, bytes.len(), '.')].clone().trim())
+    if stem is "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" {
+        return true
+    }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") {
+        return false
+    }
+    // Windows also reads the superscripts as digits.
+    let port = stem[3u64..stem.len()].clone()
+    port is "¹" | "²" | "³" || port.len() == 1u64 && port.byte(0u64) >= '0' && port.byte(0u64) <= '9'
+}
+
+/// Why an output path cannot be written on every system, if it can't. The rules are the same
+/// everywhere, so a site that builds on Linux also builds and unpacks on Windows. There `C:x` names
+/// another drive and `x:y` a hidden stream inside `x`.
+priv fn output_problem(path: str) -> Option<str> {
+    for name in path.split("/") {
+        if name.is_empty() || name == "." || name == ".." {
+            return .Some("has an empty, '.' or '..' part")
+        }
+        if name.len() > 255u64 {
+            return .Some("has a name longer than 255 bytes")
+        }
+        let bytes: [u8] = name
+        for b in bytes {
+            if b < 0x20u8 || b == 0x7Fu8 {
+                return .Some("has a control character in a name")
+            }
+            if b is '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' {
+                return .Some("has a name with one of < > : \" | ? * \\, which Windows does not allow")
+            }
+        }
+        if name.ends_with(".") || name.ends_with(" ") {
+            return .Some("has a name that ends in a dot or a space, which Windows drops")
+        }
+        if is_device_name(name) {
+            return .Some("has the name '$name', which Windows reserves for a device")
+        }
+    }
+    .None
+}
