@@ -249,6 +249,62 @@ priv fn decode_name(raw: [u8]) -> str {
     out.into_str_lossy()
 }
 
+/// The text a string literal spells, given what stands between its quotes. A lone surrogate, which
+/// UTF-8 cannot hold, becomes a private-use mark and its hex digits.
+priv fn string_value(raw: [u8]) -> str {
+    if !is_escaped(raw) { return std.text.from_utf8_lossy(raw) }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] != '\\' { out.push_byte(raw[i]); i += 1u64; continue }
+        let (value, end) = escape_value(raw, i)
+        if value >= 0xD800u32 && value < 0xDC00u32 {
+            let (low, low_end) = unicode_escape(raw, end)
+            if low >= 0xDC00u32 && low < 0xE000u32 {
+                value = 0x10000u32 + ((value - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                end = low_end
+            }
+        }
+        if value >= 0xD800u32 && value < 0xE000u32 {
+            out.push_str("\u{10FFFF}$value")
+        } else if value != NO_VALUE {
+            let _ = out.push_scalar(value)
+        }
+        i = end
+    }
+    out.into_str_lossy()
+}
+
+/// `escape_value` of a backslash before a line break, which spells nothing.
+priv const NO_VALUE: u32 = 0xFFFFFFFFu32
+
+/// The scalar or surrogate the escape at `i` spells, and the offset after it. The lexer has
+/// already accepted the escape.
+priv fn escape_value(b: [u8], i: u64) -> (u32, u64) {
+    let c = byte_at(b, i + 1u64)
+    let (end, _) = escape_end(b, i)
+    match c {
+        'u' => unicode_escape(b, i),
+        'x' => (hex_value(b[i + 2u64]).to_u32() * 16u32 + hex_value(b[i + 3u64]).to_u32(), end),
+        'b' => (8u32, end), 't' => (9u32, end), 'n' => (10u32, end), 'v' => (11u32, end), 'f' => (12u32, end), 'r' => (13u32, end),
+        d if d >= '0' && d <= '7' => {
+            let limit = i + if d <= '3' { 4u64 } else { 3u64 }
+            let value = 0u32
+            let j = i + 1u64
+            while j < limit && byte_at(b, j) >= '0' && byte_at(b, j) <= '7' {
+                value = value * 8u32 + (b[j] - 48u8).to_u32()
+                j += 1u64
+            }
+            (value, j)
+        },
+        _ => {
+            if break_len(b, i + 1u64) > 0u64 { return (NO_VALUE, end) }
+            let (value, _) = scalar_at(b, i + 1u64)
+            (value, end)
+        },
+    }
+}
+
 priv fn is_escaped(raw: [u8]) -> bool { std.bytes.find_byte(raw, 0u64, raw.len(), '\\') < raw.len() }
 
 /// The word a name spells once its escapes are decoded.

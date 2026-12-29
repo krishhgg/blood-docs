@@ -74,6 +74,16 @@ test "strings keep their escapes and stop at line breaks" {
     assert lex_error("'\\x4'") == "1 Invalid escape sequence"
 }
 
+test "string values decode every kind of escape" {
+    for (raw, value) in [
+        ("ab", "ab"), ("\\x61\\u0062\\u{63}", "abc"), ("\\141\\60\\0608", "a008"), ("\\a\\'\\\\\\8", "a'\\8"),
+        ("a\\\nb\\\r\nc\\\u{2028}d", "abcd"), ("\\n\\t\\b\\v\\f\\r", "\n\t\u{8}\u{B}\u{C}\r"), ("\\ud83d\\ude00\\π", "😀π"), ("\\477", "'7"),
+    ] {
+        assert string_value(raw) == value
+    }
+    assert string_value("\\ud800") != string_value("\\ud801") && string_value("\\ud800") != string_value("\\udc00")
+}
+
 test "operators take the longest match, except after >" {
     assert tokens("a ??= b?.c ? .5 : d?.5:1", false)?
         == "Ident(a) QuestionQuestionEq(??=) Ident(b) QuestionDot(?.) Ident(c) Question(?) Number(.5) Colon(:) Ident(d) Question(?) Number(.5) Colon(:) Number(1)"
