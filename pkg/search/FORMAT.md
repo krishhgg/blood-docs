@@ -10,7 +10,7 @@ A client fetches `search.bin` once, plans a query from it, then fetches the few 
 | `p<i>-<build>.bin` | Postings of a run of words: up to 4 KiB, or one word with more | Forever |
 | `d<i>-<build>.bin` | Titles, routes and headings of 8 pages | Forever |
 
-`<i>` counts from zero and `<build>` is the root's build number as eight lowercase hexadecimal digits. The number covers the content of every file, so a new build never reuses a name for different data. Equal documents save to equal bytes. Serve the files compressed. The sizes below are those of gzip at level 6, as zlib and Blood write it. A server with a lower level sends more.
+`<i>` counts from zero and `<build>` is the root's build number as eight lowercase hexadecimal digits. The number covers the content of every file, so a new build never reuses a name for different data. Equal documents save to equal bytes. Serve the files compressed. The sizes below hold for gzip at level 6 as zlib writes it, the common setting. Level 1 makes the root file about 20% larger and the others up to 6%, so a query near the limit then exceeds it. Brotli makes them smaller.
 
 ## Conventions
 
@@ -34,7 +34,7 @@ A client fetches `search.bin` once, plans a query from it, then fetches the few 
 10. Postings files: `varint` count, then for each file the `varint` number of words in it, at least one, and its `varint` size. Words fill the files in order, and the numbers add up to the number of words.
 11. Page files: for each of the `ceil(pages / 8)` files its `varint` size.
 
-**Sizes** count units of 64 bytes, after compression and rounded up. Those of postings and page files are at least 1 and at most 16,777,216. Sizes only steer the download limit, so nothing else depends on them. A client can't check them before it downloads the file, and must accept a wrong one.
+**Sizes** count units of 64 bytes, after compression and rounded up. They include 2.5% to spare, because encoders differ. Those of postings and page files are at least 1 and at most 16,777,216. Sizes only steer the download limit, so nothing else depends on them. A client can't check them before it downloads the file, and must accept a wrong one.
 
 **Words** ascend by bytes, are distinct, and take 1 to 48 bytes, none below 32. Each word is a mark, then the bytes that differ from the word before it. A mark of 1 to 30 means that this word shares `previous shared length + mark - 16` bytes with the word before. A mark of 31 is followed by a `u8` with the shared length itself. The shared length is at least 0 and at most the length of the word before. The first word starts from an empty word and a previous shared length of zero. A word ends where a byte below 32 follows: the next mark, or the zero byte after the last word.
 
@@ -92,7 +92,7 @@ Body text also drops the words in `STOPWORDS` in [index.blood](src/index.blood).
 
 An answer is **incomplete** when the download limit left out a word or a result. Say so to the reader, for example with "Showing the best matches". `SearchReader` reports it as `complete: false`. Words that only the limit of 74,000 leaves out don't count, because an index in memory leaves them out as well.
 
-The root file, one postings file and one page file load even beyond the limit. `Index.save` returns the size of the root file as `sizes.root`, so that a build can warn.
+The root file, one postings file and one page file load even beyond the limit. The root file takes about 2.4 bytes a word and 0.4 a section, so it reaches the limit alone at about 90,000 different words on 10,000 pages. Close to that, most answers are incomplete. `Index.save` returns the size of the root file as `sizes.root`, so that a build can warn.
 
 `SearchReader.search` therefore answers by its third call, `SEARCH_ROUNDS`: the first names every postings file, the second every page file.
 

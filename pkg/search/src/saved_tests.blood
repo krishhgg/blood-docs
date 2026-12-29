@@ -376,7 +376,8 @@ test "saved sizes cover what gzip makes of each file" {
             let n = saved.sizes.postings.len()
             let size = (if p < n { saved.sizes.postings[p] } else { saved.sizes.pages[p - n] }).to_u64()
             // Rounded up, but not by much.
-            if size < gzip_size(saved.files[i]) || size > gzip_size(saved.files[i]) + 2u64 * SIZE_UNIT { return false }
+            let real = gzip_size(saved.files[i])
+            if size < real || size > real + real / 20u64 + 2u64 * SIZE_UNIT { return false }
         }
         saved.files.len() == 1u64 + saved.sizes.postings.len() + saved.sizes.pages.len()
     }

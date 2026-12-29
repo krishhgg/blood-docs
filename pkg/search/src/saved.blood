@@ -29,7 +29,8 @@ pub struct SavedIndex {
 /// each as gzip makes it. `SearchReader` leaves out words or results that don't fit and says so.
 ///
 /// The root file always loads, and so do one postings file and one page file. A site can therefore
-/// exceed this when `SavedSizes.root` alone comes close, which takes about 100,000 different words.
+/// exceed this when `SavedSizes.root` alone comes close. On 10,000 pages, that takes about 90,000
+/// different words.
 pub const DOWNLOAD_LIMIT: u64 = 256_000u64
 
 /// The compressed size in bytes of each saved file, rounded up. Other pages than those saved have
@@ -64,16 +65,17 @@ priv fn postings_room(sizes: SavedSizes) -> u64 {
 /// Sizes are stored in units of this many bytes, rounded up, so that they take about a byte each.
 priv const SIZE_UNIT: u64 = 64u64
 
-/// The size of `payload` once compressed, in units. The checksum behind it isn't known yet. Its four
-/// bytes don't compress and cost at most eight.
+/// The bytes of `payload` once a server compresses it, rounded up to units. Servers use zlib, commonly
+/// at level 6. The files that `GZIP_LEVEL` makes are at most 2.3% smaller than those, so add 2.5%. The
+/// checksum behind the payload isn't known yet. Its four bytes don't compress and cost at most eight.
 priv fn size_units(payload: [u8], mut scratch: std.compress.deflate.CompressScratch, mut out: Vec<u8>) -> u32 {
     out.clear()
     let n = std.compress.gzip.compress_level_with_scratch_into(payload, GZIP_LEVEL, mut scratch, mut out) + 8u64
-    ((n + SIZE_UNIT - 1u64) / SIZE_UNIT).to_u32()
+    ((n + n / 40u64 + SIZE_UNIT - 1u64) / SIZE_UNIT).to_u32()
 }
 
-/// What web servers and hosts commonly use. A higher level makes smaller files.
-priv const GZIP_LEVEL: u8 = 6u8
+/// Other levels follow zlib less closely: their files are up to 10% smaller than its.
+priv const GZIP_LEVEL: u8 = 4u8
 
 priv fn sizes_of(payloads: [Vec<u8>]) -> Vec<u32> {
     let scratch = std.compress.deflate.CompressScratch.new()
