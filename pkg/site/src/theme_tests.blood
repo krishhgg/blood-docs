@@ -26,7 +26,7 @@ priv fn contrast(colors: str, ink: str, surface: str) -> f64 {
 
 priv fn stylesheet_of(theme: bdocs.core.ThemeConfig) -> (OutputFile, Vec<str>) {
     let issues: Vec<Issue> = []
-    let file = build_stylesheet(theme, mut issues)
+    let file = build_stylesheet(theme, "", mut issues)
     (file, [i.diagnostic.message.clone() for i in issues])
 }
 
