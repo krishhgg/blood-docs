@@ -466,10 +466,10 @@ test "property: reused MarkdownCompiler produces output identical to fresh compi
 }
 
 test "compile_markdown never lets warnings suppress errors when max_diagnostics is reached" {
-    // 1. 260 raw-HTML warnings followed by BD_CMP_DEFERRED_LIMIT (default max_diagnostics: 256)
+    // 1. 260 raw-HTML warnings, one for each tag, followed by BD_CMP_DEFERRED_LIMIT (default max_diagnostics: 256)
     let def_buf = std.text.Builder.new()
-    for _ in 0u64..260u64 {
-        def_buf.push_str("<span>w</span> ")
+    for i in 0u64..260u64 {
+        def_buf.push_str("<s$i>w</s$i> ")
     }
     def_buf.push_str("\n\nSee [later-ref].\n\n")
     for _ in 0u64..40u64 {
@@ -485,12 +485,13 @@ test "compile_markdown never lets warnings suppress errors when max_diagnostics 
 
     // 2. 260 warnings followed by BD_CMP_OUTPUT_TOO_LARGE
     let out_buf = std.text.Builder.new()
-    for _ in 0u64..260u64 {
-        out_buf.push_str("<b>x</b> ")
+    for i in 0u64..260u64 {
+        out_buf.push_str("<b$i>x</b$i> ")
     }
     out_buf.push_str("\n\nExtra paragraph triggering output limit.\n")
     let out_opts = CompileOptions {
-        limits: CompileLimits { max_output_bytes: 4096u64, ..CompileLimits.default() },
+        // The first paragraph takes 6808 bytes, so only the second one is too much.
+        limits: CompileLimits { max_output_bytes: 6830u64, ..CompileLimits.default() },
         ..CompileOptions.default()
     }
     let out_page = compile_markdown("warn-out.md", out_buf.finish(), out_opts)
@@ -1196,7 +1197,7 @@ test "extraction regression: escaped asset extensions preserve targets and dedup
     assert page.links[1u64].kind == .Asset
     assert page.links[2u64].resolved_route == page.links[0u64].resolved_route
     assert page.links[3u64].kind == .InternalPage
-    assert page.links[3u64].resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/raw%252Epdf" })
+    assert page.links[3u64].resolved_route == .Some(bdocs.core.RoutePath { path: "/docs/sub/raw%252Epdf" })
     assert page.dependencies.len() == 2u64
     assert page.dependencies[0u64].path == "docs/sub/report.pdf"
     assert page.dependencies[1u64].path == "docs/sub/book.pdf"
@@ -1246,4 +1247,28 @@ test "each link records where its destination starts in the HTML" {
         at.push(page.html[last..std.bytes.find_byte(bytes, last, bytes.len(), '"')].clone())
     }
     assert at == ["x&amp;y.md", "p.png", "z.md", "q.png", "https://w.test/?a=1&amp;b", "mailto:me@x.test", "#h", "t.md"]
+}
+
+test "each HTML tag that readers see as text gets one warning with its number of uses" {
+    let doc = "# T\n\na<br>b <kbd>x</kbd><br>\n\n<table>\n<tr><td>1</td></tr>\n</table>\n\n| a |\n| - |\n| x<br>y<br/> |\n\n<!-- one -->\n\n</div>\n\n<!-- two -->"
+    let comp = MarkdownCompiler.new()
+    for _ in 0u64..2u64 {
+        let page = comp.compile_page("a.md", doc, CompileOptions.default())
+        assert ["${d.line}:${d.col} ${d.message}" for d in page.diagnostics] == [
+            "3:1 readers see the HTML tag '<br>' as text, because pages cannot contain HTML (4 times on this page)",
+            "3:1 readers see the HTML tag '<kbd>' as text, because pages cannot contain HTML",
+            "5:1 readers see the HTML tag '<table>' as text, because pages cannot contain HTML",
+            "13:1 readers see an HTML comment or declaration as text, because pages cannot contain HTML (2 times on this page)",
+            "15:1 readers see the HTML tag '<div>' as text, because pages cannot contain HTML",
+        ]
+        assert page.diagnostics[0u64].hint == .Some("use Markdown instead, or put it in backticks if readers should see it")
+        assert page.diagnostics[3u64].hint == .Some("remove it")
+    }
+    // Tags beyond the limit are dropped, and the ones that have a warning still count.
+    let limited = CompileOptions { limits: CompileLimits { max_diagnostics: 1u64 } }
+    let few = comp.compile_page("a.md", doc, limited)
+    assert few.diagnostics.len() == 1u64 && few.diagnostics[0u64].message.contains("'<br>'")
+        && few.diagnostics[0u64].message.contains("(4 times")
+    let long = comp.compile_page("a.md", "<${"x".repeat(5000u64)}>", CompileOptions.default())
+    assert long.diagnostics.len() == 1u64 && long.diagnostics[0u64].message.len() < 200u64
 }

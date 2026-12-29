@@ -38,7 +38,23 @@ priv fn names_no_file(target: str) -> bool {
     is_folder_name(last)
 }
 
-/// What a link in the page `from` points at. An image only ever points at an asset.
+/// The route of a relative link such as `../basics/` from the address of its own page. Other tools
+/// write these for sites where every page is a folder, and a browser reads them that way too.
+priv fn route_from_address(site: Site, lookup: Lookup, from: str, target: str) -> Option<str> {
+    let path = link_path(target)
+    let bytes: [u8] = path
+    if path.starts_with("/") || !path.ends_with("/") { return .None }
+    let (_, last) = split_folder(path[0u64..bytes.len() - 1u64].clone())
+    // `./` and `../` name no page, so they only ever mean the folder of the file.
+    if is_folder_name(last) { return .None }
+    let .Some(i) = lookup.all.files.get_cloned(file_route(from)) else { return .None }
+    let .Some(address) = site.pages[i].address else { return .None }
+    if !address.href.ends_with("/") { return .None }
+    .Some(bdocs.core.normalize_route_path("${address.route}/$path"))
+}
+
+/// What a link in the page `from` points at. An image only ever points at an asset. A relative link
+/// starts in the folder of its file. Only when nothing is there does [[route_from_address]] count.
 priv fn resolve_link(
     site: Site, lookup: Lookup, from: str, target: str, kind: bdocs.compiler.LinkKind, is_image: bool, route: str,
 ) -> Option<Target> {
@@ -53,7 +69,10 @@ priv fn resolve_link(
             return .None
         }
     }
-    find_wanted(lookup, site, wanted_link(from, target, route))
+    let found = find_wanted(lookup, site, wanted_link(from, target, route))
+    if found.is_some() || kind == .Asset { return found }
+    let .Some(other) = route_from_address(site, lookup, from, target) else { return .None }
+    find_wanted(lookup, site, Wanted { route: other, landing: true })
 }
 
 /// The fragment as a browser compares it with ids: percent-decoded, without any text directive.
@@ -95,10 +114,12 @@ priv fn has_anchor(page: PageSummary, anchor: str) -> bool {
     anchor.is_empty() || std.text.eq_ignore_ascii_case(anchor, "top") || page.has_heading(anchor)
 }
 
-/// Heading ids are lower case with hyphens, so `#Max_Size` most likely meant `#max-size`.
+/// Heading ids are lower case, so `#Max_Size` most likely meant `#max_size` or `#max-size`.
 priv fn anchor_hint(page: PageSummary, anchor: str) -> Option<str> {
-    let close = bdocs.compiler.slugify_heading(anchor)
-    if page.has_heading(close) { .Some("did you mean '#$close'?") } else { .None }
+    for close in [bdocs.compiler.slugify_heading(anchor), bdocs.compiler.slugify_heading(anchor.replace("_", "-"))] {
+        if page.has_heading(close) { return .Some("did you mean '#$close'?") }
+    }
+    .None
 }
 
 /// Checks the links of page `i` against every page and asset. Pages can be checked in any order
@@ -128,6 +149,12 @@ pub fn check_page_links(
             } else if found is .Some(.Draft { index }) {
                 code = "BD_SITE_BROKEN_LINK"
                 message = "'${link.target}' links to '${pages[index].source_path}', which is a draft"
+            } else if link.is_image && found.is_none()
+                && find_wanted(lookup, site, wanted_link(pages[i].source_path, link.target, route)) is .Some(.Page { index } | .Draft { index })
+            {
+                code = "BD_SITE_MISSING_ASSET"
+                message = "'${link.target}' is the page '${pages[index].source_path}', but an image needs an image file"
+                hint = .Some("to link to the page, leave out the '!'")
             } else if found.is_none() && link.kind == .Asset {
                 code = "BD_SITE_MISSING_ASSET"
                 message = "'${link.target}' does not match any file (looked for '$route')"

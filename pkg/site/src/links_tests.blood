@@ -253,3 +253,71 @@ test "a version or locale folder never hides a page's own address" {
     let locale = [("a.md", "[a](/en) [b](/en/)"), ("en.md", ""), ("en/index.md", "")]
     assert article(versioned(), locale, [], options) == "<p><a href=\"/en/\">a</a> <a href=\"/en/\">b</a></p>\n"
 }
+
+/// The address behind each link of the first file, or `-` for one that is reported.
+priv fn link_hrefs(config: bdocs.core.SiteConfig, files: [(str, str)], targets: [str]) -> Vec<str> {
+    let found: Vec<str> = []
+    for target in targets {
+        let all = [(files[k].0.clone(), if k == 0u64 { "[x]($target)" } else { files[k].1.clone() }) for k in 0u64..files.len()]
+        let shown = article(config, all, [], bdocs.compiler.CompileOptions.default())
+        found.push(if link_report(config, all, []).is_empty() { shown[12u64..shown.len() - 12u64].clone() } else { "-" })
+    }
+    found
+}
+
+test "relative links start in the folder of the page's file" {
+    let targets = ["features", "./features", "features/#a", "features?q=1#a", "features.md", "../intro", "../guide/features", "/guide/features", "guide/features"]
+    let config = bdocs.core.SiteConfig { base_path: "/docs", ..bdocs.core.SiteConfig.default() }
+    for name in ["guide/index.md", "guide/README.md", "guide/other.md"] {
+        let files = [(name.clone(), ""), ("guide/features.md", "## A"), ("intro.md", "")]
+        config.clean_urls = true
+        assert link_hrefs(config, files, targets) == [
+            "/docs/guide/features/", "/docs/guide/features/", "/docs/guide/features/#a", "/docs/guide/features/?q=1#a",
+            "/docs/guide/features/", "/docs/intro/", "/docs/guide/features/", "/docs/guide/features/", "-",
+        ]
+        config.clean_urls = false
+        assert link_hrefs(config, files, targets) == [
+            "/docs/guide/features.html", "/docs/guide/features.html", "/docs/guide/features.html#a", "/docs/guide/features.html?q=1#a",
+            "/docs/guide/features.html", "/docs/intro.html", "/docs/guide/features.html", "/docs/guide/features.html", "-",
+        ]
+    }
+    // A slug moves the page and not its file, so what its links mean stays the same.
+    let moved = [("guide/index.md", "---\nslug: /start\n---\n[x](features)"), ("guide/features.md", "")]
+    assert article(bdocs.core.SiteConfig.default(), moved, [], bdocs.compiler.CompileOptions.default()) == "<p><a href=\"/guide/features/\">x</a></p>\n"
+    // Each version and language finds its own pages.
+    let own = [("fr/v1/guide/index.md", ""), ("fr/v1/guide/features.md", ""), ("fr/v1/intro.md", ""), ("guide/features.md", ""), ("intro.md", "")]
+    assert link_hrefs(versioned(), own, ["features", "../intro"]) == ["/fr/legacy/1/guide/features/", "/fr/legacy/1/intro/"]
+}
+
+test "a relative link that ends in a slash can also start at the page's own address" {
+    let targets = ["../basics/", "../basics/#a", "../basics/#no", "../basics", "../basics.md", "./", "../", "/basics/", "../later/", "more/"]
+    let files = [
+        ("guide/intro.md", ""), ("guide/basics.md", "## A"), ("guide/later.md", "---\ndraft: true\n---\n"), ("guide/intro/more.md", ""),
+    ]
+    let config = bdocs.core.SiteConfig.default()
+    assert link_hrefs(config, files, targets) == ["/guide/basics/", "/guide/basics/#a", "-", "-", "-", "-", "-", "-", "-", "/guide/intro/more/"]
+    // Without clean URLs the address is `/guide/intro.html`, and a browser starts in `/guide/`.
+    config.clean_urls = false
+    assert link_hrefs(config, files, ["../basics/"]) == ["-"]
+    // The folder of the file always comes first.
+    let both = [files[0u64].clone(), files[1u64].clone(), ("basics.md", "")]
+    assert link_hrefs(bdocs.core.SiteConfig.default(), both, ["../basics/"]) == ["/basics/"]
+    // The address counts with the prefix of its version.
+    let old = [("v1/guide/intro.md", ""), ("v1/guide/basics.md", ""), ("guide/basics.md", "")]
+    assert link_hrefs(versioned(), old, ["../basics/"]) == ["/legacy/1/guide/basics/"]
+}
+
+test "an image that names a page says that it needs an image file" {
+    let pages = [page_at("guide/a.md", "![x](install.md) ![x](install) ![x](draft.md) ![x](none.md)"), page_at("guide/install.md", ""), page_at("guide/draft.md", "---\ndraft: true\n---\n")]
+    let config = bdocs.core.SiteConfig.default()
+    let site = plan_site(config, pages, [])
+    let found = [issue.diagnostic.clone() for issue in check_links(config, site, Lookup.new(site), pages)]
+    assert [d.code.clone() for d in found] == ["BD_SITE_MISSING_ASSET" for _ in 0u64..4u64]
+    assert [d.message.clone() for d in found] == [
+        "'install.md' is the page 'guide/install.md', but an image needs an image file",
+        "'install' is the page 'guide/install.md', but an image needs an image file",
+        "'draft.md' is the page 'guide/draft.md', but an image needs an image file",
+        "'none.md' does not match any file (looked for '/guide/none.md')",
+    ]
+    assert found[0u64].hint == .Some("to link to the page, leave out the '!'")
+}

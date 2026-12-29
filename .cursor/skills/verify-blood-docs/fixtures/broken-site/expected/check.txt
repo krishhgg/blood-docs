@@ -12,3 +12,5 @@ error[BD_SITE_BROKEN_ANCHOR] links.md:11:27: 'guides/install.md#Verify_It' needs
   hint: did you mean '#verify-it'?
 error[BD_SITE_MISSING_ASSET] links.md:15:19: 'files/manual.pdf' does not match any file (looked for '/files/manual.pdf')
 error[BD_SITE_MISSING_ASSET] links.md:17:22: 'images/missing.png' does not match any file (looked for '/images/missing.png')
+error[BD_SITE_MISSING_ASSET] links.md:19:21: 'guides/install.md' is the page 'guides/install.md', but an image needs an image file
+  hint: to link to the page, leave out the '!'

@@ -14,6 +14,8 @@ pub struct Frontmatter {
     pub toc: bool = true,
     pub toc_depth: Option<u64> = .None,
     pub tags: Vec<str> = [],
+    /// The names of all authors. This and the other fields that no page shows yet are `.None` when
+    /// they have another shape than expected, because a field without effect must not stop a build.
     pub author: Option<str> = .None,
     pub date: Option<str> = .None,
     pub canonical: Option<str> = .None,
@@ -750,6 +752,47 @@ priv fn yaml_expect_opt_str(
     doc.as_str_with(src, resolved)
 }
 
+/// The text of a field that no page shows yet, or nothing when it is not text.
+priv fn yaml_text(doc: yaml.Doc, src: [u8], id: yaml.NodeId, mut alias_budget: u64, line: u64) -> Option<str> fails { FrontmatterError } {
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if doc.kind(resolved) != .Scalar || doc.is_null_with(src, resolved) { return .None }
+    doc.as_str_with(src, resolved)
+}
+
+/// Adds an author to the names so far. The limit keeps a list of aliases from growing without end.
+priv fn add_author(mut names: Option<str>, name: Option<str>) {
+    let .Some(more) = name else { return }
+    let all = if names is .Some(before) { "$before, $more" } else { more.clone() }
+    if all.len() <= YAML_MAX_CUSTOM_VALUE_BYTES { names = .Some(all) }
+}
+
+/// One author: a text, or a mapping with a `name`.
+priv fn yaml_author(doc: yaml.Doc, src: [u8], id: yaml.NodeId, mut alias_budget: u64, line: u64) -> Option<str> fails { FrontmatterError } {
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if doc.kind(resolved) != .Map { return yaml_text(doc, src, resolved, mut alias_budget, line)? }
+    let cur = doc.first_child(resolved)
+    while cur is .Some(key) {
+        let .Some(value) = doc.next_child(resolved, key) else { break }
+        if doc.kind(key) == .Scalar && doc.as_str_with(src, key) == .Some("name") {
+            return yaml_text(doc, src, value, mut alias_budget, line)?
+        }
+        cur = doc.next_child(resolved, value)
+    }
+    .None
+}
+
+priv fn yaml_authors(doc: yaml.Doc, src: [u8], id: yaml.NodeId, mut alias_budget: u64, line: u64) -> Option<str> fails { FrontmatterError } {
+    let resolved = yaml_resolve_checked(doc, id, mut alias_budget, line)?
+    if doc.kind(resolved) != .Seq { return yaml_author(doc, src, resolved, mut alias_budget, line)? }
+    let names: Option<str> = .None
+    let cur = doc.first_child(resolved)
+    while cur is .Some(item) {
+        add_author(mut names, yaml_author(doc, src, item, mut alias_budget, line)?)
+        cur = doc.next_child(resolved, item)
+    }
+    names
+}
+
 priv fn yaml_expect_bool(
     doc: yaml.Doc,
     src: [u8],
@@ -905,7 +948,7 @@ priv fn parse_yaml_frontmatter(
         } else if key == "slug" {
             fm.slug = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "slug", content_start_line)?
         } else if key == "layout" {
-            fm.layout = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "layout", content_start_line)?
+            fm.layout = yaml_text(doc, bytes, val_node, mut alias_budget, content_start_line)?
         } else if key == "sidebar_label" {
             fm.sidebar_label = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "sidebar_label", content_start_line)?
         } else if key == "sidebar_position" {
@@ -962,15 +1005,15 @@ priv fn parse_yaml_frontmatter(
                 }
             }
         } else if key == "author" {
-            fm.author = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "author", content_start_line)?
+            fm.author = yaml_authors(doc, bytes, val_node, mut alias_budget, content_start_line)?
         } else if key == "date" {
-            fm.date = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "date", content_start_line)?
+            fm.date = yaml_text(doc, bytes, val_node, mut alias_budget, content_start_line)?
         } else if key == "canonical" {
-            fm.canonical = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "canonical", content_start_line)?
+            fm.canonical = yaml_text(doc, bytes, val_node, mut alias_budget, content_start_line)?
         } else if key == "og_image" {
-            fm.og_image = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "og_image", content_start_line)?
+            fm.og_image = yaml_text(doc, bytes, val_node, mut alias_budget, content_start_line)?
         } else if key == "openapi" {
-            fm.openapi = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "openapi", content_start_line)?
+            fm.openapi = yaml_text(doc, bytes, val_node, mut alias_budget, content_start_line)?
         } else if key == "badge" {
             fm.badge = yaml_expect_opt_str(doc, bytes, val_node, mut alias_budget, "badge", content_start_line)?
         } else {
@@ -1009,16 +1052,29 @@ priv fn toml_fm_expect_str(val: toml.Value, field: str, line: u64) -> str fails 
     }
 }
 
-priv fn toml_fm_expect_date_str(val: toml.Value, field: str, line: u64) -> str fails { FrontmatterError } {
+/// The text of a field that no page shows yet, or nothing when it is neither text nor a date.
+priv fn toml_text(val: toml.Value) -> Option<str> {
     match val {
-        .Str { v } => v.clone(),
-        .DateTime { raw, .. } => raw.clone(),
-        _ => fail FrontmatterError {
-            kind: .InvalidFieldType,
-            line,
-            message: "frontmatter field '$field' must be a string or TOML date",
-        },
+        .Str { v } => .Some(v.clone()),
+        .DateTime { raw, .. } => .Some(raw.clone()),
+        _ => .None,
     }
+}
+
+/// One author: a text, or a table with a `name`.
+priv fn toml_author(val: toml.Value) -> Option<str> {
+    let .Table { entries } = val else { return toml_text(val) }
+    for entry in entries {
+        if entry.key == "name" { return toml_text(entry.value) }
+    }
+    .None
+}
+
+priv fn toml_authors(val: toml.Value) -> Option<str> {
+    let .Array { items } = val else { return toml_author(val) }
+    let names: Option<str> = .None
+    for item in items { add_author(mut names, toml_author(item)) }
+    names
 }
 
 priv fn toml_fm_expect_bool(val: toml.Value, field: str, line: u64) -> bool fails { FrontmatterError } {
@@ -1117,7 +1173,7 @@ priv fn parse_toml_frontmatter(
                     } else if entry.key == "slug" {
                         fm.slug = .Some(toml_fm_expect_str(entry.value, "slug", content_start_line)?)
                     } else if entry.key == "layout" {
-                        fm.layout = .Some(toml_fm_expect_str(entry.value, "layout", content_start_line)?)
+                        fm.layout = toml_text(entry.value)
                     } else if entry.key == "sidebar_label" {
                         fm.sidebar_label = .Some(toml_fm_expect_str(entry.value, "sidebar_label", content_start_line)?)
                     } else if entry.key == "sidebar_position" {
@@ -1146,15 +1202,15 @@ priv fn parse_toml_frontmatter(
                             },
                         }
                     } else if entry.key == "author" {
-                        fm.author = .Some(toml_fm_expect_str(entry.value, "author", content_start_line)?)
+                        fm.author = toml_authors(entry.value)
                     } else if entry.key == "date" {
-                        fm.date = .Some(toml_fm_expect_date_str(entry.value, "date", content_start_line)?)
+                        fm.date = toml_text(entry.value)
                     } else if entry.key == "canonical" {
-                        fm.canonical = .Some(toml_fm_expect_str(entry.value, "canonical", content_start_line)?)
+                        fm.canonical = toml_text(entry.value)
                     } else if entry.key == "og_image" {
-                        fm.og_image = .Some(toml_fm_expect_str(entry.value, "og_image", content_start_line)?)
+                        fm.og_image = toml_text(entry.value)
                     } else if entry.key == "openapi" {
-                        fm.openapi = .Some(toml_fm_expect_str(entry.value, "openapi", content_start_line)?)
+                        fm.openapi = toml_text(entry.value)
                     } else if entry.key == "badge" {
                         fm.badge = .Some(toml_fm_expect_str(entry.value, "badge", content_start_line)?)
                     } else {

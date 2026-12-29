@@ -13,7 +13,7 @@ priv fn is_valid_html_id(id: str) -> bool {
     for i in 0u64..len {
         let b = bytes[i]
         if b < 0x80u8 {
-            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
             if !ok {
                 return false
             }
@@ -38,6 +38,10 @@ test "slugify_heading handles ASCII, punctuation, fallback, unsafe HTML chars, a
     assert slugify_heading("   !@#$%^&*()   ") == "section"
     assert slugify_heading("<h1>Unsafe & \"quoted\" 'single' #hash</h1>")
         == "h1-unsafe-quoted-single-hash-h1"
+    // Like GitHub, VitePress and Docusaurus, so links written for them keep working.
+    assert slugify_heading("<remote_write>") == "remote_write"
+    assert slugify_heading("The __init__ Method_") == "the-__init__-method_"
+    assert slugify_heading("a - _ - b") == "a-_-b"
     assert slugify_heading("null\x00byte\tline\nbreak\x7fend") == "null-byte-line-break-end"
 
     // Non-ASCII UTF-8 letters and digits are preserved rather than stripped to empty
@@ -110,6 +114,8 @@ test "property: IdRegistry never emits duplicate or invalid HTML IDs" {
         "BDocs Tab 1",
         "bdocs-tab",
         "bdocs-mermaid",
+        "remote_write",
+        "_",
         "日本語",
         "Café",
         "<h1>\"&'#</h1>",
