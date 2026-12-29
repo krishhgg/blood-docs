@@ -41,7 +41,7 @@ put("a/docs/index.md", "# Home\n\n[Next](next.md) ![x](x.svg)\n")
 put("a/docs/next.md", "# Next\n")
 put("a/docs/x.svg", "<svg/>")
 os.chmod("a/docs/x.svg", 0o600)
-assert build(0, cwd="a").startswith("Built 2 pages and 1 asset in dist: 4 files written")
+assert build(0, cwd="a").startswith("Built 2 pages and 1 asset in dist: 7 files written")
 for base, folders, names in os.walk("a/dist"):
     assert all(stat.S_IMODE(os.stat(os.path.join(base, n)).st_mode) == 0o755 for n in folders)
     assert all(stat.S_IMODE(os.stat(os.path.join(base, n)).st_mode) == 0o644 for n in names)

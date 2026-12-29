@@ -1,0 +1,78 @@
+namespace bdocs.cli
+
+// Writes the search index of a site. Browsers load `search.bin` from this folder, and it names the other
+// files to load for each query. pkg/search/FORMAT.md describes them all.
+
+/// Holds nothing but the index, so a page or an asset that wants a path here is refused.
+priv const SEARCH_FOLDER: str = "assets/bdocs-search"
+
+/// From here on, `search.bin` leaves too little of `DOWNLOAD_LIMIT` for some queries. On generated sites
+/// of 10,000 pages, no query was cut short at 158,000 bytes, and all of them at 250,000.
+priv const LARGE_SEARCH_ROOT: u64 = 180_000u64
+
+/// Builds the index from pages that are already compiled and adds its files to the site. Drafts and
+/// hidden pages are left out.
+priv fn add_search(
+    project: Project, pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan, workers: u64,
+    mut files: Vec<NewFile>, mut problems: Vec<bdocs.core.Diagnostic>,
+) needs { std.tasks.Tasks } fails { BuildStopped } {
+    if !project.config.search.enabled { return }
+    let taken = plan.outputs_in(SEARCH_FOLDER)
+    if !taken.is_empty() {
+        fail BuildStopped { problems: [
+            problem("BD_BUILD_OUTPUT_NAME", "${project.content.shown}/$source",
+                "this writes '$path', but '$SEARCH_FOLDER' is kept for the search index. Rename it, or set enabled = false under [search].")
+            for (source, path) in taken
+        ] }
+    }
+    let index = try { index_pages(pages, plan, workers)? } catch {
+        bdocs.search.TooManySections { sections } => fail stopped("BD_BUILD_SEARCH", project.config_shown,
+            "the site has $sections sections, more than the search index can hold. Set enabled = false under [search]."),
+    }
+    let saved = index.save_parallel(workers)
+    if large_root(project, index, saved.sizes.root) is .Some(warning) { problems.push(warning) }
+    for file in saved.files { files.push(new_text("$SEARCH_FOLDER/${file.name}", file.bytes.view_of(), project.config_shown)) }
+}
+
+priv fn index_pages(pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan, workers: u64) -> bdocs.search.Index
+    needs { std.tasks.Tasks } fails { bdocs.search.TooManySections } {
+    // One range of pages per worker, because the index keeps the order of its parts.
+    let n = std.num.clamp<u64>(workers, 1u64, std.num.max<u64>(pages.len(), 1u64))
+    let built = std.tasks.run_workers<Result<bdocs.search.IndexPart, bdocs.search.TooManySections>>(n) { w =>
+        let docs: Vec<bdocs.search.SearchDocument> = []
+        for i in pages.len() * w / n..pages.len() * (w + 1u64) / n {
+            if search_document(plan, i, pages[i]) is .Some(doc) { docs.push(doc) }
+        }
+        try bdocs.search.IndexPart.build(docs.view_of())
+    }
+    let parts = Vec.with_capacity<bdocs.search.IndexPart>(n)
+    for part in move built { parts.push(part?) }
+    bdocs.search.Index.from_parts(move parts)?
+}
+
+/// What search knows about page `i`, or nothing for a draft or a hidden page.
+priv fn search_document(plan: bdocs.site.Plan, i: u64, page: bdocs.compiler.CompiledPage) -> Option<bdocs.search.SearchDocument> {
+    let at = plan.site.pages[i]
+    let address = at.address?
+    if at.hidden { return .None }
+    let scope = plan.site.scopes[at.scope]
+    let doc = bdocs.search.SearchDocument.from_compiled_page(page, bdocs.search.PageOptions {
+        page_id: at.source_path.clone(),
+        route: address.href.clone(),
+        version: if scope.version is .Some(v) { plan.config.versions.versions[v].id.clone() } else { "" },
+        locale: if scope.locale is .Some(l) { plan.config.i18n.locales[l].code.clone() } else { "" },
+    })
+    // The site also names a page without a title or a heading.
+    if doc.title.is_empty() { doc.title = at.title.clone() }
+    .Some(doc)
+}
+
+priv fn large_root(project: Project, index: bdocs.search.Index, bytes: u64) -> Option<bdocs.core.Diagnostic> {
+    if bytes < LARGE_SEARCH_ROOT { return .None }
+    .Some(bdocs.core.Diagnostic {
+        severity: .Warning,
+        hint: .Some("set hidden: true on generated pages, which also takes them out of the navigation, or enabled = false under [search]"),
+        ..problem("BD_BUILD_SEARCH_LARGE", project.config_shown,
+            "the search index holds ${index.term_count()} different words from ${plural(index.page_count(), "page")}, so its first file takes ${bytes / 1_000u64} kB of the ${bdocs.search.DOWNLOAD_LIMIT / 1_000u64} kB that a search may load. Some searches will show only the best matches."),
+    })
+}

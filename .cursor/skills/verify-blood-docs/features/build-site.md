@@ -11,6 +11,7 @@ Run `blood-docs build` in a project folder and get a finished static site: linke
 - Never replaces or deletes a file it did not write, even one that appears or changes while the build runs. It stops, names the file and says what to do. It says that the output folder was not changed, still has the old site, has the new one or is mixed, and that is true. An output folder that is a link, that holds the content, or that would be read back as content is refused.
 - Refuses links out of the content folder or to hidden files, link loops, pipes, sockets, devices, file names that are not UTF-8, output names that Windows cannot store, and output folders whose names differ only in letter case.
 - Repairs what a killed or half undone build left behind. What it does not know in there stays, with the warning `BD_BUILD_LEFTOVER`, and the build finishes.
+- Writes the search index to `assets/bdocs-search/`, unless `[search]` has `enabled = false`. Drafts and hidden pages are not in it. A page or an asset that wants a path in that folder is refused. The build warns with `BD_BUILD_SEARCH_LARGE` when a site has so many different words that some searches will be cut short.
 - `--timings` prints the time spent in each stage.
 
 ## How to get to it (user POV)
@@ -19,7 +20,7 @@ Put Markdown in `docs/` and run `blood-docs build`, or `blood-docs build website
 
 ## Driving it with verify-blood-docs.sh
 
-After launch and doctor, run from the repository root as an unprivileged user with Python 3.8+ on Linux or macOS. The site driver writes the same site without the CLI, so the two folders must hold the same bytes.
+After launch and doctor, run from the repository root as an unprivileged user with Python 3.8+ on Linux or macOS. The site driver writes the same site without the CLI, so the two folders must hold the same bytes, except for the search index.
 
 ```sh
 (
@@ -33,15 +34,15 @@ cp -R "$SKILL/fixtures/site" "$ROOT/kestrel"
 cp -R "$SKILL/fixtures/broken-site" "$ROOT/broken"
 
 "$SCRIPT" drive build-site -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 15 files written, 0 unchanged, 0 removed.' | diff - "$EV/build-site.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 19 files written, 0 unchanged, 0 removed.' | diff - "$EV/build-site.stdout"
 test ! -s "$EV/build-site.stderr"
 "$SCRIPT" drive build-site-driver -- site-driver build "$SKILL/fixtures/site" "$EV/build-site-expected"
 mkdir -p "$EV/build-site-expected/guides/deploy/images"
 cp "$SKILL/fixtures/site/docs/guides/deploy/images/topology.svg" "$EV/build-site-expected/guides/deploy/images/"
-diff -r --exclude=.blood-docs-files "$EV/build-site-expected" "$ROOT/kestrel/dist"
+diff -r --exclude=.blood-docs-files --exclude=bdocs-search "$EV/build-site-expected" "$ROOT/kestrel/dist"
 
 "$SCRIPT" drive build-site-again -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 0 files written, 15 unchanged, 0 removed.' | diff - "$EV/build-site-again.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 0 files written, 19 unchanged, 0 removed.' | diff - "$EV/build-site-again.stdout"
 
 "$SCRIPT" drive --expect-exit 1 build-site-broken -- blood-docs build broken
 diff "$SKILL/fixtures/broken-site/expected/build.txt" "$EV/build-site-broken.stderr"
@@ -55,7 +56,11 @@ test ! -e "$ROOT/broken/dist"
 
 To measure a large site, write one with `bdocs-bench` or your own generator and run `blood-docs build DIR --timings`.
 
+`blood test pkg/cli -k search` checks the index of a built site: answers from the written files alone, versions and languages, no trace of drafts and hidden pages, the refused folder, and turning it off. [search.md](search.md) has the rest.
+
 ## Gotchas
+
+- Every file name of the search index but `search.bin` changes when anything that search can see changes. An open page that asks for a missing one must load `search.bin` again. An edit that search can't see, such as a link target, replaces none of them.
 
 - Files are not synced one by one. After a power loss, delete the output folder and build again.
 - A folder with no Markdown is an error, so a wrong path cannot empty a site.

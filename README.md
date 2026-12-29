@@ -44,9 +44,10 @@ This reads `docs/` and writes `dist/`. Give a project folder to build another on
 - **What is deleted.** Only files that the list names for exactly that path, after their contents were read again. Anything else in a `.blood-docs-stage` folder stays there with a warning, and the build goes on. That can be a file that a killed build left half written, when its source changed since. Delete it if it is not yours.
 - **Limits of that protection.** On Linux, changes go through open folders, so a folder that becomes a link cannot lead them elsewhere. On macOS and Windows, or without `/proc`, a very short time is left between the check of a folder and its use. On disks without hard links, a file that appears at the path of a new page in that moment can be replaced, and so can the file list where the system cannot swap two files. Do not save files inside `.blood-docs-stage`: one that changes in the moment in which it is deleted is lost.
 - **Folder names.** Folders whose names differ only in the case of the letters A to Z are refused, because macOS and Windows treat them as one. Names that differ in the case of other letters, or in how an accent is stored, are not noticed yet.
+- **Search.** The build writes a search index to `assets/bdocs-search/`, without drafts and hidden pages. The pages have no search box yet. To leave the index out, set `enabled = false` under `[search]`.
 - **Power loss.** Files are not synced to disk one by one. After a power loss some can be empty or cut short. Delete the output folder and build again.
 
-Every build compiles every page. Search, OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
+Every build compiles every page. OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
 
 ## Build a page
 

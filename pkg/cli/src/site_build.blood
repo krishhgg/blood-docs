@@ -10,6 +10,7 @@ priv struct Timings {
     plan: u64 = 0u64,
     links: u64 = 0u64,
     render: u64 = 0u64,
+    search: u64 = 0u64,
     write: u64 = 0u64,
 }
 
@@ -310,8 +311,11 @@ priv fn build_site(args: SiteArgs, mut problems: Vec<bdocs.core.Diagnostic>, mut
     let rendered = render_site(project, content, pages, plan, workers)?
     let t4 = std.sys.Clock.now()
     times.render = t4 - t3
+    add_search(project, pages, plan, workers, mut rendered, mut problems)?
+    let t5 = std.sys.Clock.now()
+    times.search = t5 - t4
     let published = write_site(project, move rendered, workers, mut problems)?
-    times.write = std.sys.Clock.now() - t4
+    times.write = std.sys.Clock.now() - t5
     let written = 0u64
     for page in plan.site.pages {
         if page.address.is_some() { written += 1u64 }
@@ -357,7 +361,7 @@ priv fn format_timings(times: Timings) -> str {
     let out = std.text.Builder.new()
     let rows: Vec<(str, u64)> = [
         ("find", times.find), ("read", times.read), ("compile", times.compile), ("plan", times.plan),
-        ("check links", times.links), ("render", times.render), ("write", times.write),
+        ("check links", times.links), ("render", times.render), ("search", times.search), ("write", times.write),
     ]
     for (name, ns) in rows {
         let tenths = (ns + 50_000u64) / 100_000u64

@@ -18,7 +18,7 @@ Find the section of a documentation site that answers a query, despite typos, ac
 
 - Site tooling calls `SearchDocument.from_compiled_page`, `Index.build`, `Index.put`, `Index.remove`, `Index.search` and `Index.save` from `bdocs.search`. [FORMAT.md](../../../../pkg/search/FORMAT.md) describes the saved files.
 - `bdocs-search --docs DIR --queries FILE` judges ranking over any folder of `.md` and `.mdx` files.
-- `blood-docs` has no search command yet.
+- `blood-docs build` writes the saved files to `assets/bdocs-search/` in the finished site. The page part of a result's route is the address of the page, with the base path. There is no search box in the pages yet. See [build-site.md](build-site.md).
 
 ## Driving it with verify-blood-docs.sh
 
