@@ -1,0 +1,382 @@
+namespace bdocs.cli
+
+// Somebody else works in the output folder during a build. Whatever they do and wherever the build
+// fails or is killed, the rules at the top of `output_folder.blood` must hold.
+//
+// They act right before a step of the build, inside the moment between its last look and the step. The
+// system has no call that looks and acts at once for a path that is checked and then used, nor for
+// deleting a file, so without `/proc` and in the stage they act right after a step instead.
+
+/// What somebody does at one step.
+@derive(std.Show)
+priv struct Act {
+    step: u64,
+    kind: u64,
+    /// Below the output folder.
+    path: str,
+    is_late: bool,
+    /// In everything they write, or in its name.
+    mark: str,
+}
+
+@derive(std.Show)
+priv struct Trouble {
+    root: str,
+    acts: Vec<Act>,
+    /// The step that fails, or 0. A write that fails still writes a part.
+    fails_at: u64,
+    is_killed: bool,
+}
+
+/// Counts the changes to the disk like `Faults`, and lets somebody act at some of them.
+priv layer Actor(trouble: Trouble): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        // Nobody acts right after it, since two who write to one open file at once have no order.
+        let _ = before_step(count, trouble)?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let n = match try before_step(count, trouble) {
+            .Ok(n) => n,
+            .Err(err) => {
+                if is_step(count, trouble.fails_at) { std.sys.Fs.write_all(fd, bytes[0u64..bytes.len() * (trouble.fails_at % 7u64) / 7u64])? }
+                fail err
+            },
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+        act_at(trouble, n, true)
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        let n = before_step(count, trouble)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+        act_at(trouble, n, true)
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let n = before_step(count, trouble)?
+        std.sys.Fs.rename(from, to)?
+        act_at(trouble, n, true)
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let n = before_step(count, trouble)?
+        std.sys.Fs.link_os(from, to)?
+        act_at(trouble, n, true)
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let n = before_step(count, trouble)?
+        std.sys.Fs.exchange(from, to)?
+        act_at(trouble, n, true)
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let n = before_step(count, trouble)?
+        std.sys.Fs.remove(path)?
+        act_at(trouble, n, true)
+    }
+    ..
+}
+
+priv fn is_step(count: std.sync.Shared<std.sync.Mutex<u64>>, n: u64) -> bool { std.sync.Shared.with_mutex<u64, bool>(count, { mut c => c == n }) }
+
+priv fn before_step(count: std.sync.Shared<std.sync.Mutex<u64>>, trouble: Trouble) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.sync.Shared.with_mutex<u64, u64>(count, { mut c =>
+        c += 1u64
+        c
+    })
+    let is_dead = trouble.is_killed && n > trouble.fails_at
+    if !is_dead { act_at(trouble, n, false) }
+    if n == trouble.fails_at || is_dead { fail std.sys.io_of(std.os.EIO, "") }
+    n
+}
+
+priv fn act_at(trouble: Trouble, n: u64, is_late: bool) needs { std.sys.Fs } {
+    for act in trouble.acts {
+        // What they cannot do does not happen.
+        if act.step != n || act.is_late != is_late { continue }
+        // The note says that they did write something.
+        if (try do_act(trouble.root, act)).is_ok() && (try find_mark(trouble.root, act.mark)) is .Ok(true) { let _ = (try std.sys.Fs.write_atomic("${trouble.root}/note-${act.mark}", "")).is_ok() }
+    }
+}
+
+priv fn do_act(root: str, act: Act) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dist = "$root/p/dist"
+    let at = "$dist/${act.path}"
+    let folder = std.path.parent(at) ?? dist
+    // They do not go through their own link, and do not destroy their own work.
+    if std.sys.Fs.resolve(folder)? != folder || has_mark(at) { return }
+    let st = try std.sys.Fs.lstat(at)
+    match act.kind {
+        0u64 => if !(st is .Ok(found) && found.kind is .Dir) { std.sys.Fs.write_atomic(at, act.mark)? },
+        1u64 => {
+            let fd = std.sys.Fs.open(at, .ReadWrite)?
+            let written = try std.sys.Fs.write_all(fd, act.mark)
+            std.sys.Fs.close(move fd)?
+            written?
+        },
+        // As long as before, with the old time.
+        2u64 => {
+            let was = st?
+            if was.kind != .File || was.len < act.mark.len() { return }
+            let fd = std.sys.Fs.open(at, .ReadWrite)?
+            let written = try std.sys.Fs.write_all(fd, act.mark)
+            std.sys.Fs.close(move fd)?
+            written?
+            std.sys.Fs.set_times(at, .Omit, .At(was.modified))?
+        },
+        3u64 => if st?.kind is .File { std.sys.Fs.remove(at)? },
+        4u64 => {
+            std.sys.Fs.rename(at, "$root/aside-${act.mark}")?
+            std.sys.Fs.symlink("$root/outside", at)?
+        },
+        // A name of theirs, with nothing in the file or with contents that a build writes too.
+        5u64 => std.sys.Fs.write_atomic("$folder/${act.mark}", if act.step % 2u64 == 0u64 { "" } else { "one" })?,
+        6u64 => std.sys.Fs.create_dir(at)?,
+        _ => if st?.kind is .Dir {
+            std.sys.Fs.rename(at, "$root/aside-${act.mark}")?
+            std.sys.Fs.write_atomic(at, act.mark)?
+        },
+    }
+}
+
+/// Whether somebody wrote the file at `path`, or one in this folder.
+priv fn has_mark(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return false }
+    if path.contains("mark-") { return true }
+    match st.kind {
+        .File => (try std.sys.Fs.read(path)) is .Ok(bytes) && std.text.from_utf8_lossy(bytes).contains("mark-"),
+        .Dir => (try std.sys.Fs.list(path)) is .Ok(entries) && entries.any({ e => has_mark("$path/${e.name}") }),
+        _ => true,
+    }
+}
+
+/// Every path below `dir` that somebody made or wrote, without following links.
+priv fn marked(dir: str, path: str, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("$dir/$path")? {
+        let at = if path.is_empty() { entry.name.clone() } else { "$path/${entry.name}" }
+        if entry.kind is .Dir { marked(dir, at, mut found)? } else if has_mark("$dir/$at") { found.push(at) }
+    }
+}
+
+/// Numbers that look random but are the same in every run.
+priv fn pick(seed: u64, what: str, n: u64) -> u64 {
+    let bytes = bdocs.graph.Digest.from_str("$seed $what").bytes
+    (bytes[0].to_u64() * 65_536u64 + bytes[1].to_u64() * 256u64 + bytes[2].to_u64()) % n
+}
+
+/// `swap:PATH` and `old:PATH` stand for the names that the stage has for a file.
+priv const PLACES: [str; 26] = [
+    "a.txt", "b.txt", "index.html", "sub", "sub/gone", "sub/gone/index.html", "sub/kept/index.html", "sub/kept", "fresh", "fresh/x.txt", "fresh/deep/é.txt", "fresh/deep",
+    "sub/new.txt", LIST_NAME, STAGE_NAME, ".blood-docs-stage/new", ".blood-docs-stage/old", ".blood-docs-stage/new/a.txt", ".blood-docs-stage/new/fresh/x.txt",
+    ".blood-docs-stage/new/fresh", "old:sub/gone/index.html", ".blood-docs-stage/both", ".blood-docs-stage/after", ".blood-docs-stage/swap", "swap:a.txt", "old:a.txt",
+]
+
+priv fn real_place(place: str) -> str {
+    for folder in ["swap", "old"] {
+        if place.starts_with("$folder:") { return "$STAGE_NAME/$folder/${key_of(place[folder.len() + 1u64..place.len()])}" }
+    }
+    place.clone()
+}
+
+priv fn make_trouble(seed: u64, root: str, is_plain: bool) -> Trouble {
+    let fails_at = if pick(seed, "fails", 3u64) == 0u64 { 0u64 } else { pick(seed, "when", 75u64) + 1u64 }
+    let acts: Vec<Act> = []
+    for n in 0u64..1u64 + pick(seed, "acts", 3u64) {
+        let path = real_place(PLACES[pick(seed, "place $n", PLACES.len())])
+        acts.push(Act {
+            step: pick(seed, "step $n", 70u64) + 1u64,
+            kind: pick(seed, "kind $n", 8u64),
+            path: path.clone(),
+            // Where names cannot be swapped, which a failed swap looks like, the list has such a moment too.
+            is_late: is_plain || path.starts_with(STAGE_NAME) || path == LIST_NAME && fails_at > 0u64,
+            mark: "mark-$n",
+        })
+    }
+    Trouble { root: root.clone(), acts, fails_at, is_killed: pick(seed, "killed", 2u64) == 0u64 }
+}
+
+priv fn write_docs(root: str, is_second: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$root/p/docs/index.md", "# Home")?
+    put("$root/p/docs/sub/kept.md", "# Kept")?
+    put("$root/p/docs/a.txt", if is_second { "two" } else { "one" })?
+    if !is_second { return put("$root/p/docs/sub/gone.md", "# Gone")? }
+    if std.sys.Fs.exists("$root/p/docs/sub/gone.md")? { std.sys.Fs.remove("$root/p/docs/sub/gone.md")? }
+    put("$root/p/docs/b.txt", "new")?
+    put("$root/p/docs/sub/new.txt", "new")?
+    put("$root/p/docs/fresh/x.txt", "")?
+    put("$root/p/docs/fresh/deep/é.txt", "deep")?
+}
+
+/// Files of a site as `path = contents`.
+priv fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [l.clone() for l in tree(dir)? if !l.ends_with("/") && !l.starts_with(".blood-docs")] }
+
+/// The place in the site that a place in the stage stands for, or "" for all of them.
+priv fn place_of(path: str) -> str {
+    if !path.starts_with(STAGE_NAME) { return path.clone() }
+    for place in PLACES { if place.contains(":") && path.starts_with(real_place(place)) { return place[std.bytes.find_byte(place, 0u64, place.len(), ':') + 1u64..place.len()].clone() } }
+    let start = "$STAGE_NAME/new/".len()
+    if path.len() > start { path[start..path.len()].clone() } else { "" }
+}
+
+/// Returns what is wrong after one build with trouble, or "".
+priv fn try_trouble(root: str, seed: u64, is_plain: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let dist = "$root/p/dist"
+    for entry in std.sys.Fs.list(root)? { if entry.name != "clean" { std.sys.Fs.remove_tree("$root/${entry.name}")? } }
+    let is_first_build = pick(seed, "first", 3u64) == 0u64
+    write_docs(root, false)?
+    if is_first_build { std.sys.Fs.make_dir_all("$dist/sub")? } else if build(["$root/p"]) != "ok" { return "the old site was not built" }
+    write_docs(root, true)?
+    let old = files_in(dist)?
+    if !std.sys.Fs.exists("$root/clean")? && build(["$root/p", "--out", "$root/clean"]) != "ok" { return "the clean site was not built" }
+    let clean = tree("$root/clean")?
+    // Links lead to the same names with the same contents.
+    for line in files_in("$root/clean")? {
+        let parts = line.split(" = ")
+        put("$root/outside/${parts[0u64]}", parts[1u64])?
+    }
+    put("$root/outside/gone/index.html", "gone")?
+    let outside = tree("$root/outside")?
+
+    let trouble = make_trouble(seed, root, is_plain)
+    let said = provide { Actor(trouble) } { build_all(["$root/p"]) }
+    let first = "${said.result} ${said.warnings}"
+    let state = said.state
+    if tree("$root/outside")? != outside { return "something outside changed" }
+
+    // What the message says about the site is true, but for the places where somebody else was.
+    let want = match state {
+        .Unchanged | .Old => old,
+        .New => files_in("$root/clean")?,
+        .Mixed => [],
+    }
+    let now = files_in(dist)?
+    for line in want {
+        let is_theirs = trouble.acts.any({ act => line.starts_with(place_of(act.path)) })
+        if !is_theirs && !now.contains(line) { return "$state is not true for $line: $first" }
+    }
+    if state is .Unchanged && !trouble.acts.any({ act => act.path.starts_with(STAGE_NAME) }) && std.sys.Fs.exists("$dist/$STAGE_NAME")? { return "a stage is left: $first ${tree("$dist/$STAGE_NAME")?}" }
+
+    // What they saved is where they saved it, or the message says where it is. An edit that keeps the
+    // length and the time is only seen when the file is read, right before it would be deleted.
+    for act in trouble.acts {
+        if act.kind > 1u64 || trouble.is_killed || act.path.starts_with(STAGE_NAME) || !std.sys.Fs.exists("$root/note-${act.mark}")? { continue }
+        if trouble.acts.any({ other => other.mark != act.mark && (other.kind == 4u64 || other.kind == 7u64) }) { continue }
+        if !find_mark("$dist/${act.path}", act.mark)? && !first.contains("$dist/${act.path}:1:1: error: BD_BUILD_OUTPUT another version") {
+            return "${act.path} is not where they saved it: $first"
+        }
+    }
+
+    // Nothing they wrote is lost, and the next build finds all of it.
+    let theirs: Vec<str> = []
+    marked(dist, "", mut theirs)?
+    let _ = build(["$root/p"])
+    if tree("$root/outside")? != outside { return "something outside changed in the second build" }
+    let left: Vec<str> = []
+    marked(dist, "", mut left)?
+    if left != theirs { return "the second build changed what is theirs" }
+    for act in trouble.acts {
+        if std.sys.Fs.exists("$root/note-${act.mark}")? && !find_mark(root, act.mark)? { return "${act.mark} is lost: $first" }
+    }
+    // Every error asks to move something away. After that a build works, and its warnings name all that is
+    // left in a stage.
+    for _ in 0u64..12u64 {
+        let next = build_all(["$root/p"])
+        if next.result != "ok" {
+            if !follow(root, next.result)? { return "this message does not help: ${next.result}" }
+            continue
+        }
+        // An empty folder of theirs may stay.
+        if files_in(dist)? != files_in("$root/clean")? || std.sys.Fs.read_text("$dist/$LIST_NAME")? != std.sys.Fs.read_text("$root/clean/$LIST_NAME")? { return "the repaired site is not the clean one: $first" }
+        let stays: Vec<str> = []
+        marked(dist, "", mut stays)?
+        for path in stays { if !names(next.warnings, dist, path) { return "nobody names $path: ${next.warnings}" } }
+        return if next.warnings.is_empty() && tree(dist)?.any({ l => l.starts_with(STAGE_NAME) }) { "a stage is left without a word: $first" } else { "" }
+    }
+    "the folder stays locked: ${build(["$root/p"])}"
+}
+
+/// Whether a message names the path or a folder it is in.
+priv fn names(said: str, dist: str, path: str) -> bool {
+    let at = path.clone()
+    while !at.is_empty() {
+        if said.contains("$dist/$at:1:1") { return true }
+        at = parent_of(at)
+    }
+    false
+}
+
+/// Moves away what a message names, if it is theirs.
+priv fn follow(root: str, said: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dist = "$root/p/dist"
+    let is_moved = false
+    for line in said.split("\n") {
+        let named = line.split(":1:1:")[0u64]
+        // Without its list, nothing in the folder can be told from theirs.
+        if named == "$dist/$LIST_NAME" || line.contains("the output folder holds files that Blood Docs did not write") {
+            std.sys.Fs.remove_tree(dist)?
+            return true
+        }
+        if !named.starts_with("$dist/") || (try std.sys.Fs.lstat(named)) is .Err(_) { continue }
+        let is_empty = (try std.sys.Fs.lstat(named)) is .Ok(st) && st.kind is .Dir && std.sys.Fs.list(named)?.is_empty()
+        if !is_empty && !has_mark(named) { continue }
+        std.sys.Fs.rename(named, "$root/moved-${std.sys.Fs.list(root)?.len()}")?
+        is_moved = true
+    }
+    is_moved
+}
+
+priv fn find_mark(dir: str, mark: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind is .File { return std.text.from_utf8_lossy(std.sys.Fs.read(dir)?).contains(mark) }
+    if !std.sys.Fs.exists(dir)? { return false }
+    for entry in std.sys.Fs.list(dir)? {
+        let at = "$dir/${entry.name}"
+        if entry.name.starts_with("note-") { continue }
+        if entry.name.contains(mark) { return true }
+        if entry.kind is .Dir && find_mark(at, mark)? { return true }
+        if entry.kind is .File && (try std.sys.Fs.read(at)) is .Ok(bytes) && std.text.from_utf8_lossy(bytes).contains(mark) { return true }
+    }
+    false
+}
+
+/// Tries some seeds. `RULES_SEEDS=FROM:COUNT` in the environment tries others instead, and
+/// `RULES_SEEDS=SEED:1` repeats one.
+priv fn try_seeds(from: u64, is_plain: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let first = from
+    let count = 150u64
+    if std.sys.Env.var("RULES_SEEDS") is .Some(text) {
+        let parts = text.split(":")
+        assert parts.len() == 2u64
+        first = (try std.num.parse_u64(parts[0u64])).ok() ?? 0u64
+        count = (try std.num.parse_u64(parts[1u64])).ok() ?? 0u64
+        // The tests share the work.
+        if count > 1u64 { first += from }
+    }
+    let temp = std.r#test.TempDir.with_prefix("site_rules")?
+    defer { temp.close_quiet() }
+    let root = std.sys.Fs.resolve(temp.path())?
+    for seed in first..first + count {
+        let wrong = try_trouble(root, seed, is_plain)?
+        if wrong.is_empty() { continue }
+        let short = std.text.replace(wrong, "$root/p/dist/", "")
+        std.sys.Stdio.eprintln("RULES_SEEDS=$seed:1 is_plain=$is_plain ${make_trouble(seed, "", is_plain)}\n$short")
+        assert short.is_empty()
+    }
+}
+
+@tag("native")
+test "whatever somebody does during a build, nothing of theirs is lost, one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } { try_seeds(0u64, false)? }
+}
+
+@tag("native")
+test "whatever somebody does during a build, nothing of theirs is lost, two" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } { try_seeds(1_000_000u64, false)? }
+}
+
+@tag("native")
+test "whatever somebody does during a build without /proc, nothing of theirs is lost, one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker, PlainPaths } { try_seeds(2_000_000u64, true)? }
+}
+
+@tag("native")
+test "whatever somebody does during a build without /proc, nothing of theirs is lost, two" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker, PlainPaths } { try_seeds(3_000_000u64, true)? }
+}

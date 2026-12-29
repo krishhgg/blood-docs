@@ -83,7 +83,7 @@ priv fn follow_link(root: Folder, folder: FoundFolder, path: str, real: str, mut
 }
 
 /// Lists one folder. As content, it follows links, skips what is not content and refuses what
-/// cannot be read. As output, it lists everything that is not a folder, but not the stage, and
+/// cannot be read. As output, it lists everything that is not a folder, but not a stage, and
 /// follows nothing.
 priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out: Listing) needs { std.sys.Fs } {
     let shown = if folder.path.is_empty() { root.shown.clone() } else { "${root.shown}/${folder.path}" }
@@ -99,7 +99,7 @@ priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out
     if listing.entries.is_empty() && listing.invalid.is_empty() { out.empty.push(folder.path.clone()) }
     for entry in listing.entries {
         if if is_content { is_skipped(entry.name) } else { is_litter(entry.name) } { continue }
-        if !is_content && folder.path.is_empty() && entry.name == STAGE_NAME { continue }
+        if !is_content && folder.path.is_empty() && entry.name.starts_with(STAGE_NAME) { continue }
         let path = if folder.path.is_empty() { entry.name.clone() } else { "${folder.path}/${entry.name}" }
         let real = std.path.join(folder.real, entry.name)
         match entry.kind {
