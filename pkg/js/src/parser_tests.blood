@@ -133,6 +133,8 @@ test "expression and function errors have a position" {
         ("super.a", "1:1 `super` is only valid in a method"),
         ("async a\n=> b", "2:1 Expected `=>`"),
         ("a => {}()", "1:8 Unexpected `(`"),
+        ("a => {} ? b : c", "1:9 Unexpected `?`"),
+        ("[a = { b = 1 }] = c", "1:10 Only a destructuring pattern allows this in an object literal"),
         ("a => b ? c : d => ", "1:19 Unexpected end of input"),
         ("x = {a b}", "1:8 Expected `,` or `}`"),
         ("function eval() {}", "1:10 This name cannot be bound or assigned here"),
@@ -203,6 +205,16 @@ test "input over a limit gives one diagnostic and no tree" {
         assert nested.diagnostics[0u64].code == "BD_JS_LIMIT"
         assert parse("a.js", "${open.repeat(100u64)}a${close.repeat(100u64)}", ParseOptions {}).diagnostics.is_empty()
     }
+}
+
+test "chains have exact ranges" {
+    let src = "if (a) b; else if (c = d ? e : f ? g : h) i"
+    let tree = parse("a.js", src, ParseOptions {}).tree
+    let texts: Vec<str> = []
+    for id in 1u64..tree.len() {
+        if tree.node(id).kind is .If | .Conditional | .Assign { texts.push(tree.text(id, src).clone()) }
+    }
+    assert texts == ["f ? g : h", "d ? e : f ? g : h", "c = d ? e : f ? g : h", "if (c = d ? e : f ? g : h) i", src]
 }
 
 test "every pair of nested constructs stops at the limit" {
