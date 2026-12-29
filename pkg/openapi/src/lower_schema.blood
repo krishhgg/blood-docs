@@ -152,6 +152,7 @@ priv fn lower_schema(mut st: State, n: NodeRef, load: str -> Option<str>) -> Sch
         match key {
             "type" => {
                 if kind_of(st, c) == .Array && st.v31 {
+                    if node_of(st, c).count == 0 { report_error(mut st, c, "BD_OAS_VALUE", "`type` cannot be an empty list") }
                     for t in children_of(mut st, c) { add_type(mut st, t, mut s.types) }
                 } else {
                     add_type(mut st, c, mut s.types)

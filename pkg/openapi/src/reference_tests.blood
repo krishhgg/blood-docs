@@ -254,3 +254,9 @@ components:
         "11 `summary` must be a string, not an object",
     ]
 }
+
+test "a list of types cannot be empty" {
+    let r = load_schemas("\"A\":{\"type\":[]},\"B\":{\"type\":[\"string\"]}")
+    assert codes(r) == ["BD_OAS_VALUE"]
+    assert r.diagnostics[0].message == "`type` cannot be an empty list"
+}
