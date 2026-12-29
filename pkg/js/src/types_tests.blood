@@ -341,7 +341,9 @@ test "the search for a missing `>` never takes a list that ends for one that doe
             let src = "a < b, c<$row>()"
             let options = ParseOptions { typescript: true, jsx }
             assert show_both(src, options).contains("(Call (Instantiation c (TypeArgs ")
-            let p = parser_of(src, options)
+            let p = Parser {
+                src: src.clone(), nodes: [], module: true, jsx, typescript: true, max_depth: 512u64, guessed: Map.new(), unclosed: Set.new(), remembers: true,
+            }
             find_unclosed(mut p, 2u64)
             assert "$row: ${p.unclosed.contains(2u64)} ${p.unclosed.contains(8u64)}" == "$row: $finds false"
         }

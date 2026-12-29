@@ -358,20 +358,6 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
     bdocs.core.Diagnostic.error(error.code, error.message).with_location(path, line, col)
 }
 
-priv fn parser_of(src: str, options: ParseOptions) -> Parser {
-    Parser {
-        src: src.clone(),
-        nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
-        module: options.module,
-        jsx: options.jsx,
-        typescript: options.typescript,
-        max_depth: options.limits.max_depth,
-        guessed: Map.new(),
-        unclosed: Set.new(),
-        remembers: options.remember_guesses,
-    }
-}
-
 /// Parses a JavaScript module or script. `path` only labels the diagnostics.
 ///
 /// Bindings and regular expression patterns are not checked, so a program that declares a name
@@ -394,7 +380,17 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         let error = SyntaxError { at: 0u64, message: "Input exceeds the byte limit", code: "BD_JS_LIMIT" }
         return ParseResult { diagnostics: [to_diagnostic(path, b, error)] }
     }
-    let p = parser_of(src, options)
+    let p = Parser {
+        src: src.clone(),
+        nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
+        module: options.module,
+        jsx: options.jsx,
+        typescript: options.typescript,
+        max_depth: options.limits.max_depth,
+        guessed: Map.new(),
+        unclosed: Set.new(),
+        remembers: options.remember_guesses,
+    }
     match try parse_program(mut p) {
         .Ok(root) => ParseResult { tree: Tree { nodes: move p.nodes, root } },
         .Err(error) => ParseResult { diagnostics: [to_diagnostic(path, b, error)] },
