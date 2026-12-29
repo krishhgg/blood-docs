@@ -466,7 +466,7 @@ priv struct Plan {
     priv complete: bool,
 }
 
-priv fn plan(core: Core, v: View, text: str, budget: u64, sizes: SavedSizes) -> Plan {
+priv fn plan(core: Core, v: View, text: str, budget: u64, sizes: SavedSizes, results: u64) -> Plan {
     let tokens = tokens_new()
     tokens_add(mut tokens, text)
     let n = tokens.list.len()
@@ -525,7 +525,7 @@ priv fn plan(core: Core, v: View, text: str, budget: u64, sizes: SavedSizes) -> 
         i = end
     }
     let out = Plan { groups: [], files: [], bytes: 0u64, complete: true }
-    limit_cost(core, mut groups, budget, sizes, mut out)
+    limit_cost(core, mut groups, budget, sizes, results, mut out)
     out.groups = move groups
     out
 }
@@ -552,10 +552,10 @@ priv struct Guess {
 ///
 /// Where `sizes` are known, a term also has to fit in the download, and each file counts once. The
 /// first file is always loaded, because a query without any can't answer.
-priv fn limit_cost(core: Core, mut groups: Vec<Group>, budget: u64, sizes: SavedSizes, mut out: Plan) {
+priv fn limit_cost(core: Core, mut groups: Vec<Group>, budget: u64, sizes: SavedSizes, results: u64, mut out: Plan) {
     let limited = !sizes.postings.is_empty()
     let ranks = if limited && !core.by_page_id { saved_ranks(core) } else { [] }
-    let room = postings_room(sizes)
+    let room = postings_room(sizes, results)
     let guesses: Vec<Guess> = []
     for g in 0u64..groups.len() {
         let optional = groups[g].optional
@@ -896,7 +896,7 @@ priv enum Found {
 priv fn find(core: Core, query: SearchQuery, budget: u64, sizes: SavedSizes) -> Found {
     let v = scoped_view(core, query)
     if v.sections == 0u64 || query.limit == 0u64 { return .Hits { hits: [], complete: true } }
-    let planned = plan(core, v, query.text, budget, sizes)
+    let planned = plan(core, v, query.text, budget, sizes, query.limit)
     let unloaded: Vec<u32> = []
     for group in planned.groups {
         for part in group.parts {

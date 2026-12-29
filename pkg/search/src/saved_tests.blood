@@ -446,6 +446,9 @@ test "words in one file count once, and the best result always stays" {
     // Just enough for that file and every page file.
     sizes.limit = postings_file_end(sizes)
     assert index.search_as_saved(query, sizes).complete
+    // One result needs one page file at most, which leaves room for the words.
+    sizes.limit = sizes.root + sizes.postings[0].to_u64() + 2u64 * sizes.pages[0].to_u64()
+    assert postings_room(sizes, 1u64) >= sizes.postings[0].to_u64() && postings_room(sizes, 10u64) < sizes.postings[0].to_u64()
     sizes.limit = 0u64
     let least = index.search_as_saved(query, sizes)
     // All pages of the first page file, which is loaded anyway.
