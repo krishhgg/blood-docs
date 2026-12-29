@@ -110,18 +110,18 @@ pub struct StateHead {
 pub enum StatePart {
     Graph(bdocs.graph.Snapshot),
     Pages(Vec<SavedPage>),
-    /// These leave out links and headings.
-    Summaries(Vec<bdocs.site.PageSummary>),
     /// The keys in the graph belong to output files with these digests.
     Files { outputs: Vec<SavedOutput>, assets: Vec<SavedAsset> },
 }
 
-priv const STATE_PARTS: u64 = 4u64
+priv const STATE_PARTS: u64 = 3u64
 
 /// A state whose parts have not been read yet.
 pub struct State {
     head: StateHead,
-    body: std.bytes.Bytes,
+    bytes: std.bytes.Bytes,
+    /// Where the parts start in `bytes`.
+    body: u64,
 }
 
 /// The cache folder, locked for this build, with its pack: compiled pages in one file that only
@@ -310,16 +310,14 @@ priv fn decode_state(move bytes: std.bytes.Bytes) -> Option<State> {
     let sum: [u8] = std.hash.blake3(packed)
     if sum != all[header.len()..header.len() + 32u64] { return .None }
     let head = unpack_all<StateHead>(packed)?
-    let body = std.bytes.Bytes.with_capacity(all.len())
-    body.push_bytes(all[at + len..all.len()])
-    .Some(State { head, body })
+    .Some(State { head, bytes, body: at + len })
 }
 
 /// Part `k`, unless it is damaged.
 pub fn State.part(state: State, k: u64) -> Option<StatePart> {
     if k >= state.head.parts.len() { return .None }
     let at = state.head.parts[k]
-    let bytes = state.body.view_of()
+    let bytes = state.bytes.view_of()[state.body..state.bytes.len()]
     if at.start > bytes.len() || at.len > bytes.len() - at.start { return .None }
     let part = bytes[at.start..at.start + at.len]
     if bdocs.graph.Digest.from_bytes(part) != at.digest { return .None }

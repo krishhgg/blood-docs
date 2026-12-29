@@ -215,6 +215,12 @@ test "arguments are a folder, one output folder and no other options" {
     for args in bad { assert (try site_args(args.view_of())).is_err() }
 }
 
+priv fn format_list(lines: Vec<(str, bdocs.graph.Digest)>) -> str {
+    let list = ListText.new()
+    for (path, digest) in lines { list.add(path, digest) }
+    list.finish()
+}
+
 test "a file list reads back what it wrote and refuses any damage" {
     let one = bdocs.graph.Digest.from_str("one")
     let two = bdocs.graph.Digest.from_str("two")

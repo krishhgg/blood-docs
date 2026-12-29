@@ -48,6 +48,8 @@ priv struct OldFile {
 /// What a build finds in the output folder.
 priv struct OldSite {
     files: Map<str, OldFile>,
+    /// The text of its file list, or empty when there is none.
+    list: str,
     /// Folders that a killed build had emptied but not removed.
     empty: Vec<str>,
 }
@@ -71,17 +73,25 @@ priv fn stage_error(folder: Folder, err: std.sys.IoError) -> BuildStopped {
     stopped("BD_BUILD_WRITE", if err.path.is_empty() { folder.shown } else { err.path }, "cannot write the site (${err.kind})")
 }
 
-priv fn format_list(lines: Vec<(str, bdocs.graph.Digest)>) -> str {
-    let out = std.text.Builder.new()
-    out.push_str(LIST_HEADER)
-    for (path, digest) in lines {
-        out.push_str(digest.to_hex())
-        out.push_byte(' ')
-        out.push_str(path)
-        out.push_byte('\n')
-    }
-    let body = out.finish()
-    "$body${bdocs.graph.Digest.from_str(body).to_hex()}\n"
+/// A file list as it is being written.
+pub struct ListText {
+    text: str,
+}
+
+pub fn ListText.new() -> ListText { ListText { text: LIST_HEADER } }
+
+pub fn ListText.add(mut list: ListText, path: str, digest: bdocs.graph.Digest) {
+    std.enc.push_hex(mut list.text, digest.bytes, 32u64)
+    list.text.push(" ")
+    list.text.push(path)
+    list.text.push("\n")
+}
+
+pub fn ListText.finish(move list: ListText) -> str {
+    let sum = bdocs.graph.Digest.from_str(list.text)
+    std.enc.push_hex(mut list.text, sum.bytes, 32u64)
+    list.text.push("\n")
+    list.text
 }
 
 priv fn parse_digest(hex: str) -> Option<bdocs.graph.Digest> {
@@ -132,42 +142,43 @@ priv fn hash_open(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest
     bdocs.graph.Digest { bytes: hash.finish() }
 }
 
-/// The files in the output folder and the ones that a build wrote there.
-priv struct FoundOutput {
-    files: Vec<FoundFile>,
-    listed: Map<str, Listed>,
-    empty: Vec<str>,
+/// The file list of the output folder, with what it says when it can be read.
+priv struct OutputList {
+    text: str,
+    files: Option<Map<str, Listed>>,
 }
 
-/// Lists the output folder. Refuses it when it holds files but no list of them.
-priv fn find_output(out: Folder, workers: u64) -> FoundOutput needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
-    let code = "BD_BUILD_OUTPUT"
-    let found = walk(out, workers, false)
-    if !found.problems.is_empty() { fail BuildStopped { problems: found.problems } }
-    let files = Vec.with_capacity<FoundFile>(found.files.len())
-    let has_list = false
-    for file in move found.files {
-        if file.path == LIST_NAME { has_list = true } else if !file.path.starts_with("$STAGE_NAME/") { files.push(file) }
-    }
-    if !has_list {
-        if files.is_empty() { return FoundOutput { files, listed: Map.new(), empty: [] } }
-        fail stopped(code, out.shown, "the output folder holds files that Blood Docs did not write, such as '${files[0u64].path}'. Choose an empty folder with --out, or move them away.")
-    }
-    let text = (try std.sys.Fs.read_text(std.path.join(out.path, LIST_NAME))).ok() ?? ""
-    let .Some(listed) = parse_list(text) else {
-        fail stopped(code, "${out.shown}/$LIST_NAME", "this list of the files in the output folder is damaged or from another version, so nothing here can be replaced safely. Delete '${out.shown}' yourself and build again.")
-    }
-    // A killed build leaves its stage behind, which is not part of the old site.
-    let empty = [path.clone() for path in found.empty if path != STAGE_NAME && !path.starts_with("$STAGE_NAME/")]
-    FoundOutput { files, listed, empty }
+/// Nothing when there is no list.
+priv fn read_list(out: Folder) -> Option<OutputList> needs { std.sys.Fs } {
+    let path = std.path.join(out.path, LIST_NAME)
+    if (try std.sys.Fs.lstat(path)).is_err() { return .None }
+    let text = ""
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    if move read is .Some(found) { text = found }
+    let files = parse_list(text)
+    .Some(OutputList { text, files })
 }
 
 /// Refuses the output folder when it holds a file that a build did not write, or no longer as it
 /// was written. A file that still looks as it did for the digest in `saved` is not read again.
-priv fn check_output(out: Folder, move found: FoundOutput, workers: u64, saved: Vec<SavedOutput>) -> OldSite
+priv fn check_output(out: Folder, move found: Listing, move list: Option<OutputList>, workers: u64, saved: Vec<SavedOutput>) -> OldSite
     needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
-    let files = move found.files
-    let listed = move found.listed
+    let code = "BD_BUILD_OUTPUT"
+    if !found.problems.is_empty() { fail BuildStopped { problems: found.problems } }
+    let files = Vec.with_capacity<FoundFile>(found.files.len())
+    for file in move found.files {
+        if file.path != LIST_NAME && !file.path.starts_with("$STAGE_NAME/") { files.push(file) }
+    }
+    let .Some(OutputList { text, files: names }) = move list else {
+        if files.is_empty() { return OldSite { files: Map.new(), list: "", empty: [] } }
+        fail stopped(code, out.shown, "the output folder holds files that Blood Docs did not write, such as '${files[0u64].path}'. Choose an empty folder with --out, or move them away.")
+    }
+    let .Some(listed) = move names else {
+        fail stopped(code, "${out.shown}/$LIST_NAME", "this list of the files in the output folder is damaged or from another version, so nothing here can be replaced safely. Delete '${out.shown}' yourself and build again.")
+    }
+    // A killed build leaves its stage behind, which is not part of the old site.
+    let empty = [path.clone() for path in found.empty if path != STAGE_NAME && !path.starts_with("$STAGE_NAME/")]
+
     let digests = Vec.filled<Option<bdocs.graph.Digest>>(files.len(), .None)
     let expected = Vec.filled<Option<bdocs.graph.Digest>>(files.len(), .None)
     let unread: Vec<u64> = []
@@ -193,7 +204,7 @@ priv fn check_output(out: Folder, move found: FoundOutput, workers: u64, saved: 
     for part in parts {
         for (i, digest) in part { digests[i] = digest }
     }
-    let old = OldSite { files: Map.with_capacity<str, OldFile>(files.len()), empty: move found.empty }
+    let old = OldSite { files: Map.with_capacity<str, OldFile>(files.len()), list: text, empty }
     for i in 0u64..files.len() {
         if listed.get_cloned(files[i].path) is .Some(want) && digests[i] is .Some(got) && (got == want.now || got == want.other) {
             old.files.insert(files[i].path.clone(), OldFile { digest: got, stamp: files[i].stamp, is_saved: digests[i] == expected[i] })
@@ -203,7 +214,7 @@ priv fn check_output(out: Folder, move found: FoundOutput, workers: u64, saved: 
     for file in files {
         if old.files.contains(file.path) { continue }
         let shown = "${out.shown}/${file.path}"
-        problems.push(problem("BD_BUILD_OUTPUT", shown, if listed.contains(file.path) {
+        problems.push(problem(code, shown, if listed.contains(file.path) {
             "this file changed after Blood Docs wrote it. Move your copy away or delete it, then build again."
         } else {
             "Blood Docs did not write this file. Move it away, or into the content folder to publish it, then build again."
@@ -315,24 +326,23 @@ priv fn remove_empty_folders(root: str, path: str, mut steps: Vec<Step>) needs {
 /// Switches the output folder from the old site to the new one. Until the last line, `steps` can
 /// take everything back. The list goes first and names the files of both sites, so a build that
 /// is killed in between still leaves only files the next build knows.
-priv fn switch_site(root: str, stage: str, old: OldSite, files: Vec<SiteFile>, removed: Vec<str>, mut steps: Vec<Step>)
+priv fn switch_site(root: str, stage: str, old: OldSite, files: Vec<SiteFile>, final_list: str, removed: Vec<str>, mut steps: Vec<Step>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let list = std.path.join(root, LIST_NAME)
-    let final_list = format_list([(f.path.clone(), f.digest) for f in files])
-    let lines: Vec<(str, bdocs.graph.Digest)> = []
+    let lines = ListText.new()
     for file in files {
-        if old.files.get_cloned(file.path) is .Some(was) && was.digest != file.digest { lines.push((file.path.clone(), was.digest)) }
-        lines.push((file.path.clone(), file.digest))
+        if old.files.get_cloned(file.path) is .Some(was) && was.digest != file.digest { lines.add(file.path, was.digest) }
+        lines.add(file.path, file.digest)
     }
     for path in removed {
-        if old.files.get_cloned(path) is .Some(was) { lines.push((path.clone(), was.digest)) }
+        if old.files.get_cloned(path) is .Some(was) { lines.add(path, was.digest) }
     }
     let both = std.path.join(stage, "both")
-    let _ = write_file(both, format_list(lines))?
-    if std.sys.Fs.exists(list)? {
+    let _ = write_file(both, lines.finish())?
+    if !old.list.is_empty() {
         // Unlike other files, the list may not be missing for even a moment, so rename over it.
         let backup = std.path.join(stage, "before")
-        let _ = write_file(backup, std.sys.Fs.read(list)?.view_of())?
+        let _ = write_file(backup, old.list)?
         std.sys.Fs.rename(both, list)?
         steps.push(.Replaced { path: list.clone(), backup })
     } else {
@@ -426,23 +436,31 @@ priv fn clear_stage(out: Folder, stage: str) needs { std.sys.Fs } fails { BuildS
     }
 }
 
+/// Files of the old site that the new one does not have, in path order.
+priv fn files_gone(old: OldSite, files: Vec<SiteFile>) -> Vec<str> {
+    let current = Set.new<str>()
+    for file in files { current.insert(file.path.clone()) }
+    let removed = [path.clone() for path in old.files.keys_view() if !current.contains(path)]
+    removed.sort()
+    removed
+}
+
 /// Replaces the site in `out` with `files`, which are in path order.
 priv fn replace_site(out: Folder, stage: str, old: OldSite, files: Vec<SiteFile>) -> Published needs { std.sys.Fs } fails { BuildStopped } {
     let done = Published { written: 0u64, unchanged: 0u64, removed: 0u64 }
-    let current = Set.new<str>()
+    let list = ListText.new()
+    let replaced = 0u64
     for file in files {
         if file.place == .Kept { done.unchanged += 1u64 } else { done.written += 1u64 }
-        current.insert(file.path.clone())
+        if old.files.contains(file.path) { replaced += 1u64 }
+        list.add(file.path, file.digest)
     }
-    let removed = [path.clone() for path in old.files.keys_view() if !current.contains(path)]
-    removed.sort()
+    let final_list = (move list).finish()
+    let removed = if replaced == old.files.len() { [] } else { files_gone(old, files) }
     done.removed = removed.len()
-    if done.written == 0u64 && removed.is_empty() && old.empty.is_empty() {
-        let list = (try std.sys.Fs.read_text(std.path.join(out.path, LIST_NAME))).ok()
-        if list == .Some(format_list([(f.path.clone(), f.digest) for f in files])) { return done }
-    }
+    if done.written == 0u64 && removed.is_empty() && old.empty.is_empty() && old.list == final_list { return done }
     let steps: Vec<Step> = []
-    if (try switch_site(out.path, stage, old, files, removed, mut steps)) is .Err(err) {
+    if (try switch_site(out.path, stage, old, files, final_list, removed, mut steps)) is .Err(err) {
         if (try undo(steps)) is .Err(again) {
             fail BuildStopped { is_mixed: true, problems: [
                 problem("BD_BUILD_WRITE", if err.path.is_empty() { out.shown } else { err.path }, "cannot switch to the new site (${err.kind})"),
