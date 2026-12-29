@@ -1,7 +1,28 @@
 namespace bdocs.cli
 
 pub fn help_text() -> str {
-    "Usage: blood-docs <command> [options]\n\nCommands:\n  build --page INPUT.md --out OUTPUT.html\n                   Render one standalone page in an existing directory\n  --help, -h       Show help\n  --version, -V    Show version\n\nExample:\n  blood-docs build --page docs/quickstart.md --out dist/quickstart.html\n"
+    """
+Usage: blood-docs <command> [options]
+
+Commands:
+  build [DIR] [--out DIR] [--timings]
+                   Build the site in project folder DIR (default: the current one)
+  build --page INPUT.md --out OUTPUT.html
+                   Render one standalone page in an existing directory
+  --help, -h       Show help
+  --version, -V    Show version
+
+A project folder holds blood-docs.toml, blood-docs.json or docs.json. The first one found is used,
+and without one every setting has its default. Content comes from src_dir (default: docs) and the
+site goes to out_dir (default: dist), both inside the project folder. --out is relative to the
+current folder. --timings adds the time spent in each stage.
+
+Examples:
+  blood-docs build
+  blood-docs build website --out public
+  blood-docs build --page docs/quickstart.md --out dist/quickstart.html
+
+"""
 }
 
 pub fn dispatch(args: [str]) -> (u8, str) {
@@ -57,7 +78,9 @@ pub fn main() -> u8 {
             if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
                 return write_output(help_text())
             }
-            return build_command(args[1..args.len()])
+            let rest = args[1..args.len()]
+            if args.contains("--page") { return build_command(rest) }
+            return provide { std.tasks.PoolTasks } { site_command(rest) }
         }
         let (code, output) = dispatch(args.view_of())
         if code == 0u8 {

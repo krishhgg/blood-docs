@@ -1,0 +1,175 @@
+namespace bdocs.cli
+
+priv const MAX_ASSET_BYTES: u64 = 1_073_741_824u64
+priv const MAX_DEPTH: u64 = 64u64
+priv const MAX_FILES: u64 = 1_000_000u64
+/// Folders or files a worker takes at a time.
+priv const BATCH: u64 = 16u64
+
+/// Entries that are not content: hidden files, except the two that static hosts look for, and
+/// folders that tools fill.
+priv fn is_skipped(name: str) -> bool {
+    if name == ".well-known" || name == ".nojekyll" { return false }
+    name.starts_with(".") || name == "node_modules" || is_litter(name)
+}
+
+/// Files that a file manager drops into any folder it shows.
+priv fn is_litter(name: str) -> bool {
+    name == ".DS_Store" || name == "Thumbs.db" || name == "desktop.ini"
+}
+
+/// A file below a root folder.
+priv struct FoundFile {
+    /// Relative to the root, with `/` separators.
+    path: str,
+    /// Where to open it. Differs from the root and `path` below a symbolic link.
+    real: str,
+}
+
+priv struct FoundFolder {
+    path: str,
+    real: str,
+    /// Folders whose links led here, to notice a link that leads back to one of them.
+    trail: Vec<str>,
+}
+
+priv struct Listing {
+    files: Vec<FoundFile>,
+    folders: Vec<FoundFolder>,
+    problems: Vec<bdocs.core.Diagnostic>,
+}
+
+priv fn is_within(path: str, folder: str) -> bool {
+    path == folder || path.starts_with(folder) && (folder.ends_with("/") || path.byte(folder.len()) == '/')
+}
+
+/// Follows a symbolic link in the content folder, which may only lead to another place inside it.
+priv fn follow_link(root: Folder, folder: FoundFolder, path: str, real: str, mut out: Listing) needs { std.sys.Fs } {
+    let shown = "${root.shown}/$path"
+    let code = "BD_BUILD_LINK"
+    let target = (try std.sys.Fs.resolve(real)).ok() ?? ""
+    let .Ok(st) = (try std.sys.Fs.lstat(target)) else {
+        out.problems.push(problem(code, shown, "this symbolic link leads nowhere"))
+        return
+    }
+    if !is_within(target, root.path) {
+        out.problems.push(problem(code, shown, "this symbolic link leads out of the content folder. Copy the file here instead."))
+        return
+    }
+    match st.kind {
+        .File => out.files.push(FoundFile { path: path.clone(), real: target }),
+        .Dir => {
+            let trail = folder.trail.clone()
+            trail.push(folder.real.clone())
+            for above in trail {
+                if is_within(above, target) {
+                    out.problems.push(problem(code, shown, "this symbolic link leads back to a folder that contains it"))
+                    return
+                }
+            }
+            out.folders.push(FoundFolder { path: path.clone(), real: target, trail })
+        },
+        .Symlink | .Other => out.problems.push(problem(code, shown, "this symbolic link leads to ${kind_name(st.kind)}")),
+    }
+}
+
+/// Lists one folder. As content, it follows links, skips what is not content and refuses what
+/// cannot be read. As output, it lists everything that is not a folder and follows nothing.
+priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out: Listing) needs { std.sys.Fs } {
+    let shown = if folder.path.is_empty() { root.shown.clone() } else { "${root.shown}/${folder.path}" }
+    let listing = try { std.sys.Fs.list_lossless(folder.real)? } catch {
+        err => {
+            out.problems.push(problem("BD_BUILD_READ", shown, "cannot list this folder (${err.kind})"))
+            return
+        },
+    }
+    if !listing.invalid.is_empty() {
+        out.problems.push(problem("BD_BUILD_NAME", shown, "this folder has a file whose name is not valid UTF-8. Rename it."))
+    }
+    for entry in listing.entries {
+        if if is_content { is_skipped(entry.name) } else { is_litter(entry.name) } { continue }
+        let path = if folder.path.is_empty() { entry.name.clone() } else { "${folder.path}/${entry.name}" }
+        let real = std.path.join(folder.real, entry.name)
+        match entry.kind {
+            .File => out.files.push(FoundFile { path, real }),
+            .Dir => out.folders.push(FoundFolder { path, real, trail: folder.trail.clone() }),
+            .Symlink if is_content => follow_link(root, folder, path, real, mut out),
+            .Other if is_content => out.problems.push(problem("BD_BUILD_SPECIAL_FILE", "${root.shown}/$path", "this is a pipe, socket or device, not a file")),
+            _ => out.files.push(FoundFile { path, real }),
+        }
+    }
+}
+
+/// Lists every file below `root`, sorted by path. Folders on one level are listed at the same time.
+priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { std.sys.Fs, std.tasks.Tasks } {
+    let all = Listing { files: [], folders: [], problems: [] }
+    let level: Vec<FoundFolder> = [FoundFolder { path: "", real: root.path.clone(), trail: [] }]
+    for depth in 0u64..MAX_DEPTH + 1u64 {
+        if level.is_empty() { break }
+        if depth == MAX_DEPTH || all.files.len() + level.len() > MAX_FILES {
+            all.problems.push(problem("BD_BUILD_LIMIT", root.shown, "there are more than $MAX_FILES files here, or folders more than $MAX_DEPTH deep"))
+            break
+        }
+        let next = Atomic.new(0u64)
+        let parts = std.tasks.run_workers<Listing>(std.num.min<u64>(workers, (level.len() + BATCH - 1u64) / BATCH)) { _ =>
+            let part = Listing { files: [], folders: [], problems: [] }
+            while claim(next, level.len()) is .Some((from, to)) {
+                for i in from..to { list_folder(root, level[i], is_content, mut part) }
+            }
+            part
+        }
+        level = []
+        for part in move parts {
+            all.files.append_move(move part.files)
+            level.append_move(move part.folders)
+            all.problems.append_move(move part.problems)
+        }
+    }
+    all.files.sort_unstable_by { a, b => a.path.cmp(b.path) }
+    all
+}
+
+/// Hands out the next batch of `0..total` to whichever worker asks first.
+priv fn claim(next: Atomic<u64>, total: u64) -> Option<(u64, u64)> {
+    let from = next.fetch_add(BATCH, .Relaxed)
+    if from >= total { return .None }
+    .Some((from, std.num.min<u64>(from + BATCH, total)))
+}
+
+/// Opens a regular file of at most `limit` bytes and returns its size.
+priv fn open_regular(path: str, limit: u64) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { PageError } {
+    // Links were followed while listing, so a link here appeared since then.
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        err => fail PageError { message: "cannot open the file (${err.kind})" },
+    }
+    errdefer { std.sys.Fs.close_quiet(move fd) }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        err => fail PageError { message: "cannot inspect the file (${err.kind})" },
+    }
+    if st.kind != .File { fail PageError { message: "this is ${kind_name(st.kind)}, not a file" } }
+    if st.len > limit { fail PageError { message: "the file is ${st.len} bytes. The limit is $limit." } }
+    (move fd, st.len)
+}
+
+/// Reads a whole page. A page that grows past the limit while it is read is refused too.
+priv fn read_source(path: str, limit: u64) -> str needs { std.sys.Fs } fails { PageError } {
+    let (fd, len) = open_regular(path, limit)?
+    let bytes = std.bytes.Bytes.with_capacity(len + 1u64)
+    // One byte more than expected: when it does not arrive, this was the whole file.
+    let first = try std.sys.Fs.read_at(fd, 0u64, len + 1u64, mut bytes)
+    if first is .Ok(got) && got > len {
+        // It grew after it was opened, so read it again as a file of any size up to the limit.
+        let again = try std.sys.Fs.read_regular_bounded_fd(fd, limit)
+        std.sys.Fs.close_quiet(move fd)
+        match move again {
+            .Err(err) => fail PageError { message: "cannot read the file (${err.kind})" },
+            .Ok(all) => { bytes = all },
+        }
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+        if first is .Err(err) { fail PageError { message: "cannot read the file (${err.kind})" } }
+    }
+    try { bytes.into_str()? } catch {
+        std.Malformed { at } => fail PageError { message: "invalid UTF-8 at byte $at" },
+    }
+}
