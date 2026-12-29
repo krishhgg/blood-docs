@@ -79,7 +79,8 @@ pub struct SavedPage {
     packed: PackedAt,
     /// Digest of the headings that links can name.
     anchors: bdocs.graph.Digest,
-    /// The compiler's warnings and the broken links, ready to print.
+    /// The compiler's warnings and the broken links. They name the page by `path`, since the next
+    /// command can start in another folder.
     problems: Vec<bdocs.core.Diagnostic>,
 }
 

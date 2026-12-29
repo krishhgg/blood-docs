@@ -14,9 +14,14 @@ priv layer FullPack: std.sys.Fs needs { std.sys.Fs } {
 
 /// Builds `/p` below `root` and returns every problem it prints, or "ok" lines of what it did.
 priv fn build_with(root: str, out: str, tool: Option<str>) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    build_as("$root/p", "$root/$out", tool)
+}
+
+/// The same for any way to write the two folders.
+priv fn build_as(dir: str, out: str, tool: Option<str>) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let problems: Vec<bdocs.core.Diagnostic> = []
     let times = Timings {}
-    let is_ok = match move try build_site(SiteArgs { dir: "$root/p", out: .Some("$root/$out") }, tool, mut problems, mut times) {
+    let is_ok = match move try build_site(SiteArgs { dir: dir.clone(), out: .Some(out.clone()) }, tool, mut problems, mut times) {
         .Ok(_) => true,
         .Err(stop) => {
             problems.append_move(move stop.problems)
@@ -30,8 +35,12 @@ priv fn build_with(root: str, out: str, tool: Option<str>) -> (bool, Vec<str>) n
 
 /// The outcome and the whole output folder of a build that starts from nothing.
 priv fn clean_build(root: str) -> (bool, Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    clean_build_as(root, "$root/p")?
+}
+
+priv fn clean_build_as(root: str, dir: str) -> (bool, Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if std.sys.Fs.exists("$root/clean")? { std.sys.Fs.remove_tree("$root/clean")? }
-    let (is_ok, lines) = build_with(root, "clean", .None)
+    let (is_ok, lines) = build_as(dir, "$root/clean", .None)
     (is_ok, lines, tree("$root/clean")?)
 }
 
@@ -56,7 +65,7 @@ priv fn random_page(mut r: std.rand.Rng) -> str {
 
 priv fn random_config(mut r: std.rand.Rng) -> str {
     let flag = if r.below(2u64) == 0u64 { "true" } else { "false" }
-    let theme = ["", "\n[theme]\naccent_light = \"#0${r.below(3u64)}5\"\n"][r.below(2u64)]
+    let theme = ["", "\n[theme]\naccent_light = \"#0${r.below(3u64)}5\"\n", "\n[theme]\naccent_light = \"url(x)\"\n"][r.below(3u64)]
     let nav = ["", "\n[nav]\nrepo_url = \"https://example.test/${r.below(2u64)}\"\n", "\n[[nav.header_links]]\nlabel = \"Link ${r.below(2u64)}\"\nhref = \"/g\"\n"][r.below(3u64)]
     let start = "title = \"Site ${r.below(2u64)}\"\n$theme$nav\n[markdown]\nstrict_links = ${if r.below(6u64) == 0u64 { "true" } else { "false" }}\n"
     "$start${["", "line_numbers = $flag\n", "syntax_highlight = $flag\n", "math = $flag\n", "toc_max_depth = 2\n"][r.below(5u64)]}"
@@ -80,6 +89,15 @@ priv fn random_edit(root: str, mut r: std.rand.Rng) needs { std.sys.Fs } fails {
         8u64 => put(asset, "asset ${r.below(3u64)}")?,
         9u64 => if std.sys.Fs.exists(asset)? { std.sys.Fs.remove(asset)? },
         10u64 => put("$root/p/blood-docs.toml", random_config(mut r))?,
+        // The same settings under another name.
+        11u64 => {
+            let accent = ["#005", "url(x)"][r.below(2u64)]
+            put("$root/p/blood-docs.toml", "title = \"Site 0\"\n\n[theme]\naccent_light = \"$accent\"\n\n[markdown]\nstrict_links = false\n")?
+            if r.below(2u64) == 0u64 {
+                std.sys.Fs.remove("$root/p/blood-docs.toml")?
+                put("$root/p/docs.json", "{\"title\": \"Site 0\", \"theme\": {\"accent_light\": \"$accent\"}, \"markdown\": {\"strict_links\": false}}")?
+            }
+        },
         _ => {},
     }
 }
@@ -112,7 +130,7 @@ priv fn copy_cache(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoEr
     for file in std.sys.Fs.list(from)? { std.sys.Fs.write_atomic("$to/${file.name}", std.sys.Fs.read("$from/${file.name}")?.view_of())? }
 }
 
-/// Edits a site at random. Builds in between fail or are killed at random points, and the cache is
+/// Edits a site at random and starts the builds in different ways. Builds in between fail or are killed at random points, and the cache is
 /// damaged or replaced by an old one now and then. Each finished build must leave the bytes and print
 /// the problems of a clean build that has no cache. Returns how many builds succeeded and how many
 /// were refused, or what went wrong.
@@ -122,6 +140,8 @@ priv fn try_random_edits(root: str, seed: u64, steps: u64) -> Result<(u64, u64),
     let refused = 0u64
     let cache = "$root/p/.blood-docs/cache"
     put("$root/p/docs/index.md", "# Home\n")?
+    std.sys.Fs.make_dir_all("$root/way")?
+    std.sys.Fs.symlink("$root/p", "$root/way/in")?
     put("$root/p/blood-docs.toml", "[markdown]\nstrict_links = false\n")?
     for step in 0u64..steps {
         for _ in 0u64..1u64 + r.below(2u64) { random_edit(root, mut r)? }
@@ -135,13 +155,16 @@ priv fn try_random_edits(root: str, seed: u64, steps: u64) -> Result<(u64, u64),
             let _ = provide { Faults(at, stays_down, can_swap) } { build_with(root, "dist", .Some("test")) }
         }
         let tool = if r.below(20u64) == 0u64 { "other" } else { "test" }
-        let (is_ok, lines) = build_with(root, "dist", .Some(tool))
-        let (want_ok, want_lines, want) = clean_build(root)?
+        // The same project, however the command names it, into one of two folders.
+        let dir = ["$root/p", "$root/p", "$root/./p/", "$root/p/docs/..", "$root/way/in"][r.below(5u64)].clone()
+        let out = "$root/${["dist", "dist", "dist", "other"][r.below(4u64)]}"
+        let (is_ok, lines) = build_as(dir, out, .Some(tool))
+        let (want_ok, want_lines, want) = clean_build_as(root, dir)?
         // A cache that no longer looks like one is left alone, with a warning.
         let others = [l.clone() for l in lines if !l.contains("BD_BUILD_CACHE")]
         if is_ok != want_ok || others != want_lines { return .Err("step $step printed\n${std.text.join(others, "\n")}\nand a clean build\n${std.text.join(want_lines, "\n")}") }
         if is_ok {
-            let got = tree("$root/dist")?
+            let got = tree(out)?
             if got != want {
                 let wrong = [l[0u64..std.num.min<u64>(l.len(), 60u64)].clone() for l in got if !want.contains(l)]
                 return .Err("step $step differs from a clean build:\n${std.text.join(wrong, "\n")}")

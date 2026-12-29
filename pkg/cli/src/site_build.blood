@@ -52,7 +52,8 @@ priv struct Page {
     packed: PackedAt,
     /// Digest of the headings that links can name.
     anchors: bdocs.graph.Digest,
-    /// What to print about its text and links.
+    /// What to print about its text and links, under its path in the content folder. How the command
+    /// names that folder can change with every build.
     problems: Vec<bdocs.core.Diagnostic>,
     /// This build compiled it.
     is_new: bool,
@@ -485,13 +486,12 @@ priv fn in_file(diag: bdocs.core.Diagnostic, shown: str) -> bdocs.core.Diagnosti
 
 /// Turns a page's issues into lines and columns. The source was dropped after compiling, so read
 /// it again, which only happens for a page with a problem.
-priv fn locate_issues(project: Project, file: FoundFile, page: Page, issues: Vec<bdocs.site.Issue>) -> Vec<bdocs.core.Diagnostic>
+priv fn locate_issues(file: FoundFile, page: Page, issues: Vec<bdocs.site.Issue>) -> Vec<bdocs.core.Diagnostic>
     needs { std.sys.Fs } {
     let source = if (try read_source(file.real, std.u64.MAX)) is .Ok((text, _)) { text } else { "" }
     let same = bdocs.graph.Digest.from_str(source) == page.source.digest
     let locator = bdocs.site.Locator.new()
-    let shown = "${project.content.shown}/${file.path}"
-    [in_file(if same { locator.locate(issue, source) } else { issue.diagnostic.clone() }, shown) for issue in issues]
+    [in_file(if same { locator.locate(issue, source) } else { issue.diagnostic.clone() }, file.path) for issue in issues]
 }
 
 /// Checks the links of every page that needs it and returns every problem of the site, with the
@@ -515,13 +515,12 @@ priv fn check_site(project: Project, mut site: Site, cache: Option<Cache>, worke
                 let i = todo[k]
                 let page = site.pages[i]
                 let file = site.content.pages[i]
-                let shown = "${project.content.shown}/${file.path}"
                 let found: Vec<bdocs.core.Diagnostic> = []
                 if page.compiled is .Some(at) {
-                    for diag in site.compiled[at].diagnostics { found.push(in_file(diag, shown)) }
+                    for diag in site.compiled[at].diagnostics { found.push(in_file(diag, file.path)) }
                 }
                 let issues = site.plan.link_issues(i)
-                if !issues.is_empty() { found.append_move(locate_issues(project, file, page, issues)) }
+                if !issues.is_empty() { found.append_move(locate_issues(file, page, issues)) }
                 part.push((i, found))
             }
         }
@@ -549,8 +548,10 @@ priv fn check_site(project: Project, mut site: Site, cache: Option<Cache>, worke
     }
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
-        for diag in page.problems { problems.push(diag.clone()) }
-        if by_page.get_cloned(i) is .Some(issues) { problems.append_move(locate_issues(project, site.content.pages[i], page, issues)) }
+        let file = site.content.pages[i]
+        let found = page.problems.clone()
+        if by_page.get_cloned(i) is .Some(issues) { found.append_move(locate_issues(file, page, issues)) }
+        for diag in found { problems.push(in_file(diag, "${project.content.shown}/${file.path}")) }
     }
     problems
 }

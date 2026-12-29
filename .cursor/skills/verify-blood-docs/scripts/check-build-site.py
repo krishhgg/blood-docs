@@ -198,6 +198,14 @@ assert broken.startswith("a/docs/index.md:3:8: error: BD_SITE_BROKEN_ANCHOR ")
 assert build(1, "a") == broken
 put("a/docs/next.md", "# Changed\n\n## Gone\n")
 
+# A warning about a page that did not change names the file from where this command was started.
+put("w/docs/index.md", "# Home\n\n<b>raw</b>\n")
+put("w/blood-docs.toml", "[markdown]\nstrict_links = false\n")
+for args, cwd, start in [(["w"], ".", "w/"), ([], "w", ""), ([".."], "w/docs", "../"), ([os.path.abspath("w")], ".", os.path.abspath("w") + "/"), (["w", "--out", "w/other"], ".", "w/"), (["w"], ".", "w/")]:
+    for _ in range(2):
+        result = subprocess.run([EXE, "build", *args], cwd=cwd, capture_output=True, check=True, timeout=60)
+        assert result.stderr.decode().startswith(f"{start}docs/index.md:3:1: warning: BD_MD_RAW_HTML "), (args, result.stderr)
+
 # A cache that is old, damaged, or from another program never changes the result.
 build(0, "a")
 shutil.copytree(cache, "old-cache")
