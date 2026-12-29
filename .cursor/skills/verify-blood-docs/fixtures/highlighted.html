@@ -1,0 +1,18 @@
+<h1>Highlighted code</h1>
+<pre class="bdocs-code"><code class="language-js"><span class="tok-cmt">// Every token class on the plain surface.</span>
+<span class="tok-kw">export async function</span> <span class="tok-fn">send</span>(<span class="tok-param">stream</span>: <span class="tok-ty">Stream</span>) {
+  <span class="tok-kw">const</span> <span class="tok-const">LIMIT</span> = <span class="tok-num">1_000</span>;
+  <span class="tok-kw">return</span> stream.<span class="tok-prop">name</span> + <span class="tok-str">"/orders"</span>;
+}
+<span class="tok-info">@@ -1,2 +1,2 @@</span>
+<span class="tok-del">- retries = 3</span>
+<span class="tok-add">+ retries = 5</span>
+</code></pre>
+<figure class="bdocs-figure"><figcaption>send.js</figcaption><pre class="bdocs-code bdocs-numbered"><code class="language-js"><span class="bdocs-line"><span class="tok-cmt">// The same classes on a highlighted line.</span></span>
+<span class="bdocs-line bdocs-line-hl"><span class="tok-kw">const</span> <span class="tok-const">A</span> = <span class="tok-num">1</span>; <span class="tok-cmt">// note</span> <span class="tok-str">"s"</span> <span class="tok-ty">T</span> <span class="tok-fn">f</span> <span class="tok-prop">p</span> <span class="tok-param">q</span> v <span class="tok-add">+</span> <span class="tok-del">-</span> <span class="tok-info">@@</span></span>
+<span class="bdocs-line"></span>
+<span class="bdocs-line"><span class="tok-fn">send</span>(<span class="tok-str">"a string that is long enough to need its own horizontal scroll bar on every screen this is tested on"</span>);</span>
+</code></pre></figure>
+<pre class="bdocs-code"><code class="language-toml"><span class="bdocs-line"><span class="tok-prop">listen</span> = <span class="tok-str">"127.0.0.1:7070"</span></span>
+<span class="bdocs-line bdocs-line-hl"><span class="tok-prop">retries</span> = <span class="tok-num">5</span></span>
+</code></pre>

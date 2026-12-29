@@ -52,34 +52,134 @@ priv fn print_routes(site: bdocs.site.Site, mut out: std.text.Builder) {
     }
 }
 
-priv fn print_issues(input: Input, site: bdocs.site.Site, mut out: std.text.Builder) {
-    for issue in site.issues {
-        let src = if issue.page is .Some(p) { input.sources[p].clone() } else { "" }
-        out.push_str(bdocs.core.format_diagnostic(issue.locate(src)))
+priv fn print_sidebar(tree: bdocs.site.NavTree, id: u64, indent: str, mut out: std.text.Builder) {
+    for child in tree.nodes[id].children {
+        let node = tree.nodes[child]
+        out.push_str("$indent${node.label} -> ${node.href.clone() ?? "no link"}\n")
+        print_sidebar(tree, child, "$indent  ", mut out)
+    }
+}
+
+priv fn print_outline(entries: [bdocs.compiler.TocEntry], indent: str, mut out: std.text.Builder) {
+    for entry in entries {
+        out.push_str("$indent${entry.text} -> #${entry.id}\n")
+        print_outline(entry.children.view_of(), "$indent  ", mut out)
+    }
+}
+
+priv fn neighbour(site: bdocs.site.Site, page: Option<u64>) -> str {
+    if page is .Some(i) { site.pages[i].title.clone() } else { "none" }
+}
+
+priv fn print_navigation(
+    input: Input, site: bdocs.site.Site, nav: bdocs.site.Navigation, lookup: bdocs.site.Lookup,
+    summaries: [bdocs.site.PageSummary], pages: [bdocs.compiler.CompiledPage], mut out: std.text.Builder,
+) {
+    out.push_str("sidebar\n")
+    for tree in nav.trees {
+        print_sidebar(tree, 0u64, "  ", mut out)
+    }
+    for i in 0u64..site.pages.len() {
+        if site.pages[i].address.is_none() {
+            continue
+        }
+        let trail = [c.label.clone() for c in nav.breadcrumbs(site, summaries, lookup, i)]
+        let place = nav.places[i]
+        out.push_str("\n${site.pages[i].source_path}\n  trail: ${std.text.join(trail, " > ")}\n")
+        out.push_str("  previous: ${neighbour(site, place.prev)}\n  next: ${neighbour(site, place.next)}\n")
+        print_outline(bdocs.site.page_outline(input.config, pages[i]).view_of(), "  ", mut out)
+    }
+}
+
+priv fn print_issues(input: Input, issues: [bdocs.site.Issue], mut out: std.text.Builder) {
+    let loc = bdocs.site.Locator.new()
+    let last: Option<u64> = .None
+    for issue in issues {
+        if issue.page != last {
+            loc = bdocs.site.Locator.new()
+            last = issue.page
+        }
+        let diag = if issue.page is .Some(p) { loc.locate(issue, input.sources[p]) } else { issue.diagnostic.clone() }
+        out.push_str(bdocs.core.format_diagnostic(diag))
         out.push_str("\n")
     }
+}
+
+/// Writes the finished site, checking every page against the NoScripts policy on the way.
+priv fn build(
+    folder: str, dest: str, plan: bdocs.site.Plan, pages: [bdocs.compiler.CompiledPage], mut out: std.text.Builder,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let clean = true
+    let buffer = html.Buffer.new()
+    for i in 0u64..pages.len() {
+        let .Some(at) = plan.site.pages[i].address else { continue }
+        plan.render_page(i, pages[i], mut buffer)
+        let document = buffer.to_str()
+        for diag in bdocs.compiler.verify_html_script_policy(document, .NoScripts) {
+            out.push_str("${at.output_path}: ${diag.message}\n")
+            clean = false
+        }
+        std.sys.Fs.make_dir_all(std.path.parent("$dest/${at.output_path}") ?? dest)?
+        std.sys.write_text("$dest/${at.output_path}", document)?
+        out.push_str("${at.output_path} ${document.len()}\n")
+    }
+    std.sys.Fs.make_dir_all("$dest/assets")?
+    std.sys.write_text("$dest/${plan.stylesheet.path}", plan.stylesheet.contents)?
+    out.push_str("${plan.stylesheet.path} ${plan.stylesheet.contents.len()}\n")
+    for asset in plan.site.assets {
+        let target = "$dest/${asset.address.output_path}"
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? dest)?
+        std.sys.Fs.write(target, std.sys.Fs.read("$folder/docs/${asset.source_path}")?)?
+        out.push_str("${asset.address.output_path}\n")
+    }
+    clean
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, bdocs.core.ConfigError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 2u64 || args[0u64] != "routes" {
-            std.sys.Stdio.eprintln("usage: site-driver routes SITE")
+        let mode = if args.len() > 0u64 { args[0u64].clone() } else { "" }
+        let wanted = if mode == "build" { 3u64 } else { 2u64 }
+        if args.len() != wanted || !(mode == "routes" || mode == "navigation" || mode == "check" || mode == "html" || mode == "build") {
+            std.sys.Stdio.eprintln("usage: site-driver routes|navigation|check|html SITE\n       site-driver build SITE OUT")
             return 2u8
         }
         let input = read_input(args[1u64])?
         let compiler = bdocs.compiler.MarkdownCompiler.new()
         let options = bdocs.compiler.CompileOptions.default()
-        let pages: Vec<bdocs.site.PageSummary> = []
+        let compiled: Vec<bdocs.compiler.CompiledPage> = []
         for i in 0u64..input.paths.len() {
-            pages.push(bdocs.site.PageSummary.from_page(
-                compiler.compile_page(input.paths[i], input.sources[i], options)))
+            compiled.push(compiler.compile_page(input.paths[i], input.sources[i], options))
         }
-        let site = bdocs.site.plan_site(input.config, pages.view_of(), input.assets.view_of())
+        let summaries = [bdocs.site.PageSummary.from_page(p) for p in compiled]
+        let plan = bdocs.site.Plan.new(input.config, summaries, input.assets.view_of())
         let out = std.text.Builder.new()
-        print_routes(site, mut out)
-        print_issues(input, site, mut out)
+        let issues = if mode == "routes" { plan.site.issues.clone() } else { plan.issues.clone() }
+        if mode == "routes" {
+            print_routes(plan.site, mut out)
+        } else if mode == "navigation" {
+            print_navigation(input, plan.site, plan.nav, plan.lookup, plan.summaries.view_of(), compiled.view_of(), mut out)
+        } else {
+            for i in 0u64..compiled.len() {
+                if mode == "html" && plan.site.pages[i].address is .Some(address) {
+                    let article = html.Buffer.new()
+                    bdocs.site.write_article(mut article, compiled[i], plan.site, plan.lookup)
+                    out.push_str("<!-- ${address.output_path} -->\n${article.to_str()}")
+                }
+                for issue in move plan.link_issues(i) {
+                    issues.push(issue)
+                }
+            }
+        }
+        print_issues(input, issues.view_of(), mut out)
+        let failed = false
+        for issue in issues {
+            failed = failed || issue.is_error()
+        }
+        if mode == "build" && !failed {
+            failed = !build(args[1u64], args[2u64], plan, compiled.view_of(), mut out)?
+        }
         std.sys.Stdio.write_out(out.finish())?
-        if site.has_errors() { 1u8 } else { 0u8 }
+        if failed { 1u8 } else { 0u8 }
     }
 }
