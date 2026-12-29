@@ -6,6 +6,7 @@ Find the section of a documentation site that answers a query, despite typos, ac
 
 - Results point to a section, name its page and rank in the same order every time.
 - Queries match exact words, inflections, prefixes, one or two typos, compounds, accented text and Chinese, Japanese and Korean.
+- A page about the query's words, by its title, comes before a short heading elsewhere. A long query drops its most common words rather than cost more.
 - A version or locale limits results and spelling corrections to that scope. Hidden and draft pages never appear.
 - `Index.save` gives files to publish. `SearchReader` opens the first one, names the others a query needs, answers exactly as the index does by its third call and refuses changed files.
 
