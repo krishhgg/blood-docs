@@ -308,6 +308,7 @@ priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
     let outputs = g.outputs.keys_view()
     buf.push_bytes(g.env_digest.bytes)
     buf.push_bytes(g.navigation.bytes)
+    buf.push_bytes(g.site.bytes)
     push_option(mut buf, g.built_navigation)
     for flag in [g.edges_changed, g.keys_stale, g.nav_stale] { push_flag(mut buf, flag) }
     // `by_path` is empty after a restore, so sort the nodes here.

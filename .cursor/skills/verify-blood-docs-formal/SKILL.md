@@ -108,4 +108,4 @@ The result names the first problem and the shortest steps to it. `wrong-output` 
 
 Every variant in [the runner](scripts/verify_graph.py) must produce its exact counterexample. If a source edit moves, update the text it replaces. If the model changes, explain the new state count in the pull request.
 
-Last verified graph commit `f7102201cc91e4ea5d918bcf25e225604ab3995a`.
+Last verified graph commit `e4bad781a8d73f7b876a9a69e6db2f5902ea64a3`.

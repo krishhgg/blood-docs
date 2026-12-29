@@ -34,6 +34,8 @@ pub struct OutputRecord {
 /// a tag before each option, and 32 raw bytes for each digest. Write the file atomically with a
 /// checksum, twice per build: after `plan_render` but before the first output is written or deleted,
 /// and after `commit`. With only the second one, a crash leaves files that no snapshot knows about.
+/// One save after `commit` is enough for a caller that also saves a digest of each output, and before
+/// the next build renders every page whose output no longer has that digest.
 /// If the caller also saves compiled pages, those must be on disk before a snapshot that lists them.
 /// If the version or checksum does not match, delete the output directory and start from
 /// `Graph.new`, since the list of old outputs is lost.
