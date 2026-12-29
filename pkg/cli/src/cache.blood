@@ -19,9 +19,9 @@ priv const IGNORE_NAME: str = ".gitignore"
 priv const IGNORE_ALL: str = "*\n"
 priv const PACK_PREFIX: str = "pages-"
 priv const PACK_MARK: str = "blood-docs pages "
-priv const PACK_HEADER: str = "blood-docs pages 1\n"
+priv const PACK_HEADER: str = "blood-docs pages 2\n"
 priv const STATE_MARK: str = "blood-docs state "
-priv const STATE_HEADER: str = "blood-docs state 1\n"
+priv const STATE_HEADER: str = "blood-docs state 2\n"
 /// File times are this coarse on some disks, so a file that changed this shortly before it was read
 /// could change again and look the same.
 priv const COARSEST_TIME_NS: i64 = 2_000_000_000i64
@@ -69,7 +69,7 @@ pub fn Seen.is_same(seen: Seen, stamp: Stamp) -> bool {
         && std.i64.saturating_add(std.num.max<i64>(stamp.modified, stamp.changed), COARSEST_TIME_NS) < seen.at
 }
 
-/// Where a compiled page is in the pack.
+/// Where something is in the pack.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct PackedAt {
     start: u64 = 0u64,
@@ -82,13 +82,18 @@ pub struct SavedPage {
     path: str,
     source: Seen,
     packed: PackedAt,
+    /// Its headings and links, which every page needs when links are checked again. They are read
+    /// without the page, which is about 25 times as large.
+    links: PackedAt,
     /// Digest of the headings that links can name.
     anchors: bdocs.graph.Digest,
     /// Digest of what search shows of its text, or none when no build had to know.
     searched: bdocs.graph.Digest,
-    /// The compiler's warnings and the broken links. They name the page by `path`, since the next
-    /// command can start in another folder.
+    /// The compiler's warnings. They name the page by `path`, since the next command can start in
+    /// another folder.
     problems: Vec<bdocs.core.Diagnostic>,
+    /// The broken links, in the same way.
+    broken: Vec<bdocs.core.Diagnostic>,
 }
 
 @derive(Eq, Show, bind.Pack)

@@ -22,12 +22,23 @@ priv fn check_search_folder(project: Project, plan: bdocs.site.Plan, mut problem
     }
 }
 
-/// Adds the files of the search index to the site. Drafts and hidden pages are left out.
-priv fn add_search(
-    project: Project, output: Output, mut site: Site, cache: Option<Cache>, old: OldSite, workers: u64,
-    mut files: Vec<NewFile>, mut problems: Vec<bdocs.core.Diagnostic>,
-) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
-    if !project.config.search.enabled { return }
+/// What the search index is made from.
+priv struct SearchWork {
+    /// Pages in the index. Drafts and hidden pages are left out.
+    shown: Vec<u64>,
+    /// What search knows of each page of the site, as far as something has read it already.
+    texts: Vec<Option<bdocs.search.SearchDocument>>,
+    input: bdocs.graph.Digest,
+    /// The files of the index in the output folder.
+    there: Vec<(str, bdocs.graph.Digest)>,
+    /// They were made from the same input.
+    is_kept: bool,
+}
+
+/// Finds out whether the site needs a new index. Nothing when search is off.
+priv fn plan_search(project: Project, mut site: Site, cache: Option<Cache>, old: OldSite, workers: u64) -> Option<SearchWork>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    if !project.config.search.enabled { return .None }
     let shown = [i for i in 0u64..site.pages.len() if site.plan.site.pages[i].address.is_some() && !site.plan.site.pages[i].hidden]
     let texts = Vec.filled<Option<bdocs.search.SearchDocument>>(site.pages.len(), .None)
     let unknown = [i for i in shown if site.pages[i].searched == bdocs.graph.Digest.none()]
@@ -42,7 +53,17 @@ priv fn add_search(
     for path in old.files.keys_view() {
         if path.starts_with(inside) && old.files.get_view(path) is .Some(file) { there.push((path.clone(), file.seen.digest)) }
     }
-    if site.search.input == input && site.search.files == files_digest(mut there) {
+    let is_kept = site.search.input == input && site.search.files == files_digest(mut there)
+    .Some(SearchWork { shown, texts, input, there, is_kept })
+}
+
+/// Adds the files of the search index to the site.
+priv fn add_search(
+    project: Project, output: Output, mut site: Site, cache: Option<Cache>, old: OldSite, move work: SearchWork, workers: u64,
+    mut files: Vec<NewFile>, mut problems: Vec<bdocs.core.Diagnostic>,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    let SearchWork { shown, texts, input, there, is_kept } = move work
+    if is_kept {
         for (path, digest) in there { files.push(kept_file(output, path, digest, project.config_shown)) }
     } else {
         let index = index_pages(project, site, shown, texts, cache, workers)?
@@ -62,10 +83,13 @@ priv fn add_search(
 /// What search knows of page `i` before the site gives it an address. Reads a page that this build
 /// did not compile from the cache, and nothing when the cache does not have it.
 priv fn read_text_of(site: Site, i: u64, cache: Option<Cache>, mut buf: std.bytes.Bytes) -> Option<bdocs.search.SearchDocument> needs { std.sys.Fs } {
-    let options = bdocs.search.PageOptions { page_id: "", route: "" }
-    if site.pages[i].compiled is .Some(at) { return .Some(bdocs.search.SearchDocument.from_compiled_page(site.compiled[at], options)) }
+    if site.pages[i].compiled is .Some(at) { return .Some(text_of(site.compiled[at])) }
     let page = read_compiled(cache, site.pages[i].packed, mut buf)?
-    .Some(bdocs.search.SearchDocument.from_compiled_page(page, options))
+    .Some(text_of(page))
+}
+
+priv fn text_of(page: bdocs.compiler.CompiledPage) -> bdocs.search.SearchDocument {
+    bdocs.search.SearchDocument.from_compiled_page(page, bdocs.search.PageOptions { page_id: "", route: "" })
 }
 
 priv fn read_texts(site: Site, wanted: Vec<u64>, cache: Option<Cache>, workers: u64) -> Vec<(u64, bdocs.search.SearchDocument)>
