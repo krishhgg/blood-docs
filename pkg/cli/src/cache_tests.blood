@@ -6,6 +6,12 @@ priv layer Ahead: std.sys.Clock needs { std.sys.Clock } {
     ..
 }
 
+/// A disk that takes no more compiled pages.
+priv layer FullPack: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(_: std.os.Fd, _: u64, _: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "pack") }
+    ..
+}
+
 /// Builds `/p` below `root` and returns every problem it prints, or "ok" lines of what it did.
 priv fn build_with(root: str, out: str, tool: Option<str>) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let problems: Vec<bdocs.core.Diagnostic> = []
@@ -235,6 +241,32 @@ test "a change to any compile option compiles and writes every page again" {
             seen.insert(std.sys.Fs.read_text("/dist/index.html")?)
         }
         assert seen.len() >= 4u64
+    }
+}
+
+@tag("native")
+test "another program starts a new cache" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        assert build_with("", "dist", .Some("test")).0
+        assert build_with("", "dist", .Some("other")).0
+        assert packed_bytes("") == 0u64
+        assert !std.sys.Fs.exists("/p/.blood-docs/cache/pages-1")?
+        assert std.sys.Fs.exists("/p/.blood-docs/cache/pages-2")?
+    }
+}
+
+@tag("native")
+test "a build that cannot store its pages keeps the last state and still makes the site" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        assert build_with("", "dist", .Some("test")).0
+        let state = std.sys.Fs.read("/p/.blood-docs/cache/state")?
+        put("/p/docs/index.md", "# Other")?
+        let (is_ok, lines) = provide { FullPack } { build_with("", "dist", .Some("test")) }
+        assert is_ok && lines.len() == 1u64 && lines[0u64].contains("BD_BUILD_CACHE")
+        assert std.sys.Fs.read("/p/.blood-docs/cache/state")?.view_of() == state.view_of()
+        assert tree("/dist")? == clean_build("")?.2
     }
 }
 
