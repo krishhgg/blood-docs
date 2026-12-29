@@ -94,6 +94,33 @@ test "strings keep their escapes and stop at line breaks" {
     assert lex_error("'\\x4'") == "1 Invalid escape sequence"
 }
 
+test "string values decode every kind of escape" {
+    for (raw, value) in [
+        ("ab", "ab"), ("\\x61\\u0062\\u{63}", "abc"), ("\\141\\60\\0608", "a008"), ("\\a\\'\\\\\\8", "a'\\8"),
+        ("a\\\nb\\\r\nc\\\u{2028}d", "abcd"), ("\\n\\t\\b\\v\\f\\r", "\n\t\u{8}\u{B}\u{C}\r"), ("\\ud83d\\ude00\\π", "😀π"), ("\\477", "'7"),
+    ] {
+        assert string_value(raw) == value
+    }
+    // Line breaks after a backslash do not part the halves of a pair.
+    for gap in ["\\\n", "\\\r\n", "\\\r", "\\\u{2028}", "\\\u{2029}", "\\\n\\\n"] {
+        assert string_value("\\ud800${gap}\\udc00") == "\u{10000}"
+    }
+}
+
+test "strings with half a surrogate pair keep apart from all others" {
+    let values: Vec<str> = []
+    for raw in [
+        "\\ud800", "\\ud801", "\\udc00", "\\ud800-", "\\udc00\\ud800", "\\ud800\\n\\udc00",
+        "\u{10FFFF}55296", "\u{10FFFF}-55296", "\u{10FFFF}", "\u{10FFFF}-",
+    ] {
+        let value = string_value(raw)
+        assert !values.contains(value)
+        values.push(value)
+    }
+    let plain = string_value("\u{10FFFF}1")
+    assert plain == string_value("\\u{10FFFF}1") && plain == string_value("\\\u{10FFFF}1") && plain == string_value("\u{10FFFF}\\61")
+}
+
 test "operators take the longest match, except after >" {
     assert tokens("a ??= b?.c ? .5 : d?.5:1", false)?
         == "Ident(a) QuestionQuestionEq(??=) Ident(b) QuestionDot(?.) Ident(c) Question(?) Number(.5) Colon(:) Ident(d) Question(?) Number(.5) Colon(:) Number(1)"
@@ -209,4 +236,11 @@ test "Unicode tables agree with known members" {
     for c in starts { assert is_id_start(c) && is_id_part(c) }
     for c in parts { assert !is_id_start(c) && is_id_part(c) }
     for c in others { assert !is_id_part(c) }
+}
+
+test "short, empty and misplaced digits are refused" {
+    for text in ["'\\u{}'", "'\\u006'", "'\\xg1'"] { assert lex_error(text) == "1 Invalid escape sequence" }
+    for (text, at) in [("0b12", 3u64), ("0o78", 3u64), ("0n0", 2u64)] { assert lex_error(text) == "$at Invalid number" }
+    assert scan_token("0x1en", 0u64, false)?.kind == .BigInt
+    for line in ["\r", "\u{2028}", "\u{2029}"] { assert (try regex_end("/a\\${line}/", 0u64)) is .Err(_) }
 }
