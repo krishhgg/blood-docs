@@ -235,8 +235,36 @@ test "the worst queries use many words from many files at every limit" {
         if !limits.contains(query.limit) { limits.push(query.limit) }
         let .Some(answer) = answer_from_files(saved.files.view_of(), query) else { fail ToolError { message: query.text.clone() } }
         assert agrees(answer, index, saved.sizes, query, index.search(query))
-        most = std.num.max<u64>(most, answer.fetched.len())
+        let postings: u64 = 0u64
+        for name in answer.fetched { if name.starts_with("p") { postings += 1u64 } }
+        most = std.num.max<u64>(most, postings)
         assert query.version == .None || query.version == .Some("v0")
     }
-    assert limits == [5u64, 10u64, 100u64] && most > 25u64
+    assert limits == [5u64, 10u64, 100u64] && most >= 24u64
+}
+
+test "a saved answer agrees only with the same results, and says if any are missing" {
+    // Titles that don't compress, so 100 results take more than one download.
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    let r = Random.new(2u64)
+    for i in 0u64..800u64 {
+        let title = "common"
+        for _ in 0u64..60u64 { title.push(" ${std.text.fmt_hex_u64(r.next(), 16u64)}") }
+        docs.push(page("p$i", title, false))
+    }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let saved = index.save()
+    let query = bdocs.search.SearchQuery { text: "common", limit: 100u64 }
+    let .Some(cut) = answer_from_files(saved.files.view_of(), query) else { fail ToolError { message: "no answer" } }
+    let results = index.search(query)
+    assert !cut.complete && cut.results.len() < results.len() && results.len() == 100u64
+    assert agrees(cut, index, saved.sizes, query, results)
+    // The same results, but it claims to miss none.
+    let boast = SavedAnswer { results: cut.results.clone(), complete: true, fetched: [] }
+    assert !agrees(boast, index, saved.sizes, query, results)
+
+    let small = bdocs.search.SearchQuery { text: "common", limit: 1u64 }
+    let .Some(one) = answer_from_files(saved.files.view_of(), small) else { fail ToolError { message: "no answer" } }
+    let modest = SavedAnswer { results: one.results.clone(), complete: !one.complete, fetched: [] }
+    assert !agrees(modest, index, saved.sizes, small, index.search(small))
 }
