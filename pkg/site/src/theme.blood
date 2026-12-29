@@ -79,7 +79,7 @@ pub fn build_stylesheet(theme: bdocs.core.ThemeConfig, mut issues: Vec<Issue>) -
     if theme.font_sans is .Some(font) {
         // One configured face means one face everywhere, prose included.
         sans = "${css_value("font_sans", font, sans, mut issues)}, system-ui, sans-serif"
-        serif = sans.clone()
+        if is_css_value(font) { serif = sans.clone() }
     }
     let mono = "ui-monospace, \"SF Mono\", \"Cascadia Code\", Consolas, \"Noto Sans Mono\", monospace"
     if theme.font_mono is .Some(font) {

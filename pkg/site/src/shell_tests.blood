@@ -62,6 +62,17 @@ test "one page alone has no menu, sidebar, trail or pager" {
     assert !page.contains("popover") && !page.contains("bdocs-trail") && !page.contains("bdocs-pager") && !page.contains("bdocs-outline")
 }
 
+test "a sidebar with one entry shows unless that entry is the only page" {
+    let files = [("index.md", "# A"), ("b.md", "# B")]
+    let config = bdocs.core.SiteConfig.default()
+    config.nav.auto_sidebar = false
+    config.nav.sidebar = [bdocs.core.NavGroup { title: "", items: [.Page { path: "b.md" }] }]
+    for page in render(config, files, []).documents { assert page.contains("bdocs-sidebar") && page.contains("bdocs-menu") }
+    assert !render(config, [("b.md", "# B")], []).documents[0u64].contains("bdocs-sidebar")
+    let hidden = render(bdocs.core.SiteConfig.default(), [("index.md", "# A"), ("h.md", "---\nhidden: true\n---\n")], [])
+    for page in hidden.documents { assert !page.contains("bdocs-sidebar") }
+}
+
 test "drafts have no output and hidden pages ask not to be indexed" {
     let site = render(bdocs.core.SiteConfig.default(), [("index.md", "# A"), ("d.md", "---\ndraft: true\n---\n"), ("h.md", "---\nhidden: true\n---\n")], [])
     assert site.documents[1u64].is_empty()
@@ -101,6 +112,8 @@ test "theme files and links resolve under the base path or are reported" {
     assert page.contains("<link rel=\"icon\" href=\"/docs/icon.svg\">")
     assert page.contains("<source media=\"(prefers-color-scheme: dark)\" srcset=\"/docs/logo-dark.svg\"><img src=\"/docs/logo.svg\"")
     assert page.contains("<a href=\"https://x.test/edit/my%20page.md\">Edit this page</a>")
+    // The site footer is a landmark of its own, not part of the page's text.
+    assert page.contains("</main>\n<footer class=\"bdocs-foot\">") && page.ends_with("</footer>\n</div></body></html>\n")
 
     config.nav.edit_link_base = .Some("javascript:alert(1)")
     config.nav.footer_links = [bdocs.core.NavLink { label: "Gone", href: "/gone.md" }]
@@ -113,6 +126,7 @@ test "theme files and links resolve under the base path or are reported" {
         "the link 'Gone' goes to '/gone.md', which is not a page, an asset or a web address",
     ]
     assert !broken.documents[0u64].contains("javascript:") && !broken.documents[0u64].contains("bdocs-foot")
+    assert broken.plan.issues[3u64].diagnostic.code == "BD_SITE_NAV_LINK"
     assert broken.plan.issues[4u64].diagnostic.code == "BD_SITE_NAV_LINK" && broken.plan.issues[4u64].is_error()
     config.markdown.strict_links = false
     assert !render(config, files, ["logo.svg"]).plan.issues[4u64].is_error()

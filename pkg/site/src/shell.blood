@@ -84,8 +84,15 @@ priv fn home_href(config: bdocs.core.SiteConfig, site: Site, s: u64) -> str {
 }
 
 /// A sidebar that would only list the page you are on is left out.
-priv fn has_sidebar(tree: NavTree) -> bool {
-    tree.nodes.len() > 2u64
+priv fn has_sidebar(site: Site, tree: NavTree, scope: u64) -> bool {
+    if tree.nodes.len() != 2u64 { return tree.nodes.len() > 2u64 }
+    let only = tree.nodes[1u64]
+    if only.page.is_none() { return only.href.is_some() }
+    let listed = 0u64
+    for page in site.pages {
+        if page.scope == scope && page.address.is_some() && !page.hidden { listed += 1u64 }
+    }
+    listed > 1u64
 }
 
 priv fn scope_shell(
@@ -144,7 +151,7 @@ priv fn scope_shell(
     }
     let links = html.Buffer.new()
     put_config_links(mut links, site, lookup, s, header_links.view_of(), strict, mut issues)
-    let has_menu = has_sidebar(tree)
+    let has_menu = has_sidebar(site, tree, s)
     if !links.is_empty() {
         // On a small screen these move into the menu, unless there is no menu to hold them.
         out.raw_trusted(if has_menu { "<nav class=\"bdocs-links\" aria-label=\"Site\"><ul>" } else { "<nav aria-label=\"Site\"><ul>" })
@@ -166,7 +173,7 @@ priv fn scope_shell(
     let masthead = out.to_str()
 
     if config.nav.edit_link_base is .Some(base) && !is_web_address(base) {
-        report(mut issues, "BD_SITE_THEME", .Error, "nav.edit_link_base is '$base', but it must start with https:// or http://")
+        report(mut issues, "BD_SITE_NAV_LINK", .Error, "nav.edit_link_base is '$base', but it must start with https:// or http://")
     }
     out.clear()
     let footer = html.Buffer.new()
@@ -176,7 +183,7 @@ priv fn scope_shell(
         out.raw_trusted(footer.to_str())
         out.raw_trusted("</ul>")
     }
-    ScopeShell { opening, masthead, footer: out.to_str(), sidebar: build_sidebar(tree, nav.places.view_of()) }
+    ScopeShell { opening, masthead, has_sidebar: has_menu, footer: out.to_str(), sidebar: build_sidebar(tree, nav.places.view_of()) }
 }
 
 priv fn put_outline(mut out: html.Buffer, entries: [bdocs.compiler.TocEntry]) {
@@ -261,7 +268,7 @@ pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, m
     }
     out.raw_trusted(shell.masthead)
     let tree = plan.nav.trees[entry.scope]
-    if has_sidebar(tree) {
+    if shell.has_sidebar {
         put_sidebar(mut out, shell.sidebar, tree, place.node)
         out.raw_trusted("</nav>\n")
     }
@@ -298,6 +305,7 @@ pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, m
         put_neighbour(mut out, plan.site, place.next, "next", "Next")
         out.raw_trusted("</nav>\n")
     }
+    out.raw_trusted("</main>\n")
     let edit_base: Option<str> = if plan.config.nav.edit_link_base is .Some(base) && is_web_address(base) { .Some(base.clone()) } else { .None }
     if edit_base.is_some() || !shell.footer.is_empty() {
         out.raw_trusted("<footer class=\"bdocs-foot\">")
@@ -310,7 +318,7 @@ pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, m
         out.raw_trusted(shell.footer)
         out.raw_trusted("</footer>\n")
     }
-    out.raw_trusted("</main></div></body></html>\n")
+    out.raw_trusted("</div></body></html>\n")
 }
 
 priv fn is_web_address(url: str) -> bool {

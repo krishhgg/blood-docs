@@ -105,5 +105,7 @@ test "a theme value cannot leave its declaration" {
         "theme.accent_dark is not a plain CSS value: 'red}'",
         "theme.font_mono is not a plain CSS value: 'a;b'",
     ]
+    let refused = bdocs.core.ThemeConfig { font_sans: .Some("a;b"), ..bdocs.core.ThemeConfig.default() }
+    assert stylesheet_of(refused).0.contents.contains("--bdocs-serif: Charter,")
     assert !file.contents.contains("red}") && !file.contents.contains("a;b")
 }
