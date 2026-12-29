@@ -17,37 +17,55 @@ priv struct Checkpoint {
     priv private_names: u64,
     priv no_conditional: bool,
     priv arrow_at: u64,
-    priv consequent_at: u64,
+    priv arrow_returns: Returns,
+    priv returns: Returns,
+    priv unsure_at: u64,
     priv label_run_from: u64,
     priv label_run_end: u64,
 }
 
-/// What a guess looked for. A guess that failed once is not tried again at the same place, because
-/// nested guesses would otherwise double the work at each level.
+/// What a guess looked for. Its result is remembered, because nested guesses would otherwise double
+/// the work at each level.
 @derive(Copy)
-priv enum Guess { Return, GenericArrow, TypeArgs, Constraint, Function, NoFunction }
+priv enum Guess { Return, GenericArrow, TypeArgs, Constraint, Function }
 
+/// The whole setting of a guess at `at`: its kind and all that its result can depend on.
+///
+/// These fields are left out: `labels_from`, because a statement inside a guess stands in a function
+/// that sets its own; `pending`, which every guess clears or only adds to; `depth`, because code
+/// that is too deep is refused in the end; and `returns`, which the first expression inside consumes.
 priv fn guess_key(p: Parser, guess: Guess, at: u64) -> u64 {
-    let kind = match guess { .Return => 0u64, .GenericArrow => 1u64, .TypeArgs => 2u64, .Constraint => 3u64, .Function => 4u64, .NoFunction => 5u64 }
-    // In `a ? async (b) : c => d`, `d` is read as an async body first, where `await` is an operator.
-    at * 16u64 + kind * 2u64 + if p.ctx.await_expression { 1u64 } else { 0u64 }
+    let key = at * 8u64 + match guess { .Return => 0u64, .GenericArrow => 1u64, .TypeArgs => 2u64, .Constraint => 3u64, .Function => 4u64 }
+    let c = p.ctx
+    for bit in [
+        c.strict, c.in_function, c.generator, c.is_async, c.await_expression, c.new_target, c.super_property, c.super_call,
+        c.no_arguments, c.static_block, c.no_in, c.using_allowed, p.no_conditional, p.class_depth > 0u64,
+    ] {
+        key = key * 2u64 + if bit { 1u64 } else { 0u64 }
+    }
+    key
 }
 
-priv fn note_failure(mut p: Parser, guess: Guess, at: u64) { let _ = p.guessed.insert(guess_key(p, guess, at)) }
+/// The result is 0 where the guess failed.
+priv fn remember(mut p: Parser, key: u64, result: u64) { let _ = p.guessed.insert(key, result) }
 
-priv fn has_failed(p: Parser, guess: Guess, at: u64) -> bool { p.guessed.contains(guess_key(p, guess, at)) }
+priv fn recall(p: Parser, key: u64) -> Option<u64> {
+    if !p.remembers { return .None }
+    match try p.guessed.get(key) { .Ok(result) => .Some(result), .Err(_) => .None }
+}
 
 priv fn checkpoint(p: Parser) -> Checkpoint {
     Checkpoint {
         token: p.token, last_end: p.last_end, nodes: p.nodes.len(), depth: p.depth, ctx: p.ctx, pending: p.pending,
         labels: p.labels.len(), class_depth: p.class_depth, private_names: p.private_names.len(),
-        no_conditional: p.no_conditional, arrow_at: p.arrow_at, consequent_at: p.consequent_at,
+        no_conditional: p.no_conditional, arrow_at: p.arrow_at,
+        arrow_returns: p.arrow_returns, returns: p.returns, unsure_at: p.unsure_at,
         label_run_from: p.label_run_from, label_run_end: p.label_run_end,
     }
 }
 
 /// Goes back to `c`. The total distance is bounded, so guesses inside guesses cannot take quadratic time.
-/// `rewound`, `guessed` and `compares_until` keep what the guess has shown.
+/// `rewound` and `guessed` keep what the guess has shown.
 priv fn rewind(mut p: Parser, c: Checkpoint) fails { SyntaxError } {
     p.rewound += p.token.end - std.num.min(c.token.end, p.token.end)
     if p.rewound > p.src.len() * 16u64 + 1_048_576u64 {
@@ -64,7 +82,9 @@ priv fn rewind(mut p: Parser, c: Checkpoint) fails { SyntaxError } {
     p.private_names.truncate(c.private_names)
     p.no_conditional = c.no_conditional
     p.arrow_at = c.arrow_at
-    p.consequent_at = c.consequent_at
+    p.arrow_returns = c.arrow_returns
+    p.returns = c.returns
+    p.unsure_at = c.unsure_at
     p.label_run_from = c.label_run_from
     p.label_run_end = c.label_run_end
 }
@@ -112,6 +132,19 @@ priv fn parse_entity_name(mut p: Parser) -> u64 fails { SyntaxError } {
 priv fn parse_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
     if !at_angle(mut p) { fail expected(p, "`<`") }
+    // An error inside also ends a guess that begins at any `<` still open around it. Remembering all
+    // of them keeps flat code like `a < b, a < b, a < b` linear.
+    let key = guess_key(p, .TypeArgs, start)
+    match try parse_type_args_inner(mut p, start) {
+        .Ok(id) => id,
+        .Err(error) => {
+            remember(mut p, key, 0u64)
+            fail error
+        },
+    }
+}
+
+priv fn parse_type_args_inner(mut p: Parser, start: u64) -> u64 fails { SyntaxError } {
     advance(mut p)?
     let list = Children {}
     loop {
@@ -303,7 +336,8 @@ priv fn parse_type_operator(mut p: Parser) -> u64 fails { SyntaxError } {
 priv fn parse_infer_constraint(mut p: Parser) -> u64 fails { SyntaxError } {
     if !at_word(p, .Extends) { return absent_at(mut p, p.last_end) }
     let at = p.token.start
-    if has_failed(p, .Constraint, at) { return absent_at(mut p, p.last_end) }
+    let key = guess_key(p, .Constraint, at)
+    if recall(p, key) is .Some(_) { return absent_at(mut p, p.last_end) }
     let c = checkpoint(p)
     let outer = p.no_conditional
     let result = try {
@@ -316,7 +350,7 @@ priv fn parse_infer_constraint(mut p: Parser) -> u64 fails { SyntaxError } {
     match settle(mut p, c, move result)? {
         .Some(id) => id,
         .None => {
-            note_failure(mut p, .Constraint, at)
+            remember(mut p, key, 0u64)
             absent_at(mut p, p.last_end)
         },
     }
@@ -501,8 +535,8 @@ priv fn at_function_type(mut p: Parser) -> bool fails { SyntaxError } {
     if first.kind is .RParen | .Ellipsis { return true }
     if first.kind is .LBrace | .LBracket {
         let at = p.token.start
-        if has_failed(p, .NoFunction, at) { return true }
-        if has_failed(p, .Function, at) { return false }
+        let key = guess_key(p, .Function, at)
+        if recall(p, key) is .Some(answer) { return answer != 0u64 }
         let c = checkpoint(p)
         let result = try {
             advance(mut p)?
@@ -511,11 +545,11 @@ priv fn at_function_type(mut p: Parser) -> bool fails { SyntaxError } {
         }
         let found = settle(mut p, c, move result)?
         if found is .None {
-            note_failure(mut p, .Function, at)
+            remember(mut p, key, 0u64)
             return false
         }
         rewind(mut p, c)?
-        note_failure(mut p, .NoFunction, at)
+        remember(mut p, key, 1u64)
         return true
     }
     if !(first.kind == .Ident || first.word == .This) { return false }
@@ -543,20 +577,15 @@ priv fn parse_function_type(mut p: Parser) -> u64 fails { SyntaxError } {
     finish(mut p, if constructs { .ConstructorType } else { .FunctionType }, start, list, 0u16)
 }
 
-/// Parameters of a signature, which has no body and takes no defaults.
+/// Parameters of a signature, which has no body and takes no defaults. Expressions in its computed
+/// keys belong to the code around it, so `yield` and `super` mean what they mean there.
 priv fn parse_signature_params(mut p: Parser) -> u64 fails { SyntaxError } {
-    let outer = p.ctx
-    let before = p.pending
-    p.pending = Pending {}
-    p.ctx = Context { strict: outer.strict, is_async: outer.is_async, generator: outer.generator, await_expression: outer.await_expression }
-    let id = parse_params(mut p)?
+    let id = parse_params(mut p, true)?
     let child = first_child(p, id)
     while child != 0u64 {
         if p.nodes[child].kind == .AssignPattern { fail syntax_error(node_start(p, child), "A signature cannot give a parameter a default") }
         child = next_sibling(p, child)
     }
-    p.ctx = outer
-    p.pending = before
     id
 }
 
@@ -623,7 +652,10 @@ priv fn parse_object_type(mut p: Parser) -> u64 fails { SyntaxError } {
 priv fn at_index_signature(p: Parser) -> bool fails { SyntaxError } {
     if p.token.kind != .LBracket { return false }
     let name = peek(p)?
-    name.kind == .Ident && scan_after(p, name.end)?.kind == .Colon
+    if name.kind != .Ident { return false }
+    let next = scan_after(p, name.end)?
+    // TypeScript takes `[async a` for a modifier and a name, so it is no computed key.
+    next.kind == .Colon || at_word_token(name, .Async) && next.kind == .Ident
 }
 
 /// Finishes an index signature that began at `start` with the modifiers in `list`.
@@ -676,7 +708,9 @@ priv fn parse_signature(mut p: Parser, kind: NodeKind, start: u64, move list: Ch
     add(mut p, mut list, params)
     if p.token.kind == .Colon { add(mut p, mut list, parse_annotation(mut p, true)?) }
     p.depth -= 1u64
-    finish(mut p, kind, start, list, flags)
+    let id = finish(mut p, kind, start, list, flags)
+    if flags & (FLAG_GET | FLAG_SET) != 0u16 { check_untyped(p, id, flags & FLAG_SET != 0u16)? }
+    id
 }
 
 // Types inside expressions.
@@ -684,7 +718,8 @@ priv fn parse_signature(mut p: Parser, kind: NodeKind, start: u64, move list: Ch
 /// Reads `<T>` after an expression, or returns 0 where the `<` compares or shifts.
 priv fn try_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
     let at = p.token.start
-    if at < p.compares_until || has_failed(p, .TypeArgs, at) { return 0u64 }
+    let key = guess_key(p, .TypeArgs, at)
+    if recall(p, key) is .Some(_) { return 0u64 }
     let c = checkpoint(p)
     let result = try {
         let id = parse_type_args(mut p)?
@@ -692,17 +727,15 @@ priv fn try_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
         let (kind, _) = join_gt(p.src, p.last_end - 1u64)
         if kind == .Gt && can_follow_type_args(p) { id } else { 0u64 }
     }
-    // A long list such as `a < b, a < b` looks nested to the guess, but is not. Guessing again from
-    // each `<` inside it would end the same way.
+    // A long list such as `a < b, a < b` looks nested to the guess, but is not.
     if result is .Err(error) && error.message == TOO_DEEP {
-        p.compares_until = error.at
         rewind(mut p, c)?
         return 0u64
     }
     match settle(mut p, c, move result)? {
         .Some(id) => id,
         .None => {
-            note_failure(mut p, .TypeArgs, at)
+            remember(mut p, key, 0u64)
             0u64
         },
     }
@@ -713,7 +746,7 @@ priv fn can_follow_type_args(p: Parser) -> bool {
     let t = p.token
     if t.kind is .LParen | .Backtick { return true }
     if t.kind is .Lt | .Gt | .Plus | .Minus | .Shl { return false }
-    if t.newline || at_word(p, .As) || at_word(p, .Satisfies) || (precedence(t.kind) > 0u64 && !(t.kind == .In && p.ctx.no_in)) { return true }
+    if t.newline || at_word(p, .As) || at_word(p, .Satisfies) || precedence(t.kind) > 0u64 { return true }
     match t.kind {
         .Ident | .PrivateName | .String | .Number | .BigInt | .LBrace | .LBracket | .SlashEq | .PlusPlus | .MinusMinus | .Bang | .Tilde
         | .Typeof | .Void | .Delete | .At => false,
@@ -733,17 +766,17 @@ priv fn parse_type_assertion(mut p: Parser) -> u64 fails { SyntaxError } {
     finish(mut p, .TypeAssertion, start, list, 0u16)
 }
 
-/// Tries `<T>(a: T): T => a`, from the `<`. Returns 0 when this is no arrow function.
+/// Reads `<T>(a: T): T => a` from the `<`, or returns 0 when no arrow function is here.
+///
+/// With JSX, TypeScript decides by the first words. Without it, it guesses, since `<T>(a)` can be a cast.
 priv fn try_generic_arrow(mut p: Parser, start: u64, is_async: bool) -> u64 fails { SyntaxError } {
-    if has_failed(p, .GenericArrow, start) { return 0u64 }
-    if p.jsx {
-        // A tag can begin the same way, though not with `<T,`, `<T =` or `<T extends U`. TypeScript asks for
-        // those after `async` too, where `async<T>() : x => y` is a call.
-        let name = peek(p)?
-        if at_word_token(name, .Const) { name = scan_after(p, name.end)? }
-        if name.kind != .Ident { return 0u64 }
-        let next = scan_after(p, name.end)?
-        if !(next.kind is .Comma | .Eq || next.word == .Extends) { return 0u64 }
+    let returns: Returns = if p.jsx { .Allowed } else { p.arrow_returns }
+    let before = p.pending
+    if p.jsx && !begins_type_params(p)? { return 0u64 }
+    let key = guess_key(p, .GenericArrow, start)
+    if recall(p, key) is .Some(arrow) {
+        if arrow != 0u64 { p.unsure_at = arrow }
+        return 0u64
     }
     let c = checkpoint(p)
     let type_params = 0u64
@@ -752,29 +785,48 @@ priv fn try_generic_arrow(mut p: Parser, start: u64, is_async: bool) -> u64 fail
         let outer = p.ctx
         p.pending = Pending {}
         p.ctx = arrow_context(p, is_async)
-        let params = parse_params(mut p)?
+        let params = parse_params(mut p, false)?
         p.ctx = outer
-        let returns = if p.token.kind == .Colon { parse_annotation(mut p, true)? } else { 0u64 }
-        if p.token.kind != .Arrow || p.token.newline || p.nodes[first_child(p, params)].has(FLAG_TYPE_ONLY) { fail expected(p, "`=>`") }
-        if returns != 0u64 { p.nodes[params].next = returns.to_u32() }
+        if !(p.token.kind == .Colon || p.token.kind == .Arrow && !p.token.newline) || p.nodes[first_child(p, params)].has(FLAG_TYPE_ONLY) { fail expected(p, "`=>`") }
         params
     }
-    let .Some(params) = settle(mut p, c, move result)? else {
-        note_failure(mut p, .GenericArrow, start)
+    let params = if p.jsx { (move result)? } else { settle(mut p, c, move result)? ?? 0u64 }
+    if params == 0u64 {
+        remember(mut p, key, 0u64)
         return 0u64
     }
-    if p.jsx || p.consequent_at != start || next_sibling(p, params) == 0u64 {
-        return parse_arrow(mut p, start, params, type_params, c.pending, is_async)?
+    if p.token.kind == .Colon {
+        let annotation = parse_arrow_returns(mut p, checkpoint(p), returns, p.jsx)?
+        if annotation == 0u64 {
+            if returns is .Refused && p.unsure_at != c.unsure_at && has_typed(p, params) { fail needs_parens(p) }
+            let arrow = if returns is .Refused && p.unsure_at != c.unsure_at { p.unsure_at } else { 0u64 }
+            rewind(mut p, c)?
+            if arrow != 0u64 { p.unsure_at = arrow }
+            remember(mut p, key, arrow)
+            return 0u64
+        }
+        p.nodes[params].next = annotation.to_u32()
     }
-    // As in `guess_arrow`, `a ? <T>(b) : c => d` has no return type.
-    match try parse_arrow(mut p, start, params, type_params, c.pending, is_async) {
-        .Ok(id) if p.token.kind == .Colon => return id,
-        .Err(error) if error.code == "BD_JS_LIMIT" => fail error,
-        _ => {},
+    parse_arrow(mut p, start, params, type_params, before, is_async, returns)?
+}
+
+priv fn has_typed(p: Parser, params: u64) -> bool {
+    let child = first_child(p, params)
+    while child != 0u64 {
+        let id = if p.nodes[child].kind is .AssignPattern | .Rest { first_child(p, child) } else { child }
+        if p.nodes[id].kind == .Typed { return true }
+        child = next_sibling(p, child)
     }
-    rewind(mut p, c)?
-    note_failure(mut p, .GenericArrow, start)
-    0u64
+    false
+}
+
+/// True at a `<` that begins type parameters rather than a tag or, after `async`, a call.
+priv fn begins_type_params(p: Parser) -> bool fails { SyntaxError } {
+    let name = peek(p)?
+    if at_word_token(name, .Const) { name = scan_after(p, name.end)? }
+    if name.kind != .Ident { return false }
+    let next = scan_after(p, name.end)?
+    next.kind is .Comma | .Eq || next.word == .Extends && !(scan_after(p, next.end)?.kind is .Eq | .Gt | .Slash)
 }
 
 priv fn at_word_token(t: Token, word: Word) -> bool { t.word == word && !t.escaped }

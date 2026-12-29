@@ -15,6 +15,9 @@ pub struct ParseOptions {
     pub jsx: bool = false,
     /// Allows TypeScript syntax that can be erased. The rest is refused.
     pub typescript: bool = false,
+    /// Off, the parser makes every guess again. That is slow, and only tests need it: the result has
+    /// to be the same.
+    pub remember_guesses: bool = true,
     pub limits: ParseLimits = ParseLimits {},
 }
 
@@ -60,6 +63,17 @@ priv struct Pending {
     priv await_name_at: u64 = NO_POS,
 }
 
+/// Whether an arrow function that begins without a sure sign may have a return type. TypeScript
+/// passes the same flag down, as `allowReturnTypeInArrowFunction`.
+@derive(Copy)
+priv enum Returns {
+    Allowed,
+    /// In the first branch of a condition, whose `:` comes next.
+    Refused,
+    /// After an `=>` at `unsure_at`.
+    Unsure,
+}
+
 priv struct Label {
     priv name: str,
     priv is_loop: bool,
@@ -91,17 +105,20 @@ priv struct Parser {
     priv pending: Pending = Pending {},
     /// An arrow function can only begin here, at the start of an assignment expression.
     priv arrow_at: u64 = NO_POS,
+    priv arrow_returns: Returns = .Allowed,
+    /// What the next assignment expression allows. Reading one sets it back to `Allowed`.
+    priv returns: Returns = .Allowed,
+    /// The `=>` in `a ? (b) : c => d`, where TypeScript would take `: c` as a return type if another
+    /// `:` came later.
+    priv unsure_at: u64 = NO_POS,
     priv labels: Vec<Label> = [],
-    /// The branch after `?` that starts here needs its `:`, which no arrow function may take.
-    priv consequent_at: u64 = NO_POS,
     /// Inside `extends` of a conditional type, a further `extends` belongs to the outer one.
     priv no_conditional: bool = false,
     /// How far failed guesses have gone back in total.
     priv rewound: u64 = 0u64,
-    /// Guesses that need not be made again, as `guess_key` writes them.
-    priv guessed: Set<u64>,
-    /// Each `<` before this offset compares, as a guess has shown.
-    priv compares_until: u64 = 0u64,
+    /// Results of guesses that need not be made again, under the keys that `guess_key` writes.
+    priv guessed: Map<u64, u64>,
+    priv remembers: bool,
     /// Labels from `label_run_from` on all belong to the statement at `label_run_end`.
     priv label_run_from: u64 = 0u64,
     priv label_run_end: u64 = NO_POS,
@@ -350,9 +367,10 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// a release build and 4 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
 /// Lower the limit before parsing on a smaller stack.
 ///
-/// Some TypeScript can be read in two ways, such as `a ? (b) : c => d`. The parser tries one and goes
+/// Some TypeScript can be read in two ways, such as `a < b, c > (d)`. The parser tries one and goes
 /// back if it fails. All of that together may cover 16 times the input plus 1 MiB. Code past that
-/// gives `BD_JS_LIMIT`, which takes dozens of such places inside each other around much other code.
+/// gives `BD_JS_LIMIT`. Failed guesses are remembered, so flat code of any length stays far below
+/// that. It takes dozens of such places inside each other around much other code.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
     // Node IDs have 32 bits, and no byte leads to more than four nodes.
@@ -367,7 +385,8 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         jsx: options.jsx,
         typescript: options.typescript,
         max_depth: options.limits.max_depth,
-        guessed: Set.new(),
+        guessed: Map.new(),
+        remembers: options.remember_guesses,
     }
     match try parse_program(mut p) {
         .Ok(root) => ParseResult { tree: Tree { nodes: move p.nodes, root } },

@@ -44,6 +44,14 @@ const LONG = {
   tsUnion: n => `type A = ${'| b '.repeat(n)}`, tsMembers: n => `interface A { ${'b: c; d(): e;'.repeat(n)} }`, tsArrays: n => `type A = b${'[]'.repeat(n)}`,
   tsCast: n => `a${' as b'.repeat(n)}`, tsNonNull: n => `a${'!'.repeat(n)}`, tsComparisons: n => 'a < b, '.repeat(n) + 'c', tsChevrons: n => 'a < '.repeat(n) + 'b',
   tsShifts: n => 'a << '.repeat(n) + 'b', tsQuestions: n => 'a ? (b) : '.repeat(n) + 'c', tsGenerics: n => 'a<b>(c);'.repeat(n), tsParens: n => '(a) ? (b) : c;'.repeat(n / 2),
+  // Every `<` here could begin type arguments, and nothing is nested.
+  tsFlatLines: n => ('a < b, '.repeat(400) + 'c;\n').repeat(n / 400), tsFlatCalls: n => ('f(' + 'a < b, '.repeat(40) + 'c);\n').repeat(n / 40),
+  tsFlatArguments: n => `f(${'a < b, '.repeat(n)}c)`, tsFlatArray: n => `[${'a < b, '.repeat(n)}c]`, tsFlatObject: n => `({ ${'a: b < c, '.repeat(n)} })`,
+  tsFlatLogic: n => 'a < b && '.repeat(n) + 'c', tsFlatBits: n => 'a < b | '.repeat(n) + 'c', tsFlatPairs: n => 'a < b > c, '.repeat(n) + 'd',
+  tsFlatArrows: n => `f(${'a => b < c, '.repeat(n)}d)`, tsFlatBlocks: n => 'if (a < b) { c < d; }\n'.repeat(n / 2), tsFlatGroups: n => `f(${'(a < b), '.repeat(n)}c)`,
+  tsFlatConditions: n => `[${'a ? (b) : c => d, '.repeat(n)}]`, tsFlatObjects: n => `[${'a ? (b) : { c: d, e: f }, '.repeat(n / 2)}]`,
+  tsFlatCasts: n => `[${'<T>(a), '.repeat(n)}]`, tsFlatInfer: n => `type A = [${'B extends (infer C extends D) ? E : F, '.repeat(n / 4)}]`,
+  tsFlatPatterns: n => `type A = [${'({ a }: B) => C, '.repeat(n / 2)}]`, tsFlatParens: n => `type A = [${'({ a: B }), '.repeat(n / 2)}]`,
   tsTypes: n => 'type A = b;'.repeat(n), tsArguments: n => `a<${'b, '.repeat(n)}`,
   exports: n => `export { ${'a as b, '.repeat(n)} } from "a"`, classMembers: n => `class A { ${'a(){}b;'.repeat(n)} }`,
 };

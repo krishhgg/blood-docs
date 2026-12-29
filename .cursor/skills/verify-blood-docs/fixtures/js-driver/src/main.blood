@@ -2,7 +2,8 @@ namespace bdocs.js_driver
 
 /// Reads frames of `<mode> <length>\n<source>\n` from stdin and answers each with one line: the
 /// flat node list, or `!` and the diagnostic. Mode `m` parses a module and `s` a script, and
-/// an added `x` allows JSX and an added `t` TypeScript. The argument `quiet` answers with the
+/// an added `x` allows JSX and an added `t` TypeScript. An added `g` makes
+/// the parser guess again instead of remembering, which must not change any answer. The argument `quiet` answers with the
 /// number of nodes instead of listing them. `pool` also parses each input on worker tasks, whose
 /// stacks can be smaller than the main thread's.
 pub fn main() -> u8 {
@@ -20,7 +21,9 @@ pub fn main() -> u8 {
                 let from = end + 1u64
                 let to = from + std.num.parse_u64(words[1u64])?
                 let mode = words[0u64]
-                let options = bdocs.js.ParseOptions { module: mode.contains("m"), jsx: mode.contains("x"), typescript: mode.contains("t") }
+                let options = bdocs.js.ParseOptions {
+                    module: mode.contains("m"), jsx: mode.contains("x"), typescript: mode.contains("t"), remember_guesses: !mode.contains("g"),
+                }
                 match try std.text.from_utf8_slice(b[from..to]) {
                     .Ok(src) => {
                         if pool { parse_on_workers(src, options) }

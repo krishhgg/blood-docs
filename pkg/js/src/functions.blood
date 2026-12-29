@@ -49,7 +49,7 @@ priv fn parse_function(mut p: Parser, start: u64, name: u64, flags: u16, method:
     let list = Children {}
     add(mut p, mut list, name)
     add_type_params(mut p, mut list)?
-    let params = parse_params(mut p)?
+    let params = parse_params(mut p, false)?
     add(mut p, mut list, params)
     if p.typescript && p.token.kind == .Colon { add(mut p, mut list, parse_annotation(mut p, true)?) }
     add(mut p, mut list, parse_function_body(mut p, params, name, method)?)
@@ -96,7 +96,7 @@ priv fn params_in(p: Parser, function: u64) -> u64 {
     id
 }
 
-priv fn parse_params(mut p: Parser) -> u64 fails { SyntaxError } {
+priv fn parse_params(mut p: Parser, signature: bool) -> u64 fails { SyntaxError } {
     let start = p.token.start
     expect(mut p, .LParen, "(")?
     let list = Children {}
@@ -125,7 +125,7 @@ priv fn parse_params(mut p: Parser) -> u64 fails { SyntaxError } {
     }
     expect(mut p, .RParen, ")")?
     let bad = std.num.min(p.pending.yield_at, p.pending.await_at)
-    if bad != NO_POS { fail syntax_error(bad, "Parameters cannot use `yield` or `await`") }
+    if bad != NO_POS && !signature { fail syntax_error(bad, "Parameters cannot use `yield` or `await`") }
     finish(mut p, .Params, start, list, 0u16)
 }
 
