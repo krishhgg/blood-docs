@@ -1,0 +1,228 @@
+/// Generates the benchmark site and knows, without asking `bdocs.site`, what every page must show.
+namespace bdocs.site_bench
+
+// Every area holds 25 topics of 20 pages. Page 0 of a topic is its index.md. Two kinds of folder
+// have no landing page: area 0, whose first page is the home page, and topic 0 of every area,
+// whose first page is the landing page of the area.
+priv const TOPICS: u64 = 25u64
+priv const TOPIC_PAGES: u64 = 20u64
+priv const AREA_PAGES: u64 = 500u64
+priv const IMAGES: u64 = 200u64
+priv const BASE: str = "/docs"
+priv const SITE_TITLE: str = "Benchmark"
+priv const EDIT_BASE: str = "https://example.com/edit"
+
+priv fn area_of(i: u64) -> u64 { i / AREA_PAGES }
+priv fn topic_of(i: u64) -> u64 { i % AREA_PAGES / TOPIC_PAGES }
+priv fn slot_of(i: u64) -> u64 { i % TOPIC_PAGES }
+
+priv fn page_folder(i: u64) -> str {
+    if i == 0u64 { return "" }
+    if i % AREA_PAGES == 0u64 { return "area-${area_of(i)}/" }
+    "area-${area_of(i)}/topic-${topic_of(i)}/"
+}
+
+priv fn page_file(i: u64) -> str {
+    if slot_of(i) == 0u64 { "index.md" } else { "page-${slot_of(i)}.md" }
+}
+
+priv fn page_path(i: u64) -> str { "${page_folder(i)}${page_file(i)}" }
+
+/// One page in twenty has a slug that moves it out of its folder.
+priv fn has_slug(i: u64) -> bool { slot_of(i) == 7u64 }
+
+/// The URL without the base path.
+priv fn page_url(i: u64) -> str {
+    if has_slug(i) { return "/short/$i/" }
+    if slot_of(i) == 0u64 { "/${page_folder(i)}" } else { "/${page_folder(i)}page-${slot_of(i)}/" }
+}
+
+priv fn page_title(i: u64) -> str {
+    let subjects = ["Streams", "Consumers", "Retention", "Backups", "Quotas", "Tokens", "Replay"]
+    "${subjects[i % 7u64]} & limits $i"
+}
+
+/// `page_title` as HTML shows it.
+priv fn title_html(i: u64) -> str { page_title(i).replace("&", "&amp;") }
+
+priv fn section_count(i: u64) -> u64 { 3u64 + i * 7u64 % 7u64 + i / 3u64 % 5u64 }
+
+/// A page of the same topic. The home page and the landing page of an area use topic 1.
+priv fn sibling(i: u64) -> u64 {
+    let topic = i - i % TOPIC_PAGES + if topic_of(i) == 0u64 && slot_of(i) == 0u64 { TOPIC_PAGES } else { 0u64 }
+    topic + 1u64 + (slot_of(i) + 4u64) % (TOPIC_PAGES - 1u64)
+}
+
+/// A page anywhere else in the site.
+priv fn distant(i: u64, total: u64) -> u64 { (i * 7919u64 + 13u64) % total }
+
+/// The landing page of a topic that has one.
+priv fn overview(i: u64, total: u64) -> u64 {
+    let area = (area_of(i) + 1u64) % (total / AREA_PAGES)
+    area * AREA_PAGES + (1u64 + i % (TOPICS - 1u64)) * TOPIC_PAGES
+}
+
+priv fn marker(i: u64, section: u64, revision: u64) -> str {
+    "Note $i.$section, revision $revision."
+}
+
+/// `revision` appears in every section and nowhere in the frontmatter or a heading.
+priv fn page_source(i: u64, total: u64, revision: u64) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("---\ntitle: '${page_title(i)}'\ndescription: What page $i covers and when to read it.\n")
+    // Later slots come first, so an ignored position shows up as a wrong order.
+    if slot_of(i) != 0u64 { out.push_str("sidebar_position: ${TOPIC_PAGES - slot_of(i)}\n") }
+    if has_slug(i) { out.push_str("slug: /short/$i\n") }
+    out.push_str("---\n")
+    let near = page_path(sibling(i))[page_folder(i).len()..page_path(sibling(i)).len()].clone()
+    out.push_str("Read [a page nearby]($near#step-1), [one further away](/${page_path(distant(i, total))}#step-2) or [an overview](${page_url(overview(i, total))}). The [format](https://example.com/format) has its own site, and [the last step](#step-${section_count(i)}) ends this page.\n\n")
+    let sentences = [
+        "The writer appends each record and waits for the disk before it answers. ",
+        "A reader keeps its own position, so a slow reader never holds up a fast one. ",
+        "When the disk is full the server refuses new records and keeps serving old ones. ",
+        "Set `limit` to *zero* to turn the check off, and **restart** the server afterwards. ",
+        "Old segments are removed as a whole, which keeps the remaining files untouched. ",
+    ]
+    for n in 1u64..section_count(i) + 1u64 {
+        out.push_str("## Step $n\n\n${marker(i, n, revision)} ")
+        for k in 0u64..3u64 + (i + n) % 4u64 { out.push_str(sentences[(i + n * 3u64 + k) % 5u64]) }
+        out.push_str("\n\n")
+        match (i + n) % 5u64 {
+            0u64 => out.push_str("```js\n// Send one record and wait.\nconst answer = await send(\"orders-$i\", { id: $n, total: 1890 });\nif (answer.position > $i) {\n  console.log(`stored at $${answer.position}`);\n}\n```\n\n"),
+            1u64 => out.push_str("| Setting | Default | Meaning |\n|---|---:|---|\n| `size` | $i | Bytes in one segment |\n| `wait` | $n | Seconds before an empty answer |\n| `keep` | 30 | Days until a segment is removed |\n\n"),
+            2u64 => out.push_str("### Details of step $n\n\n- Open the **settings** file.\n- Change `size` to $n.\n  - Smaller files are removed sooner.\n- Restart the server.\n\n"),
+            3u64 => out.push_str("```sh\n# Start with a small limit.\nkestrel send --stream orders-$i --limit $n | tee out.log\n```\n\n"),
+            _ => out.push_str("> A segment that is still open is never removed, whatever its age.\n\n"),
+        }
+        if n == 1u64 { out.push_str("![Flow of records](/img/flow-${i % IMAGES}.svg)\n\n") }
+    }
+    out.finish()
+}
+
+priv fn image_paths() -> Vec<str> { ["img/flow-$n.svg" for n in 0u64..IMAGES] }
+
+/// Compiled links per page: near, distant, overview, last step and image. The web link is not kept.
+priv const LINKS_PER_PAGE: u64 = 5u64
+
+/// Every page in the order the sidebar lists them.
+priv fn reading_sequence(total: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for topic in 0u64..total / TOPIC_PAGES {
+        order.push(topic * TOPIC_PAGES)
+        for back in 1u64..TOPIC_PAGES { order.push((topic + 1u64) * TOPIC_PAGES - back) }
+    }
+    order
+}
+
+priv fn push_link(mut links: Vec<str>, href: str, text: str) { links.push("$href $text") }
+
+priv fn push_page(mut links: Vec<str>, i: u64) { push_link(mut links, "$BASE${page_url(i)}", title_html(i)) }
+
+/// The sidebar opens the area and topic that contain the page. Any other section is one link to
+/// its landing page, or else to the first page inside it.
+priv fn push_sidebar(mut links: Vec<str>, i: u64, total: u64) {
+    push_page(mut links, 0u64)
+    for area in 0u64..total / AREA_PAGES {
+        let top = area * AREA_PAGES
+        let open = i != 0u64 && area == area_of(i)
+        if area != 0u64 {
+            push_page(mut links, top)
+        } else if !open {
+            push_link(mut links, "$BASE${page_url(TOPIC_PAGES - 1u64)}", "Area 0")
+        }
+        if !open { continue }
+        for topic in 0u64..TOPICS {
+            let first = top + topic * TOPIC_PAGES
+            let inside = i != top && topic == topic_of(i)
+            if topic != 0u64 {
+                push_page(mut links, first)
+            } else if !inside {
+                push_link(mut links, "$BASE${page_url(first + TOPIC_PAGES - 1u64)}", "Topic 0")
+            }
+            if inside {
+                for back in 1u64..TOPIC_PAGES { push_page(mut links, first + TOPIC_PAGES - back) }
+            }
+        }
+    }
+}
+
+/// Every `<a>` on page `i` in document order, as its address and its text.
+priv fn expected_links(i: u64, total: u64, prev: Option<u64>, next: Option<u64>) -> Vec<str> {
+    let links: Vec<str> = []
+    push_link(mut links, "#bdocs:content", "Skip to content")
+    push_link(mut links, "$BASE/", SITE_TITLE)
+    push_sidebar(mut links, i, total)
+    for n in 1u64..section_count(i) + 1u64 {
+        push_link(mut links, "#step-$n", "Step $n")
+        if (i + n) % 5u64 == 2u64 { push_link(mut links, "#details-of-step-$n", "Details of step $n") }
+    }
+    if i % AREA_PAGES != 0u64 {
+        if area_of(i) != 0u64 { push_page(mut links, i - i % AREA_PAGES) }
+        if topic_of(i) != 0u64 && slot_of(i) != 0u64 { push_page(mut links, i - slot_of(i)) }
+    }
+    push_link(mut links, "$BASE${page_url(sibling(i))}#step-1", "a page nearby")
+    push_link(mut links, "$BASE${page_url(distant(i, total))}#step-2", "one further away")
+    push_link(mut links, "$BASE${page_url(overview(i, total))}", "an overview")
+    push_link(mut links, "https://example.com/format", "format")
+    push_link(mut links, "#step-${section_count(i)}", "the last step")
+    if prev is .Some(p) { push_link(mut links, "$BASE${page_url(p)}", "Previous${title_html(p)}") }
+    if next is .Some(p) { push_link(mut links, "$BASE${page_url(p)}", "Next${title_html(p)}") }
+    push_link(mut links, "$EDIT_BASE/${page_path(i)}", "Edit this page")
+    links
+}
+
+/// Reads every `<a>` from a finished document, with the tags inside its text removed.
+priv fn found_links(document: str) -> Vec<str> {
+    let links: Vec<str> = []
+    let parts = document.split("<a ")
+    for k in 1u64..parts.len() {
+        let part = parts[k]
+        let from = (part.find("href=\"") ?? part.len() - 6u64) + 6u64
+        let rest = part[from..part.len()]
+        let quote = rest.find("\"") ?? 0u64
+        let open = rest.find(">") ?? 0u64
+        let inner = rest[open + 1u64..rest.find("</a>") ?? rest.len()].clone()
+        let text = std.text.Builder.new()
+        let first = true
+        for piece in inner.split("<") {
+            text.push_str(if first { piece } else { piece[(piece.find(">") ?? 0u64) + 1u64..piece.len()] })
+            first = false
+        }
+        links.push("${rest[0u64..quote]} ${text.finish()}")
+    }
+    links
+}
+
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1u64 }
+
+/// What is wrong with a finished page, or nothing.
+priv fn page_problem(document: str, i: u64, total: u64, revision: u64, prev: Option<u64>, next: Option<u64>) -> Option<str> {
+    let found = found_links(document)
+    let expected = expected_links(i, total, prev, next)
+    for k in 0u64..std.num.max<u64>(found.len(), expected.len()) {
+        let want = if k < expected.len() { expected[k].clone() } else { "nothing" }
+        let got = if k < found.len() { found[k].clone() } else { "nothing" }
+        if want != got { return .Some("link $k is '$got', expected '$want'") }
+    }
+    let title = title_html(i)
+    let once = [
+        "<title>$title · $SITE_TITLE</title><meta name=\"description\" content=\"What page $i covers and when to read it.\">",
+        "<h1>$title</h1>\n<p class=\"bdocs-lead\">What page $i covers and when to read it.</p>",
+        "<a href=\"$BASE${page_url(i)}\" aria-current=\"page\">$title</a>",
+        "<img src=\"$BASE/img/flow-${i % IMAGES}.svg\" alt=\"Flow of records\">",
+        "</footer>\n</main></div></body></html>\n",
+    ]
+    for part in once {
+        if count(document, part) != 1u64 { return .Some("expected this once: $part") }
+    }
+    let trail = if i % AREA_PAGES == 0u64 { 0u64 } else { 1u64 }
+    if count(document, "aria-current=") != 1u64 + trail { return .Some("the wrong number of current pages") }
+    for n in 1u64..section_count(i) + 1u64 {
+        if count(document, "<h2 id=\"step-$n\">Step $n</h2>\n<p>${marker(i, n, revision)} ") != 1u64 {
+            return .Some("section $n is missing or out of date")
+        }
+    }
+    if count(document, "<p>Note ") != section_count(i) { return .Some("text from another page") }
+    if !bdocs.compiler.is_strict_zero_js_html(document) { return .Some("it breaks the NoScripts policy") }
+    .None
+}

@@ -58,7 +58,7 @@ Feature journeys currently mapped:
 - [features/markdown-extraction.md](features/markdown-extraction.md) — release fixture for Markdown extraction, page error and cache checks, MDX candidate locations, opt-in component registry matching and fenced code inventories.
 - [features/build-page.md](features/build-page.md) — publish the Quickstart, inspect the standalone page and recover from failed builds.
 - [features/syntax-highlighting.md](features/syntax-highlighting.md) — release fixture for highlighted code blocks across languages, fence styles and HTML payloads.
-- [features/site.md](features/site.md) — release driver that builds a fixture site and checks its routes, collisions, navigation and links, then a browser check with JavaScript off.
+- [features/site.md](features/site.md) — release driver that builds a fixture site and checks its routes, collisions, navigation and links, then a browser check with JavaScript off and a 10,000-page benchmark that checks its own output.
 
 ## Evidence
 

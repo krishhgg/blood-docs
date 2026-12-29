@@ -42,4 +42,4 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 - [Markdown Extraction](markdown-extraction.md) — compiler API output, rendered link targets, route resolution, dependency completeness, page error and cache checks, compiler reuse, MDX candidate locations, opt-in component registry matching and fenced code inventories.
 - [Standalone Markdown Page](build-page.md) — render the Quickstart, check offline navigation and verify safe file replacement and recovery.
 - [Syntax Highlighting](syntax-highlighting.md) — build-time token classes, titles, highlighted lines and line numbers, exact code text and zero JavaScript.
-- [Site Builder](site.md) — page routes, prefixes, drafts, hidden pages, output collisions, sidebars, breadcrumbs, outlines, link checking and finished pages that work without JavaScript.
+- [Site Builder](site.md) — page routes, prefixes, drafts, hidden pages, output collisions, sidebars, breadcrumbs, outlines, link checking, finished pages that work without JavaScript, and a checked 10,000-page benchmark.

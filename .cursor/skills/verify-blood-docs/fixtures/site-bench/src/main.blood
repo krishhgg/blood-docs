@@ -1,0 +1,344 @@
+/// Release benchmark: builds a large site in memory, times each stage and checks every page.
+namespace bdocs.site_bench
+
+priv const STAGES: u64 = 6u64
+
+priv struct Built {
+    priv pages: Vec<bdocs.compiler.CompiledPage>,
+    priv summaries: Vec<bdocs.site.PageSummary>,
+}
+
+@derive(Copy, Eq)
+priv struct Rendered {
+    priv bytes: u64,
+    priv hash: bdocs.core.ContentHash,
+}
+
+/// A finished build and how long each stage took, in nanoseconds.
+priv struct Build {
+    priv pages: Vec<bdocs.compiler.CompiledPage>,
+    priv plan: bdocs.site.Plan,
+    priv keys: Vec<bdocs.core.ContentHash>,
+    /// Parallel to `pages`. After an edit only the rendered page is in here.
+    priv rendered: Vec<Rendered>,
+    priv issues: u64,
+    priv times: Vec<u64>,
+}
+
+priv struct Corpus {
+    priv sources: Vec<str>,
+    priv images: Vec<str>,
+    priv config: bdocs.core.SiteConfig,
+    /// Neighbours in reading order.
+    priv prev: Vec<Option<u64>>,
+    priv next: Vec<Option<u64>>,
+}
+
+priv fn part(total: u64, workers: u64, w: u64) -> (u64, u64) {
+    (total * w / workers, total * (w + 1u64) / workers)
+}
+
+priv fn new_corpus(total: u64) -> Corpus {
+    let config = bdocs.core.SiteConfig.default()
+    config.title = SITE_TITLE
+    config.base_path = BASE
+    config.nav.edit_link_base = .Some(EDIT_BASE)
+    let corpus = Corpus {
+        sources: [page_source(i, total, 0u64) for i in 0u64..total], images: image_paths(), config,
+        prev: Vec.filled<Option<u64>>(total, .None), next: Vec.filled<Option<u64>>(total, .None),
+    }
+    let order = reading_sequence(total)
+    for k in 1u64..total {
+        corpus.prev[order[k]] = .Some(order[k - 1u64])
+        corpus.next[order[k - 1u64]] = .Some(order[k])
+    }
+    corpus
+}
+
+/// Includes hashing the page, which is how a wrong page is noticed after the clock has stopped.
+priv fn render(plan: bdocs.site.Plan, i: u64, page: bdocs.compiler.CompiledPage, mut out: html.Buffer) -> Rendered {
+    plan.render_page(i, page, mut out)
+    Rendered { bytes: out.len(), hash: bdocs.core.ContentHash.from_str(out.to_str()) }
+}
+
+priv fn count_issues(plan: bdocs.site.Plan, total: u64, workers: u64) -> u64 needs { std.tasks.Tasks } {
+    let counts = std.tasks.run_workers<u64>(workers) { w =>
+        let (from, to) = part(total, workers, w)
+        let found = 0u64
+        for i in from..to { found += plan.link_issues(i).len() }
+        found
+    }
+    let issues = plan.issues.len()
+    for n in counts { issues += n }
+    issues
+}
+
+priv fn clean_build(corpus: Corpus, workers: u64) -> Build needs { std.tasks.Tasks } {
+    let total = corpus.sources.len()
+    let t0 = std.perf.now_ns()
+    let parts = std.tasks.run_workers<Built>(workers) { w =>
+        let (from, to) = part(total, workers, w)
+        let compiler = bdocs.compiler.MarkdownCompiler.new()
+        let options = bdocs.compiler.CompileOptions.default()
+        let built = Built { pages: [], summaries: [] }
+        for i in from..to {
+            let page = compiler.compile_page(page_path(i), corpus.sources[i], options)
+            built.summaries.push(bdocs.site.PageSummary.from_page(page))
+            built.pages.push(move page)
+        }
+        built
+    }
+    let pages: Vec<bdocs.compiler.CompiledPage> = []
+    let summaries: Vec<bdocs.site.PageSummary> = []
+    for built in move parts {
+        for page in move built.pages { pages.push(page) }
+        for summary in move built.summaries { summaries.push(summary) }
+    }
+    let t1 = std.perf.now_ns()
+    let plan = bdocs.site.Plan.new(corpus.config, move summaries, corpus.images.view_of())
+    let t2 = std.perf.now_ns()
+    let issues = count_issues(plan, total, workers)
+    let t3 = std.perf.now_ns()
+    let keys = [plan.page_key(i) for i in 0u64..total]
+    let t4 = std.perf.now_ns()
+    let lists = std.tasks.run_workers<Vec<Rendered>>(workers) { w =>
+        let (from, to) = part(total, workers, w)
+        let out = html.Buffer.new()
+        let done: Vec<Rendered> = []
+        for i in from..to { done.push(render(plan, i, pages[i], mut out)) }
+        done
+    }
+    let t5 = std.perf.now_ns()
+    let rendered: Vec<Rendered> = []
+    for list in lists {
+        for r in list { rendered.push(r) }
+    }
+    Build { pages, plan, keys, rendered, issues, times: [t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t5 - t0] }
+}
+
+/// Rebuilds after the text of page `edited` changed, starting from everything `old` kept.
+priv fn edit_build(corpus: Corpus, old: Build, edited: u64, source: str, workers: u64) -> (Build, Vec<u64>) needs { std.tasks.Tasks } {
+    let total = corpus.sources.len()
+    let t0 = std.perf.now_ns()
+    let page = bdocs.compiler.compile_markdown(page_path(edited), source, bdocs.compiler.CompileOptions.default())
+    let summaries = old.plan.summaries.clone()
+    summaries[edited] = bdocs.site.PageSummary.from_page(page)
+    let t1 = std.perf.now_ns()
+    let plan = bdocs.site.Plan.new(corpus.config, move summaries, corpus.images.view_of())
+    let t2 = std.perf.now_ns()
+    // A changed heading can break a link on any page, so every page is checked again.
+    let issues = count_issues(plan, total, workers)
+    let t3 = std.perf.now_ns()
+    let keys = [plan.page_key(i) for i in 0u64..total]
+    let stale: Vec<u64> = []
+    for i in 0u64..total {
+        if keys[i] != old.keys[i] { stale.push(i) }
+    }
+    let t4 = std.perf.now_ns()
+    let out = html.Buffer.new()
+    let rendered: Vec<Rendered> = []
+    for i in stale {
+        rendered.push(render(plan, i, if i == edited { page } else { old.pages[i] }, mut out))
+    }
+    let t5 = std.perf.now_ns()
+    (Build { pages: [page], plan, keys, rendered, issues, times: [t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t5 - t0] }, stale)
+}
+
+/// The steps inside `Plan.new`, run again by themselves.
+priv fn plan_steps(corpus: Corpus, plan: bdocs.site.Plan) -> Vec<u64> {
+    let t0 = std.perf.now_ns()
+    let site = bdocs.site.plan_site(corpus.config, plan.summaries.view_of(), corpus.images.view_of())
+    let t1 = std.perf.now_ns()
+    let lookup = bdocs.site.Lookup.new(site)
+    let t2 = std.perf.now_ns()
+    let nav = bdocs.site.plan_navigation(corpus.config, site, plan.summaries.view_of(), lookup)
+    let t3 = std.perf.now_ns()
+    assert site == plan.site && lookup == plan.lookup && nav == plan.nav
+    [t1 - t0, t2 - t1, t3 - t2]
+}
+
+/// Renders every page again, compares it with what the generator says it must be, and compares its
+/// hash with the timed pass. `edited` is a page whose text is at `revision`, with its new content.
+priv fn problems(
+    corpus: Corpus, plan: bdocs.site.Plan, pages: [bdocs.compiler.CompiledPage], timed: [Rendered],
+    edited: Option<u64>, edited_page: bdocs.compiler.CompiledPage, revision: u64,
+) -> Vec<str> needs { std.tasks.Tasks } {
+    let total = pages.len()
+    let workers = 4u64
+    let lists = std.tasks.run_workers<Vec<str>>(workers) { w =>
+        let (from, to) = part(total, workers, w)
+        let out = html.Buffer.new()
+        let found: Vec<str> = []
+        for i in from..to {
+            let changed = edited == .Some(i)
+            let again = render(plan, i, if changed { edited_page } else { pages[i] }, mut out)
+            let path = "${page_url(i)[1u64..page_url(i).len()]}index.html"
+            if plan.site.pages[i].address is .Some(at) && at.output_path != path {
+                found.push("page $i: written to '${at.output_path}', expected '$path'")
+            }
+            if page_problem(out.to_str(), i, total, if changed { revision } else { 0u64 }, corpus.prev[i], corpus.next[i]) is .Some(text) {
+                found.push("page $i: $text")
+            }
+            if again != timed[i] { found.push("page $i: differs from the timed pass") }
+        }
+        found
+    }
+    let all: Vec<str> = []
+    for list in lists {
+        for text in list { all.push(text.clone()) }
+    }
+    all
+}
+
+/// The link check must notice a missing page, heading and image, or its time would mean nothing.
+priv fn finds_broken_links(corpus: Corpus, old: Build, workers: u64) -> bool needs { std.tasks.Tasks } {
+    let total = corpus.sources.len()
+    let at = total - 1u64
+    let source = "[a](/gone.md) [b](/index.md#gone) ![c](/img/gone.svg)"
+    let page = bdocs.compiler.compile_markdown(page_path(at), source, bdocs.compiler.CompileOptions.default())
+    let summaries = old.plan.summaries.clone()
+    summaries[at].links = bdocs.site.PageSummary.from_page(page).links
+    count_issues(bdocs.site.Plan.new(corpus.config, move summaries, corpus.images.view_of()), total, workers) == 3u64
+}
+
+/// Peak resident memory since the last reset, in MiB. 0 where the system does not report it.
+priv fn peak_mib() -> u64 needs { std.sys.Fs } {
+    let status = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? ""
+    for line in status.split("\n") {
+        if line.starts_with("VmHWM:") {
+            let digits = line[6u64..line.len()].clone().replace("kB", "").trim()
+            return ((try std.num.parse_u64(digits)).ok() ?? 0u64) / 1024u64
+        }
+    }
+    0u64
+}
+
+/// Returns whether the system started a new peak from the memory in use now.
+priv fn reset_peak() -> bool needs { std.sys.Fs } {
+    let done = try {
+        let file = std.sys.Fs.open("/proc/self/clear_refs", .WriteOnly)?
+        defer { let _ = try std.sys.Fs.close(move file) }
+        std.sys.Fs.write_all(file, b"5")?
+    }
+    done.is_ok()
+}
+
+priv fn ms(ns: u64) -> str {
+    let hundredths = (ns + 5_000u64) / 10_000u64
+    let rest = hundredths % 100u64
+    "${hundredths / 100u64}.${if rest < 10u64 { "0" } else { "" }}$rest"
+}
+
+/// Median, fastest and slowest of one stage over all runs.
+priv fn print_stage(mut out: std.text.Builder, name: str, runs: [Vec<u64>], stage: u64) {
+    let times = [r[stage] for r in runs]
+    times.sort()
+    out.push_str("  $name: ${ms(times[times.len() / 2u64])} ms (${ms(times[0u64])} to ${ms(times[times.len() - 1u64])})\n")
+}
+
+/// Prints the first few problems and returns whether there were none.
+priv fn passed(what: str, found: [str]) -> bool needs { std.sys.Stdio } {
+    for k in 0u64..std.num.min<u64>(found.len(), 5u64) { std.sys.Stdio.eprintln("FAIL $what, ${found[k]}") }
+    if found.len() > 5u64 { std.sys.Stdio.eprintln("FAIL $what, ${found.len() - 5u64} more") }
+    found.is_empty()
+}
+
+priv fn build_problems(build: Build, total: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    if build.issues != 0u64 { found.push("${build.issues} issues in a site without mistakes") }
+    let links = 0u64
+    for s in build.plan.summaries { links += s.links.len() }
+    if links != total * LINKS_PER_PAGE { found.push("$links links, expected ${total * LINKS_PER_PAGE}") }
+    found
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let numbers = [(try std.num.parse_u64(a)).ok() ?? 0u64 for a in args]
+        if numbers.len() != 3u64 || numbers[0u64] < 2u64 * AREA_PAGES || numbers[0u64] % AREA_PAGES != 0u64
+            || numbers[1u64] == 0u64 || numbers[1u64] > 64u64 || numbers[2u64] == 0u64 {
+            std.sys.Stdio.eprintln("usage: site-bench PAGES WORKERS RUNS\n  PAGES is a multiple of $AREA_PAGES, from ${2u64 * AREA_PAGES}")
+            return 2u8
+        }
+        let total = numbers[0u64]
+        let workers = numbers[1u64]
+        let runs = numbers[2u64]
+        let corpus = new_corpus(total)
+        let source_bytes = 0u64
+        for s in corpus.sources { source_bytes += s.len() }
+        let resets = reset_peak()
+        let before = peak_mib()
+
+        let clean: Vec<Vec<u64>> = []
+        let base = clean_build(corpus, workers)
+        let clean_peak = peak_mib()
+        clean.push(base.times.clone())
+
+        // The first edit comes straight after the first build, so its peak holds nothing but that build.
+        let _ = reset_peak()
+        let edit_before = peak_mib()
+        let edit_peak = 0u64
+        let good = passed("clean build", build_problems(base, total).view_of())
+        let edits: Vec<Vec<u64>> = []
+        for r in 0u64..runs {
+            let edited = (total / 2u64 + r * 1237u64) % total
+            let revision = r + 1u64
+            let source = page_source(edited, total, revision)
+            let (build, stale) = edit_build(corpus, base, edited, source, workers)
+            if r == 0u64 { edit_peak = peak_mib() }
+            edits.push(build.times.clone())
+            good = passed("edit of page $edited", build_problems(build, total).view_of()) && good
+            if stale != [edited] {
+                good = passed("edit of page $edited", ["${stale.len()} pages have a new key, expected only this one"]) && good
+                continue
+            }
+            // Every page but this one must still equal the clean build, which is what its key claims.
+            let expected = base.rendered.clone()
+            if build.rendered[0u64] == expected[edited] {
+                good = passed("edit of page $edited", ["the page did not change"]) && good
+            }
+            expected[edited] = build.rendered[0u64]
+            good = passed("edit of page $edited", problems(corpus, build.plan, base.pages.view_of(), expected.view_of(), .Some(edited), build.pages[0u64], revision).view_of()) && good
+        }
+
+        if !finds_broken_links(corpus, base, workers) {
+            good = passed("link check", ["it did not find exactly the three broken links on the last page"])
+        }
+        let steps: Vec<Vec<u64>> = [plan_steps(corpus, base.plan)]
+        good = passed("clean build", problems(corpus, base.plan, base.pages.view_of(), base.rendered.view_of(), .None, base.pages[0u64], 0u64).view_of()) && good
+        for _ in 1u64..runs {
+            let again = clean_build(corpus, workers)
+            clean.push(again.times.clone())
+            steps.push(plan_steps(corpus, again.plan))
+            if again.rendered != base.rendered || again.keys != base.keys || again.issues != 0u64 {
+                good = passed("clean build", ["a repeated build differs from the first"]) && good
+            }
+        }
+        let bytes = 0u64
+        let checksum = bdocs.core.ContentHash { value: 0u64 }
+        for r in base.rendered {
+            bytes += r.bytes
+            checksum = bdocs.core.ContentHash.combine(checksum, r.hash)
+        }
+
+        let out = std.text.Builder.new()
+        out.push_str("$total pages, $workers workers, $runs runs, median (fastest to slowest)\n")
+        out.push_str("clean build\n")
+        let names = ["compile and summarize", "Plan.new", "check links", "page keys", "render", "total"]
+        for k in 0u64..STAGES { print_stage(mut out, names[k], clean.view_of(), k) }
+        out.push_str("inside Plan.new, measured again\n")
+        let inner = ["Site", "Lookup", "navigation"]
+        for k in 0u64..3u64 { print_stage(mut out, inner[k], steps.view_of(), k) }
+        out.push_str("one edited page\n")
+        for k in 0u64..STAGES { print_stage(mut out, names[k], edits.view_of(), k) }
+        let note = if resets && before != 0u64 { "" } else { " (this system cannot reset the peak, so these include earlier work)" }
+        out.push_str("peak memory: clean build $clean_peak MiB, of which $before MiB before it began; edit $edit_peak MiB, of which $edit_before MiB before it began$note\n")
+        out.push_str("source bytes $source_bytes, page bytes $bytes, stylesheet bytes ${base.plan.stylesheet.contents.len()}\n")
+        out.push_str("checksum ${bdocs.core.format_hash_hex(checksum.value)}\n")
+        out.push_str(if good { "PASS every page of the clean build and of each edit" } else { "FAIL" })
+        out.push_str("\n")
+        if (try std.sys.Stdio.write_out(out.finish())).is_err() { return 1u8 }
+        if good { 0u8 } else { 1u8 }
+    }
+}

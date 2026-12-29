@@ -16,6 +16,7 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Finished pages that need no JavaScript: skip link, sidebar, breadcrumbs, outline, previous and next, light and dark.
 - One shared stylesheet with light and dark colors, named after its contents.
 - A key per page that changes only when that page's output does.
+- A benchmark that builds 10,000 pages in memory, times each stage and checks every page.
 
 ## How to get to it (user POV)
 
@@ -87,8 +88,33 @@ PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
 
 It turns JavaScript off and visits every page at 320, 768 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
+Measure speed and memory when the planner, the shell or the compiler changes. Run this on a quiet machine. The 1,000-page run checks one and four workers. For the numbers to report, run 10,000 pages.
+
+```sh
+(
+set -eu
+SKILL="$PWD/.cursor/skills/verify-blood-docs"
+SCRIPT="$SKILL/scripts/verify-blood-docs.sh"
+EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
+"$SKILL/scripts/build-site-driver.sh" "/tmp/blood-docs-verify-scratch-${RUN_ID}/bin/site-bench" site-bench
+for pages in 1000 10000; do
+  for workers in 1 4; do
+    "$SCRIPT" drive "site-bench-$pages-$workers" -- site-bench "$pages" "$workers" 7
+    grep '^checksum' "$EV/site-bench-$pages-$workers.stdout" > "$EV/site-bench-$pages-$workers.sum"
+  done
+  cmp "$EV/site-bench-$pages-1.sum" "$EV/site-bench-$pages-4.sum"
+done
+)
+```
+
+`fixtures/site-bench/src/corpus.blood` writes the site and works out by itself what each page must show. The run compares every link on every page, in order and with its text, including the sidebar, outline, breadcrumbs, previous and next. It also checks the title, image, each section's text, the output path and the NoScripts policy. The edits change the text of one page each. Exactly one key may change, and every other page must still equal the clean build. The link check must find three planted mistakes. Any difference prints `FAIL` and exits 1. None of this checking is inside the measured times.
+
 ## Gotchas
 
+- The benchmark reads and writes no files, so it leaves out finding, reading and writing them. It keeps all compiled pages in memory until they are rendered.
+- `Plan.new` builds the `Site`, `Lookup` and navigation itself. The benchmark times those three again on their own, so do not add them to the total.
+- A benchmark edit changes text only. A changed title gives every page a new key, so it costs about as much as rendering the whole site.
+- `render` includes hashing each page. Peak memory comes from `/proc`, so it is 0 outside Linux.
 - The driver is built in a temporary copy of the workspace with one extra package. Nothing in the repository depends on it.
 - `RoutePath.to_output_rel_path` would include a base path if the route had one. The site builder adds the base path to links only.
 - Two outputs that differ only in case, or in how an accent is encoded, are an error on every system. Default macOS and Windows disks would keep only one of them.
