@@ -535,8 +535,8 @@ priv fn parse_array(mut p: Parser) -> u64 fails { SyntaxError } {
 priv fn add_template_chunk(mut p: Parser, mut list: Children, tagged: bool) -> bool fails { SyntaxError } {
     let start = p.token.end
     let i = start
-    while i < p.src.len() && p.src[i] != '`' && !(p.src[i] == '$' && byte_at(p.src, i + 1u64) == '{') {
-        if p.src[i] != '\\' { i += 1u64; continue }
+    while i < p.src.len() && byte_at(p.src, i) != '`' && !(byte_at(p.src, i) == '$' && byte_at(p.src, i + 1u64) == '{') {
+        if byte_at(p.src, i) != '\\' { i += 1u64; continue }
         let (end, octal) = escape_end(p.src, i)
         if (end == i || octal) && !tagged { fail syntax_error(i, "Invalid escape sequence") }
         i = if end == i { i + 2u64 } else { end }
@@ -544,7 +544,7 @@ priv fn add_template_chunk(mut p: Parser, mut list: Children, tagged: bool) -> b
     if i >= p.src.len() { fail syntax_error(start - 1u64, "Unterminated template") }
     p.last_end = i
     add(mut p, mut list, finish(mut p, .TemplateChunk, start, Children {}, 0u16))
-    let hole = p.src[i] == '$'
+    let hole = byte_at(p.src, i) == '$'
     p.token.end = i + if hole { 2u64 } else { 1u64 }
     advance(mut p)?
     hole

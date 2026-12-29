@@ -17,11 +17,11 @@ priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
     let kind: TokenKind = match byte_at(p.src, start) {
         '<' => .Lt, '>' => .Gt, '/' => .Slash, '=' => .Eq, '{' => .LBrace, '.' => .Dot, ':' => .Colon,
         '"' | '\'' => .String,
-        _ => if start >= p.src.len() { .Eof } else { .Invalid },
+        _ => if start >= p.src.len() { .Eof } else { .None },
     }
     p.token = Token { kind, start, end: std.num.min(start + 1u64, p.src.len()), newline }
     if kind == .String {
-        let end = std.bytes.find_byte(p.src, start + 1u64, p.src.len(), p.src[start])
+        let end = std.bytes.find_byte(p.src, start + 1u64, p.src.len(), byte_at(p.src, start))
         if end >= p.src.len() { fail syntax_error(start, "Unterminated string") }
         p.token.end = end + 1u64
     }
@@ -85,11 +85,11 @@ priv fn parse_jsx_children(mut p: Parser, open: u64) -> u64 fails { SyntaxError 
     loop {
         let start = p.token.end
         let i = start
-        while i < p.src.len() && !(p.src[i] is '<' | '{' | '>' | '}') { i += 1u64 }
+        while i < p.src.len() && !(byte_at(p.src, i) is '<' | '{' | '>' | '}') { i += 1u64 }
         if i >= p.src.len() { fail syntax_error(open, "This JSX element is never closed") }
         p.last_end = i
         if i > start { add(mut p, mut list, finish(mut p, .JsxText, start, Children {}, 0u16)) }
-        let c = p.src[i]
+        let c = byte_at(p.src, i)
         if c == '>' || c == '}' { fail syntax_error(i, "Write this character as `{'${std.text.from_utf8_lossy(p.src[i..i + 1u64])}'}` in JSX text") }
         p.token = Token { kind: if c == '<' { .Lt } else { .LBrace }, start: i, end: i + 1u64 }
         if c == '{' {

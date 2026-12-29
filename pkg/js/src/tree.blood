@@ -178,9 +178,15 @@ pub fn Node.has(node: Node, flag: u16) -> bool { node.flags & flag != 0u16 }
 /// the source is long. Walk them with a loop and a stack of IDs, never with recursion.
 @derive(Eq, Show)
 pub struct Tree {
-    pub nodes: Vec<Node> = [],
-    pub root: u64 = 0u64,
+    priv nodes: Vec<Node> = [],
+    priv root: u64 = 0u64,
 }
+
+/// The node all others are under, or 0 in an empty tree.
+pub fn Tree.root(tree: Tree) -> u64 { tree.root }
+
+/// The number of nodes with the placeholder, so the IDs are `1..tree.len()`.
+pub fn Tree.len(tree: Tree) -> u64 { tree.nodes.len() }
 
 pub fn Tree.node(tree: Tree, id: u64) -> Node { tree.nodes[id] }
 
@@ -189,7 +195,8 @@ pub fn Tree.first_child(tree: Tree, id: u64) -> u64 { tree.nodes[id].first.to_u6
 /// The sibling after `id`, or 0.
 pub fn Tree.next_sibling(tree: Tree, id: u64) -> u64 { tree.nodes[id].next.to_u64() }
 
-/// Child `index` counting from 0, or 0 when there are fewer.
+/// Child `index` counting from 0, or 0 when there are fewer. It steps over the ones before, so
+/// visit long lists with `next_sibling`.
 pub fn Tree.child(tree: Tree, id: u64, index: u64) -> u64 {
     let at = tree.first_child(id)
     for _ in 0u64..index {
@@ -199,8 +206,8 @@ pub fn Tree.child(tree: Tree, id: u64, index: u64) -> u64 {
     at
 }
 
-/// The source bytes a node covers. `src` must be the text that produced the tree.
-pub fn Tree.text(tree: Tree, id: u64, src: [u8]) -> [u8] {
+/// The source text a node covers. `src` must be the text that produced the tree.
+pub fn Tree.text(tree: Tree, id: u64, src: str) -> str {
     let node = tree.nodes[id]
     src[node.start.to_u64()..node.end.to_u64()]
 }

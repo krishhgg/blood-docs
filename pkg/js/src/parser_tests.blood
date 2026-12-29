@@ -2,12 +2,12 @@ namespace bdocs.js
 
 /// Prints a tree as nested lists: leaves as their text, absent children as `_`, and other nodes
 /// as `(Kind children)` with the operator and flags after the kind.
-priv fn show_node(tree: Tree, id: u64, src: [u8], mut out: std.bytes.Bytes) {
+priv fn show_node(tree: Tree, id: u64, src: str, mut out: std.bytes.Bytes) {
     let node = tree.node(id)
     if node.kind == .Absent { out.push_str("_"); return }
     let child = tree.first_child(id)
     if child == 0u64 && !(node.kind is .Program | .Block | .Params | .Array | .Object | .ArrayPattern | .ObjectPattern) {
-        out.push_str(std.text.from_utf8_lossy(tree.text(id, src)))
+        out.push_str(tree.text(id, src))
         return
     }
     out.push_str("(${node.kind}".replace("NodeKind.", ""))
@@ -30,7 +30,7 @@ priv fn show_options(src: str, options: ParseOptions) -> str {
     let result = parse("a.js", src, options)
     for d in result.diagnostics { return "${d.line}:${d.col} ${d.message}" }
     let out = std.bytes.Bytes.new()
-    show_node(result.tree, result.tree.root, src, mut out)
+    show_node(result.tree, result.tree.root(), src, mut out)
     out.into_str_lossy()
 }
 
@@ -179,27 +179,27 @@ test "every node covers its exact source" {
     let src = " /* π */ f ( a , [ b ] ) ; x => { } "
     let tree = parse("a.js", src, ParseOptions {}).tree
     let found: Vec<str> = []
-    for id in 1u64..tree.nodes.len() {
-        if tree.node(id).kind != .Absent { found.push(std.text.from_utf8_lossy(tree.text(id, src))) }
+    for id in 1u64..tree.len() {
+        if tree.node(id).kind != .Absent { found.push(tree.text(id, src)) }
     }
     assert found == [
         "f", "a", "b", "[ b ]", "f ( a , [ b ] )", "f ( a , [ b ] ) ;", "x", "x", "{ }", "x => { }", "x => { }", src.clone(),
     ]
-    let call = tree.first_child(tree.first_child(tree.root))
+    let call = tree.first_child(tree.first_child(tree.root()))
     assert tree.child(call, 2u64) == tree.next_sibling(tree.child(call, 1u64))
     assert tree.node(tree.child(call, 2u64)).kind == .Array && tree.child(call, 3u64) == 0u64
-    assert tree.node(tree.child(tree.root, 1u64)).has(FLAG_NO_SEMICOLON)
+    assert tree.node(tree.child(tree.root(), 1u64)).has(FLAG_NO_SEMICOLON)
 }
 
 test "input over a limit gives one diagnostic and no tree" {
     let small = ParseLimits { max_input_bytes: 5u64, max_depth: 8u64 }
     assert parse("a.js", "a + b", ParseOptions { limits: small }).diagnostics.is_empty()
     let result = parse("a.js", "a + bc", ParseOptions { limits: small })
-    assert result.tree.nodes.is_empty() && result.diagnostics.len() == 1u64
+    assert result.tree.len() == 0u64 && result.diagnostics.len() == 1u64
     assert result.diagnostics[0u64] == bdocs.core.Diagnostic.error("BD_JS_LIMIT", "Input exceeds the byte limit").with_location("a.js", 1u64, 1u64)
     for (open, close) in [("(", ")"), ("[", "]"), ("- ", ""), ("a => ", ""), ("a ** ", ""), ("f(", ")"), ("a ? ", " : b"), ("`$${", "}`"), ("new ", "")] {
         let nested = parse("a.js", "${open.repeat(50000u64)}a${close.repeat(50000u64)}", ParseOptions {})
-        assert nested.tree.nodes.is_empty() && nested.diagnostics.len() == 1u64
+        assert nested.tree.len() == 0u64 && nested.diagnostics.len() == 1u64
         assert nested.diagnostics[0u64].code == "BD_JS_LIMIT"
         assert parse("a.js", "${open.repeat(100u64)}a${close.repeat(100u64)}", ParseOptions {}).diagnostics.is_empty()
     }
