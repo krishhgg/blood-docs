@@ -731,31 +731,38 @@ test "a cache folder with other files is left alone, and the build goes on witho
 @tag("native")
 test "somebody's file in the cache folder is never added to, replaced or deleted" {
     provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
-        for name in ["pages-1", "pages-7", "pages-01", "pages-18446744073709551615", "state-new", "notes.txt", ".gitignore"] {
+        // No build writes the name "pages-01", so even our mark does not make that file ours.
+        let files = [
+            ("pages-1", ""), ("pages-7", ""), ("pages-01", ""), ("pages-01", PACK_HEADER), ("pages-18446744073709551615", ""),
+            ("state-new", ""), ("notes.txt", ""), (".gitignore", ""),
+        ]
+        for (name, start) in files {
+            let held = "${start}my own file, longer than any mark"
             let temp = std.r#test.TempDir.with_prefix("cache_mine")?
             defer { temp.close_quiet() }
             let root = std.sys.Fs.resolve(temp.path())?
             let mine = "$root/p/.blood-docs/cache/$name"
             put("$root/p/docs/index.md", "# Home\n")?
             assert build_counts(root, "test") == "ok 2 0 0"
-            put(mine, "my own file, longer than any mark")?
+            put(mine, held)?
             // Two edits, and another program that starts a new pack.
             for (text, tool) in [("one", "test"), ("two", "test"), ("three", "other"), ("four", "other")] {
                 put("$root/p/docs/index.md", "# Home\n\n$text\n")?
                 assert build_counts(root, tool) == "ok 1 1 0"
                 assert tree("$root/dist")? == clean_build(root)?.2
-                assert std.sys.Fs.read_text(mine)? == "my own file, longer than any mark"
+                assert std.sys.Fs.read_text(mine)? == held
             }
         }
     }
 }
 
-/// Somebody puts a file in the place of the state right before the build swaps it.
-priv layer LateState(root: str): std.sys.Fs needs { std.sys.Fs } {
+/// Somebody puts a file in the place of the state right before the build swaps it, which can fail.
+priv layer LateState(root: str, code: i32): std.sys.Fs needs { std.sys.Fs } {
     fn exchange(from: str, to: str) fails { std.sys.IoError } {
         if to.ends_with("/$STATE_NAME") && !std.sys.Fs.exists("$root/done")? {
             put("$root/done", "")?
             put("$root/p/.blood-docs/cache/$STATE_NAME", "mine")?
+            if code != 0i32 { fail std.sys.io_of(code, to) }
         }
         std.sys.Fs.exchange(from, to)?
     }
@@ -763,18 +770,185 @@ priv layer LateState(root: str): std.sys.Fs needs { std.sys.Fs } {
 }
 
 @tag("native")
-test "a file that takes the place of the state during a build is put back" {
+test "a file that takes the place of the state during a build stays" {
     provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
-        let temp = std.r#test.TempDir.with_prefix("cache_state")?
+        for code in [0i32, std.os.EIO] {
+            let temp = std.r#test.TempDir.with_prefix("cache_state")?
+            defer { temp.close_quiet() }
+            let root = std.sys.Fs.resolve(temp.path())?
+            put("$root/p/docs/index.md", "# Home\n")?
+            assert build_counts(root, "test") == "ok 2 0 0"
+            put("$root/p/docs/index.md", "# Other\n")?
+            let (is_ok, lines) = provide { LateState(root.clone(), code) } { build_with(root, "dist", .Some("test")) }
+            assert is_ok && lines.len() == 1u64 && lines[0u64].contains("warning: BD_BUILD_CACHE")
+            assert std.sys.Fs.read_text("$root/p/.blood-docs/cache/$STATE_NAME")? == "mine"
+            assert tree("$root/dist")? == clean_build(root)?.2
+        }
+    }
+}
+
+priv layer NoSwap(code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, _: str) fails { std.sys.IoError } { fail std.sys.io_of(code, from) }
+    ..
+}
+
+@tag("native")
+test "the state is saved where the system cannot swap two files" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        for code in [std.os.ENOSYS, std.os.ENOTSUP, std.os.EINVAL] {
+            let temp = std.r#test.TempDir.with_prefix("cache_swap")?
+            defer { temp.close_quiet() }
+            let root = std.sys.Fs.resolve(temp.path())?
+            for text in ["one", "two", "three"] {
+                put("$root/p/docs/index.md", text)?
+                let before = packed_bytes(root)
+                assert (provide { NoSwap(code) } { build_with(root, "dist", .Some("test")) }) == (true, [])
+                assert packed_bytes(root) > before
+            }
+        }
+    }
+}
+
+@tag("native")
+test "the cache folder may not be a link, or below one to nowhere" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("cache_link")?
         defer { temp.close_quiet() }
         let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home")?
+        std.sys.Fs.make_dir_all("$root/empty/sub")?
+        std.sys.Fs.symlink("$root/nowhere", "$root/p/dangling")?
+        std.sys.Fs.symlink("$root/empty", "$root/p/linked")?
+        for folder in ["dangling", "dangling/cache", "linked", "./linked/.", "linked/sub/.."] {
+            put("$root/p/blood-docs.toml", "cache_dir = \"$folder\"\n")?
+            let (is_ok, lines) = build_with(root, "dist", .Some("test"))
+            assert is_ok && lines.len() == 1u64 && lines[0u64].contains("warning: BD_BUILD_CACHE this ") && lines[0u64].contains("symbolic link")
+            assert !std.sys.Fs.exists("$root/nowhere")? && std.sys.Fs.list("$root/empty")?.len() == 1u64 && std.sys.Fs.list("$root/empty/sub")?.is_empty()
+        }
+        // A folder below a link that leads somewhere is as good as any other.
+        put("$root/p/blood-docs.toml", "cache_dir = \"linked/cache\"\n")?
+        assert build_with(root, "dist", .Some("test")) == (true, [])
+        assert std.sys.Fs.exists("$root/empty/cache/$STATE_NAME")?
+    }
+}
+
+/// The system says that this file is the running program, or it cannot say.
+priv layer Running(path: str): std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str fails { std.sys.IoError } {
+        if path.is_empty() { fail std.sys.io(.NotFound, "") }
+        path.clone()
+    }
+    ..
+}
+
+@tag("native")
+test "the program is the file that the system names, or unknown" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cache_tool")?
+        defer { temp.close_quiet() }
+        let file = "${temp.path()}/blood-docs"
+        assert tool_id().is_some()
+        assert (provide { Running("") } { tool_id() }) == .None
+        assert (provide { Running(file) } { tool_id() }) == .None
+        put(file, "one")?
+        let one = provide { Running(file) } { tool_id() }
+        assert one.is_some() && one == provide { Running(file) } { tool_id() }
+        put(file, "three")?
+        assert one != provide { Running(file) } { tool_id() }
+    }
+}
+
+@derive(Copy)
+priv enum Forged { PackStart, PackEnd, Time, Sum, Missing, PageLen }
+
+/// Saves the state again with something in it that cannot be, and with digests that match.
+priv fn forge(root: str, what: Forged) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let path = "$root/p/.blood-docs/cache/$STATE_NAME"
+    let parts = read_parts(std.sys.Fs.read(path)?.view_of())
+    let .Some(state) = load_state("$root/p/.blood-docs/cache", "test") else { fail std.sys.io(.NotFound, path) }
+    let head = state.head.clone()
+    match what {
+        .PackStart => { head.pack_len = 0u64 },
+        .PackEnd => { head.pack_len = std.u64.MAX - 10u64 },
+        .Missing => { parts[0u64] = parts[1u64].clone() },
+        _ => if parts[1u64] is .Pages(saved) {
+            let pages = saved.clone()
+            for page in mut pages {
+                match what {
+                    .Time => { page.source.at = std.i64.MIN },
+                    .Sum => { page.packed.len = std.u64.MAX / 2u64 },
+                    _ => { page.packed.len = 1u64 << 40u64 },
+                }
+            }
+            parts[1u64] = .Pages(pages)
+        },
+    }
+    put(path, "")?
+    put_same_file(path, encode_state(move head, parts).view_of())?
+}
+
+/// Leaves a note when somebody asks for more than any file here holds.
+priv layer NoHugeReads(root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len > 1u64 << 30u64 { put("$root/huge", "")? }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+@tag("native")
+test "impossible numbers and missing parts in the cache do no harm" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        for what in [Forged.PackStart, Forged.PackEnd, Forged.Time, Forged.Sum, Forged.Missing, Forged.PageLen] {
+            let temp = std.r#test.TempDir.with_prefix("cache_forged")?
+            defer { temp.close_quiet() }
+            let root = std.sys.Fs.resolve(temp.path())?
+            for name in ["index", "b", "c", "d"] { put("$root/p/docs/$name.md", "# $name\n")? }
+            assert build_with(root, "dist", .Some("test")) == (true, [])
+            forge(root, what)?
+            put("$root/p/docs/b.md", "# b\n\nmore\n")?
+            put("$root/p/docs/c.md", "# c\n\nmore\n")?
+            // A new title is on every page, so all of them are read back.
+            if what is .Missing || what is .PageLen { put("$root/p/blood-docs.toml", "title = \"New\"\n")? }
+            provide { NoHugeReads(root.clone()) } {
+                for _ in 0u64..2u64 {
+                    assert build_with(root, "dist", .Some("test")) == (true, [])
+                    assert !std.sys.Fs.exists("$root/huge")?
+                    assert tree("$root/dist")? == clean_build(root)?.2
+                    for entry in std.sys.Fs.list("$root/p/.blood-docs/cache")? {
+                        assert mark_of(entry.name) is .Some(mark) && is_ours("$root/p/.blood-docs/cache/${entry.name}", mark)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a pack that is mostly unused is replaced" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("cache_pack")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let folder = "$root/p/.blood-docs/cache"
         put("$root/p/docs/index.md", "# Home\n")?
         assert build_counts(root, "test") == "ok 2 0 0"
-        put("$root/p/docs/index.md", "# Other\n")?
-        let (is_ok, lines) = provide { LateState(root.clone()) } { build_with(root, "dist", .Some("test")) }
-        assert is_ok && lines.len() == 1u64 && lines[0u64].contains("warning: BD_BUILD_CACHE")
-        assert std.sys.Fs.read_text("$root/p/.blood-docs/cache/$STATE_NAME")? == "mine"
-        assert tree("$root/dist")? == clean_build(root)?.2
+        // As after many edits.
+        let long = SPARE_BYTES + 1_000_000u64
+        let pack = std.sys.Fs.open("$folder/pages-1", .ReadWrite)?
+        let grown = try std.sys.Fs.truncate(pack, long)
+        std.sys.Fs.close(move pack)?
+        grown?
+        let parts = read_parts(std.sys.Fs.read("$folder/$STATE_NAME")?.view_of())
+        let .Some(state) = load_state(folder, "test") else { assert false; return }
+        let head = StateHead { pack_len: long, ..state.head.clone() }
+        put_same_file("$folder/$STATE_NAME", encode_state(move head, parts).view_of())?
+        for (text, packs) in [("one", ["pages-1"]), ("two", ["pages-2"]), ("three", ["pages-2"])] {
+            put("$root/p/docs/index.md", "# Home\n\n$text\n")?
+            assert build_counts(root, "test") == "ok 1 1 0"
+            assert [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.starts_with(PACK_PREFIX)] == packs
+        }
+        assert packed_bytes(root) < SPARE_BYTES
     }
 }
 

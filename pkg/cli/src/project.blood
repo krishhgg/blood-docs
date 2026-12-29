@@ -116,27 +116,30 @@ priv fn resolve_folder(shown: str) -> Folder needs { std.sys.Fs } fails { BuildS
     Folder { shown: std.path.normalize(shown), path }
 }
 
-/// A link would put the site, and the folder it needs, somewhere the user may not expect. A link
-/// above the output folder is fine while it leads to a folder that exists.
-priv fn refuse_links(shown: str) needs { std.sys.Fs } fails { BuildStopped } {
-    let code = "BD_BUILD_OUTPUT"
-    let advice = "Nothing was changed. Choose the folder it should lead to with --out or out_dir."
+/// A link would put the site or the cache somewhere the user may not expect. A link above that
+/// folder is fine while it leads to a folder that exists.
+priv fn refuse_links(shown: str, is_cache: bool) needs { std.sys.Fs } fails { BuildStopped } {
+    let (code, what, advice) = if is_cache {
+        ("BD_BUILD_CACHE", "cache", "This build does without one. Set cache_dir to the folder it should lead to.")
+    } else {
+        ("BD_BUILD_OUTPUT", "site", "Nothing was changed. Choose the folder it should lead to with --out or out_dir.")
+    }
     let at = if shown.starts_with("/") { "/" } else { "" }
     let link = ""
     let is_link = false
     for name in shown.split("/") {
         if name.is_empty() || name == "." { continue }
         // The system goes up from where the link leads, not from where it is.
-        if name == ".." && !link.is_empty() { fail stopped(code, shown, "this path goes through the symbolic link '$link' and up again, so the site would be written somewhere else. $advice") }
+        if name == ".." && !link.is_empty() { fail stopped(code, shown, "this path goes through the symbolic link '$link' and up again, so the $what would be written somewhere else. $advice") }
         at = std.path.join(at, name)
         is_link = (try std.sys.Fs.lstat(at)) is .Ok(st) && st.kind is .Symlink
         if !is_link { continue }
         link = at.clone()
         if !((try std.sys.Fs.resolve(at)) is .Ok(target) && (try std.sys.Fs.lstat(target)).is_ok()) {
-            fail stopped(code, at, "this is a symbolic link to nowhere, so the site would be written somewhere else. $advice")
+            fail stopped(code, at, "this is a symbolic link to nowhere, so the $what would be written somewhere else. $advice")
         }
     }
-    if is_link { fail stopped(code, link, "this is a symbolic link, so the site would be written somewhere else. $advice") }
+    if is_link { fail stopped(code, link, "this is a symbolic link, so the $what would be written somewhere else. $advice") }
 }
 
 /// `path` and every folder above it, each with its identity if it exists. Identities see through
@@ -233,11 +236,12 @@ priv fn load_project(args: SiteArgs, mut warnings: Vec<bdocs.core.Diagnostic>) -
     }
     // A path on the command line starts at the working folder, one in the file at the project.
     let out_shown = if args.out is .Some(path) { path.clone() } else { std.path.join(args.dir, config.out_dir.trim()) }
-    refuse_links(out_shown)?
+    refuse_links(out_shown, false)?
     let out = resolve_folder(out_shown)?
     check_folders(content, out)?
     let cache_shown = std.path.join(args.dir, config.cache_dir.trim())
     let cache = try {
+        refuse_links(cache_shown, true)?
         let folder = resolve_folder(cache_shown)?
         check_cache(content, out, folder)?
         folder

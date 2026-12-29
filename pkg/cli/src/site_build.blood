@@ -729,11 +729,11 @@ priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec
         site.saved_plan = std.tasks.run_workers<PackedAt>(bdocs.site.PLAN_PARTS) { k => cache.append_value(plan.pack_part(k).view_of()) }
     }
     let used = 0u64
-    for at in site.saved_plan { used += at.len }
+    for at in site.saved_plan { used = std.u64.saturating_add(used, at.len) }
     let pages = Vec.with_capacity<SavedPage>(site.pages.len())
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
-        used += page.packed.len
+        used = std.u64.saturating_add(used, page.packed.len)
         pages.push(SavedPage {
             path: site.content.pages[i].path.clone(), source: page.source, packed: page.packed, anchors: page.anchors, problems: page.problems.clone(),
         })
@@ -742,7 +742,7 @@ priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec
     let pack_len = cache.pack_len()
     let head = StateHead {
         // Without a name, the next build starts a new pack and the state it saves removes this one.
-        tool: if pack_len > 2u64 * used + SPARE_BYTES { "" } else { tool.clone() },
+        tool: if std.u64.saturating_sub(pack_len, SPARE_BYTES) / 2u64 > used { "" } else { tool.clone() },
         pack: cache.number, pack_len, config: pack_digest(project.config), plan: site.saved_plan.clone(), parts: [],
     }
     let parts: Vec<StatePart> = [.Graph(site.graph.snapshot()), .Pages(pages), .Files { outputs, assets }]
@@ -889,7 +889,7 @@ priv fn format_timings(times: Timings) -> str {
     out.finish()
 }
 
-priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let parsed = try { site_args(args)? } catch {
         err => {
             std.sys.Stdio.eprintln("error: ${err.message}\nUsage: blood-docs build [DIR] [--out DIR] [--timings]")
