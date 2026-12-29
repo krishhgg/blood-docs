@@ -1,0 +1,684 @@
+namespace bdocs.search
+
+// A posting packs a section and how often the term occurs in each of its fields:
+//   section:22 | heading:2 | body:5 | code:3
+// Counts saturate. Sorting postings as numbers sorts them by section.
+priv const SECTION_SHIFT: u32 = 10u32
+priv const HEADING_ONE: u32 = 256u32
+priv const HEADING_MAX: u32 = 768u32
+priv const BODY_ONE: u32 = 8u32
+priv const BODY_MAX: u32 = 248u32
+priv const CODE_ONE: u32 = 1u32
+priv const CODE_MAX: u32 = 7u32
+priv const MAX_SECTIONS: u64 = 4_194_303u64
+
+@derive(Copy, Eq)
+priv enum Field { Heading, Body, Code }
+
+/// Frequent English words. Body text leaves them out, which removes about a third of the
+/// postings. Headings and code keep them, and queries treat them as optional.
+priv const STOPWORDS: [str; 44] = [
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from",
+    "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "my", "of", "on", "or",
+    "our", "so", "that", "the", "their", "then", "there", "these", "they", "this", "to", "we",
+    "what", "with", "you", "your",
+]
+
+/// Body lengths round to one of 16 steps, so a section's norms fit one byte and a loaded
+/// index scores exactly like the one that saved it.
+priv const LENGTH_STEPS: [u64; 16] = [
+    0u64, 4u64, 8u64, 12u64, 16u64, 24u64, 32u64, 48u64, 64u64, 96u64, 128u64, 192u64, 256u64,
+    384u64, 512u64, 1024u64,
+]
+
+priv fn section_norm(heading_terms: u64, body_terms: u64) -> u8 {
+    let step: u64 = 15u64
+    while LENGTH_STEPS[step] > body_terms { step -= 1u64 }
+    (std.num.min<u64>(heading_terms, 15u64) * 16u64 + step).to_u8()
+}
+
+@derive(Eq)
+priv struct Scope {
+    priv version: str,
+    priv locale: str,
+    priv sections: u64,
+    /// Sum of rounded body lengths, for the average length.
+    priv length: u64,
+}
+
+/// The analysis of a run of documents. Workers build parts independently and
+/// `Index.from_parts` joins them. The part a page lands in never affects results.
+pub struct IndexPart {
+    priv terms: Terms,
+    priv docs: Vec<PartDoc>,
+    priv norms: Vec<u8>,
+    /// One entry per distinct term and section, in section order.
+    priv entry_term: Vec<u32>,
+    /// The postings of `entry_term`, regrouped by term. Term `t` owns `group[at[t]..at[t + 1]]`.
+    priv group: Vec<u32>,
+    priv at: Vec<u32>,
+}
+
+priv struct PartDoc {
+    priv sections: u32,
+    priv entries_end: u32,
+    priv version: str,
+    priv locale: str,
+    priv page_id: str,
+    priv meta: Vec<u8>,
+}
+
+priv struct PartBuilder {
+    priv part: IndexPart,
+    priv tokens: Tokens,
+    /// Index of each term's latest entry, plus one. The top bit marks stopwords.
+    priv seen: Vec<u32>,
+    priv ids: Vec<u32>,
+    priv postings: Vec<u32>,
+    priv section_start: u64,
+}
+
+priv const STOP_BIT: u32 = 0x8000_0000u32
+
+priv fn PartBuilder.new(docs: u64) -> PartBuilder {
+    let terms = terms_new(if docs > 64u64 { 32_768u64 } else { 512u64 })
+    PartBuilder {
+        part: IndexPart { terms, docs: [], norms: [], entry_term: [], group: [], at: [] },
+        tokens: tokens_new(), seen: [], ids: [], postings: [], section_start: 0u64,
+    }
+}
+
+/// Count one field of the current section. Returns the number of words, without joined forms.
+priv fn count_field(mut b: PartBuilder, text: str, field: Field, weight: u32) -> u64 {
+    if text.is_empty() { return 0u64 }
+    tokens_clear(mut b.tokens)
+    tokens_add(mut b.tokens, text)
+    let section = b.part.norms.len().to_u32() << SECTION_SHIFT
+    let (one, max) = match field {
+        .Heading => (HEADING_ONE * weight, HEADING_MAX),
+        .Body => (BODY_ONE * weight, BODY_MAX),
+        .Code => (CODE_ONE * weight, CODE_MAX),
+    }
+    let words: u64 = 0u64
+    resolve_common(b.part.terms, b.tokens.list.view_of(), mut b.ids)
+    for i in 0u64..b.tokens.list.len() {
+        let token = b.tokens.list[i]
+        if token.kind is .Word | .Pair { words += 1u64 }
+        let id = b.ids[i].to_u64()
+        if id > 0u64 {
+            id -= 1u64
+        } else {
+            let bytes = b.tokens.text.view_range(token.start.to_u64(), token.end.to_u64())
+            id = terms_intern(mut b.part.terms, bytes, token.hash, token.key)
+            if id == b.seen.len() { b.seen.push(if is_stopword(bytes) { STOP_BIT } else { 0u32 }) }
+        }
+        let seen = b.seen[id]
+        if seen >= STOP_BIT && field == .Body { continue }
+        let entry = (seen & (STOP_BIT - 1u32)).to_u64()
+        if entry > b.section_start {
+            let old = b.postings[entry - 1u64]
+            b.postings[entry - 1u64] = (old & (max ^ NONE)) | std.num.min<u32>((old & max) + one, max)
+        } else {
+            b.part.entry_term.push(id.to_u32())
+            b.postings.push(section | std.num.min<u32>(one, max))
+            b.seen[id] = b.postings.len().to_u32() | (seen & STOP_BIT)
+        }
+    }
+    words
+}
+
+/// Look up each token's first slot, storing the id plus one, or zero if that slot doesn't settle
+/// it. The dictionary outgrows the fast caches, and in a loop this small its misses overlap.
+priv fn resolve_common(terms: Terms, list: [Token], mut ids: Vec<u32>) {
+    ids.clear()
+    let slots = terms.slots.view_of()
+    let mask = slots.len() - 1u64
+    for token in list {
+        let slot = slots[token.hash.to_u64() & mask]
+        let same = slot.key == token.key && (token.key >> 56u64) == 0u64
+        ids.push(if same { slot.id } else { 0u32 })
+    }
+}
+
+priv fn is_stopword(term: [u8]) -> bool {
+    if term.len() > 5u64 { return false }
+    for word in STOPWORDS {
+        if std.bytes.eq(word, term) { return true }
+    }
+    false
+}
+
+priv fn end_section(mut b: PartBuilder, heading_terms: u64, body_terms: u64) {
+    b.part.norms.push(section_norm(heading_terms, body_terms))
+    b.section_start = b.postings.len()
+}
+
+/// The first section stands for the page: its title, description and tags, plus any text
+/// before the second heading. An opening H1 therefore doesn't compete with its own page.
+priv fn add_document(mut b: PartBuilder, doc: SearchDocument) {
+    let first = b.part.norms.len()
+    let lead = !doc.sections.is_empty() && doc.sections[0].level <= 1u64
+    let heading = count_field(mut b, doc.title, .Heading, 1u32)
+    let body = count_field(mut b, doc.description, .Body, 2u32)
+    for tag in doc.tags { body += count_field(mut b, tag, .Body, 4u32) }
+    if lead {
+        let section = doc.sections[0]
+        if section.heading != doc.title {
+            heading += count_field(mut b, section.heading, .Heading, 1u32)
+        }
+        body += count_field(mut b, section.body, .Body, 1u32)
+        body += count_field(mut b, section.code, .Code, 1u32) / 2u64
+    }
+    end_section(mut b, heading, body)
+    for i in (if lead { 1u64 } else { 0u64 })..doc.sections.len() {
+        let section = doc.sections[i]
+        let heading_terms = count_field(mut b, section.heading, .Heading, 1u32)
+        let body_terms = count_field(mut b, section.body, .Body, 1u32)
+        // Code counts half toward length: long samples shouldn't bury the prose beside them.
+        body_terms += count_field(mut b, section.code, .Code, 1u32) / 2u64
+        end_section(mut b, heading_terms, body_terms)
+    }
+    b.part.docs.push(PartDoc {
+        sections: (b.part.norms.len() - first).to_u32(),
+        entries_end: b.postings.len().to_u32(),
+        version: doc.version.clone(), locale: doc.locale.clone(), page_id: doc.page_id.clone(),
+        meta: encode_meta(doc, lead),
+    })
+}
+
+priv fn finish_part(move b: PartBuilder) -> IndexPart {
+    let at = Vec.filled<u32>(terms_len(b.part.terms) + 1u64, 0u32)
+    for term in b.part.entry_term { at[term.to_u64() + 1u64] += 1u32 }
+    for t in 1u64..at.len() { at[t] += at[t - 1u64] }
+    let next = at.clone()
+    let group = Vec.filled<u32>(b.postings.len(), 0u32)
+    for i in 0u64..b.postings.len() {
+        let term = b.part.entry_term[i].to_u64()
+        group[next[term].to_u64()] = b.postings[i]
+        next[term] += 1u32
+    }
+    let IndexPart { terms, docs, norms, entry_term, .. } = move b.part
+    IndexPart { terms, docs, norms, entry_term, group, at }
+}
+
+/// Analyze documents without touching shared state, so any number of parts can be built at once.
+pub fn IndexPart.build(docs: [SearchDocument]) -> IndexPart fails { TooManySections } {
+    let b = PartBuilder.new(docs.len())
+    let bytes: u64 = 0u64
+    for doc in docs {
+        for section in doc.sections { bytes += section.heading.len() + section.body.len() + section.code.len() }
+    }
+    // Prose yields about one posting for every nine bytes.
+    b.postings.reserve(bytes / 8u64)
+    b.part.entry_term.reserve(bytes / 8u64)
+    for doc in docs {
+        if doc.hidden {
+            // Without sections, this only cancels an earlier page with the same id.
+            b.part.docs.push(PartDoc {
+                sections: 0u32, entries_end: b.postings.len().to_u32(),
+                version: "", locale: "", page_id: doc.page_id.clone(), meta: [],
+            })
+            continue
+        }
+        add_document(mut b, doc)
+        if b.part.norms.len() > MAX_SECTIONS { fail TooManySections { sections: b.part.norms.len() } }
+    }
+    finish_part(move b)
+}
+
+/// What a result shows about its page, in the layout saved files use.
+priv fn encode_meta(doc: SearchDocument, lead: bool) -> Vec<u8> {
+    let skip = if lead { 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(64u64 + 48u64 * doc.sections.len())
+    push_text(mut out, doc.page_id)
+    push_text(mut out, doc.route)
+    push_text(mut out, doc.title)
+    for i in skip..doc.sections.len() {
+        let section = doc.sections[i]
+        push_varint(mut out, section.level)
+        push_text(mut out, section.heading_id)
+        push_text(mut out, section.heading)
+    }
+    out.into_vec()
+}
+
+priv struct DocRow {
+    priv base: u32,
+    priv count: u32,
+    priv room: u32,
+    priv scope: u32,
+    priv meta: Vec<u8>,
+    /// Terms to visit when the page changes: `lists[part]` until its first update, then `terms`.
+    priv part: u32,
+    priv from: u32,
+    priv to: u32,
+    priv terms: Vec<u32>,
+}
+
+/// Maps the entries of one build part to index term ids, for finding a page's old postings.
+priv struct PartTerms {
+    priv entries: Vec<u32>,
+    priv ids: Vec<u32>,
+}
+
+/// Everything a query reads. A loaded index fills `flat` as its posting files arrive.
+priv struct Core {
+    priv terms: Terms,
+    priv order: Vec<u32>,
+    priv masks: Vec<u32>,
+    priv chars: Vec<u8>,
+    /// Number of sections containing each term.
+    /// Only in a saved index: the sets of scopes that terms occur in, and each term's set.
+    priv scope_sets: Vec<Vec<u32>>,
+    priv term_scopes: Vec<u32>,
+    priv counts: Vec<u32>,
+    /// Start of each term's postings in `flat`, unless `own[t]` names a separate list. `NONE`
+    /// when a reader hasn't loaded them.
+    priv starts: Vec<u32>,
+    priv flat: Vec<u32>,
+    priv own: Vec<u32>,
+    priv lists: Vec<Vec<u32>>,
+    priv norms: Vec<u8>,
+    priv section_scope: Vec<u32>,
+    priv section_doc: Vec<u32>,
+    priv docs: Vec<DocRow>,
+    priv scopes: Vec<Scope>,
+    /// Pages are stored in page id order, as in saved files.
+    priv by_page_id: bool,
+}
+
+/// A mutable index. Every sequence of `put` and `remove` returns the same results, and saves
+/// the same bytes, as building once from the surviving documents.
+pub struct Index {
+    priv core: Core,
+    priv slots: Map<str, u32>,
+    priv parts: Vec<PartTerms>,
+    priv free_docs: Vec<u32>,
+    /// Vacated section ranges, reused first fit.
+    priv free_sections: Vec<(u32, u32)>,
+}
+
+@inline
+priv fn core_postings(c: Core, term: u64) -> [u32] {
+    let own = c.own[term]
+    if own != NONE { return c.lists[own.to_u64()].view_of() }
+    let start = c.starts[term].to_u64()
+    c.flat.view_of()[start..start + c.counts[term].to_u64()]
+}
+
+/// Intern a term that another dictionary already hashed.
+priv fn intern_again(mut t: Terms, term: [u8], hash: u32) -> u64 { terms_intern(mut t, term, hash, load_key(term, 0u64)) }
+
+priv fn scope_id(mut scopes: Vec<Scope>, version: str, locale: str) -> u32 {
+    for i in 0u64..scopes.len() {
+        if scopes[i].version == version && scopes[i].locale == locale { return i.to_u32() }
+    }
+    scopes.push(Scope { version: version.clone(), locale: locale.clone(), sections: 0u64, length: 0u64 })
+    (scopes.len() - 1u64).to_u32()
+}
+
+pub fn Index.new() -> Index {
+    Index.from_parts([]) ?? empty_index()
+}
+
+priv fn empty_index() -> Index {
+    Index {
+        core: Core {
+            terms: terms_new(64u64), order: [], masks: [], chars: [], scope_sets: [], term_scopes: [], counts: [], starts: [], flat: [],
+            own: [], lists: [], norms: [], section_scope: [], section_doc: [], docs: [], scopes: [],
+            by_page_id: false,
+        },
+        slots: Map.new<str, u32>(), parts: [], free_docs: [], free_sections: [],
+    }
+}
+
+/// Build from every document at once. When two share a `page_id`, the last one wins, as if
+/// each had been `put` in turn.
+pub fn Index.build(docs: [SearchDocument]) -> Index fails { TooManySections } {
+    Index.from_parts([IndexPart.build(docs)?])?
+}
+
+/// Build on up to `workers` tasks. The result equals `Index.build(docs)`.
+pub fn Index.build_parallel(docs: [SearchDocument], workers: u64) -> Index
+    needs { std.tasks.Tasks } fails { TooManySections }
+{
+    let n = std.num.clamp<u64>(workers, 1u64, std.num.max<u64>(docs.len(), 1u64))
+    if n == 1u64 { return Index.build(docs)? }
+    let built = std.tasks.run_workers<Result<IndexPart, TooManySections>>(n) { w =>
+        try IndexPart.build(docs[docs.len() * w / n..docs.len() * (w + 1u64) / n])
+    }
+    let parts = Vec.with_capacity<IndexPart>(n)
+    for part in move built { parts.push(part?) }
+    Index.from_parts(move parts)?
+}
+
+/// Join parts in order.
+pub fn Index.from_parts(move parts: Vec<IndexPart>) -> Index fails { TooManySections } {
+    let index = empty_index()
+    let sections: u64 = 0u64
+    let docs: u64 = 0u64
+    let postings: u64 = 0u64
+    for part in parts {
+        sections += part.norms.len()
+        docs += part.docs.len()
+        postings += part.group.len()
+    }
+    if sections > MAX_SECTIONS { fail TooManySections { sections } }
+    if docs == 0u64 { return index }
+
+    // One vocabulary. The first part's ids stay valid, so only later parts are looked up.
+    let ids = Vec.with_capacity<Vec<u32>>(parts.len())
+    index.core.terms = std.mem.replace(mut parts[0].terms, terms_new(0u64))
+    for p in 0u64..parts.len() {
+        let count = parts[p].at.len() - 1u64
+        let map = Vec.with_capacity<u32>(count)
+        for t in 0u64..count {
+            map.push(if p == 0u64 { t.to_u32() } else {
+                intern_again(mut index.core.terms, terms_get(parts[p].terms, t), parts[p].terms.hashes[t]).to_u32()
+            })
+        }
+        ids.push(move map)
+    }
+
+    let terms = terms_len(index.core.terms)
+    let counts = Vec.filled<u32>(terms, 0u32)
+    for p in 0u64..parts.len() {
+        for t in 0u64..ids[p].len() {
+            counts[ids[p][t].to_u64()] += parts[p].at[t + 1u64] - parts[p].at[t]
+        }
+    }
+    let starts = Vec.with_capacity<u32>(terms)
+    let total: u32 = 0u32
+    for count in counts {
+        starts.push(total)
+        total += count
+    }
+    let flat = if parts.len() == 1u64 {
+        std.mem.replace(mut parts[0].group, [])
+    } else {
+        let flat = Vec.filled<u32>(postings, 0u32)
+        let next = starts.clone()
+        let base: u32 = 0u32
+        for p in 0u64..parts.len() {
+            let shift = base << SECTION_SHIFT
+            for t in 0u64..ids[p].len() {
+                let id = ids[p][t].to_u64()
+                let to = next[id].to_u64()
+                let from = parts[p].at[t].to_u64()
+                let n = parts[p].at[t + 1u64].to_u64() - from
+                for k in 0u64..n { flat[to + k] = parts[p].group[from + k] + shift }
+                next[id] += n.to_u32()
+            }
+            base += parts[p].norms.len().to_u32()
+        }
+        flat
+    }
+
+    index.core.order = terms_sorted(index.core.terms)
+    index.core.masks = Vec.with_capacity<u32>(terms)
+    index.core.chars = Vec.with_capacity<u8>(terms)
+    for t in 0u64..terms {
+        index.core.masks.push(letter_mask(terms_get(index.core.terms, t)))
+        index.core.chars.push(typo_len(terms_get(index.core.terms, t)))
+    }
+    index.core.own = Vec.filled<u32>(terms, NONE)
+    index.core.counts = move counts
+    index.core.starts = move starts
+    index.core.flat = move flat
+
+    index.core.norms = Vec.with_capacity<u8>(sections)
+    index.core.section_scope = Vec.with_capacity<u32>(sections)
+    index.core.section_doc = Vec.with_capacity<u32>(sections)
+    index.core.docs = Vec.with_capacity<DocRow>(docs)
+    let replaced: Vec<u32> = []
+    let p: u64 = 0u64
+    for part in move parts {
+        let IndexPart { docs, norms, entry_term, .. } = move part
+        let from: u32 = 0u32
+        let base = index.core.norms.len().to_u32()
+        index.core.norms.append_copy(norms)
+        for doc in move docs {
+            let PartDoc { sections, entries_end, version, locale, page_id, meta } = move doc
+            if sections == 0u32 {
+                if index.slots.remove(page_id) is .Some(old) { replaced.push(old) }
+                continue
+            }
+            let slot = index.core.docs.len().to_u32()
+            let scope = scope_id(mut index.core.scopes, version, locale)
+            for _ in 0u32..sections {
+                let step = index.core.norms[base.to_u64()] & 15u8
+                index.core.scopes[scope.to_u64()].length += LENGTH_STEPS[step.to_u64()]
+                index.core.section_scope.push(scope)
+                index.core.section_doc.push(slot)
+                base += 1u32
+            }
+            index.core.scopes[scope.to_u64()].sections += sections.to_u64()
+            if index.slots.get_cloned(page_id) is .Some(old) { replaced.push(old) }
+            index.slots.insert(move page_id, slot)
+            index.core.docs.push(DocRow {
+                base: base - sections, count: sections, room: sections, scope, meta: move meta,
+                part: p.to_u32(), from, to: entries_end, terms: [],
+            })
+            from = entries_end
+        }
+        index.parts.push(PartTerms { entries: move entry_term, ids: std.mem.replace(mut ids[p], []) })
+        p += 1u64
+    }
+    for slot in replaced { clear_slot(mut index, slot) }
+    index
+}
+
+/// Number of visible pages.
+pub fn Index.page_count(index: Index) -> u64 { index.slots.len() }
+
+/// Number of searchable sections, counting the top of each page as one.
+pub fn Index.section_count(index: Index) -> u64 {
+    let n: u64 = 0u64
+    for scope in index.core.scopes { n += scope.sections }
+    n
+}
+
+/// Number of distinct terms in use.
+pub fn Index.term_count(index: Index) -> u64 {
+    let n: u64 = 0u64
+    for count in index.core.counts { if count > 0u32 { n += 1u64 } }
+    n
+}
+
+/// Number of term and section pairs, which governs memory and saved size.
+pub fn Index.posting_count(index: Index) -> u64 {
+    let n: u64 = 0u64
+    for count in index.core.counts { n += count.to_u64() }
+    n
+}
+
+/// Replace the postings of sections `[base, base + room)` with `with`. Copy a shared list first.
+priv fn splice(mut c: Core, term: u64, base: u32, room: u32, with: [u32]) {
+    if c.own[term] == NONE {
+        let start = c.starts[term].to_u64()
+        let list = Vec.with_capacity<u32>(c.counts[term].to_u64() + with.len() + 8u64)
+        for posting in c.flat.view_of()[start..start + c.counts[term].to_u64()] { list.push(posting) }
+        c.own[term] = c.lists.len().to_u32()
+        c.lists.push(move list)
+    }
+    let at = c.own[term].to_u64()
+    let len = c.lists[at].len()
+    let from = first_at_least(c.lists[at].view_of(), base << SECTION_SHIFT)
+    let to = from
+    while to < len && (c.lists[at][to] >> SECTION_SHIFT) < base + room { to += 1u64 }
+    let new_len = len - (to - from) + with.len()
+    while c.lists[at].len() < new_len { c.lists[at].push(0u32) }
+    if to - from != with.len() { c.lists[at].copy_within(from + with.len(), to, len - to) }
+    for k in 0u64..with.len() { c.lists[at][from + k] = with[k] + (base << SECTION_SHIFT) }
+    c.lists[at].truncate(new_len)
+    c.counts[term] = new_len.to_u32()
+}
+
+priv fn first_at_least(list: [u32], posting: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if list[mid] < posting { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Withdraw a page's postings and scope totals, but keep its slot and section range.
+priv fn withdraw(mut index: Index, slot: u32) {
+    let d = slot.to_u64()
+    let base = index.core.docs[d].base
+    let room = index.core.docs[d].room
+    let terms = std.mem.replace(mut index.core.docs[d].terms, [])
+    if index.core.docs[d].part != NONE {
+        let part = index.core.docs[d].part.to_u64()
+        for i in index.core.docs[d].from.to_u64()..index.core.docs[d].to.to_u64() {
+            terms.push(index.parts[part].ids[index.parts[part].entries[i].to_u64()])
+        }
+        index.core.docs[d].part = NONE
+        terms.sort_unstable()
+        terms.dedup()
+    }
+    for term in terms { splice(mut index.core, term.to_u64(), base, room, []) }
+    let scope = index.core.docs[d].scope.to_u64()
+    for s in base..base + index.core.docs[d].count {
+        let step = index.core.norms[s.to_u64()] & 15u8
+        index.core.scopes[scope].length -= LENGTH_STEPS[step.to_u64()]
+    }
+    index.core.scopes[scope].sections -= index.core.docs[d].count.to_u64()
+    index.core.docs[d].count = 0u32
+}
+
+/// Return a section range for reuse. Neighboring free ranges merge and a free tail is cut off,
+/// so a page that keeps growing doesn't use up the section limit.
+priv fn free_range(mut index: Index, base: u32, room: u32) {
+    let start = base
+    let end = base + room
+    let i: u64 = 0u64
+    while i < index.free_sections.len() {
+        let (other, length) = index.free_sections[i]
+        if other + length != start && other != end {
+            i += 1u64
+            continue
+        }
+        start = std.num.min<u32>(start, other)
+        end = std.num.max<u32>(end, other + length)
+        assert (try index.free_sections.swap_remove(i)) is .Ok(_)
+        i = 0u64
+    }
+    if end.to_u64() == index.core.norms.len() {
+        index.core.norms.truncate(start.to_u64())
+        index.core.section_scope.truncate(start.to_u64())
+        index.core.section_doc.truncate(start.to_u64())
+    } else {
+        index.free_sections.push((start, end - start))
+    }
+}
+
+priv fn clear_slot(mut index: Index, slot: u32) {
+    withdraw(mut index, slot)
+    let d = slot.to_u64()
+    free_range(mut index, index.core.docs[d].base, index.core.docs[d].room)
+    index.core.docs[d].room = 0u32
+    index.core.docs[d].meta = []
+    index.free_docs.push(slot)
+}
+
+/// Remove a page. Returns whether it was present.
+pub fn Index.remove(mut index: Index, page_id: str) -> bool {
+    let .Some(slot) = index.slots.remove(page_id) else { return false }
+    clear_slot(mut index, slot)
+    true
+}
+
+priv fn take_sections(mut index: Index, count: u32) -> (u32, u32) fails { TooManySections } {
+    for i in 0u64..index.free_sections.len() {
+        let (base, room) = index.free_sections[i]
+        if room >= count {
+            assert (try index.free_sections.swap_remove(i)) is .Ok(_)
+            return (base, room)
+        }
+    }
+    let base = index.core.norms.len()
+    if base + count.to_u64() > MAX_SECTIONS { fail TooManySections { sections: base + count.to_u64() } }
+    for _ in 0u32..count {
+        index.core.norms.push(0u8)
+        index.core.section_scope.push(0u32)
+        index.core.section_doc.push(NONE)
+    }
+    (base.to_u32(), count)
+}
+
+/// Add a page, or replace the page with the same `page_id`. A hidden page is removed.
+/// On failure the page is absent and every other page stays intact.
+pub fn Index.put(mut index: Index, doc: SearchDocument) fails { TooManySections } {
+    if doc.hidden {
+        let _ = index.remove(doc.page_id)
+        return
+    }
+    let part = IndexPart.build([doc.clone()])?
+    let count = part.norms.len().to_u32()
+    let slot = index.slots.get_cloned(doc.page_id) ?? NONE
+    if slot != NONE {
+        withdraw(mut index, slot)
+        if index.core.docs[slot.to_u64()].room < count {
+            clear_slot(mut index, slot)
+            let _ = index.slots.remove(doc.page_id)
+            slot = NONE
+        }
+    }
+    if slot == NONE {
+        let (base, room) = take_sections(mut index, count)?
+        slot = index.free_docs.pop() ?? NONE
+        let row = DocRow {
+            base, count: 0u32, room, scope: 0u32, meta: [], part: NONE, from: 0u32, to: 0u32, terms: [],
+        }
+        if slot == NONE {
+            slot = index.core.docs.len().to_u32()
+            index.core.docs.push(move row)
+        } else {
+            index.core.docs[slot.to_u64()] = move row
+        }
+        index.slots.insert(doc.page_id.clone(), slot)
+    }
+
+    let d = slot.to_u64()
+    let base = index.core.docs[d].base
+    let room = index.core.docs[d].room
+    let terms = Vec.with_capacity<u32>(part.at.len())
+    for t in 0u64..part.at.len() - 1u64 {
+        let group = part.group.view_of()[part.at[t].to_u64()..part.at[t + 1u64].to_u64()]
+        // Stopwords seen only in body text have no postings.
+        if group.len() == 0u64 { continue }
+        let id = add_term(mut index.core, terms_get(part.terms, t), part.terms.hashes[t])
+        splice(mut index.core, id, base, room, group)
+        terms.push(id.to_u32())
+    }
+    let scope = scope_id(mut index.core.scopes, doc.version, doc.locale)
+    for s in 0u64..count.to_u64() {
+        let at = base.to_u64() + s
+        index.core.norms[at] = part.norms[s]
+        index.core.section_scope[at] = scope
+        index.core.section_doc[at] = slot
+        index.core.scopes[scope.to_u64()].length += LENGTH_STEPS[(part.norms[s] & 15u8).to_u64()]
+    }
+    index.core.scopes[scope.to_u64()].sections += count.to_u64()
+    index.core.docs[d].count = count
+    index.core.docs[d].scope = scope
+    index.core.docs[d].terms = move terms
+    index.core.docs[d].meta = std.mem.replace(mut part.docs[0].meta, [])
+}
+
+priv fn add_term(mut c: Core, term: [u8], hash: u32) -> u64 {
+    let id = intern_again(mut c.terms, term, hash)
+    if id == c.counts.len() {
+        let at = terms_lower_bound(c.terms, c.order.view_of(), term)
+        assert (try c.order.insert_copy(at, id.to_u32())) is .Ok(_)
+        c.masks.push(letter_mask(term))
+        c.chars.push(typo_len(term))
+        c.counts.push(0u32)
+        c.starts.push(0u32)
+        c.own.push(NONE)
+    }
+    id
+}

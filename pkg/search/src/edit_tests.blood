@@ -1,0 +1,117 @@
+namespace bdocs.search
+
+priv const WORDS: str = "deploy deploys deployment config configuration configure cache caching cached server serve route router routing build builds builder error errors webhook web hook max_connections maxConnections getUserById naïve naive Straße 設定 設定方法 环境变量 部署网站 배포하기 환경 the of how to a index search page site token tokens api APIs v2.1 utf-8"
+
+priv fn pick_words(mut t: std.Tape, words: [str], count: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0u64..count { out.push(words[t.pick(words.len())].clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn random_doc(mut t: std.Tape, words: [str]) -> SearchDocument {
+    let sections: Vec<SearchSection> = []
+    for i in 0u64..t.pick(5u64) {
+        sections.push(SearchSection {
+            heading_id: "h$i", heading: pick_words(mut t, words, t.pick(4u64)), level: 1u64 + t.pick(3u64),
+            body: pick_words(mut t, words, t.pick(20u64)), code: pick_words(mut t, words, t.pick(6u64)),
+        })
+    }
+    SearchDocument {
+        page_id: "page-${t.pick(9u64)}", route: "/r${t.pick(100u64)}", title: pick_words(mut t, words, t.pick(3u64)),
+        description: pick_words(mut t, words, t.pick(5u64)), tags: [pick_words(mut t, words, t.pick(2u64))],
+        version: (["", "1", "2"])[t.pick(3u64)].clone(), locale: (["", "en"])[t.pick(2u64)].clone(),
+        hidden: t.pick(6u64) == 0u64, sections,
+    }
+}
+
+/// An index after random edits, and the pages it should hold.
+priv fn random_edits(mut t: std.Tape, words: [str]) -> (Index, Vec<SearchDocument>) fails { TooManySections } {
+    let index = Index.new()
+    let live: Vec<SearchDocument> = []
+    for _ in 0u64..1u64 + t.pick(25u64) {
+        let doc = random_doc(mut t, words)
+        live.retain { d => d.page_id != doc.page_id }
+        if t.pick(4u64) == 0u64 {
+            let _ = index.remove(doc.page_id)
+        } else {
+            index.put(doc)?
+            live.push(doc.clone())
+        }
+    }
+    (index, live)
+}
+
+/// Every term with the pages, sections and packed counts it occurs in, whatever order edits left them in.
+priv fn dump(index: Index) -> str {
+    let c = index.core
+    let out: Vec<str> = []
+    for id in c.order {
+        let places: Vec<str> = []
+        for posting in core_postings(c, id.to_u64()) {
+            let section = posting >> SECTION_SHIFT
+            let doc = c.docs[c.section_doc[section.to_u64()].to_u64()]
+            let scope = c.scopes[c.section_scope[section.to_u64()].to_u64()]
+            let r = std.bytes.Reader.new(doc.meta.view_of())
+            places.push("${read_text(mut r) ?? ""}/${scope.version}/${scope.locale}#${section - doc.base}=${posting & 1023u32}~${c.norms[section.to_u64()]}")
+        }
+        places.sort()
+        if !places.is_empty() { out.push("${std.text.from_utf8_lossy(terms_get(c.terms, id.to_u64()))}: ${std.text.join(places, " ")}") }
+    }
+    std.text.join(out, "\n")
+}
+
+test "edits and joined parts leave the postings of a full rebuild" {
+    let words = WORDS.split(" ")
+    verify.property(seed: 7u64, trials: 150u64) { mut t =>
+        let (index, live) = random_edits(mut t, words.view_of()) ?? return false
+        let fresh = Index.build(live.view_of()) ?? return false
+        let half = live.len() / 2u64
+        let first = IndexPart.build(live.view_of()[0u64..half]) ?? return false
+        let second = IndexPart.build(live.view_of()[half..live.len()]) ?? return false
+        let joined = Index.from_parts([first, second]) ?? return false
+        let shown: u64 = 0u64
+        for doc in live { if !doc.hidden { shown += 1u64 } }
+        let want = dump(fresh)
+        dump(index) == want && dump(joined) == want && index.page_count() == shown
+            && index.section_count() == fresh.section_count() && index.posting_count() == fresh.posting_count()
+    }
+}
+
+test "postings count each field and hidden pages leave nothing behind" {
+    let page = SearchDocument {
+        page_id: "a", route: "/a", title: "Cache",
+        sections: [SearchSection { heading_id: "x", heading: "Cache rules", level: 2u64, body: "The cache, the CACHE.", code: "cache" }],
+    }
+    let index = Index.build([page.clone()])?
+    // Title: heading 1. Section: heading 1, body 2, code 1. The body's stopwords aren't indexed.
+    let shown = dump(index)
+    assert shown.contains("a//#0=256~") && shown.contains("a//#1=273~") && !shown.contains("the:")
+    index.put(SearchDocument { hidden: true, ..page })?
+    assert dump(index).is_empty() && index.page_count() == 0u64 && index.term_count() == 0u64
+    assert !index.remove("a")
+}
+
+test "the last page with an id wins, even when it is hidden" {
+    let shown = SearchDocument { page_id: "a", route: "/a", title: "Secret" }
+    let hidden = SearchDocument { hidden: true, ..shown.clone() }
+    let other = SearchDocument { page_id: "b", route: "/b", title: "Other" }
+    assert dump(Index.build([shown.clone(), other.clone(), hidden.clone()])?) == dump(Index.build([other.clone()])?)
+    let joined = Index.from_parts([IndexPart.build([shown.clone()])?, IndexPart.build([hidden.clone()])?])?
+    assert joined.page_count() == 0u64 && joined.term_count() == 0u64 && dump(joined).is_empty()
+    assert dump(Index.build([shown.clone(), hidden, shown.clone()])?) == dump(Index.build([shown])?)
+}
+
+test "a page that keeps growing reuses its old sections" {
+    let index = Index.new()
+    for n in 1u64..=120u64 {
+        for id in ["a", "b"] {
+            let doc = SearchDocument { page_id: id.clone(), route: "/$id", title: "Page" }
+            for i in 0u64..n { doc.sections.push(SearchSection { heading: "Part $i", level: 2u64 }) }
+            index.put(doc)?
+        }
+    }
+    // Both pages hold 121 sections. Without reuse, 120 rounds would take over 14,000.
+    assert index.section_count() == 242u64 && index.core.norms.len() < 1_000u64
+    assert index.remove("a") && index.remove("b")
+    assert index.core.norms.len() == 0u64
+}
