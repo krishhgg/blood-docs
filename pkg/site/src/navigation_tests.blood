@@ -186,6 +186,16 @@ test "published pages win lookups over drafts with the same route" {
     assert lookup.find(site, "/LICENSE") == .Some(.Asset { index: 0u64 }) && lookup.find(site, "/none").is_none()
 }
 
+test "a folder with both index.md and README.md lists both" {
+    let config = bdocs.core.SiteConfig.default()
+    let pages = [front("guides/index.md", "title: Overview\nslug: /guides-overview"), front("guides/README.md", "title: Guides")]
+    let site = plan_site(config, pages, [])
+    let lookup = Lookup.new(site)
+    assert site.issues.is_empty()
+    assert sidebar(plan_navigation(config, site, pages, lookup), 0u64) == "+ Overview /guides-overview/\n  - Guides /guides/\n"
+    assert lookup.find(site, "/guides") == .Some(.Page { index: 1u64 })
+}
+
 test "outlines follow toc and toc_depth" {
     let config = bdocs.core.SiteConfig.default()
     let body = "# Title\n\n## A\n\n### A1\n\n#### A1a\n\n## A\n"

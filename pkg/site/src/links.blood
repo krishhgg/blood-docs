@@ -1,9 +1,12 @@
 namespace bdocs.site
 
-/// Whether a target has no path, only a query or a fragment. Its route is then the page's own, and
-/// an asset can have the same one.
+/// Whether a target names no file: it is only a query or a fragment, or a folder. An asset can have
+/// the same route as the page or the folder.
 priv fn names_no_file(target: str) -> bool {
-    target.is_empty() || target.starts_with("?") || target.starts_with("#")
+    let bytes: [u8] = target
+    let end = std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')
+    let (_, last) = split_folder(target[0u64..end].clone().replace("\\", "/"))
+    last.is_empty() || last == "." || last == ".."
 }
 
 /// What a link in the page `from` points at. An image only ever points at an asset.

@@ -174,3 +174,24 @@ test "an image without a path never points at an asset or a heading" {
             == "<p><img src=\"\" alt=\"e\"> <img src=\"?v=1\" alt=\"q\"> <img src=\"#top\" alt=\"t\"></p>\n"
     }
 }
+
+test "an image that names a folder never points at an asset with the folder's name" {
+    let files = [("sub/a.md", "---\nslug: /other\n---\n![d](.) ![s](./) ![u](..) ![f](/foo/) ![q](/foo/?v=1)")]
+    let config = bdocs.core.SiteConfig.default()
+    assert link_report(config, files, ["sub", "foo"]) == [
+        "sub/a.md:4:6 BD_SITE_MISSING_ASSET error", "sub/a.md:4:14 BD_SITE_MISSING_ASSET error",
+        "sub/a.md:4:23 BD_SITE_MISSING_ASSET error", "sub/a.md:4:32 BD_SITE_MISSING_ASSET error",
+        "sub/a.md:4:44 BD_SITE_MISSING_ASSET error",
+    ]
+}
+
+test "links follow the page published at an address, and files wherever they moved" {
+    let config = bdocs.core.SiteConfig.default()
+    let files = [
+        ("a.md", "[h](/) [o](/old) [r](old#only-rep) [f](old.md)"), ("index.md", "---\nslug: /overview\n---\n"),
+        ("home.md", "---\nslug: /\n---\n"), ("old.md", "---\nslug: /new\n---\n"), ("rep.md", "---\nslug: /old\n---\n## Only Rep"),
+    ]
+    assert link_report(config, files, []).is_empty()
+    assert article(config, files, [], bdocs.compiler.CompileOptions.default())
+        == "<p><a href=\"/\">h</a> <a href=\"/old/\">o</a> <a href=\"/old/#only-rep\">r</a> <a href=\"/new/\">f</a></p>\n"
+}
