@@ -454,7 +454,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
         .Ident => parse_name_atom(mut p)?,
         .Keyword => match t.word {
             .Function => parse_function_expression(mut p, t.start, false)?,
-            .Class => fail syntax_error(t.start, "Classes are not supported yet"),
+            .Class => parse_class(mut p, false, false)?,
             .New => parse_new(mut p)?,
             .Import => parse_import_expression(mut p, true)?,
             .Super => parse_super(mut p)?,

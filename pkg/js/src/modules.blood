@@ -1,0 +1,175 @@
+namespace bdocs.js
+
+/// An export or import name: any identifier name, or a string without lone surrogates.
+priv fn parse_module_name(mut p: Parser) -> u64 fails { SyntaxError } {
+    if p.token.kind != .String { return parse_property_name(mut p)? }
+    let id = parse_literal(mut p)?
+    if has_lone_surrogate(node_text(p, id)) { fail syntax_error(node_start(p, id), "A module name cannot hold half a surrogate pair") }
+    id
+}
+
+/// `raw` still has its quotes.
+priv fn has_lone_surrogate(raw: [u8]) -> bool { string_value(raw).replace("$LONE-", "").contains(LONE) }
+
+/// `from "module" with { type: "json" };`, added to `list`. Returns the statement's flags.
+priv fn add_source(mut p: Parser, mut list: Children) -> u16 fails { SyntaxError } {
+    if p.token.kind != .String { fail expected(p, "a module name in quotes") }
+    add(mut p, mut list, parse_literal(mut p)?)
+    let start = p.token.start
+    if eat_word(mut p, .With)? {
+        expect(mut p, .LBrace, "{")?
+        let parts = Children {}
+        let names: Vec<NameEntry> = []
+        while p.token.kind != .RBrace {
+            let at = p.token.start
+            let pair = Children {}
+            let key = if p.token.kind == .String { parse_literal(mut p)? } else { parse_property_name(mut p)? }
+            names.push(NameEntry { name: key_name(p, key), at })
+            add(mut p, mut pair, key)
+            expect(mut p, .Colon, ":")?
+            if p.token.kind != .String { fail expected(p, "a string") }
+            add(mut p, mut pair, parse_literal(mut p)?)
+            add(mut p, mut parts, finish(mut p, .Attribute, at, pair, 0u16))
+            if p.token.kind != .RBrace { expect(mut p, .Comma, ",` or `}")? }
+        }
+        advance(mut p)?
+        if repeated_name(move names) is .Some(at) { fail syntax_error(at, "This import attribute is already set") }
+        add(mut p, mut list, finish(mut p, .Attributes, start, parts, 0u16))
+    }
+    end_statement(mut p)?
+}
+
+priv fn add_from(mut p: Parser, mut list: Children) -> u16 fails { SyntaxError } {
+    if !eat_word(mut p, .From)? { fail expected(p, "`from`") }
+    add_source(mut p, mut list)?
+}
+
+/// Reads a name this module binds and wraps it in a node of `kind`.
+priv fn parse_import_binding(mut p: Parser, kind: NodeKind, start: u64) -> u64 fails { SyntaxError } {
+    let list = Children {}
+    add(mut p, mut list, parse_binding_name(mut p)?)
+    finish(mut p, kind, start, list, 0u16)
+}
+
+priv fn parse_binding_name(mut p: Parser) -> u64 fails { SyntaxError } {
+    let id = parse_name(mut p)?
+    check_target_name(p, id, true)?
+    id
+}
+
+priv fn parse_import(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    if p.token.kind == .String {
+        let flags = add_source(mut p, mut list)?
+        return finish(mut p, .ImportDeclaration, start, list, flags)
+    }
+    // `import defer * as ns`, but `import defer from` binds the name `defer`.
+    let deferred = at_word(p, .Defer) && peek(p)?.kind == .Star
+    if deferred { advance(mut p)? }
+    let more = true
+    if p.token.kind == .Ident {
+        add(mut p, mut list, parse_import_binding(mut p, .ImportDefault, p.token.start)?)
+        more = eat(mut p, .Comma)?
+    }
+    let at = p.token.start
+    if !more {
+    } else if eat(mut p, .Star)? {
+        if !eat_word(mut p, .As)? { fail expected(p, "`as`") }
+        add(mut p, mut list, parse_import_binding(mut p, .ImportNamespace, at)?)
+    } else {
+        expect(mut p, .LBrace, "{")?
+        while p.token.kind != .RBrace {
+            add(mut p, mut list, parse_import_specifier(mut p)?)
+            if p.token.kind != .RBrace { expect(mut p, .Comma, ",` or `}")? }
+        }
+        advance(mut p)?
+    }
+    let flags = add_from(mut p, mut list)? | if deferred { FLAG_DEFER } else { 0u16 }
+    finish(mut p, .ImportDeclaration, start, list, flags)
+}
+
+priv fn parse_import_specifier(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let first = p.token
+    let list = Children {}
+    add(mut p, mut list, parse_module_name(mut p)?)
+    if eat_word(mut p, .As)? {
+        add(mut p, mut list, parse_binding_name(mut p)?)
+        return finish(mut p, .ImportSpecifier, start, list, 0u16)
+    }
+    if first.kind == .String { fail expected(p, "`as`") }
+    check_name(p, first)?
+    check_target_name(p, list.first, true)?
+    finish(mut p, .ImportSpecifier, start, list, FLAG_SHORTHAND)
+}
+
+priv fn parse_export(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    let t = p.token
+    if eat(mut p, .Star)? {
+        add(mut p, mut list, if eat_word(mut p, .As)? { parse_module_name(mut p)? } else { absent_at(mut p, p.last_end) })
+        let flags = add_from(mut p, mut list)?
+        return finish(mut p, .ExportAll, start, list, flags)
+    }
+    if eat_word(mut p, .Default)? { return parse_export_default(mut p, start)? }
+    if t.kind == .LBrace { return parse_export_list(mut p, start)? }
+    let next = peek(p)?
+    let declares = t.word is .Var | .Const | .Function | .Class && t.kind == .Keyword
+    let starts_async = at_word(p, .Async) && next.word == .Function && !next.escaped && !next.newline
+    if !declares && !starts_async && !at_let(p, true)? { fail unexpected(p) }
+    add(mut p, mut list, parse_statement(mut p, .List, false)?)
+    finish(mut p, .ExportDeclaration, start, list, 0u16)
+}
+
+priv fn parse_export_default(mut p: Parser, start: u64) -> u64 fails { SyntaxError } {
+    let at = p.token.start
+    let list = Children {}
+    let flags = 0u16
+    let next = peek(p)?
+    let is_async = at_word(p, .Async) && next.word == .Function && !next.newline && !next.escaped
+    if is_async || at_word(p, .Function) {
+        if is_async { advance(mut p)? }
+        advance(mut p)?
+        let generator = eat(mut p, .Star)?
+        let name = if p.token.kind == .LParen { absent(mut p) } else { parse_name(mut p)? }
+        add(mut p, mut list, parse_function(mut p, at, name, method_flags(is_async, generator), false)?)
+    } else if at_word(p, .Class) {
+        add(mut p, mut list, parse_class(mut p, true, true)?)
+    } else {
+        add(mut p, mut list, parse_assign(mut p)?)
+        flags = end_statement(mut p)?
+    }
+    finish(mut p, .ExportDefault, start, list, flags)
+}
+
+priv fn parse_export_list(mut p: Parser, start: u64) -> u64 fails { SyntaxError } {
+    advance(mut p)?
+    let list = Children {}
+    // Without `from`, the first local name that could not be a binding is an error.
+    let locals: Vec<Token> = []
+    while p.token.kind != .RBrace {
+        let at = p.token.start
+        locals.push(p.token)
+        let parts = Children {}
+        add(mut p, mut parts, parse_module_name(mut p)?)
+        let renamed = eat_word(mut p, .As)?
+        if renamed { add(mut p, mut parts, parse_module_name(mut p)?) }
+        add(mut p, mut list, finish(mut p, .ExportSpecifier, at, parts, if renamed { 0u16 } else { FLAG_SHORTHAND }))
+        if p.token.kind != .RBrace { expect(mut p, .Comma, ",` or `}")? }
+    }
+    advance(mut p)?
+    if at_word(p, .From) {
+        let flags = add_from(mut p, mut list)?
+        return finish(mut p, .ExportNamed, start, list, flags)
+    }
+    for t in locals {
+        if t.kind == .String { fail syntax_error(t.start, "Exporting a string name needs `from`") }
+        check_name(p, t)?
+    }
+    let flags = end_statement(mut p)?
+    finish(mut p, .ExportNamed, start, list, flags)
+}
