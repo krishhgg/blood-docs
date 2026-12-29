@@ -193,7 +193,8 @@ test "path items that build on each other are paid for by what they add" {
     for p in spec.paths { fields += p.extras.len() }
     assert fields == 400 * 401 / 2 + 399 * 400 / 2
     assert allocated(text) / fields < 1_000
-    assert codes(load_with("a.json", text, .Json, Limits { max_output_bytes: fields * 100 }, { _ => .None })) == ["BD_OAS_LIMIT"]
+    // Finding the nearest definition of each field is part of the price.
+    assert codes(load_with("a.json", text, .Json, Limits { max_output_bytes: fields * 150 }, { _ => .None })) == ["BD_OAS_LIMIT"]
 }
 
 test "comparing parameters does not read their names again" {
