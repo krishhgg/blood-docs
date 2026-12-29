@@ -237,3 +237,63 @@ test "a name keeps its own rarity" {
     let index = Index.build(docs.view_of())?
     for text in ["onTestFailed", "ontestfailed", "on_test_failed", "onTestFai"] { assert found(index, text).starts_with("hooks#ontestfailed") }
 }
+
+test "a section inherits from its page, a full match beats a partial one, and long headings count less" {
+    // Two equal sections. Only their pages differ.
+    let mention = sample("a", "Notes", "Install", "run it")
+    mention.description = "postgres"
+    let pages = Index.build([mention, sample("b", "Postgres", "Install", "run it")])?
+    let installs: Vec<str> = []
+    for r in pages.search(SearchQuery { text: "postgres install" }) { if r.heading == "Install" { installs.push(r.page_id.clone()) } }
+    assert installs == ["b", "a"]
+
+    // A heading that is the query beats a longer one over a text full of the word.
+    let full = Index.build([
+        sample("a", "One", "Proxy settings", "proxy proxy proxy proxy proxy proxy"), sample("b", "Two", "Proxy", "see below"),
+    ])?
+    assert full.search(SearchQuery { text: "proxy" })[0].page_id == "b"
+
+    // It doesn't beat a page about the word, though.
+    let titled = Index.build([sample("a", "One", "Proxy", "see below"), sample("b", "Proxy servers and certificates", "Proxy servers and certificates", "x")])?
+    assert titled.search(SearchQuery { text: "proxy" })[0].page_id == "b"
+
+    let long = "Proxy alpha bravo carbon delta echo foxtrot golf hotel india juliet kilo lima mike november"
+    let lengths = Index.build([sample("a", "One", long, "proxy"), sample("b", "Two", "Proxy server settings", "see")])?
+    assert lengths.search(SearchQuery { text: "proxy" })[0].page_id == "b"
+
+    // The title bonus is for words in the title, not for anything at the top of a page.
+    let aside = sample("a", "Notes", "Other", "none")
+    aside.description = "walrus"
+    let bonus = Index.build([aside, sample("b", "Animals", "Keeping walrus herds warm", "none")])?
+    assert bonus.search(SearchQuery { text: "walrus" })[0].page_id == "b"
+}
+
+test "only the first eight unknown words of a query are corrected" {
+    let words: Vec<str> = ["elephant", "crocodile", "hedgehog", "butterfly", "kangaroo", "porcupine", "squirrel", "tortoise", "dolphin", "leopard"]
+    let index = Index.build([sample("a", "Zoo", "Animals", std.text.join(words, " "))])?
+    let c = index.core
+    let typed: Vec<str> = []
+    for word in words { typed.push("${word}q") }
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), std.text.join(typed, " "), QUERY_BUDGET)
+    assert groups.len() == 10u64
+    for i in 0u64..10u64 { assert groups[i].parts[0].words.is_empty() == (i >= 8u64) }
+}
+
+test "a small budget keeps the rarest words" {
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "amber birch cedar walrus" } else { "amber birch cedar" })) }
+    let index = Index.build(docs.view_of())?
+    let c = index.core
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "amber birch cedar walrus", 2u64 * FILE_COST + 800u64)
+    assert groups.len() == 2u64
+    assert std.bytes.eq(terms_get(c.terms, groups[0].parts[0].words[0].term.to_u64()), "amber")
+    assert std.bytes.eq(terms_get(c.terms, groups[1].parts[0].words[0].term.to_u64()), "walrus")
+}
+
+test "one page shows at most three sections" {
+    let doc = sample("many", "Page", "Page", "walrus")
+    for i in 0u64..6u64 { doc.sections.push(SearchSection { heading: "Part $i", heading_id: "part-$i", level: 2u32, body: "walrus" }) }
+    let index = Index.build([doc, sample("one", "Other", "Other", "walrus")])?
+    let shown = index.search(SearchQuery { text: "walrus", limit: 10u64 })
+    assert shown.len() == 4u64
+}
