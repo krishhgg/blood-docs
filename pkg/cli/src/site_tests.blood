@@ -1,0 +1,418 @@
+namespace bdocs.cli
+
+priv fn count_change(count: std.sync.Shared<std.sync.Mutex<u64>>, at: u64, stays_down: bool) fails { std.sys.IoError } {
+    let n = std.sync.Shared.with_mutex<u64, u64>(count, { mut c =>
+        c += 1u64
+        c
+    })
+    if n == at || stays_down && n > at { fail std.sys.io(.Denied, "fault") }
+}
+
+/// Counts changes to the file system. Change number `at` fails, and with `stays_down` every later
+/// one does too, which is what a killed build looks like to the next one.
+priv layer Faults(at: u64, stays_down: bool, can_swap: bool): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.rename(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if !can_swap { fail std.sys.io_of(std.os.ENOSYS, from) }
+        count_change(count, at, stays_down)?
+        std.sys.Fs.exchange(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.remove(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+/// Keeps the order of changes the same in every run.
+priv layer OneWorker: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1u64 }
+    ..
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+/// Every file and folder below `dir` with its contents.
+priv fn tree(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return all }
+    let left: Vec<str> = [""]
+    while (try left.pop()) is .Ok(at) {
+        for entry in std.sys.Fs.list(std.path.join(dir, at))? {
+            let path = if at.is_empty() { entry.name.clone() } else { "$at/${entry.name}" }
+            if entry.kind is .Dir {
+                all.push("$path/")
+                left.push(path)
+            } else {
+                let text = (try std.sys.Fs.read_text(std.path.join(dir, path))).ok() ?? "?"
+                all.push("$path = $text")
+            }
+        }
+    }
+    all.sort()
+    all
+}
+
+/// Builds and returns the codes and messages of what stopped it, or "ok".
+priv fn build(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let problems: Vec<bdocs.core.Diagnostic> = []
+    let times = Timings {}
+    let parsed = try { site_args(args.view_of())? } catch { err => return err.message }
+    match move try build_site(parsed, mut problems, mut times) {
+        .Ok(_) => "ok",
+        .Err(stop) => {
+            problems.append_move(move stop.problems)
+            let lines = [format_problem(d) for d in problems if d.severity == .Error]
+            lines.sort()
+            std.text.join(lines, "\n")
+        },
+    }
+}
+
+priv fn first_site(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$root/docs/index.md", "# Home\n\n[Guide](guide/start.md)\n")?
+    put("$root/docs/guide/start.md", "# Start\n")?
+    put("$root/docs/old/deep/gone.md", "# Gone\n")?
+    put("$root/docs/img/a.txt", "one")?
+}
+
+/// Changes, adds, removes and keeps files, and gives a page the folder of a removed one.
+priv fn second_site(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("$root/docs/old")?
+    put("$root/docs/index.md", "# Home again\n\n[Guide](guide/start.md)\n")?
+    put("$root/docs/new/page.md", "# New\n")?
+    put("$root/docs/img/a.txt", "two")?
+}
+
+@tag("native")
+test "a build writes pages, assets, stylesheet and list, and a second one changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        first_site("/p")?
+        put("/p/blood-docs.toml", "[site]\ntitle = \"T\"\n")?
+        put("/p/docs/.hidden/x.md", "# No")?
+        put("/p/docs/.env", "SECRET")?
+        put("/p/docs/node_modules/x/readme.md", "# No")?
+        put("/p/docs/.well-known/security.txt", "yes")?
+        assert build(["/p"]) == "ok"
+        let first = tree("/p/dist")?
+        let paths = [line.split(" = ")[0].clone() for line in first if !line.ends_with("/")]
+        let pages = [p.clone() for p in paths if p.ends_with(".html")]
+        assert pages == ["guide/start/index.html", "index.html", "old/deep/gone/index.html"]
+        assert paths.contains(LIST_NAME)
+        assert paths.contains("img/a.txt")
+        assert paths.contains(".well-known/security.txt")
+        assert !paths.contains(".env")
+        assert build(["/p"]) == "ok"
+        assert tree("/p/dist")? == first
+    }
+}
+
+@tag("native")
+test "a build after any change equals a clean build into an empty folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        first_site("/p")?
+        assert build(["/p"]) == "ok"
+        second_site("/p")?
+        assert build(["/p"]) == "ok"
+        assert build(["/p", "--out", "/clean"]) == "ok"
+        assert tree("/p/dist")? == tree("/clean")?
+        // A file where a folder was, and a folder where a file was.
+        std.sys.Fs.remove_tree("/p/docs/img")?
+        put("/p/docs/img", "now a file")?
+        std.sys.Fs.remove_tree("/p/docs/new")?
+        assert build(["/p"]) == "ok"
+        std.sys.Fs.remove_tree("/p/docs/img")?
+        put("/p/docs/img/a.txt", "a folder again")?
+        assert build(["/p"]) == "ok"
+        std.sys.Fs.remove_tree("/clean")?
+        assert build(["/p", "--out", "/clean"]) == "ok"
+        assert tree("/p/dist")? == tree("/clean")?
+    }
+}
+
+/// Fails change after change of the second build until one build needs fewer changes than that.
+priv fn try_every_fault(stays_down: bool, can_swap: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let at = 1u64
+    loop {
+        for dir in ["/p", "/clean"] { std.sys.Fs.remove_tree(dir)? }
+        first_site("/p")?
+        assert build(["/p"]) == "ok"
+        let before = tree("/p/dist")?
+        second_site("/p")?
+        assert build(["/p", "--out", "/clean"]) == "ok"
+        let clean = tree("/clean")?
+        let result = provide { Faults(at, stays_down, can_swap) } { build(["/p"]) }
+        let after = tree("/p/dist")?
+        if result != "ok" && !stays_down { assert after == before }
+        if result == "ok" && !stays_down && after != clean {
+            // Only cleaning up may fail quietly. The next build finishes it.
+            assert [l.clone() for l in after if !l.starts_with(STAGE_NAME) && !l.ends_with("/")] == [l.clone() for l in clean if !l.ends_with("/")]
+        }
+        assert build(["/p"]) == "ok"
+        assert tree("/p/dist")? == clean
+        let was_reached = result != "ok" || after != clean
+        if !was_reached && at > 30u64 { return at }
+        at += 1u64
+    }
+}
+
+@tag("native")
+test "a failed change leaves the old site as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        assert try_every_fault(false, true)? > 30u64
+        assert try_every_fault(false, false)? > 30u64
+    }
+}
+
+@tag("native")
+test "a build killed at any change is repaired by the next one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        assert try_every_fault(true, true)? > 30u64
+        assert try_every_fault(true, false)? > 30u64
+    }
+}
+
+test "arguments are a folder, one output folder and no other options" {
+    assert site_args([])?.dir == "."
+    let all = site_args(["web", "--out", "public", "--timings"])?
+    assert all.dir == "web" && all.out == .Some("public") && all.timings
+    let bad: Vec<Vec<str>> = [["a", "b"], ["--out"], ["--out", ""], ["--out", "-x"], ["--out", "a", "--out", "b"], ["--force"], [""]]
+    for args in bad { assert (try site_args(args.view_of())).is_err() }
+}
+
+test "a file list reads back what it wrote and refuses any damage" {
+    let one = bdocs.graph.Digest.from_str("one")
+    let two = bdocs.graph.Digest.from_str("two")
+    let text = format_list([("a b/é.html", one), ("x", one), ("x", two)])
+    let .Some(files) = parse_list(text) else { assert false; return }
+    assert files.len() == 2u64
+    assert files.get_cloned("a b/é.html") == .Some(Listed { now: one, other: one })
+    assert files.get_cloned("x") == .Some(Listed { now: two, other: one })
+    assert parse_list(format_list([])) is .Some(empty) && empty.is_empty()
+    assert parse_list("").is_none()
+    for cut in 0u64..text.len() {
+        if text.is_char_boundary(cut) { assert parse_list(text[0u64..cut].clone()).is_none() }
+    }
+    assert parse_list(std.text.replace(text, "files 1", "files 2")).is_none()
+    assert parse_list(std.text.replace(text, " x\n", " y\n")).is_none()
+}
+
+@tag("native")
+test "the first configuration found is used, and a bad one stops the build" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        put("/p/text/index.md", "# Text")?
+        put("/p/text/docs.json", "{}")?
+        put("/p/docs.json", "{\"out_dir\": \"third\"}")?
+        put("/p/blood-docs.json", "{\"out_dir\": \"second\"}")?
+        put("/p/blood-docs.toml", "src_dir = \"text\"\nout_dir = \"first\"\n")?
+        assert build(["/p"]) == "ok"
+        assert std.sys.Fs.read_text("/p/first/index.html")?.contains("Text")
+        // Only the configuration in use is held back.
+        assert std.sys.Fs.exists("/p/first/docs.json")?
+        std.sys.Fs.remove("/p/blood-docs.toml")?
+        assert build(["/p"]) == "ok"
+        assert std.sys.Fs.exists("/p/second/index.html")?
+        std.sys.Fs.remove("/p/blood-docs.json")?
+        assert build(["/p"]) == "ok"
+        assert std.sys.Fs.exists("/p/third/index.html")?
+
+        put("/p/blood-docs.toml", "[build\n")?
+        assert build(["/p"]).starts_with("/p/blood-docs.toml:1:")
+        put("/p/blood-docs.toml", std.text.repeat(" ", MAX_CONFIG_BYTES + 1u64))?
+        assert build(["/p"]).contains("BD_BUILD_CONFIG cannot read the configuration")
+        std.sys.Fs.remove("/p/blood-docs.toml")?
+        std.sys.Fs.symlink("nowhere", "/p/blood-docs.toml")?
+        assert build(["/p"]).contains("link to a missing file")
+    }
+}
+
+@tag("native")
+test "the configuration in use is not published from the content folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/blood-docs.toml", "src_dir = \".\"\nout_dir = \"../out\"\n")?
+        put("/p/index.md", "# Home")?
+        put("/p/notes.toml", "x")?
+        assert build(["/p"]) == "ok"
+        assert std.sys.Fs.exists("/out/notes.toml")?
+        assert !std.sys.Fs.exists("/out/blood-docs.toml")?
+    }
+}
+
+@tag("native")
+test "an output folder that would put content at risk is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        let before = tree("/p")?
+        for out in ["/p/docs", "/p", "/", "/p/docs/site", "/p/docs/a/b", "/p/docs/../docs/site"] {
+            assert build(["/p", "--out", out.clone()]).contains("BD_BUILD_OUTPUT")
+            assert tree("/p")? == before
+        }
+        // A name that only starts like the content folder is somewhere else.
+        assert build(["/p", "--out", "/p/docs-site"]) == "ok"
+        // Hidden folders are never read as content.
+        assert build(["/p", "--out", "/p/docs/.site"]) == "ok"
+        let first = tree("/p/docs/.site")?
+        assert build(["/p", "--out", "/p/docs/.site"]) == "ok"
+        assert tree("/p/docs/.site")? == first
+    }
+}
+
+@tag("native")
+test "files that a build did not write are never touched" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        put("/p/dist/mine.txt", "mine")?
+        assert build(["/p"]).contains("BD_BUILD_OUTPUT the output folder holds files that Blood Docs did not write, such as 'mine.txt'")
+        assert tree("/p/dist")? == ["mine.txt = mine"]
+        std.sys.Fs.remove("/p/dist/mine.txt")?
+        // What a file manager leaves behind stops nothing.
+        put("/p/dist/.DS_Store", "x")?
+        assert build(["/p"]) == "ok"
+
+        put("/p/docs/index.md", "# Changed")?
+        let list = "/p/dist/$LIST_NAME"
+        let good = std.sys.Fs.read_text(list)?
+        for (path, text) in [("/p/dist/extra.txt", "mine"), ("/p/dist/index.html", "edited"), (list.clone(), "$good "), (list.clone(), "")] {
+            let kept = (try std.sys.Fs.read_text(path)).ok()
+            put(path, text)?
+            let before = tree("/p/dist")?
+            let result = build(["/p"])
+            assert result.contains("BD_BUILD_OUTPUT")
+            assert result.starts_with("$path:1:1: error: ")
+            assert tree("/p/dist")? == before
+            if kept is .Some(old) { put(path, old)? } else { std.sys.Fs.remove(path)? }
+        }
+        put("/p/dist/$STAGE_NAME", "mine")?
+        assert build(["/p"]).contains("needs this name")
+        std.sys.Fs.remove("/p/dist/$STAGE_NAME")?
+        // A file of ours that was deleted is simply written again.
+        std.sys.Fs.remove("/p/dist/index.html")?
+        assert build(["/p"]) == "ok"
+        assert std.sys.Fs.read_text("/p/dist/index.html")?.contains("Changed")
+        assert std.sys.Fs.read_text("/p/dist/.DS_Store")? == "x"
+    }
+}
+
+@tag("native")
+test "any error stops the build before the output folder changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        first_site("/p")?
+        assert build(["/p"]) == "ok"
+        let before = tree("/p/dist")?
+        let page = "/p/docs/bad.md"
+        let cases: Vec<(str, str)> = [
+            ("# Bad\n\ntext\n\n[x](missing.md)\n", "/p/docs/bad.md:5:"),
+            ("---\nslug: /C:/evil\n---\n# Bad\n", "/p/docs/bad.md:2:"),
+            ("---\nslug: /.blood-docs-files\n---\n# Bad\n", "BD_BUILD_OUTPUT_NAME"),
+            ("---\nslug: /img/a.txt/\n---\n# Bad\n", "/p/docs/bad.md:"),
+        ]
+        for (text, want) in cases {
+            put(page, text)?
+            assert build(["/p"]).contains(want)
+            assert tree("/p/dist")? == before
+        }
+        std.sys.Fs.write_atomic(page, [0x23u8, 0xFFu8])?
+        assert build(["/p"]) == "/p/docs/bad.md:1:1: error: BD_BUILD_READ invalid UTF-8 at byte 1"
+        std.sys.Fs.remove(page)?
+        for name in ["C:evil.txt", "nul.txt", "a?.txt"] {
+            put("/p/docs/$name", "x")?
+            assert build(["/p"]).contains("BD_SITE_OUTPUT_PATH")
+            assert tree("/p/dist")? == before
+            std.sys.Fs.remove("/p/docs/$name")?
+        }
+        // An emptied content folder is a mistake, not a wish to remove the site.
+        std.sys.Fs.remove_tree("/p/docs")?
+        assert build(["/p"]).contains("BD_BUILD_FOLDER")
+        std.sys.Fs.make_dir_all("/p/docs")?
+        assert build(["/p"]).contains("BD_BUILD_NO_PAGES")
+        assert tree("/p/dist")? == before
+        // A failed first build leaves no folder behind.
+        put("/q/docs/index.md", "# Q")?
+        assert (provide { Faults(4u64, false, true) } { build(["/q", "--out", "/new/deep/out"]) }) != "ok"
+        assert !std.sys.Fs.exists("/new")?
+    }
+}
+
+@tag("native")
+test "links are followed inside the content folder only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_links")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/docs/index.md", "# Home")?
+        put("$root/docs/real/page.md", "# Real")?
+        put("$root/secret.txt", "secret")?
+        std.sys.Fs.symlink("real", "$root/docs/again")?
+        std.sys.Fs.symlink("real/page.md", "$root/docs/copy.md")?
+        assert build([root.clone()]) == "ok"
+        assert std.sys.Fs.exists("$root/dist/again/page/index.html")?
+        assert std.sys.Fs.stat("$root/dist/copy/index.html")?.kind is .File
+        let before = tree("$root/dist")?
+        for (target, want) in [
+            ("../secret.txt", "leads out of the content folder"), ("$root", "leads out of the content folder"),
+            ("nowhere", "leads nowhere"), (".", "leads back to a folder that contains it"), ("/dev/null", "leads out of the content folder"),
+        ] {
+            let link = "$root/docs/bad"
+            std.sys.Fs.symlink(target, link)?
+            let result = build([root.clone()])
+            assert result.starts_with("$link:1:1: error: BD_BUILD_LINK ") && result.contains(want)
+            assert tree("$root/dist")? == before
+            std.sys.Fs.remove(link)?
+        }
+        // A link that replaced one of our files is not ours, and what it leads to stays.
+        std.sys.Fs.remove("$root/dist/index.html")?
+        std.sys.Fs.symlink("$root/secret.txt", "$root/dist/index.html")?
+        assert build([root.clone()]).contains("BD_BUILD_OUTPUT")
+        assert std.sys.Fs.read_text("$root/secret.txt")? == "secret"
+    }
+}
+
+@tag("native")
+test "a second build waits its turn, and a page over the limit is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_lock")?
+        defer { temp.close_quiet() }
+        let root = temp.path()
+        put("$root/docs/index.md", "# Home")?
+        std.sys.Fs.make_dir_all("$root/dist")?
+        let fd = std.sys.Fs.open("$root/dist", .Read)?
+        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        let result = build([root.clone()])
+        std.sys.Fs.close(move fd)?
+        assert locked.is_ok()
+        assert result.contains("another build is writing to this folder")
+        assert tree("$root/dist")?.is_empty()
+        assert build([root.clone()]) == "ok"
+        let limit = bdocs.compiler.CompileLimits.default().max_input_bytes
+        put("$root/docs/big.md", std.text.repeat("a", limit + 1u64))?
+        assert build([root.clone()]).ends_with("big.md:1:1: error: BD_BUILD_READ the file is ${limit + 1u64} bytes. The limit is $limit.")
+    }
+}

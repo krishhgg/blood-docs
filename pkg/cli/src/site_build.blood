@@ -2,6 +2,7 @@ namespace bdocs.cli
 
 /// Wall time of each stage in nanoseconds. Reading and compiling share one pass, as do rendering
 /// and writing. Such a pass is split by the time its workers spent on each half.
+@derive(Copy)
 priv struct Timings {
     find: u64 = 0u64,
     read: u64 = 0u64,
@@ -57,7 +58,7 @@ priv fn find_content(project: Project, workers: u64) -> Content needs { std.sys.
 
 /// Reads and compiles pages until none are left. Each worker keeps one compiler, and a page's
 /// source is dropped as soon as it is compiled.
-priv fn compile_part(project: Project, pages: Vec<FoundFile>, next: Atomic<u64>) -> CompilePart needs { std.sys.Fs } {
+priv fn compile_part(project: Project, pages: Vec<FoundFile>, next: Atomic<u64>) -> CompilePart needs { std.sys.Fs, std.sys.Clock } {
     let compiler = bdocs.compiler.MarkdownCompiler.new()
     let markdown = bdocs.compiler.CompileOptions.from_markdown_config(project.config.markdown, .Markdown)
     let mdx = bdocs.compiler.CompileOptions.from_markdown_config(project.config.markdown, .Mdx)
@@ -65,28 +66,28 @@ priv fn compile_part(project: Project, pages: Vec<FoundFile>, next: Atomic<u64>)
     while claim(next, pages.len()) is .Some((from, to)) {
         for i in from..to {
             let file = pages[i]
-            let t0 = std.perf.now_ns()
+            let t0 = std.sys.Clock.now()
             let source = try { read_source(file.real, markdown.limits.max_input_bytes)? } catch {
                 err => {
                     part.problems.push(problem("BD_BUILD_READ", "${project.content.shown}/${file.path}", err.message))
                     continue
                 },
             }
-            let t1 = std.perf.now_ns()
+            let t1 = std.sys.Clock.now()
             let options = if bdocs.compiler.DocDialect.from_path(file.path) == .Mdx { mdx } else { markdown }
             let page = compiler.compile_page(file.path, source, options)
             let summary = bdocs.site.PageSummary.from_page(page)
             part.done.push((i, Compiled { page, summary }))
             part.read_ns += t1 - t0
-            part.compile_ns += std.perf.now_ns() - t1
+            part.compile_ns += std.sys.Clock.now() - t1
         }
     }
     part
 }
 
 priv fn compile_all(project: Project, pages: Vec<FoundFile>, workers: u64, mut times: Timings) -> Vec<Compiled>
-    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
-    let start = std.perf.now_ns()
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
+    let start = std.sys.Clock.now()
     let next = Atomic.new(0u64)
     let parts = std.tasks.run_workers<CompilePart>(workers) { _ => compile_part(project, pages, next) }
     let slots = Vec.filled<Option<Compiled>>(pages.len(), .None)
@@ -101,7 +102,7 @@ priv fn compile_all(project: Project, pages: Vec<FoundFile>, workers: u64, mut t
     }
     // Without every page, links to the missing ones would be reported as well.
     if !problems.is_empty() { fail BuildStopped { problems } }
-    let (read, compile) = split_time(std.perf.now_ns() - start, read_ns, compile_ns)
+    let (read, compile) = split_time(std.sys.Clock.now() - start, read_ns, compile_ns)
     times.read = read
     times.compile = compile
     let all = Vec.with_capacity<Compiled>(slots.len())
@@ -239,7 +240,7 @@ priv fn stage_asset(stage: str, old: Map<str, bdocs.graph.Digest>, asset: bdocs.
 priv fn write_part(
     project: Project, content: Content, pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan,
     stage: str, old: Map<str, bdocs.graph.Digest>, next: Atomic<u64>,
-) -> WritePart needs { std.sys.Fs } {
+) -> WritePart needs { std.sys.Fs, std.sys.Clock } {
     let part = WritePart { files: [], problems: [], render_ns: 0u64, write_ns: 0u64 }
     let document = html.Buffer.new()
     let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
@@ -247,15 +248,15 @@ priv fn write_part(
     let limit = bdocs.compiler.CompileLimits.default().max_output_bytes
     while claim(next, pages.len() + plan.site.assets.len() + 1u64) is .Some((from, to)) {
         for i in from..to {
-            let t0 = std.perf.now_ns()
+            let t0 = std.sys.Clock.now()
             let t1 = t0
             let shown = ""
-            let staged = try {
+            try {
                 if i < pages.len() {
                     let .Some(at) = plan.site.pages[i].address else { continue }
                     shown = "${project.content.shown}/${content.pages[i].path}"
                     plan.render_page(i, pages[i], mut document)
-                    t1 = std.perf.now_ns()
+                    t1 = std.sys.Clock.now()
                     if document.len() > limit { fail PageError { message: "the finished page is ${document.len()} bytes. The limit is $limit." } }
                     part.files.push(stage_text(stage, old, at.output_path, document.as_bytes(), mut folder)?)
                 } else if i < pages.len() + plan.site.assets.len() {
@@ -271,20 +272,20 @@ priv fn write_part(
                 std.sys.IoError { kind, .. } => part.problems.push(problem("BD_BUILD_WRITE", shown, "cannot write its output ($kind)")),
             }
             part.render_ns += t1 - t0
-            part.write_ns += std.perf.now_ns() - t1
+            part.write_ns += std.sys.Clock.now() - t1
         }
     }
     part
 }
 
 priv fn write_site(project: Project, content: Content, pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan, workers: u64, mut times: Timings) -> Published
-    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
-    let start = std.perf.now_ns()
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
+    let start = std.sys.Clock.now()
     let render_ns = 0u64
     let write_ns = 0u64
     let pass = 0u64
     let done = publish_site(project.out, workers, { stage, old =>
-        let before = std.perf.now_ns()
+        let before = std.sys.Clock.now()
         let next = Atomic.new(0u64)
         let parts = std.tasks.run_workers<WritePart>(workers) { _ => write_part(project, content, pages, plan, stage, old, next) }
         let files: Vec<SiteFile> = []
@@ -295,15 +296,16 @@ priv fn write_site(project: Project, content: Content, pages: Vec<bdocs.compiler
             render_ns += part.render_ns
             write_ns += part.write_ns
         }
-        pass = std.perf.now_ns() - before
+        pass = std.sys.Clock.now() - before
         if problems.is_empty() { .Ok(files) } else { .Err(BuildStopped { problems }) }
     })?
     let (render, _) = split_time(pass, render_ns, write_ns)
     times.render = render
-    times.write = std.perf.now_ns() - start - render
+    times.write = std.sys.Clock.now() - start - render
     done
 }
 
+@derive(Copy)
 priv struct Outcome {
     pages: u64,
     assets: u64,
@@ -311,12 +313,12 @@ priv struct Outcome {
 }
 
 priv fn build_site(args: SiteArgs, mut problems: Vec<bdocs.core.Diagnostic>, mut times: Timings) -> (Project, Outcome)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
     let workers = std.num.clamp<u64>(std.tasks.Tasks.width(), 1u64, 64u64)
-    let t0 = std.perf.now_ns()
+    let t0 = std.sys.Clock.now()
     let project = load_project(args, mut problems)?
     let content = find_content(project, workers)?
-    times.find = std.perf.now_ns() - t0
+    times.find = std.sys.Clock.now() - t0
 
     let summaries = Vec.with_capacity<bdocs.site.PageSummary>(content.pages.len())
     let pages = Vec.with_capacity<bdocs.compiler.CompiledPage>(content.pages.len())
@@ -325,13 +327,13 @@ priv fn build_site(args: SiteArgs, mut problems: Vec<bdocs.core.Diagnostic>, mut
         pages.push(move compiled.page)
     }
 
-    let t1 = std.perf.now_ns()
+    let t1 = std.sys.Clock.now()
     let plan = bdocs.site.Plan.new(project.config, move summaries, [f.path.clone() for f in content.assets])
-    let t2 = std.perf.now_ns()
+    let t2 = std.sys.Clock.now()
     times.plan = t2 - t1
     problems.append_move(check_site(project, content, pages, plan, workers))
     check_reserved(project, plan, mut problems)
-    times.links = std.perf.now_ns() - t2
+    times.links = std.sys.Clock.now() - t2
     for diag in problems {
         if diag.severity == .Error { fail BuildStopped { problems: [] } }
     }
@@ -390,7 +392,7 @@ priv fn format_timings(times: Timings) -> str {
     out.finish()
 }
 
-priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let parsed = try { site_args(args)? } catch {
         err => {
             std.sys.Stdio.eprintln("error: ${err.message}\nUsage: blood-docs build [DIR] [--out DIR] [--timings]")
@@ -401,10 +403,15 @@ priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
     let times = Timings {}
     match move try build_site(parsed, mut problems, mut times) {
         .Err(stop) => {
+            let state = if stop.is_mixed {
+                "The output folder now holds files of the old and the new site. Build again once it can be written."
+            } else {
+                "The output folder was not changed."
+            }
             problems.append_move(move stop.problems)
             let (errors, warnings) = print_problems(mut problems)
             let extra = if warnings == 0u64 { "" } else { " and ${plural(warnings, "warning")}" }
-            std.sys.Stdio.eprintln("Build failed with ${plural(errors, "error")}$extra. The output folder was not changed.")
+            std.sys.Stdio.eprintln("Build failed with ${plural(errors, "error")}$extra. $state")
             1u8
         },
         .Ok((project, outcome)) => {

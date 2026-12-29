@@ -28,6 +28,8 @@ priv struct Project {
 /// A build that cannot go on. Every problem is ready to print.
 priv struct BuildStopped {
     problems: Vec<bdocs.core.Diagnostic>,
+    /// The old site could not be put back.
+    is_mixed: bool = false,
 }
 
 priv fn problem(code: str, file: str, message: str) -> bdocs.core.Diagnostic {

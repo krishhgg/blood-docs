@@ -36,6 +36,8 @@ priv struct FoundFolder {
 priv struct Listing {
     files: Vec<FoundFile>,
     folders: Vec<FoundFolder>,
+    /// Folders with nothing in them.
+    empty: Vec<str>,
     problems: Vec<bdocs.core.Diagnostic>,
 }
 
@@ -86,6 +88,7 @@ priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out
     if !listing.invalid.is_empty() {
         out.problems.push(problem("BD_BUILD_NAME", shown, "this folder has a file whose name is not valid UTF-8. Rename it."))
     }
+    if listing.entries.is_empty() && listing.invalid.is_empty() { out.empty.push(folder.path.clone()) }
     for entry in listing.entries {
         if if is_content { is_skipped(entry.name) } else { is_litter(entry.name) } { continue }
         let path = if folder.path.is_empty() { entry.name.clone() } else { "${folder.path}/${entry.name}" }
@@ -102,7 +105,7 @@ priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out
 
 /// Lists every file below `root`, sorted by path. Folders on one level are listed at the same time.
 priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { std.sys.Fs, std.tasks.Tasks } {
-    let all = Listing { files: [], folders: [], problems: [] }
+    let all = Listing { files: [], folders: [], empty: [], problems: [] }
     let level: Vec<FoundFolder> = [FoundFolder { path: "", real: root.path.clone(), trail: [] }]
     for depth in 0u64..MAX_DEPTH + 1u64 {
         if level.is_empty() { break }
@@ -112,7 +115,7 @@ priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { st
         }
         let next = Atomic.new(0u64)
         let parts = std.tasks.run_workers<Listing>(std.num.min<u64>(workers, (level.len() + BATCH - 1u64) / BATCH)) { _ =>
-            let part = Listing { files: [], folders: [], problems: [] }
+            let part = Listing { files: [], folders: [], empty: [], problems: [] }
             while claim(next, level.len()) is .Some((from, to)) {
                 for i in from..to { list_folder(root, level[i], is_content, mut part) }
             }
@@ -122,6 +125,7 @@ priv fn walk(root: Folder, workers: u64, is_content: bool) -> Listing needs { st
         for part in move parts {
             all.files.append_move(move part.files)
             level.append_move(move part.folders)
+            all.empty.append_move(move part.empty)
             all.problems.append_move(move part.problems)
         }
     }
