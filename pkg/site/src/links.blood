@@ -1,12 +1,41 @@
 namespace bdocs.site
 
+/// Whether a path has no byte that [[link_path]] or a decoder would change.
+priv fn is_plain(path: [u8]) -> bool {
+    for b in path {
+        if b <= ' ' || b == '%' || b == '\\' || b >= 127u8 { return false }
+    }
+    true
+}
+
+/// The path of a URL as a browser splits it, without its query and fragment. Browsers drop tabs and
+/// line ends and read `\` as `/`. Encoded separators count too, because routes decode them.
+priv fn link_path(target: str) -> str {
+    let bytes: [u8] = target
+    let end = std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')
+    let path = target[0u64..end].clone()
+    // Almost every link is plain, and a large site has hundreds of thousands of them.
+    if is_plain(bytes[0u64..end]) { return path }
+    for gone in ["\t", "\n", "\r"] { path = path.replace(gone, "") }
+    for slash in ["\\", "%2f", "%2F", "%5c", "%5C"] { path = path.replace(slash, "/") }
+    path
+}
+
+/// Whether the last segment of a [[link_path]] means a folder. Routes drop blank segments.
+priv fn is_folder_name(last: str) -> bool {
+    let bytes: [u8] = last
+    if is_plain(bytes) { return last.is_empty() || last == "." || last == ".." }
+    let name = ""
+    if (try std.url.decode_segment(last, mut name)) is .Err(_) { name = last.clone() }
+    name = name.trim()
+    name.is_empty() || name == "." || name == ".."
+}
+
 /// Whether a target names no file: it is only a query or a fragment, or a folder. An asset can have
 /// the same route as the page or the folder.
 priv fn names_no_file(target: str) -> bool {
-    let bytes: [u8] = target
-    let end = std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')
-    let (_, last) = split_folder(target[0u64..end].clone().replace("\\", "/"))
-    last.is_empty() || last == "." || last == ".."
+    let (_, last) = split_folder(link_path(target))
+    is_folder_name(last)
 }
 
 /// What a link in the page `from` points at. An image only ever points at an asset.
@@ -17,7 +46,7 @@ priv fn resolve_link(
         return .None
     }
     if kind == .Asset {
-        if lookup.find_asset(route) is .Some(i) {
+        if !names_no_file(target) && lookup.find_asset(route) is .Some(i) {
             return .Some(.Asset { index: i })
         }
         if is_image {
@@ -105,6 +134,9 @@ pub fn check_page_links(
             } else if found.is_none() {
                 code = "BD_SITE_BROKEN_LINK"
                 message = "'${link.target}' does not match any page (looked for '$route')"
+            }
+            if found.is_none() && names_no_file(link.target) && lookup.find_asset(route).is_some() {
+                hint = .Some("'$route' is a file and not a folder, so end the link with its name")
             }
         }
         if landing is .Some(p) && link.anchor is .Some(raw) {
