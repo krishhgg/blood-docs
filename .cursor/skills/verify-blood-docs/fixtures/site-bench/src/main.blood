@@ -73,13 +73,18 @@ priv fn count_issues(plan: bdocs.site.Plan, total: u64, workers: u64) -> u64 nee
     issues
 }
 
+/// What a site with an empty configuration compiles with. This includes highlighting.
+priv fn compile_options() -> bdocs.compiler.CompileOptions {
+    bdocs.compiler.CompileOptions.from_markdown_config(bdocs.core.MarkdownConfig.default(), .Markdown)
+}
+
 priv fn clean_build(corpus: Corpus, workers: u64) -> Build needs { std.tasks.Tasks } {
     let total = corpus.sources.len()
     let t0 = std.perf.now_ns()
     let parts = std.tasks.run_workers<Built>(workers) { w =>
         let (from, to) = part(total, workers, w)
         let compiler = bdocs.compiler.MarkdownCompiler.new()
-        let options = bdocs.compiler.CompileOptions.default()
+        let options = compile_options()
         let built = Built { pages: [], summaries: [] }
         for i in from..to {
             let page = compiler.compile_page(page_path(i), corpus.sources[i], options)
@@ -120,7 +125,7 @@ priv fn clean_build(corpus: Corpus, workers: u64) -> Build needs { std.tasks.Tas
 priv fn edit_build(corpus: Corpus, old: Build, edited: u64, source: str, workers: u64) -> (Build, Vec<u64>) needs { std.tasks.Tasks } {
     let total = corpus.sources.len()
     let t0 = std.perf.now_ns()
-    let page = bdocs.compiler.compile_markdown(page_path(edited), source, bdocs.compiler.CompileOptions.default())
+    let page = bdocs.compiler.compile_markdown(page_path(edited), source, compile_options())
     let summaries = old.plan.summaries.clone()
     summaries[edited] = bdocs.site.PageSummary.from_page(page)
     let t1 = std.perf.now_ns()
@@ -195,7 +200,7 @@ priv fn finds_broken_links(corpus: Corpus, old: Build, workers: u64) -> bool nee
     let total = corpus.sources.len()
     let at = total - 1u64
     let source = "[a](/gone.md) [b](/index.md#gone) ![c](/img/gone.svg)"
-    let page = bdocs.compiler.compile_markdown(page_path(at), source, bdocs.compiler.CompileOptions.default())
+    let page = bdocs.compiler.compile_markdown(page_path(at), source, compile_options())
     let summaries = old.plan.summaries.clone()
     summaries[at].links = bdocs.site.PageSummary.from_page(page).links
     count_issues(bdocs.site.Plan.new(corpus.config, move summaries, corpus.images.view_of()), total, workers) == 3u64

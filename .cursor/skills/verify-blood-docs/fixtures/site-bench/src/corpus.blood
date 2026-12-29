@@ -45,7 +45,7 @@ priv fn page_title(i: u64) -> str {
 /// `page_title` as HTML shows it.
 priv fn title_html(i: u64) -> str { page_title(i).replace("&", "&amp;") }
 
-priv fn section_count(i: u64) -> u64 { 3u64 + i * 7u64 % 7u64 + i / 3u64 % 5u64 }
+priv fn section_count(i: u64) -> u64 { 3u64 + i % 7u64 + i / 7u64 % 5u64 }
 
 /// A page of the same topic. The home page and the landing page of an area use topic 1.
 priv fn sibling(i: u64) -> u64 {
@@ -222,6 +222,9 @@ priv fn page_problem(document: str, i: u64, total: u64, revision: u64, prev: Opt
             return .Some("section $n is missing or out of date")
         }
     }
+    let code = 0u64
+    for n in 1u64..section_count(i) + 1u64 { if (i + n) % 5u64 == 0u64 || (i + n) % 5u64 == 3u64 { code += 1u64 } }
+    if count(document, "<span class=\"tok-cmt\">") != code { return .Some("a code block without highlighting") }
     if count(document, "<p>Note ") != section_count(i) { return .Some("text from another page") }
     if !bdocs.compiler.is_strict_zero_js_html(document) { return .Some("it breaks the NoScripts policy") }
     .None
