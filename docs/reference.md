@@ -160,7 +160,7 @@ With this, `docs/guides/install.md` is at `/guides/install/`, and `docs/v1/guide
 
 A path in a sidebar or a link means the page of the version and language that the reader is in. If that has no such page, it means the one of the default version or language. So `/` in the header of version 1 is the home page of version 1.
 
-With more than one version or language, the header has a list of each. An entry leads to the same page there, which is the one with the same file path, or else to a start page. The banner links to the same page in the default version.
+With more than one version or language, the header has a list of each. An entry leads to the same page there, which is the one with the same file path, or else to a start page. The banner links to the default version in the same way.
 
 ### Languages
 
@@ -219,7 +219,7 @@ These are read and checked, and give a warning when you write them: `description
 
 ## Links, headings and HTML
 
-A relative link starts in the folder of its file, also in `index.md`. `install.md`, `install` and `/guides/install` can all name the same page. An image must name an image file.
+A relative link starts in the folder of its file, also in `index.md`. From `guides/send.md`, the links `install.md`, `install` and `/guides/install` all name `guides/install.md`. A link that ends in `/` can also start at the page's own address, as in text written for tools that make every page a folder: `../install/` works there too. A page of the reader's version and language wins over one of another. An image must name an image file.
 
 The id of a heading is its text in lower case, with one `-` for everything between letters, digits and `_`. `## Check it!` is `#check-it`. A second heading with the same text gets `-1`.
 
