@@ -2,6 +2,7 @@ Workspace {
     members: [
         "pkg/core"
         "pkg/compiler"
+        "pkg/js"
         "pkg/site"
         "pkg/graph"
         "pkg/cli"

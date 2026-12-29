@@ -1,0 +1,115 @@
+namespace bdocs.js
+
+/// Every token as `Kind(text)`, with `^` after a line break.
+priv fn tokens(src: str, html: bool) -> str fails { SyntaxError } {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    loop {
+        let t = scan_token(src, at, html)?
+        if t.kind == .Eof { return out.into_str_lossy() }
+        if at > 0u64 { out.push_str(if t.newline { " ^" } else { " " }) }
+        out.push_str("${t.kind}(${std.text.from_utf8_lossy(src[t.start..t.end])})".replace("TokenKind.", ""))
+        at = t.end
+    }
+}
+
+/// The offset and message of the first lexical error.
+priv fn lex_error(src: str) -> str {
+    match try tokens(src, false) {
+        .Ok(found) => "no error: $found",
+        .Err(e) => "${e.at} ${e.message}",
+    }
+}
+
+test "names, reserved words and escapes" {
+    assert tokens("let if \\u0061s \\u{69}f π #x a$1_", false)?
+        == "Ident(let) Keyword(if) Ident(\\u0061s) EscapedKeyword(\\u{69}f) Ident(π) PrivateName(#x) Ident(a$1_)"
+    assert decode_name("\\u0061\\u{1d7d8}π") == "a𝟘π"
+    assert word_of("\\u0061sync") == .Async
+    assert lex_error("a\\u0020") == "1 Unexpected character"
+    assert lex_error("\\u{110000}") == "0 Unexpected character"
+    assert lex_error("a # b") == "2 Unexpected character"
+}
+
+test "every reserved and contextual word is found" {
+    for word in [
+        "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+        "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
+        "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
+    ] {
+        assert find_word(word) != .None
+        assert !(name_token(word, 0u64, word.len(), false).kind is .Ident | .EscapedKeyword)
+        assert find_word("${word}s") == .None
+    }
+    for word in ["implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"] {
+        assert is_strict_reserved(find_word(word))
+        assert name_token(word, 0u64, word.len(), false).kind == .Ident
+    }
+    for word in [
+        "arguments", "as", "async", "await", "constructor", "defer", "eval", "from", "get", "meta", "of", "set", "target", "using",
+    ] {
+        assert find_word(word) != .None && !is_strict_reserved(find_word(word))
+        assert name_token(word, 0u64, word.len(), false).kind == .Ident
+    }
+}
+
+test "numbers in every notation" {
+    for text in ["0", "1.", ".5", "1_000.5_0e-1_0", "0xF_f", "0B10", "0o17", "017", "08.5", "0e1", "1E+9"] {
+        assert tokens(text, false)? == "Number($text)"
+    }
+    for text in ["0n", "1_0n", "0xfn", "0b1n"] { assert tokens(text, false)? == "BigInt($text)" }
+    assert tokens("017.a", false)? == "Number(017) Dot(.) Ident(a)"
+    assert tokens("1..a", false)? == "Number(1.) Dot(.) Ident(a)"
+    for text in ["1_", "1__0", "0_1", "0x", "0b2", "0xg", "1e", "1e+", "1a", "1.5n", "1e3n", "017n", "08n", "3in", "0x_1", "1\\u0061"] {
+        assert (try tokens(text, false)) is .Err(_)
+    }
+}
+
+test "strings keep their escapes and stop at line breaks" {
+    assert tokens("'a\\'\\\nb' \"\\u{1F600}\\x41\u{2028}\"", false)? == "String('a\\'\\\nb') String(\"\\u{1F600}\\x41\u{2028}\")"
+    assert scan_token("'\\07'", 0u64, false)?.octal && scan_token("'\\8'", 0u64, false)?.octal
+    assert !scan_token("'\\0'", 0u64, false)?.octal
+    assert lex_error("a 'b\n'") == "2 Unterminated string"
+    assert lex_error("'\\u00g0'") == "1 Invalid escape sequence"
+    assert lex_error("'\\x4'") == "1 Invalid escape sequence"
+}
+
+test "operators take the longest match, except after >" {
+    assert tokens("a ??= b?.c ? .5 : d?.5:1", false)?
+        == "Ident(a) QuestionQuestionEq(??=) Ident(b) QuestionDot(?.) Ident(c) Question(?) Number(.5) Colon(:) Ident(d) Question(?) Number(.5) Colon(:) Number(1)"
+    assert tokens("...**= **<<=!==&&=||=", false)?
+        == "Ellipsis(...) StarStarEq(**=) StarStar(**) ShlEq(<<=) NotEqEq(!==) AmpAmpEq(&&=) PipePipeEq(||=)"
+    assert tokens(">>>=", false)? == "Gt(>) Gt(>) Gt(>) Eq(=)"
+    for (text, kind) in [
+        (">", TokenKind.Gt), (">=", .GtEq), (">>", .Shr), (">>=", .ShrEq), (">>>", .UShr), (">>>=", .UShrEq),
+    ] {
+        assert join_gt(text, 0u64) == (kind, text.len())
+    }
+}
+
+test "comments, spaces and line breaks" {
+    assert tokens("a/*\n*/b // c\u{2028}d\u{FEFF}\u{3000}e/**/f\r\ng", false)? == "Ident(a) ^Ident(b) ^Ident(d) Ident(e) Ident(f) ^Ident(g)"
+    assert lex_error("a /* b") == "2 Unterminated comment"
+}
+
+test "HTML comments exist only in scripts" {
+    assert tokens("a <!-- b\n --> c\nd", true)? == "Ident(a) ^Ident(d)"
+    assert tokens("--> a\nb-->c", true)? == "Ident(b) MinusMinus(--) Gt(>) Ident(c)"
+    assert tokens("a<!--b", false)? == "Ident(a) Lt(<) Bang(!) MinusMinus(--) Ident(b)"
+}
+
+test "regular expressions end at the slash outside a class" {
+    assert regex_end("/a[/]\\/b/gimsuyd + 1", 0u64)? == 16u64
+    for text in ["/a", "/a\n/", "/[/", "/a\\\n/", "/a/gg", "/a/uv", "/a/x", "/a/1", "/a/\\u0067"] {
+        assert (try regex_end(text, 0u64)) is .Err(_)
+    }
+}
+
+test "Unicode tables agree with known members" {
+    let starts: Vec<u32> = ['a', 'Z', '$', '_', 'ª', 'π', '中', '𝒜', '℘']
+    let parts: Vec<u32> = ['0', '\u{301}', '·', '\u{200C}', '\u{200D}', '٣']
+    let others: Vec<u32> = [' ', '-', '×', '€', '\u{2028}', '😀']
+    for c in starts { assert is_id_start(c) && is_id_part(c) }
+    for c in parts { assert !is_id_start(c) && is_id_part(c) }
+    for c in others { assert !is_id_part(c) }
+}

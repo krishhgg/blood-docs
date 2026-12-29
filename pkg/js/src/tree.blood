@@ -1,0 +1,185 @@
+namespace bdocs.js
+
+/// Node kinds with the children each one holds, in source order.
+///
+/// A `|Absent` child keeps its position with an empty range at the point where it could appear.
+/// Parentheses stay in the tree as `Paren`. Optional chains end at a `Paren` or at the last link
+/// flagged `CHAIN`.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    /// Stands in for an optional child or an array hole.
+    Absent,
+    /// Directive*, statement*
+    Program,
+
+    /// `Directive` holds one String. `VariableDeclaration` holds Declarator+.
+    Block, EmptyStatement, Directive, ExpressionStatement, VariableDeclaration,
+    /// target, init|Absent
+    Declarator,
+    /// test, consequent, alternate|Absent
+    If,
+    /// init|Absent, test|Absent, update|Absent, body
+    For,
+    /// left, right, body
+    ForIn, ForOf,
+    /// test, body for `While` and object, body for `With`. `DoWhile` is body, test.
+    While, With, DoWhile,
+    /// argument|Absent. `Break` and `Continue` hold a label Ident.
+    Return, Throw, Break, Continue,
+    /// Block, CatchClause|Absent, Block|Absent
+    Try,
+    /// param|Absent, Block
+    CatchClause,
+    /// discriminant, Case*
+    Switch,
+    /// test|Absent, statement*
+    Case,
+    /// Ident, statement
+    Labeled,
+    Debugger,
+
+    /// ImportDefault?, ImportNamespace?, ImportSpecifier*, String, Attributes?
+    ImportDeclaration,
+    /// Ident
+    ImportDefault, ImportNamespace,
+    /// imported Ident or String, local Ident. `SHORTHAND` has the local name only.
+    ImportSpecifier,
+    /// ExportSpecifier*, String?, Attributes?
+    ExportNamed,
+    /// local, exported. `SHORTHAND` has the local name only.
+    ExportSpecifier,
+    /// exported name|Absent, String, Attributes?
+    ExportAll,
+    /// expression, Function or Class
+    ExportDefault,
+    /// VariableDeclaration, Function or Class
+    ExportDeclaration,
+    /// Attribute*, each a key and a String
+    Attributes, Attribute,
+
+    /// Leaves. Their text is the source range.
+    Ident, PrivateName, Number, BigInt, String, Regex, True, False, Null, This, Super,
+    ImportMeta, NewTarget, TemplateChunk,
+    /// TemplateChunk, (expression, TemplateChunk)*
+    Template,
+    /// tag, Template
+    TaggedTemplate,
+    /// element, Spread or Absent
+    Array,
+    /// Property, Method or Spread
+    Object,
+    /// key, value. `SHORTHAND` has the value only: an Ident, or an AssignPattern in a pattern.
+    Property,
+    /// key, Function. Used in both objects and classes.
+    Method,
+    /// `[expression]` as a key
+    Computed,
+    /// expression
+    Spread, Paren, Yield, Await,
+    /// name Ident|Absent, Params, Block. Arrows have no name and can have an expression body.
+    Function, Arrow,
+    /// pattern, AssignPattern or Rest
+    Params,
+    /// name Ident|Absent, base|Absent, ClassBody
+    Class,
+    /// Method, Field or StaticBlock
+    ClassBody,
+    /// key, value|Absent
+    Field,
+    /// statement*
+    StaticBlock,
+    /// operand. The operator is `node.op`.
+    Unary, Update,
+    /// left, right. The operator is `node.op`.
+    Binary, Logical, Assign,
+    /// test, consequent, alternate
+    Conditional,
+    /// callee, argument*
+    Call, New,
+    /// argument, options?
+    ImportCall,
+    /// object, Ident or PrivateName
+    Member,
+    /// object, expression
+    Index,
+    /// expression+
+    Sequence,
+
+    /// Patterns. `ObjectPattern` holds Property and Rest.
+    ArrayPattern, ObjectPattern,
+    /// target, default
+    AssignPattern,
+    /// target
+    Rest,
+}
+
+/// Bits in `Node.flags`.
+pub const FLAG_ASYNC: u16 = 1u16
+pub const FLAG_GENERATOR: u16 = 2u16
+pub const FLAG_STATIC: u16 = 4u16
+pub const FLAG_GET: u16 = 8u16
+pub const FLAG_SET: u16 = 16u16
+/// `?.` starts at this link.
+pub const FLAG_OPTIONAL: u16 = 32u16
+/// The node belongs to an optional chain that began at or before it.
+pub const FLAG_CHAIN: u16 = 64u16
+/// `{ a }`, `import { a }` or `export { a }`, where one name plays both roles.
+pub const FLAG_SHORTHAND: u16 = 128u16
+/// `++x` rather than `x++`, `yield*` and `for await`.
+pub const FLAG_PREFIX: u16 = 256u16
+pub const FLAG_DELEGATE: u16 = 512u16
+pub const FLAG_AWAIT: u16 = 1024u16
+/// The statement or field ended without a `;`.
+pub const FLAG_NO_SEMICOLON: u16 = 2048u16
+/// A comma follows this spread. A rest element allows none.
+pub const FLAG_TRAILING_COMMA: u16 = 4096u16
+/// `import defer * as ns` or `import.defer(source)`.
+pub const FLAG_DEFER: u16 = 8192u16
+
+/// One entry in `Tree.nodes`. `start` and `end` are UTF-8 byte offsets, end exclusive.
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub kind: NodeKind,
+    /// The operator, or the declaring keyword of a `VariableDeclaration`.
+    pub op: TokenKind = .None,
+    pub flags: u16 = 0u16,
+    pub start: u32,
+    pub end: u32,
+    priv first: u32 = 0u32,
+    priv next: u32 = 0u32,
+}
+
+pub fn Node.has(node: Node, flag: u16) -> bool { node.flags & flag != 0u16 }
+
+/// A syntax tree in one flat list. Children are created before their parent.
+///
+/// Node 0 is a placeholder, so an ID of 0 means "none". Operator and member chains nest as deep as
+/// the source is long. Walk them with a loop and a stack of IDs, never with recursion.
+@derive(Eq, Show)
+pub struct Tree {
+    pub nodes: Vec<Node> = [],
+    pub root: u64 = 0u64,
+}
+
+pub fn Tree.node(tree: Tree, id: u64) -> Node { tree.nodes[id] }
+
+pub fn Tree.first_child(tree: Tree, id: u64) -> u64 { tree.nodes[id].first.to_u64() }
+
+/// The sibling after `id`, or 0.
+pub fn Tree.next_sibling(tree: Tree, id: u64) -> u64 { tree.nodes[id].next.to_u64() }
+
+/// Child `index` counting from 0, or 0 when there are fewer.
+pub fn Tree.child(tree: Tree, id: u64, index: u64) -> u64 {
+    let at = tree.first_child(id)
+    for _ in 0u64..index {
+        if at == 0u64 { break }
+        at = tree.next_sibling(at)
+    }
+    at
+}
+
+/// The source bytes a node covers. `src` must be the text that produced the tree.
+pub fn Tree.text(tree: Tree, id: u64, src: [u8]) -> [u8] {
+    let node = tree.nodes[id]
+    src[node.start.to_u64()..node.end.to_u64()]
+}
