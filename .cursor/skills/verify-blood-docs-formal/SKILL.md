@@ -17,7 +17,7 @@ python3 .cursor/skills/verify-blood-docs-formal/scripts/verify.py
 
 Use Python 3.8+ and Blood 0.0.23 on PATH, or set `BLOOD_BIN` to the Blood executable. The runner copies every member of `workspace.blood` and the lockfile to a temporary directory through the end-to-end skill's `stage` command. It uses the bench manifest for a standalone Blood entry point. It builds the actual compiler because no general proof tool for Blood is configured here.
 
-Expect `PASS 111360 cases`, nine caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
+Expect `PASS 111360 cases`, ten caught mutations, then the same clean pass. Each variant starts from the original source. A missing or duplicate mutation site, build failure, crash, wrong failure or unexpected pass stops the run. Each variant must exit 1 and report the exact first property, document and four limits in the runner.
 
 ## What the bound means
 
@@ -36,7 +36,7 @@ Expect `PASS 111360 cases`, nine caught mutations, then the same clean pass. Eac
 
 The other rows allow 512 deferred bytes. Inputs use GFM at `d/index.md`, default TOC depths and one feed chunk. The UTF-8 label is `é` and the destination `go%2Emd#x` must resolve to `/d/go` with anchor `x`.
 
-- `expected` selects literal HTML and search text by the byte lengths of complete writes including closing tags. `check_page` compares output hash, full headings and nested TOC, ordered link records including labels, spans and routes, and asset records including spans.
+- `expected` selects literal HTML and search text by the byte lengths of complete writes including closing tags. `check_page` compares output hash, full headings and nested TOC, ordered link records including labels, spans, routes and where each destination starts in the HTML, and asset records including spans.
 - Build expected spans as struct literals from the input bytes. The H2 text `K` occupies `[3, 4)` and the first image occupies `[6, 17)`. The linked inline content spans `LINK.len()` bytes from its document-specific start. Calling `SourceSpan.new` here would let a constructor error change both sides of the comparison.
 - Only retained links beyond the cap set `links_truncated`. A discarded write may already have warned. Check warning and error codes, severities and counts separately, including suppressed warnings and the first error at zero diagnostic capacity.
 - Compare the entire `CompiledPage` from a fresh compiler with one worker reused throughout the sweep. After every case compile a different page on the worker with the same asset paths in reverse order, and compare it to its own fresh result.
@@ -54,6 +54,7 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 | Skip resetting scratch before compilation | Paragraph, zero bytes and zero headings, recovery probe differs |
 | Skip reserving closing bytes in `open_tag` | Paragraph, 46 bytes, final HTML exceeds the budget |
 | Skip rollback after deferred overflow | Deferred, 142 bytes, unclosed div retained |
+| Record the end of a link's tag instead of the start of its destination | Paragraph, 51 bytes, heading cap 1, link cap 1. The first image's `html_start` is 46 instead of 31. |
 | Skip the local rollback in `write_highlighted` | Code, 210 bytes, only the first token kept |
 | Let highlighted code use the bytes reserved for closing tags | Code, 193 bytes, final HTML exceeds the budget |
 | Skip the size check after a line wrapper closes in `write_highlighted_code` | Lines, 333 bytes, final HTML exceeds the budget |
@@ -61,7 +62,7 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `4d18c34c1b3a210239d14454dbf25f780f79d093`. Both sweeps and all nine controls ran on this commit.
+Last verified compiler commit `176f82cf62a5490414346153ea1ab080d9d89618`. Both sweeps and all ten controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 

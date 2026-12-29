@@ -1,5 +1,19 @@
 namespace bdocs.site
 
+/// A link that has to be checked against the rest of the site.
+@derive(Eq, Show)
+pub struct PageLink {
+    /// The destination as the compiler wrote it.
+    pub target: str,
+    pub kind: bdocs.compiler.LinkKind,
+    pub is_image: bool,
+    /// Relative to the content root. `.None` for a bare `#anchor`.
+    pub route: Option<str> = .None,
+    pub anchor: Option<str> = .None,
+    /// The enclosing block, which is as precise as the compiler gets.
+    pub span: bdocs.compiler.SourceSpan,
+}
+
 /// What the site needs to know about one page after its HTML has been dropped.
 /// Build one per compiled page, then release the page: planning reads only summaries.
 @derive(Eq, Show)
@@ -13,6 +27,10 @@ pub struct PageSummary {
     pub badge: Option<str> = .None,
     pub draft: bool = false,
     pub hidden: bool = false,
+    /// Sorted, so that [[PageSummary.has_heading]] stays fast on a page with thousands.
+    pub heading_ids: Vec<str> = [],
+    /// Internal links and assets in document order. Web and mail links are left out.
+    pub links: Vec<PageLink> = [],
     /// Why this page cannot be published, when compilation left it incomplete.
     pub blocker: Option<str> = .None,
 }
@@ -119,9 +137,43 @@ priv fn page_blocker(page: bdocs.compiler.CompiledPage) -> Option<str> {
     .None
 }
 
+priv fn page_links(page: bdocs.compiler.CompiledPage) -> Vec<PageLink> {
+    let links: Vec<PageLink> = []
+    for link in page.links {
+        if link.kind is .External | .Mailto {
+            continue
+        }
+        links.push(PageLink {
+            target: link.target.clone(),
+            kind: link.kind,
+            is_image: link.is_image,
+            route: if link.resolved_route is .Some(r) { .Some(r.path.clone()) } else { .None },
+            anchor: link.anchor.clone(),
+            span: link.span,
+        })
+    }
+    links
+}
+
+pub fn PageSummary.has_heading(page: PageSummary, id: str) -> bool {
+    let low = 0u64
+    let high = page.heading_ids.len()
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        match page.heading_ids[mid].cmp(id) {
+            .Less => { low = mid + 1u64 },
+            .Greater => { high = mid },
+            .Equal => return true,
+        }
+    }
+    false
+}
+
 pub fn PageSummary.from_page(page: bdocs.compiler.CompiledPage) -> PageSummary {
     let path = clean_source_path(page.source_path)
     let fm = page.frontmatter
+    let ids = [h.id.clone() for h in page.headings]
+    ids.sort()
     PageSummary {
         title: page_title(page, path),
         slug: non_blank(fm.slug),
@@ -131,6 +183,8 @@ pub fn PageSummary.from_page(page: bdocs.compiler.CompiledPage) -> PageSummary {
         draft: fm.draft,
         hidden: fm.hidden,
         blocker: page_blocker(page),
+        heading_ids: move ids,
+        links: page_links(page),
         source_path: path,
     }
 }

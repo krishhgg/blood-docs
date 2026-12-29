@@ -1231,3 +1231,19 @@ test "link truncation follows the retained prefix when an incomplete heading rol
         assert !page.links_truncated
     }
 }
+
+test "each link records where its destination starts in the HTML" {
+    let options = CompileOptions { allow_raw_html: true }
+    let src = "[a](x&y.md \"t\") ![b](p.png) [![c](q.png)](z.md) <https://w.test/?a=1&b> me@x.test\n\n<a href=\"x&y.md\">raw</a>\n\n# [h](#h)\n\n| [t](t.md) |\n| - |\n"
+    let page = compile_markdown("a.md", src, options)
+    let at: Vec<str> = []
+    let last = 0u64
+    for link in page.links {
+        let open = if link.is_image { "<img src=\"" } else { "<a href=\"" }
+        assert link.html_start > last && page.html[0u64..link.html_start].ends_with(open)
+        let bytes: [u8] = page.html
+        last = link.html_start
+        at.push(page.html[last..std.bytes.find_byte(bytes, last, bytes.len(), '"')].clone())
+    }
+    assert at == ["x&amp;y.md", "p.png", "z.md", "q.png", "https://w.test/?a=1&amp;b", "mailto:me@x.test", "#h", "t.md"]
+}

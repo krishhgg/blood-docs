@@ -17,9 +17,15 @@ guides/install.md
   trail: Guides > Install
   previous: none
   next: none
+  Verify it -> #verify-it
 
 index.md
   trail: Home
+  previous: none
+  next: none
+
+links.md
+  trail: Broken links
   previous: none
   next: none
 

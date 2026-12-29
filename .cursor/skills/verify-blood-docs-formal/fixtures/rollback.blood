@@ -145,18 +145,24 @@ priv fn check_page(doc: Doc, page: bdocs.compiler.CompiledPage, want: Snapshot, 
     if page.toc != toc { return "toc" }
 
     let first = bdocs.compiler.SourceSpan { start: 6u64, end: 17u64 }
+    // Where each destination starts in the literal HTML, counted from the text before it.
+    let before = match doc { .Paragraph => "<p>", .Heading => "<h3 id=\"é\">", _ => "<div>\n<h3 id=\"é\">" }
+    let anchor_at = H2.len() + IMAGE.len() + before.len()
     let links: Vec<bdocs.compiler.ExtractedLink> = [
         bdocs.compiler.ExtractedLink {
             target: "b.png", kind: .Asset, text: "B", span: first,
+            is_image: true, html_start: H2.len() + "<p><img src=\"".len(),
             resolved_route: .Some(bdocs.core.RoutePath { path: "/d/b.png" }),
         },
         bdocs.compiler.ExtractedLink {
             target: "go%2Emd#x", kind: .InternalPage, anchor: .Some("x"), span,
+            is_image: false, html_start: anchor_at + "<a href=\"".len(),
             text: if want.links == 3u64 { "é" } else { "" },
             resolved_route: .Some(bdocs.core.RoutePath { path: "/d/go" }),
         },
         bdocs.compiler.ExtractedLink {
             target: "i.png", kind: .Asset, text: "é", span,
+            is_image: true, html_start: anchor_at + OPEN.len() + "<img src=\"".len(),
             resolved_route: .Some(bdocs.core.RoutePath { path: "/d/i.png" }),
         },
     ]
