@@ -192,9 +192,9 @@ test "a failed guess leaves nothing behind" {
     ] {
         assert show_ts(src).starts_with(expected)
     }
-    // In a script `await` is a name among arguments and an operator among parameters.
+    // The body belongs to `async (b): c` at first, where `await` is an operator, and then to `c`.
     let script = ParseOptions { typescript: true, module: false }
-    assert show_options("async (a<{ [await (b)]: c }>(d))", script).contains("(TypeArgs ")
+    assert show_options("a ? async (b) : c => f<{ [await]: d }>(e)", script).contains("(TypeArgs ")
     let options = ParseOptions { typescript: true }
     assert parse("a.ts", "a < b, c > d", options).tree.nodes.len() == parse("a.ts", "a > b, c < d", options).tree.nodes.len()
     let src = "type A = B extends (infer C extends D ? E : F) ? G : H"
@@ -251,6 +251,8 @@ test "words are operators, modifiers or names by what follows" {
         ("type A = typeof import(\"a\").b<c><d>", "1:33 Unexpected `<`"),
         ("type A = import(\"a\",)", "1:21 Expected `{`"),
         ("type A = import(\"a\", { with: 1 })", "1:22 Expected `with` in the import options"),
+        ("type A = import(\"a\", { with: {}, b: {} })", "1:22 Expected `with` in the import options"),
+        ("a ? (b?) : c => d", "1:18 Expected `:`"),
         ("interface A { readonly get a(): b }", "1:28 Expected `;`"),
         ("interface A { get a?(): b }", "1:20 Expected `(`"),
     ] {

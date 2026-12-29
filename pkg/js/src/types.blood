@@ -29,7 +29,7 @@ priv enum Guess { Return, GenericArrow, TypeArgs, Constraint, Function, NoFuncti
 
 priv fn guess_key(p: Parser, guess: Guess, at: u64) -> u64 {
     let kind = match guess { .Return => 0u64, .GenericArrow => 1u64, .TypeArgs => 2u64, .Constraint => 3u64, .Function => 4u64, .NoFunction => 5u64 }
-    // `await` can make a guess fail inside async parameters that turn out to be arguments.
+    // In `a ? async (b) : c => d`, `d` is read as an async body first, where `await` is an operator.
     at * 16u64 + kind * 2u64 + if p.ctx.await_expression { 1u64 } else { 0u64 }
 }
 
