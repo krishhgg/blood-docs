@@ -54,11 +54,12 @@ priv fn no_sizes() -> SavedSizes { SavedSizes { root: 0u64, postings: [], firsts
 /// Files of the first results that a plan leaves room for, whatever words it wants.
 priv const RESERVED_PAGES: u64 = 10u64
 
-/// What postings may take. Results come last, so the largest page files are set aside for ten.
-priv fn postings_room(sizes: SavedSizes) -> u64 {
+/// What postings may take. Page files come last, so the largest one is set aside for each of up to ten
+/// `results`.
+priv fn postings_room(sizes: SavedSizes, results: u64) -> u64 {
     let largest: u32 = 0u32
     for size in sizes.pages { largest = std.num.max<u32>(largest, size) }
-    let taken = sizes.root + std.num.min<u64>(RESERVED_PAGES, sizes.pages.len()) * largest.to_u64()
+    let taken = sizes.root + std.num.min<u64>(std.num.min<u64>(RESERVED_PAGES, results), sizes.pages.len()) * largest.to_u64()
     if taken >= sizes.limit { 0u64 } else { sizes.limit - taken }
 }
 

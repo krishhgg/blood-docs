@@ -141,7 +141,7 @@ test "the guesses of a query fit their budget and every word keeps its best term
     }
     let index = Index.build(docs.view_of())?
     let c = index.core
-    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "alpha bravo carbon", QUERY_BUDGET, no_sizes()).groups
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "alpha bravo carbon", QUERY_BUDGET, no_sizes(), 5u64).groups
     let spent: u64 = 0u64
     let kept: u64 = 0u64
     assert groups.len() == 3u64
@@ -165,7 +165,7 @@ test "a long query fits the budget and leaves out its most common words" {
     let c = index.core
     let v = scoped_view(c, SearchQuery { text: "" })
     for text in ["$body rare unusual", "rare $body", std.text.repeat("$body rare ", 3u64)] {
-        let groups = plan(c, v, text, QUERY_BUDGET, no_sizes()).groups
+        let groups = plan(c, v, text, QUERY_BUDGET, no_sizes(), 5u64).groups
         let spent: u64 = 0u64
         let terms: Vec<u32> = []
         for group in groups {
@@ -212,7 +212,7 @@ test "a weak guess stays weak beside a certain word" {
     let index = Index.build([sample("a", "Alpha", "Configuration", "x"), sample("b", "Beta", "Reports", "report")])?
     let c = index.core
     // Two edits away from the only candidate, so its weight is 0.35, not 1.
-    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "confgurtion reports", QUERY_BUDGET, no_sizes()).groups
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "confgurtion reports", QUERY_BUDGET, no_sizes(), 5u64).groups
     assert groups[0].parts[0].words[0].weight < 0.4 && groups[0].parts[0].top < 0.4
     assert groups[1].parts[0].words[0].weight == 1.0 && groups[1].parts[0].words[1].weight == 0.95
 }
@@ -274,7 +274,7 @@ test "only the first eight unknown words of a query are corrected" {
     let c = index.core
     let typed: Vec<str> = []
     for word in words { typed.push("${word}q") }
-    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), std.text.join(typed, " "), QUERY_BUDGET, no_sizes()).groups
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), std.text.join(typed, " "), QUERY_BUDGET, no_sizes(), 5u64).groups
     assert groups.len() == 10u64
     for i in 0u64..10u64 { assert groups[i].parts[0].words.is_empty() == (i >= 8u64) }
 }
@@ -284,7 +284,7 @@ test "a small budget keeps the rarest words" {
     for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "amber birch cedar walrus" } else { "amber birch cedar" })) }
     let index = Index.build(docs.view_of())?
     let c = index.core
-    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "amber birch cedar walrus", 2u64 * FILE_COST + 800u64, no_sizes()).groups
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "amber birch cedar walrus", 2u64 * FILE_COST + 800u64, no_sizes(), 5u64).groups
     assert groups.len() == 2u64
     assert std.bytes.eq(terms_get(c.terms, groups[0].parts[0].words[0].term.to_u64()), "amber")
     assert std.bytes.eq(terms_get(c.terms, groups[1].parts[0].words[0].term.to_u64()), "walrus")
@@ -316,7 +316,7 @@ test "only Korean runs need just half of their pairs" {
     let index = Index.build([sample("a", "Page", "Runs", std.text.join(runs, " "))])?
     let v = scoped_view(index.core, SearchQuery { text: "" })
     for i in 0u64..runs.len() {
-        let groups = plan(index.core, v, runs[i], QUERY_BUDGET, no_sizes()).groups
+        let groups = plan(index.core, v, runs[i], QUERY_BUDGET, no_sizes(), 5u64).groups
         assert groups.len() == 1u64 && groups[0].parts.len() == 3u64
         assert groups[0].need == (if i == 0u64 { 1u64 } else { 2u64 })
     }
