@@ -1,0 +1,45 @@
+namespace bdocs.js
+
+/// The tree of `a + é`, built by hand.
+priv fn sample() -> Tree {
+    Tree {
+        nodes: [
+            Node { kind: .Absent, start: 0u32, end: 0u32 },
+            Node { kind: .Ident, start: 0u32, end: 1u32, next: 2u32 },
+            Node { kind: .Ident, start: 4u32, end: 6u32 },
+            Node { kind: .Binary, op: .Plus, start: 0u32, end: 6u32, first: 1u32 },
+            Node { kind: .ExpressionStatement, flags: FLAG_NO_SEMICOLON | FLAG_ASYNC, start: 0u32, end: 6u32, first: 3u32 },
+            Node { kind: .Program, start: 0u32, end: 6u32, first: 4u32 },
+        ],
+        root: 5u64,
+    }
+}
+
+test "a tree is read by node ID" {
+    let tree = sample()
+    assert tree.len() == 6u64 && tree.root() == 5u64
+    let sum = tree.child(tree.first_child(tree.root()), 0u64)
+    assert tree.node(sum).kind == .Binary && tree.node(sum).op == .Plus
+    assert tree.first_child(sum) == 1u64 && tree.next_sibling(1u64) == 2u64 && tree.next_sibling(2u64) == 0u64
+    assert tree.child(sum, 0u64) == 1u64 && tree.child(sum, 1u64) == 2u64
+    assert tree.child(sum, 2u64) == 0u64 && tree.child(sum, 9u64) == 0u64 && tree.child(1u64, 0u64) == 0u64
+    assert tree.text(2u64, "a + é") == "é" && tree.text(sum, "a + é") == "a + é"
+    assert Tree {}.len() == 0u64 && Tree {}.root() == 0u64
+}
+
+test "a node answers for each of its flags alone" {
+    let node = sample().node(4u64)
+    assert node.has(FLAG_NO_SEMICOLON) && node.has(FLAG_ASYNC)
+    assert !node.has(FLAG_GENERATOR) && !node.has(0u16)
+}
+
+test "every flag has a bit of its own" {
+    let seen = 0u16
+    for flag in [
+        FLAG_ASYNC, FLAG_GENERATOR, FLAG_STATIC, FLAG_GET, FLAG_SET, FLAG_OPTIONAL, FLAG_CHAIN, FLAG_SHORTHAND, FLAG_PREFIX,
+        FLAG_DELEGATE, FLAG_AWAIT, FLAG_NO_SEMICOLON, FLAG_TRAILING_COMMA, FLAG_DEFER,
+    ] {
+        assert flag != 0u16 && flag & (flag - 1u16) == 0u16 && seen & flag == 0u16
+        seen = seen | flag
+    }
+}

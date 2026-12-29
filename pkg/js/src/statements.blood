@@ -1,0 +1,106 @@
+namespace bdocs.js
+
+/// What a statement is the body of. Declarations need a statement list.
+@derive(Copy, Eq)
+priv enum Position { List, If, Label, Other }
+
+priv fn parse_program(mut p: Parser) -> u64 fails { SyntaxError } {
+    if std.bytes.starts_with(p.src, "#!") { p.token.end = line_end(p.src, 0u64) }
+    p.ctx = Context { strict: p.module, await_expression: p.module, using_allowed: p.module }
+    p.token = scan_after(p, p.token.end)?
+    let list = Children {}
+    parse_directives(mut p, mut list, true)?
+    while p.token.kind != .Eof { add(mut p, mut list, parse_statement(mut p, .List, true)?) }
+    let root = finish(mut p, .Program, 0u64, list, 0u16)
+    p.nodes[root].end = p.src.len().to_u32()
+    root
+}
+
+/// Reads the leading string statements, which can switch on strict mode.
+priv fn parse_directives(mut p: Parser, mut list: Children, simple: bool) fails { SyntaxError } {
+    let octal = NO_POS
+    while p.token.kind == .String {
+        let t = p.token
+        let id = parse_statement(mut p, .List, true)?
+        add(mut p, mut list, id)
+        let child = first_child(p, id)
+        if p.nodes[id].kind != .ExpressionStatement || p.nodes[child].kind != .String { return }
+        p.nodes[id].kind = .Directive
+        if t.octal { octal = std.num.min(octal, t.start) }
+        if node_text(p, child)[1u64..t.end - t.start - 1u64] == b"use strict" {
+            if !simple { fail syntax_error(t.start, "`use strict` needs plain parameter names") }
+            p.ctx.strict = true
+        }
+        if p.ctx.strict && octal != NO_POS { fail syntax_error(octal, "Strict code does not allow octal escapes or numbers") }
+    }
+}
+
+/// Reads statements up to the closing brace, which stays the current token.
+priv fn add_statements(mut p: Parser, mut list: Children) fails { SyntaxError } {
+    while p.token.kind != .RBrace { add(mut p, mut list, parse_statement(mut p, .List, false)?) }
+}
+
+priv fn parse_block(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let using_allowed = p.ctx.using_allowed
+    expect(mut p, .LBrace, "{")?
+    p.ctx.using_allowed = true
+    let list = Children {}
+    add_statements(mut p, mut list)?
+    p.ctx.using_allowed = using_allowed
+    advance(mut p)?
+    finish(mut p, .Block, start, list, 0u16)
+}
+
+priv fn parse_statement(mut p: Parser, position: Position, top: bool) -> u64 fails { SyntaxError } {
+    enter(mut p)?
+    let id = parse_statement_inner(mut p, position, top)?
+    p.depth -= 1u64
+    id
+}
+
+priv fn parse_statement_inner(mut p: Parser, position: Position, _top: bool) -> u64 fails { SyntaxError } {
+    let t = p.token
+    let start = t.start
+    if t.kind == .LBrace { return parse_block(mut p)? }
+    if t.kind == .Semicolon { return leaf(mut p, .EmptyStatement)? }
+    if t.kind == .Keyword {
+        match t.word {
+            .Function => return parse_function_declaration(mut p, start, position, false)?,
+            .Return => return parse_return(mut p)?,
+            .Var | .Const | .Class | .If | .For | .While | .With | .Do | .Throw | .Break | .Continue | .Switch | .Try
+            | .Debugger | .Export => fail unsupported_statement(start),
+            .Import => {
+                let next = peek(p)?
+                if !(next.kind is .LParen | .Dot) { fail unsupported_statement(start) }
+            },
+            _ => {},
+        }
+    }
+    let next = if t.kind == .Ident { peek(p)? } else { t }
+    if at_word(p, .Let) || next.kind == .Colon { fail unsupported_statement(start) }
+    if at_word(p, .Async) && next.word == .Function && !next.newline && !next.escaped {
+        advance(mut p)?
+        return parse_function_declaration(mut p, start, position, true)?
+    }
+    let list = Children {}
+    add(mut p, mut list, parse_expression(mut p)?)
+    let flags = end_statement(mut p)?
+    finish(mut p, .ExpressionStatement, start, list, flags)
+}
+
+priv fn unsupported_statement(at: u64) -> SyntaxError { syntax_error(at, "This statement is not supported yet") }
+
+priv fn parse_return(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    if !p.ctx.in_function { fail syntax_error(start, "`return` is only valid in a function") }
+    advance(mut p)?
+    let list = Children {}
+    if p.token.kind == .Semicolon || can_end_statement(p) {
+        add(mut p, mut list, absent_at(mut p, p.last_end))
+    } else {
+        add(mut p, mut list, parse_expression(mut p)?)
+    }
+    let flags = end_statement(mut p)?
+    finish(mut p, .Return, start, list, flags)
+}
