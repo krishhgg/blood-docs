@@ -1,6 +1,6 @@
 # Dependency Graph
 
-`bdocs.graph` tells a build which pages to compile, which outputs to write, reuse or delete after files change. A build that reuses outputs must leave the same files as a clean build. The `blood-docs` CLI does not use it yet.
+`bdocs.graph` tells a build which pages to compile, which outputs to write, reuse or delete after files change. A build that reuses outputs must leave the same files as a clean build. The `blood-docs` CLI uses only its digests so far, and builds every page each time.
 
 ## Sub-features
 

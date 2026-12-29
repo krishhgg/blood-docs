@@ -1,0 +1,229 @@
+namespace bdocs.cli
+
+priv const CONFIG_NAMES: [str; 3] = ["blood-docs.toml", "blood-docs.json", "docs.json"]
+priv const MAX_CONFIG_BYTES: u64 = 1_048_576u64
+
+priv struct SiteArgs {
+    dir: str = ".",
+    out: Option<str> = .None,
+    timings: bool = false,
+}
+
+/// A folder as the user would write it, and as the system resolves it.
+priv struct Folder {
+    shown: str,
+    path: str,
+}
+
+priv struct Project {
+    config: bdocs.core.SiteConfig,
+    /// The file to blame for a setting, or the project folder when there is no such file.
+    config_shown: str,
+    /// The configuration is never published, even when it sits in the content folder.
+    config_path: str,
+    content: Folder,
+    out: Folder,
+}
+
+/// A build that cannot go on. Every problem is ready to print.
+priv struct BuildStopped {
+    problems: Vec<bdocs.core.Diagnostic>,
+    state: SiteState = .Unchanged,
+}
+
+/// What a build that stopped leaves in the output folder.
+@derive(Copy, std.Eq, std.Show)
+priv enum SiteState {
+    Unchanged,
+    /// The old site, with something left in a stage.
+    Old,
+    /// Files of both sites, or a file of the user in the stage.
+    Mixed,
+    New,
+}
+
+priv fn problem(code: str, file: str, message: str) -> bdocs.core.Diagnostic {
+    bdocs.core.Diagnostic.error(code, message).with_location(file, 1u64, 1u64)
+}
+
+priv fn stopped(code: str, file: str, message: str) -> BuildStopped {
+    BuildStopped { problems: [problem(code, file, message)] }
+}
+
+priv fn site_args(args: [str]) -> SiteArgs fails { PageError } {
+    let parsed = SiteArgs {}
+    let has_dir = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--out" {
+            if parsed.out.is_some() { fail PageError { message: "--out was given more than once. Choose one output folder." } }
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() { fail PageError { message: "--out needs a path" } }
+            let value = args[i + 1u64]
+            if value.starts_with("-") {
+                fail PageError { message: "--out path '$value' starts with a dash. Write it as './$value'." }
+            }
+            parsed.out = .Some(value.clone())
+            i += 1u64
+        } else if arg == "--timings" {
+            parsed.timings = true
+        } else if arg.starts_with("-") {
+            fail PageError { message: "unknown option '$arg'. A site build takes a project folder, --out and --timings." }
+        } else if has_dir || arg.is_empty() {
+            fail PageError { message: "unexpected argument '$arg'. Build one project folder at a time." }
+        } else {
+            parsed.dir = arg.clone()
+            has_dir = true
+        }
+        i += 1u64
+    }
+    parsed
+}
+
+priv struct ConfigText {
+    shown: str,
+    path: str,
+    text: str,
+}
+
+priv fn read_config(shown: str) -> Option<ConfigText> needs { std.sys.Fs } fails { BuildStopped } {
+    let refuse = "BD_BUILD_CONFIG"
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(shown, MAX_CONFIG_BYTES)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            // A dangling link is a mistake, while a missing file only means the defaults.
+            if (try std.sys.Fs.lstat(shown)).is_err() { return .None }
+            fail stopped(refuse, shown, "the configuration is a link to a missing file")
+        },
+        err => fail stopped(refuse, shown, "cannot read the configuration (${err.kind}). It must be a regular file of at most $MAX_CONFIG_BYTES bytes."),
+    }
+    let text = try { bytes.into_str()? } catch {
+        std.Malformed { at } => fail stopped(refuse, shown, "invalid UTF-8 at byte $at"),
+    }
+    let path = (try std.sys.Fs.resolve(shown)).ok() ?? shown.clone()
+    .Some(ConfigText { shown: shown.clone(), path, text })
+}
+
+priv fn resolve_folder(shown: str) -> Folder needs { std.sys.Fs } fails { BuildStopped } {
+    let path = try { std.sys.Fs.resolve(shown)? } catch {
+        err => fail stopped("BD_BUILD_FOLDER", shown, "cannot resolve this folder (${err.kind})"),
+    }
+    Folder { shown: std.path.normalize(shown), path }
+}
+
+/// A link would put the site, and the folder it needs, somewhere the user may not expect. A link
+/// above the output folder is fine while it leads to a folder that exists.
+priv fn refuse_links(shown: str) needs { std.sys.Fs } fails { BuildStopped } {
+    let code = "BD_BUILD_OUTPUT"
+    let advice = "Nothing was changed. Choose the folder it should lead to with --out or out_dir."
+    let at = if shown.starts_with("/") { "/" } else { "" }
+    let link = ""
+    let is_link = false
+    for name in shown.split("/") {
+        if name.is_empty() || name == "." { continue }
+        // The system goes up from where the link leads, not from where it is.
+        if name == ".." && !link.is_empty() { fail stopped(code, shown, "this path goes through the symbolic link '$link' and up again, so the site would be written somewhere else. $advice") }
+        at = std.path.join(at, name)
+        is_link = (try std.sys.Fs.lstat(at)) is .Ok(st) && st.kind is .Symlink
+        if !is_link { continue }
+        link = at.clone()
+        if !((try std.sys.Fs.resolve(at)) is .Ok(target) && (try std.sys.Fs.lstat(target)).is_ok()) {
+            fail stopped(code, at, "this is a symbolic link to nowhere, so the site would be written somewhere else. $advice")
+        }
+    }
+    if is_link { fail stopped(code, link, "this is a symbolic link, so the site would be written somewhere else. $advice") }
+}
+
+/// `path` and every folder above it that exists, each with its identity. Identities see through
+/// upper and lower case on macOS and Windows, where a comparison of names does not.
+priv fn folders_up(path: str) -> Vec<(str, Option<std.sys.FileId>)> needs { std.sys.Fs } {
+    let found: Vec<(str, Option<std.sys.FileId>)> = []
+    let at = path.clone()
+    loop {
+        if (try std.sys.Fs.lstat(at)) is .Ok(st) { found.push((at.clone(), st.file_id())) }
+        let up = (try std.path.parent(at)).ok() ?? at.clone()
+        if up == at { break }
+        at = up
+    }
+    found
+}
+
+priv fn position(folders: Vec<(str, Option<std.sys.FileId>)>, path: str) -> Option<str> needs { std.sys.Fs } {
+    let id: Option<std.sys.FileId> = if (try std.sys.Fs.lstat(path)) is .Ok(st) { st.file_id() } else { .None }
+    for (at, other) in folders {
+        if at == path || id.is_some() && other == id { return .Some(at.clone()) }
+    }
+    .None
+}
+
+/// Refuses an output folder that would put the author's files at risk, or be published itself.
+priv fn check_folders(content: Folder, out: Folder) needs { std.sys.Fs } fails { BuildStopped } {
+    let refuse = "BD_BUILD_OUTPUT"
+    if position(folders_up(content.path), out.path) is .Some(at) {
+        let what = if at == content.path { "is" } else { "contains" }
+        fail stopped(refuse, out.shown, "the output folder $what the content folder '${content.shown}'. Choose another one with --out or out_dir.")
+    }
+    if position(folders_up(out.path), content.path) is .Some(at) {
+        // Names under `at` are spelled as the user wrote them, which is all the check needs.
+        let below = out.path[at.len()..out.path.len()].clone()
+        for name in below.split("/") {
+            if is_skipped(name) { return }
+        }
+        fail stopped(refuse, out.shown, "the output folder is inside the content folder '${content.shown}', so the next build would read it as content. Choose a folder outside with --out or out_dir, or one whose name starts with a dot.")
+    }
+}
+
+priv fn load_project(args: SiteArgs, mut warnings: Vec<bdocs.core.Diagnostic>) -> Project needs { std.sys.Fs } fails { BuildStopped } {
+    let root = resolve_folder(args.dir)?
+    match (try std.sys.Fs.lstat(root.path)) {
+        .Ok(st) => if st.kind != .Dir {
+            fail stopped("BD_BUILD_FOLDER", args.dir, "this is ${kind_name(st.kind)}. Pass the project folder, or build one page with --page.")
+        },
+        .Err(err) => fail stopped("BD_BUILD_FOLDER", args.dir, "cannot open the project folder (${err.kind})"),
+    }
+    let found: Option<ConfigText> = .None
+    for name in CONFIG_NAMES {
+        if found.is_none() { found = read_config(std.path.normalize(std.path.join(args.dir, name)))? }
+    }
+    let config = bdocs.core.SiteConfig.default()
+    let config_shown = root.shown.clone()
+    let config_path = ""
+    if found is .Some(file) {
+        config = try { bdocs.core.parse_config_auto(file.shown, file.text)? } catch {
+            err => fail BuildStopped { problems: [with_position(err.to_diagnostic(file.shown), file.shown)] },
+        }
+        config_shown = file.shown.clone()
+        config_path = file.path.clone()
+    }
+    let failed = false
+    let checked: Vec<bdocs.core.Diagnostic> = []
+    for diag in bdocs.core.validate_config(config) {
+        failed = failed || diag.severity == .Error
+        checked.push(with_position(diag, config_shown))
+    }
+    if failed { fail BuildStopped { problems: checked } }
+    for diag in move checked { warnings.push(diag) }
+
+    let content = resolve_folder(std.path.join(args.dir, config.src_dir.trim()))?
+    let kind = (try std.sys.Fs.lstat(content.path)).ok()
+    if kind is .Some(st) && st.kind != .Dir {
+        fail stopped("BD_BUILD_FOLDER", content.shown, "the content folder is ${kind_name(st.kind)}")
+    }
+    if kind.is_none() {
+        fail stopped("BD_BUILD_FOLDER", content.shown, "there is no content folder here. Put your Markdown in it, or set src_dir in blood-docs.toml.")
+    }
+    // A path on the command line starts at the working folder, one in the file at the project.
+    let out_shown = if args.out is .Some(path) { path.clone() } else { std.path.join(args.dir, config.out_dir.trim()) }
+    refuse_links(out_shown)?
+    let out = resolve_folder(out_shown)?
+    check_folders(content, out)?
+    Project { config, config_shown, config_path, content, out }
+}
+
+/// Every printed problem names a file, a line and a column. A problem without a place is about the
+/// whole file, which is position 1:1.
+priv fn with_position(diag: bdocs.core.Diagnostic, fallback: str) -> bdocs.core.Diagnostic {
+    let file = if diag.file.is_empty() { fallback } else { diag.file }
+    diag.clone().with_location(file, std.num.max<u64>(diag.line, 1u64), std.num.max<u64>(diag.col, 1u64))
+}

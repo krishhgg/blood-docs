@@ -1,6 +1,6 @@
 # Site Builder
 
-Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` reads no files: you pass it the configuration, a summary of each page and the asset paths. The `blood-docs` CLI does not call it yet, so a small driver stands in for the CLI here.
+Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` reads no files: you pass it the configuration, a summary of each page and the asset paths. `blood-docs build` does the reading and writing (see [build-site.md](build-site.md)). A small driver calls the package directly here, to show its routes, navigation and links as text.
 
 ## Sub-features
 
