@@ -1,0 +1,9 @@
+guides/README.md -> /guides/ -> guides/index.html
+guides/index.md -> /guides/ -> guides/index.html
+guides/install.md -> /guides/install/ -> guides/install/index.html
+index.md -> / -> index.html
+setup.md -> /guides/install/ -> guides/install/index.html
+error[BD_SITE_OUTPUT_COLLISION] guides/index.md:1:1: 'guides/README.md' and 'guides/index.md' both write 'guides/index.html'
+  hint: give one of them a different slug or file name
+error[BD_SITE_OUTPUT_COLLISION] setup.md:3:1: 'guides/install.md' and 'setup.md' both write 'guides/install/index.html'
+  hint: give one of them a different slug or file name

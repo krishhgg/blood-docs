@@ -1,6 +1,6 @@
 # Benchmark CLI
 
-By default, `bdocs-bench` measures YAML frontmatter parsing and stock `md` GFM rendering. Add `--compiler` to compile the same synthetic pages with `MarkdownCompiler` and retain the complete results. Both modes report timings, throughput, peak RSS, byte counts, errors and an index-ordered checksum.
+By default, `bdocs-bench` measures YAML frontmatter parsing and stock `md` GFM rendering. Add `--compiler` to compile the same synthetic pages with `MarkdownCompiler` and retain the complete results, and `--highlight` to color their code blocks. Both modes report timings, throughput, peak RSS, byte counts, errors and an index-ordered checksum.
 
 ## Sub-features
 
@@ -13,7 +13,7 @@ By default, `bdocs-bench` measures YAML frontmatter parsing and stock `md` GFM r
 
 ## How to get to it (user POV)
 
-Run `bdocs-bench --compiler --workers 4` for the 10,000-page compiler benchmark. Omit `--compiler` for the stock baseline. Use `--help` for numeric ranges and defaults.
+Run `bdocs-bench --compiler --workers 4` for the 10,000-page compiler benchmark. Add `--highlight` to that command to include syntax highlighting. Omit `--compiler` for the stock baseline. Use `--help` for numeric ranges and defaults.
 
 ## Driving it with verify-blood-docs.sh
 
@@ -82,6 +82,17 @@ for workers in 1 4; do
     fi
   done
 done
+highlighted=""
+for workers in 1 4; do
+  "$SCRIPT" drive "highlight-w${workers}" -- bdocs-bench --compiler --highlight --pages 10000 --workers "$workers" --runs 2 --warmup 1
+  report="${EV}/highlight-w${workers}.stdout"
+  grep -Fxq '  errors: 0' "$report"
+  current="$(awk '/^  checksum: /{print $2}' "$report")"
+  highlighted="${highlighted:-$current}"
+  test "$current" = "$highlighted"
+  test "$highlighted" != "$digest"
+done
+"$SCRIPT" drive --expect-exit 2 highlight-stock -- bdocs-bench --highlight
 "$SCRIPT" drive --expect-exit 2 compiler-value -- bdocs-bench --compiler=stock
 grep -Fq "unknown argument '--compiler=stock'" "${EV}/compiler-value.stderr"
 "$SCRIPT" drive --expect-exit 2 compiler-zero -- bdocs-bench --compiler --workers 0

@@ -1,0 +1,15 @@
+concepts/streams.md -> /kestrel/concepts/streams/ -> concepts/streams/index.html
+concepts/順序と配信.md -> /kestrel/concepts/%E9%A0%86%E5%BA%8F%E3%81%A8%E9%85%8D%E4%BF%A1/ -> concepts/順序と配信/index.html
+guides/consumers.md -> /kestrel/guides/consumers/ -> guides/consumers/index.html
+guides/deploy/README.md -> /kestrel/guides/deploy/ -> guides/deploy/index.html
+guides/deploy/bare-metal.md -> /kestrel/guides/deploy/bare-metal/ -> guides/deploy/bare-metal/index.html
+guides/deploy/docker.md -> /kestrel/guides/deploy/docker/ -> guides/deploy/docker/index.html
+guides/index.md -> /kestrel/guides/ -> guides/index.html
+guides/producers.md -> /kestrel/guides/producers/ -> guides/producers/index.html
+index.md -> /kestrel/ -> index.html
+internal/roadmap.md -> draft
+quickstart.md -> /kestrel/quickstart/ -> quickstart/index.html
+reference/configuration.md -> /kestrel/reference/configuration/ -> reference/configuration/index.html
+reference/error-codes.md -> /kestrel/errors/ -> errors/index.html
+reference/legacy-api.md -> /kestrel/reference/legacy-api/ -> reference/legacy-api/index.html
+guides/deploy/images/topology.svg -> /kestrel/guides/deploy/images/topology.svg -> guides/deploy/images/topology.svg
