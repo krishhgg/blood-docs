@@ -1,0 +1,408 @@
+namespace bdocs.search
+
+/// Longer runs are identifiers or encoded data that nobody types into a search box.
+priv const MAX_TERM_BYTES: u64 = 48u64
+/// Longer compounds are file names, metrics and generated ids. People find those by their parts,
+/// not by typing all of them run together.
+priv const MAX_JOINED_PARTS: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind {
+    /// A word, or one part of a compound such as `max_connections` or `getUserById`.
+    Word,
+    /// Every part of a compound without its separators.
+    Joined,
+    /// Two adjacent characters of a script written without spaces.
+    Pair,
+    /// The last character of such a run. With pairs, it makes each character a term prefix.
+    Tail,
+}
+
+@derive(Copy)
+priv struct Token {
+    priv start: u32,
+    priv end: u32,
+    priv hash: u32,
+    /// The first eight bytes as a little-endian number, padded with zeros.
+    priv key: u64,
+    /// Tokens of one compound or unspaced run share a chunk.
+    priv chunk: u32,
+    priv kind: TokenKind,
+}
+
+/// Reusable tokenizer output. Terms are ranges of normalized UTF-8 in `text`.
+priv struct Tokens {
+    priv text: std.bytes.Bytes,
+    priv list: Vec<Token>,
+    priv chunks: u32,
+    priv ends: Vec<u32>,
+}
+
+priv fn tokens_new() -> Tokens {
+    Tokens { text: std.bytes.Bytes.new(), list: [], chunks: 0u32, ends: [] }
+}
+
+priv fn tokens_term(t: Tokens, i: u64) -> [u8] {
+    t.text.view_range(t.list[i].start.to_u64(), t.list[i].end.to_u64())
+}
+
+priv fn tokens_clear(mut t: Tokens) {
+    t.text.clear()
+    t.list.clear()
+    t.chunks = 0u32
+}
+
+/// Lowercase letters and digits map to themselves, uppercase to lowercase, others to zero.
+priv const ASCII_WORD: [u8; 128] = ascii_word_table()
+
+priv fn ascii_word_table() -> [u8; 128] {
+    let table: [u8; 128] = [0u8; 128]
+    for i in 0u64..128u64 {
+        let b = i.to_u8()
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') {
+            table[i] = b
+        } else if b >= 'A' && b <= 'Z' {
+            table[i] = b + 32u8
+        }
+    }
+    table
+}
+
+/// Up to eight bytes from `at` as a little-endian number, padded with zeros.
+priv fn load_key(bytes: [u8], at: u64) -> u64 {
+    if at + 8u64 <= bytes.len() { return std.bytes.load_u64_le(bytes, at) }
+    let key: u64 = 0u64
+    let i = bytes.len()
+    while i > at {
+        i -= 1u64
+        key = (key << 8u64) | bytes[i].to_u64()
+    }
+    key
+}
+
+@inline(always) @overflow(wrap)
+priv fn mix(h: u64, chunk: u64) -> u64 {
+    let x = (h ^ chunk) * 0x9E37_79B9_7F4A_7C15u64
+    x ^ (x >> 32u64)
+}
+
+@inline(always)
+priv fn keep_bytes(x: u64, n: u64) -> u64 { if n >= 8u64 { x } else { x & ((1u64 << (8u64 * n)) - 1u64) } }
+
+priv fn hash_term(bytes: [u8]) -> u32 {
+    let h = mix(bytes.len(), load_key(bytes, 0u64))
+    let at: u64 = 8u64
+    while at < bytes.len() {
+        h = mix(h, load_key(bytes, at))
+        at += 8u64
+    }
+    (h & 0xFFFF_FFFFu64).to_u32()
+}
+
+@derive(Copy)
+priv enum Glyph {
+    Separator,
+    Apostrophe,
+    Mark,
+    Letter { c: u32 },
+    Unspaced { c: u32 },
+}
+
+priv fn is_unspaced(c: u32) -> bool {
+    (c >= 0x3041u32 && c <= 0x30FFu32 && c != 0x30A0u32 && c != 0x30FBu32)
+        || (c >= 0x3400u32 && c <= 0x4DBFu32) || (c >= 0x4E00u32 && c <= 0x9FFFu32)
+        || (c >= 0xAC00u32 && c <= 0xD7A3u32) || (c >= 0x3005u32 && c <= 0x3007u32)
+        || (c >= 0x3105u32 && c <= 0x318Eu32) || (c >= 0x31A0u32 && c <= 0x31FFu32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32) || (c >= 0xFF66u32 && c <= 0xFF9Fu32)
+        || (c >= 0x2E80u32 && c <= 0x2FDFu32) || (c >= 0x20000u32 && c <= 0x3FFFFu32)
+        // Thai, Lao, Myanmar and Khmer also omit spaces between words.
+        || (c >= 0x0E01u32 && c <= 0x0EFFu32) || (c >= 0x1000u32 && c <= 0x109Fu32)
+        || (c >= 0x1780u32 && c <= 0x17FFu32)
+}
+
+/// Classify a character above ASCII and fold its case and accents.
+priv fn classify(raw: u32) -> Glyph {
+    // Full-width forms are ASCII set in a square.
+    let c = if raw >= 0xFF01u32 && raw <= 0xFF5Eu32 { raw - 0xFEE0u32 } else { raw }
+    if c < 128u32 {
+        let folded = ASCII_WORD[c.to_u64()]
+        return if folded == 0u8 { .Separator } else { .Letter { c: folded.to_u32() } }
+    }
+    if c >= 0xC0u32 && c < 0x460u32 {
+        return folded_glyph(FOLD_LOW[(c - 0xC0u32).to_u64()].to_u32())
+    }
+    if c >= 0x1E00u32 && c < 0x2000u32 {
+        return folded_glyph(FOLD_HIGH[(c - 0x1E00u32).to_u64()].to_u32())
+    }
+    if c == 0x2019u32 { return .Apostrophe }
+    if c == 0xADu32 || (c >= 0x200Bu32 && c <= 0x200Du32) || c == 0x2060u32 || c == 0xFEFFu32
+        || (c >= 0xFE00u32 && c <= 0xFE0Fu32) || (c >= 0x0591u32 && c <= 0x05C7u32)
+        || (c >= 0x064Bu32 && c <= 0x0652u32) || (c >= 0x3099u32 && c <= 0x309Cu32)
+    {
+        return .Mark
+    }
+    if is_unspaced(c) { return .Unspaced { c } }
+    if c < 0xC0u32 && c != 0xAAu32 && c != 0xB5u32 && c != 0xBAu32 { return .Separator }
+    if (c >= 0x2000u32 && c < 0x2C00u32) || (c >= 0x2E00u32 && c < 0x3400u32)
+        || (c >= 0xE000u32 && c < 0xFB00u32) || (c >= 0xFE10u32 && c < 0xFE70u32)
+        || c >= 0xFF00u32 && c < 0x10000u32 || c >= 0x1F000u32
+        || c == 0x0964u32 || c == 0x0965u32 || c == 0x060Cu32 || c == 0x061Bu32 || c == 0x061Fu32
+    {
+        return .Separator
+    }
+    .Letter { c: lowercase(c) }
+}
+
+priv fn lowercase(c: u32) -> u32 {
+    if c < 0x460u32 || c > LOWER_RUNS[LOWER_RUNS.len() - 1u64].1 { return c }
+    for (first, last, step, lower) in LOWER_RUNS {
+        if c < first { return c }
+        if c <= last { return if (c - first) % step == 0u32 { lower + (c - first) } else { c } }
+    }
+    c
+}
+
+priv fn folded_glyph(v: u32) -> Glyph {
+    match v {
+        0u32 => .Mark,
+        1u32 => .Separator,
+        _ => .Letter { c: v },
+    }
+}
+
+/// Decode one scalar from valid UTF-8 and advance `at`.
+priv fn next_scalar(s: [u8], mut at: u64) -> u32 {
+    let a = s[at].to_u32()
+    if a < 0x80u32 {
+        at += 1u64
+        a
+    } else if a < 0xE0u32 {
+        let c = ((a & 0x1Fu32) << 6u32) | (s[at + 1u64].to_u32() & 0x3Fu32)
+        at += 2u64
+        c
+    } else if a < 0xF0u32 {
+        let c = ((a & 0x0Fu32) << 12u32) | ((s[at + 1u64].to_u32() & 0x3Fu32) << 6u32)
+            | (s[at + 2u64].to_u32() & 0x3Fu32)
+        at += 3u64
+        c
+    } else {
+        let c = ((a & 7u32) << 18u32) | ((s[at + 1u64].to_u32() & 0x3Fu32) << 12u32)
+            | ((s[at + 2u64].to_u32() & 0x3Fu32) << 6u32) | (s[at + 3u64].to_u32() & 0x3Fu32)
+        at += 4u64
+        c
+    }
+}
+
+priv fn push_letter(mut out: std.bytes.Bytes, c: u32) {
+    match c {
+        0xE000u32 => out.push_str("ss"),
+        0xE001u32 => out.push_str("ae"),
+        0xE002u32 => out.push_str("oe"),
+        0xE003u32 => out.push_str("th"),
+        _ => { let _ = out.push_scalar(c) },
+    }
+}
+
+priv fn push_token(mut t: Tokens, start: u64, end: u64, kind: TokenKind) {
+    if end > start && end - start <= MAX_TERM_BYTES {
+        // Padding lets even a short term load whole words.
+        let len = t.text.len()
+        t.text.push_u64_le(0u64)
+        let key = keep_bytes(std.bytes.load_u64_le(t.text.view_of(), start), end - start)
+        let h = mix(end - start, key)
+        let at = start + 8u64
+        while at < end {
+            h = mix(h, keep_bytes(std.bytes.load_u64_le(t.text.view_of(), at), end - at))
+            at += 8u64
+        }
+        let hash = (h & 0xFFFF_FFFFu64).to_u32()
+        t.text.truncate(len)
+        t.list.push(Token { start: start.to_u32(), end: end.to_u32(), hash, key, chunk: t.chunks, kind })
+    }
+}
+
+priv fn starts_word(s: [u8], at: u64) -> bool {
+    at < s.len() && (s[at] >= 128u8 || ASCII_WORD[s[at].to_u64()] != 0u8)
+}
+
+priv fn is_lower(s: [u8], at: u64) -> bool {
+    at < s.len() && s[at] >= 'a' && s[at] <= 'z'
+}
+
+/// Append the terms of `s`. Compounds split at `_`, `-`, `.` and case changes, and also
+/// yield their joined form, so `rate-limit`, `rateLimit` and `ratelimit` find each other.
+priv fn tokens_add(mut t: Tokens, s: [u8]) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] < 128u8 {
+            if ASCII_WORD[s[i].to_u64()] == 0u8 {
+                i += 1u64
+            } else if !add_plain_word(mut t, s, mut i) {
+                add_word(mut t, s, mut i)
+            }
+            continue
+        }
+        let next = i
+        match classify(next_scalar(s, mut next)) {
+            .Letter { .. } => add_word(mut t, s, mut i),
+            .Unspaced { .. } => add_unspaced(mut t, s, mut i),
+            .Separator | .Apostrophe | .Mark => { i = next },
+        }
+    }
+}
+
+/// How many of the eight bytes, from the lowest, are lowercase ASCII letters.
+@inline(always) @overflow(wrap)
+priv fn lowercase_run(x: u64) -> u64 {
+    // Adding 0x1F sets a byte's top bit from 'a' up, and adding 5 sets it above 'z'.
+    let low = x & 0x7F7F_7F7F_7F7F_7F7Fu64
+    let letters = (low + 0x1F1F_1F1F_1F1F_1F1Fu64) & ((low + 0x0505_0505_0505_0505u64) ^ std.u64.MAX) & (x ^ std.u64.MAX)
+    let other = (letters ^ std.u64.MAX) & 0x8080_8080_8080_8080u64
+    if other == 0u64 { 8u64 } else { other.trailing_zeros() >> 3u64 }
+}
+
+/// Whether a word that stops before `at` is complete, rather than part of a compound.
+@inline(always)
+priv fn ends_word(s: [u8], at: u64) -> bool {
+    let b = s[at]
+    b == ' ' || b == ',' || b == '\n' || (b == '.' && at + 1u64 < s.len() && s[at + 1u64] <= ' ')
+}
+
+/// Take a lowercase or capitalized ASCII word of up to 16 letters, the bulk of any text, eight
+/// bytes at a time. Leaves anything else untouched for `add_word`, which yields the same tokens.
+@inline
+priv fn add_plain_word(mut t: Tokens, s: [u8], mut i: u64) -> bool {
+    if i + 17u64 > s.len() { return false }
+    let key = std.bytes.load_u64_le(s, i)
+    if s[i] >= 'A' && s[i] <= 'Z' { key |= 0x20u64 }
+    let start = t.text.len()
+    let n = lowercase_run(key)
+    if n < 8u64 {
+        if n == 0u64 || !ends_word(s, i + n) { return false }
+        key = keep_bytes(key, n)
+        t.text.push_u64_le(key)
+        let hash = (mix(n, key) & 0xFFFF_FFFFu64).to_u32()
+        t.list.push(Token { start: start.to_u32(), end: (start + n).to_u32(), hash, key, chunk: t.chunks, kind: .Word })
+    } else {
+        let more = std.bytes.load_u64_le(s, i + 8u64)
+        let rest = lowercase_run(more)
+        n += rest
+        if !ends_word(s, i + n) { return false }
+        let h = mix(n, key)
+        t.text.push_u64_le(key)
+        if rest > 0u64 {
+            more = keep_bytes(more, rest)
+            h = mix(h, more)
+            t.text.push_u64_le(more)
+        }
+        let hash = (h & 0xFFFF_FFFFu64).to_u32()
+        t.list.push(Token { start: start.to_u32(), end: (start + n).to_u32(), hash, key, chunk: t.chunks, kind: .Word })
+    }
+    t.text.truncate(start + n)
+    t.chunks += 1u32
+    i += n
+    true
+}
+
+priv fn add_word(mut t: Tokens, s: [u8], mut i: u64) {
+    let first = t.text.len()
+    let part = first
+    let parts: u64 = 0u64
+    // 0 none or digit, 1 lowercase, 2 uppercase. Only ASCII case marks a compound boundary.
+    let prev: u64 = 0u64
+    while i < s.len() {
+        let b = s[i]
+        if b >= 'a' && b <= 'z' && i + 8u64 <= s.len() {
+            let x = std.bytes.load_u64_le(s, i)
+            let n = lowercase_run(x)
+            let len = t.text.len()
+            t.text.push_u64_le(x)
+            t.text.truncate(len + n)
+            prev = 1u64
+            i += n
+            continue
+        }
+        if b < 128u8 {
+            let folded = ASCII_WORD[b.to_u64()]
+            if folded != 0u8 {
+                if b >= 'A' && b <= 'Z' {
+                    // `HTTPServer` splits before `Server`, but the plural `APIs` stays whole.
+                    let acronym_end = prev == 2u64 && is_lower(s, i + 1u64)
+                        && !(s[i + 1u64] == 's' && !starts_word(s, i + 2u64))
+                    if (prev == 1u64 || acronym_end) && t.text.len() > part {
+                        push_token(mut t, part, t.text.len(), .Word)
+                        parts += 1u64
+                        part = t.text.len()
+                    }
+                    prev = 2u64
+                } else {
+                    prev = if b >= 'a' { 1u64 } else { 0u64 }
+                }
+                t.text.push_byte(folded)
+                i += 1u64
+                continue
+            }
+            if (b == '_' || b == '-' || b == '.') && t.text.len() > part && starts_word(s, i + 1u64) {
+                push_token(mut t, part, t.text.len(), .Word)
+                parts += 1u64
+                part = t.text.len()
+                prev = 0u64
+                i += 1u64
+                continue
+            }
+            // `don't` is one word, but French `l'image` is two.
+            if b == '\'' && t.text.len() - part > 2u64 && is_lower(s, i + 1u64) {
+                i += 1u64
+                continue
+            }
+            break
+        }
+        let next = i
+        match classify(next_scalar(s, mut next)) {
+            .Letter { c } => {
+                push_letter(mut t.text, c)
+                prev = 0u64
+            },
+            .Mark => {},
+            .Apostrophe => {
+                if t.text.len() - part <= 2u64 || !is_lower(s, next) { break }
+            },
+            .Separator | .Unspaced { .. } => break,
+        }
+        i = next
+    }
+    push_token(mut t, part, t.text.len(), .Word)
+    // `parts` counts those before the last.
+    if parts > 0u64 && parts < MAX_JOINED_PARTS {
+        push_token(mut t, first, t.text.len(), .Joined)
+    }
+    t.chunks += 1u32
+}
+
+priv fn add_unspaced(mut t: Tokens, s: [u8], mut i: u64) {
+    t.ends.clear()
+    let first = t.text.len()
+    while i < s.len() && s[i] >= 128u8 {
+        let next = i
+        match classify(next_scalar(s, mut next)) {
+            .Unspaced { c } => {
+                let _ = t.text.push_scalar(c)
+                t.ends.push(t.text.len().to_u32())
+            },
+            .Mark => {},
+            .Separator | .Letter { .. } | .Apostrophe => break,
+        }
+        i = next
+    }
+    let start = first
+    for k in 0u64..t.ends.len() {
+        let end = t.ends[k].to_u64()
+        if k + 1u64 < t.ends.len() {
+            push_token(mut t, start, t.ends[k + 1u64].to_u64(), .Pair)
+        } else {
+            push_token(mut t, start, end, .Tail)
+        }
+        start = end
+    }
+    t.chunks += 1u32
+}

@@ -1,0 +1,66 @@
+namespace bdocs.search
+
+priv fn compiled(src: str, raw_html: bool) -> SearchDocument {
+    let page = bdocs.compiler.compile_markdown("guide.md", src, bdocs.compiler.CompileOptions { allow_raw_html: raw_html })
+    SearchDocument.from_compiled_page(page, PageOptions { page_id: "guide.md", route: "/guide", version: "2", locale: "en" })
+}
+
+test "a compiled page splits into sections with separate code" {
+    let doc = compiled("---\ntitle: Guide\ndescription: About it\ntags: [one, two]\n---\nIntro & more.\n\n# Top\n\nUse `flag` and **bo**ld ![A cat](cat.png).\n\n```sh\nrun --fast <x>\n```\n\nAfter.\n\n## A & B `c`\n\n- first\n- second\n\n## Empty\n\n## A & B `c`\n\n| k | v |\n| - | - |\n| x | y |\n", false)
+    assert doc.title == "Guide" && doc.description == "About it" && doc.tags == ["one", "two"]
+    assert doc.version == "2" && doc.locale == "en" && !doc.hidden
+    let ids: Vec<str> = []
+    for s in doc.sections { ids.push("${s.level}:${s.heading_id}:${s.heading}") }
+    assert std.text.join(ids, "|") == "0::|1:top:Top|2:a-b-c:A & B c|2:empty:Empty|2:a-b-c-1:A & B c"
+    assert doc.sections[0].body == "Intro & more."
+    assert doc.sections[1].body == "Use flag and bold A cat . After."
+    assert doc.sections[1].code == "run --fast <x>\n"
+    assert doc.sections[2].body == "first second" && doc.sections[2].code == ""
+    assert doc.sections[3].body == ""
+    assert doc.sections[4].body == "k v x y"
+}
+
+test "titles fall back to the first heading, and drafts and hidden pages hide" {
+    assert compiled("# From heading\n", false).title == "From heading"
+    assert compiled("", false).sections.is_empty()
+    for flag in ["hidden: true", "draft: true"] {
+        let doc = compiled("---\n$flag\n---\n# Secret plans\n", false)
+        assert doc.hidden
+    }
+}
+
+test "raw HTML neither invents sections nor leaks markup" {
+    let doc = compiled("# Real\n\n<h2 id=\"fake\">Fake</h2>\n\n<div title=\"a > b\">shown</div>\n\n<!-- <h2 id=\"next\"> -->\n\n<script>hiddenCode()</script>\n\n## Next\n\ntext\n", true)
+    let ids: Vec<str> = []
+    for s in doc.sections { ids.push(s.heading_id.clone()) }
+    assert std.text.join(ids, " ") == "real next"
+    assert doc.sections[0].body == "Fake shown"
+}
+
+test "highlighting and line numbers don't change the sections" {
+    let src = "# Run\n\nBefore.\n\n```js {2}\nconst a = \"<b>\" && 1 // note\nstart(a)\n```\n\nAfter.\n\n## Next\n\n```sh\nexport KEY=1\n```\n"
+    let options = PageOptions { page_id: "p", route: "/p" }
+    let plain = bdocs.compiler.compile_markdown("p.md", src, bdocs.compiler.CompileOptions { syntax_highlight: false })
+    let colored = bdocs.compiler.compile_markdown("p.md", src, bdocs.compiler.CompileOptions { syntax_highlight: true, line_numbers: true })
+    assert colored.html.contains("class=\"tok-") && !plain.html.contains("class=\"tok-")
+    let doc = SearchDocument.from_compiled_page(colored, options)
+    assert doc.sections == SearchDocument.from_compiled_page(plain, options).sections
+    assert doc.sections[0].code == "const a = \"<b>\" && 1 // note\nstart(a)\n"
+    // A block's file name appears on the page as a caption, so readers can search for it.
+    let titled = bdocs.compiler.compile_markdown("p.md", "```js title=\"app.js\"\nx()\n```\n", bdocs.compiler.CompileOptions { syntax_highlight: true })
+    let sections = SearchDocument.from_compiled_page(titled, options).sections
+    assert sections.len() == 1u64 && sections[0].body == "app.js" && sections[0].code == "x()\n"
+}
+
+test "raw tags in any case and copied heading ids keep the text in place" {
+    let styled = compiled("# A\n\n<STYLE>p { color: red }</STYLE>\n\nShown.\n\n<script>if (a </scripted) {}</SCRIPT >\n\nAlso.\n", true)
+    assert styled.sections.len() == 1u64 && styled.sections[0].body == "Shown. Also."
+
+    let copied = compiled("# Real\n\n<h2 id=\"next\">Raw</h2>\n\nBetween.\n\n## Next\n\nActual.\n", true)
+    assert copied.sections.len() == 2u64
+    assert copied.sections[0].body == "Raw Between." && copied.sections[1].heading_id == "next" && copied.sections[1].body == "Actual."
+    // A heading with markup still counts as itself when a copy follows it.
+    let marked = compiled("## A *b* `c` ![d](d.png) & [e](e)\n\nOne.\n\n<h2 id=\"a-b-c-d-e\">Copy</h2>\n\nTwo.\n", true)
+    assert marked.sections[0].heading_id == "a-b-c-d-e"
+    assert marked.sections.len() == 1u64 && marked.sections[0].body == "One. Copy Two."
+}
