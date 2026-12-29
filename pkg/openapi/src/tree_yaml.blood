@@ -25,9 +25,10 @@ priv const MAX_REPARSE_BYTES: u64 = 1_048_576
 priv const REPARSE_BUDGET: u64 = 4_194_304
 
 /// Bytes the parser may write while decoding a file. Escapes and standard tags such as `!!int`
-/// need less than eight times the source. A long `%TAG` prefix used many times needs far more.
+/// need less than eight times the source. A long `%TAG` prefix used many times needs far more. The
+/// fixed part is small, because each of the 256 files of a load has it.
 priv fn max_decoded(src: [u8]) -> u64 {
-    std.num.min<u64>(1_048_576 + src.len() * 8, 67_108_864)
+    std.num.min<u64>(65_536 + src.len() * 8, 67_108_864)
 }
 
 /// The least one of those costs, so that a small file cannot ask for thousands.
@@ -142,10 +143,11 @@ priv struct YamlTree {
 priv fn yaml_error(e: yaml.Error) -> TreeError {
     let limit = e.kind is .DepthLimit | .NodeLimit | .DecodedLimit | .InputTooLarge
     let code = if limit { "BD_OAS_LIMIT" } else if e.kind == .AliasLimit { "BD_OAS_ALIAS_LIMIT" } else { "BD_OAS_SYNTAX" }
-    TreeError { code, at: e.offset, message: "invalid YAML: ${e.msg}" }
+    TreeError { code, at: e.offset, message: "invalid YAML: {}", name: e.msg.clone() }
 }
 
-priv fn yaml_tree(text: str, limits: Limits) -> YamlTree fails { TreeError } {
+/// Takes what aliases add from `alias_left`, also when the file turns out to be broken.
+priv fn yaml_file(text: str, limits: Limits, mut alias_left: u64) -> YamlTree fails { TreeError } {
     let src: [u8] = text
     let doc = yaml.Doc.new()
     let scratch = yaml.ParseScratch.new()
@@ -167,11 +169,13 @@ priv fn yaml_tree(text: str, limits: Limits) -> YamlTree fails { TreeError } {
     let b = YamlBuilder {
         tree: tree_new(src.len()),
         active: [],
-        alias_left: limits.max_alias_nodes,
+        alias_left,
         max_nodes: limits.max_nodes,
         tagged: [],
     }
-    yaml_value(mut b, doc, src, root, root.idx, (0, 0), 0, false)?
+    let done = try yaml_value(mut b, doc, src, root, root.idx, (0, 0), 0, false)
+    alias_left = b.alias_left
+    done?
     YamlTree { tree: b.tree, doc, tagged: b.tagged }
 }
 

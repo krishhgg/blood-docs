@@ -1,0 +1,5242 @@
+openapi: 3.0.3
+info:
+  title: Commerce API
+  description: 'A generated description with 100 operations.
+
+    It exists to test and measure the loader.'
+  version: '2024-06-01'
+  contact:
+    name: API support
+    email: api@example.com
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+- url: https://api.example.com/v1
+- url: https://sandbox.example.com/v1
+  description: Test data only
+tags:
+- name: Accounts
+  description: Create and manage account records.
+- name: Invoices
+  description: Create and manage invoice records.
+- name: Payments
+  description: Create and manage payment records.
+- name: Refunds
+  description: Create and manage refund records.
+- name: Customers
+  description: Create and manage customer records.
+- name: Products
+  description: Create and manage product records.
+- name: Prices
+  description: Create and manage price records.
+- name: Coupons
+  description: Create and manage coupon records.
+- name: Orders
+  description: Create and manage order records.
+- name: Shipments
+  description: Create and manage shipment records.
+- name: Warehouses
+  description: Create and manage warehouse records.
+- name: Suppliers
+  description: Create and manage supplier records.
+- name: Reviews
+  description: Create and manage review records.
+- name: Tickets
+  description: Create and manage ticket records.
+- name: Messages
+  description: Create and manage message records.
+- name: Teams
+  description: Create and manage team records.
+- name: Members
+  description: Create and manage member records.
+- name: Projects
+  description: Create and manage project records.
+- name: Tasks
+  description: Create and manage task records.
+- name: Reports
+  description: Create and manage report records.
+security:
+- apiKey: []
+paths:
+  /accounts:
+    get:
+      operationId: listAccounts
+      summary: List accounts
+      description: 'Returns accounts in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Accounts
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return accounts with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of accounts.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createAccount
+      summary: Create a account
+      tags:
+      - Accounts
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example account
+      responses:
+        '201':
+          description: The new account.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+              example:
+                id: acc_1042
+                status: active
+                name: Example account
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /accounts/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the account.
+      schema:
+        type: string
+    get:
+      operationId: getAccount
+      summary: Retrieve a account
+      tags:
+      - Accounts
+      responses:
+        '200':
+          description: The account.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+              example:
+                id: acc_1042
+                status: active
+                name: Example account
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateAccount
+      summary: Update a account
+      tags:
+      - Accounts
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example account
+      responses:
+        '200':
+          description: The updated account.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteAccount
+      summary: Delete a account
+      tags:
+      - Accounts
+      deprecated: true
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The account was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /invoices:
+    get:
+      operationId: listInvoices
+      summary: List invoices
+      description: 'Returns invoices in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Invoices
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return invoices with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of invoices.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvoiceList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createInvoice
+      summary: Create a invoice
+      tags:
+      - Invoices
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InvoiceInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example invoice
+      responses:
+        '201':
+          description: The new invoice.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Invoice'
+              example:
+                id: inv_1042
+                status: active
+                name: Example invoice
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /invoices/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the invoice.
+      schema:
+        type: string
+    get:
+      operationId: getInvoice
+      summary: Retrieve a invoice
+      tags:
+      - Invoices
+      responses:
+        '200':
+          description: The invoice.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Invoice'
+              example:
+                id: inv_1042
+                status: active
+                name: Example invoice
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateInvoice
+      summary: Update a invoice
+      tags:
+      - Invoices
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InvoiceInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example invoice
+      responses:
+        '200':
+          description: The updated invoice.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Invoice'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteInvoice
+      summary: Delete a invoice
+      tags:
+      - Invoices
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The invoice was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /payments:
+    get:
+      operationId: listPayments
+      summary: List payments
+      description: 'Returns payments in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Payments
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return payments with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of payments.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createPayment
+      summary: Create a payment
+      tags:
+      - Payments
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example payment
+      responses:
+        '201':
+          description: The new payment.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+              example:
+                id: pay_1042
+                status: active
+                name: Example payment
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /payments/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the payment.
+      schema:
+        type: string
+    get:
+      operationId: getPayment
+      summary: Retrieve a payment
+      tags:
+      - Payments
+      responses:
+        '200':
+          description: The payment.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+              example:
+                id: pay_1042
+                status: active
+                name: Example payment
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updatePayment
+      summary: Update a payment
+      tags:
+      - Payments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example payment
+      responses:
+        '200':
+          description: The updated payment.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deletePayment
+      summary: Delete a payment
+      tags:
+      - Payments
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The payment was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /refunds:
+    get:
+      operationId: listRefunds
+      summary: List refunds
+      description: 'Returns refunds in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Refunds
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return refunds with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of refunds.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefundList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createRefund
+      summary: Create a refund
+      tags:
+      - Refunds
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example refund
+      responses:
+        '201':
+          description: The new refund.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Refund'
+              example:
+                id: ref_1042
+                status: active
+                name: Example refund
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /refunds/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the refund.
+      schema:
+        type: string
+    get:
+      operationId: getRefund
+      summary: Retrieve a refund
+      tags:
+      - Refunds
+      responses:
+        '200':
+          description: The refund.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Refund'
+              example:
+                id: ref_1042
+                status: active
+                name: Example refund
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateRefund
+      summary: Update a refund
+      tags:
+      - Refunds
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example refund
+      responses:
+        '200':
+          description: The updated refund.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Refund'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteRefund
+      summary: Delete a refund
+      tags:
+      - Refunds
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The refund was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /customers:
+    get:
+      operationId: listCustomers
+      summary: List customers
+      description: 'Returns customers in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Customers
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return customers with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of customers.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createCustomer
+      summary: Create a customer
+      tags:
+      - Customers
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example customer
+      responses:
+        '201':
+          description: The new customer.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+              example:
+                id: cus_1042
+                status: active
+                name: Example customer
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /customers/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the customer.
+      schema:
+        type: string
+    get:
+      operationId: getCustomer
+      summary: Retrieve a customer
+      tags:
+      - Customers
+      responses:
+        '200':
+          description: The customer.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+              example:
+                id: cus_1042
+                status: active
+                name: Example customer
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateCustomer
+      summary: Update a customer
+      tags:
+      - Customers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example customer
+      responses:
+        '200':
+          description: The updated customer.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteCustomer
+      summary: Delete a customer
+      tags:
+      - Customers
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The customer was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /products:
+    get:
+      operationId: listProducts
+      summary: List products
+      description: 'Returns products in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Products
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return products with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of products.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createProduct
+      summary: Create a product
+      tags:
+      - Products
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example product
+      responses:
+        '201':
+          description: The new product.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+              example:
+                id: pro_1042
+                status: active
+                name: Example product
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /products/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the product.
+      schema:
+        type: string
+    get:
+      operationId: getProduct
+      summary: Retrieve a product
+      tags:
+      - Products
+      responses:
+        '200':
+          description: The product.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+              example:
+                id: pro_1042
+                status: active
+                name: Example product
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateProduct
+      summary: Update a product
+      tags:
+      - Products
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example product
+      responses:
+        '200':
+          description: The updated product.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteProduct
+      summary: Delete a product
+      tags:
+      - Products
+      deprecated: true
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The product was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /prices:
+    get:
+      operationId: listPrices
+      summary: List prices
+      description: 'Returns prices in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Prices
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return prices with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of prices.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PriceList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createPrice
+      summary: Create a price
+      tags:
+      - Prices
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PriceInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example price
+      responses:
+        '201':
+          description: The new price.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Price'
+              example:
+                id: pri_1042
+                status: active
+                name: Example price
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /prices/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the price.
+      schema:
+        type: string
+    get:
+      operationId: getPrice
+      summary: Retrieve a price
+      tags:
+      - Prices
+      responses:
+        '200':
+          description: The price.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Price'
+              example:
+                id: pri_1042
+                status: active
+                name: Example price
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updatePrice
+      summary: Update a price
+      tags:
+      - Prices
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PriceInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example price
+      responses:
+        '200':
+          description: The updated price.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Price'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deletePrice
+      summary: Delete a price
+      tags:
+      - Prices
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The price was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /coupons:
+    get:
+      operationId: listCoupons
+      summary: List coupons
+      description: 'Returns coupons in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Coupons
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return coupons with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of coupons.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CouponList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createCoupon
+      summary: Create a coupon
+      tags:
+      - Coupons
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CouponInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example coupon
+      responses:
+        '201':
+          description: The new coupon.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Coupon'
+              example:
+                id: cou_1042
+                status: active
+                name: Example coupon
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /coupons/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the coupon.
+      schema:
+        type: string
+    get:
+      operationId: getCoupon
+      summary: Retrieve a coupon
+      tags:
+      - Coupons
+      responses:
+        '200':
+          description: The coupon.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Coupon'
+              example:
+                id: cou_1042
+                status: active
+                name: Example coupon
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateCoupon
+      summary: Update a coupon
+      tags:
+      - Coupons
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CouponInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example coupon
+      responses:
+        '200':
+          description: The updated coupon.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Coupon'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteCoupon
+      summary: Delete a coupon
+      tags:
+      - Coupons
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The coupon was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /orders:
+    get:
+      operationId: listOrders
+      summary: List orders
+      description: 'Returns orders in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Orders
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return orders with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of orders.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createOrder
+      summary: Create a order
+      tags:
+      - Orders
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example order
+      responses:
+        '201':
+          description: The new order.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                id: ord_1042
+                status: active
+                name: Example order
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /orders/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the order.
+      schema:
+        type: string
+    get:
+      operationId: getOrder
+      summary: Retrieve a order
+      tags:
+      - Orders
+      responses:
+        '200':
+          description: The order.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                id: ord_1042
+                status: active
+                name: Example order
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateOrder
+      summary: Update a order
+      tags:
+      - Orders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example order
+      responses:
+        '200':
+          description: The updated order.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteOrder
+      summary: Delete a order
+      tags:
+      - Orders
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The order was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /shipments:
+    get:
+      operationId: listShipments
+      summary: List shipments
+      description: 'Returns shipments in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Shipments
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return shipments with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of shipments.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShipmentList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createShipment
+      summary: Create a shipment
+      tags:
+      - Shipments
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShipmentInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example shipment
+      responses:
+        '201':
+          description: The new shipment.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shipment'
+              example:
+                id: shi_1042
+                status: active
+                name: Example shipment
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /shipments/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the shipment.
+      schema:
+        type: string
+    get:
+      operationId: getShipment
+      summary: Retrieve a shipment
+      tags:
+      - Shipments
+      responses:
+        '200':
+          description: The shipment.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shipment'
+              example:
+                id: shi_1042
+                status: active
+                name: Example shipment
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateShipment
+      summary: Update a shipment
+      tags:
+      - Shipments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShipmentInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example shipment
+      responses:
+        '200':
+          description: The updated shipment.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shipment'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteShipment
+      summary: Delete a shipment
+      tags:
+      - Shipments
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The shipment was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /warehouses:
+    get:
+      operationId: listWarehouses
+      summary: List warehouses
+      description: 'Returns warehouses in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Warehouses
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return warehouses with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of warehouses.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WarehouseList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createWarehouse
+      summary: Create a warehouse
+      tags:
+      - Warehouses
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WarehouseInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example warehouse
+      responses:
+        '201':
+          description: The new warehouse.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Warehouse'
+              example:
+                id: war_1042
+                status: active
+                name: Example warehouse
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /warehouses/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the warehouse.
+      schema:
+        type: string
+    get:
+      operationId: getWarehouse
+      summary: Retrieve a warehouse
+      tags:
+      - Warehouses
+      responses:
+        '200':
+          description: The warehouse.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Warehouse'
+              example:
+                id: war_1042
+                status: active
+                name: Example warehouse
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateWarehouse
+      summary: Update a warehouse
+      tags:
+      - Warehouses
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WarehouseInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example warehouse
+      responses:
+        '200':
+          description: The updated warehouse.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Warehouse'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteWarehouse
+      summary: Delete a warehouse
+      tags:
+      - Warehouses
+      deprecated: true
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The warehouse was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /suppliers:
+    get:
+      operationId: listSuppliers
+      summary: List suppliers
+      description: 'Returns suppliers in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Suppliers
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return suppliers with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of suppliers.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SupplierList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createSupplier
+      summary: Create a supplier
+      tags:
+      - Suppliers
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SupplierInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example supplier
+      responses:
+        '201':
+          description: The new supplier.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Supplier'
+              example:
+                id: sup_1042
+                status: active
+                name: Example supplier
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /suppliers/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the supplier.
+      schema:
+        type: string
+    get:
+      operationId: getSupplier
+      summary: Retrieve a supplier
+      tags:
+      - Suppliers
+      responses:
+        '200':
+          description: The supplier.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Supplier'
+              example:
+                id: sup_1042
+                status: active
+                name: Example supplier
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateSupplier
+      summary: Update a supplier
+      tags:
+      - Suppliers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SupplierInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example supplier
+      responses:
+        '200':
+          description: The updated supplier.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Supplier'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteSupplier
+      summary: Delete a supplier
+      tags:
+      - Suppliers
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The supplier was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /reviews:
+    get:
+      operationId: listReviews
+      summary: List reviews
+      description: 'Returns reviews in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Reviews
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return reviews with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of reviews.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createReview
+      summary: Create a review
+      tags:
+      - Reviews
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example review
+      responses:
+        '201':
+          description: The new review.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+              example:
+                id: rev_1042
+                status: active
+                name: Example review
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /reviews/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the review.
+      schema:
+        type: string
+    get:
+      operationId: getReview
+      summary: Retrieve a review
+      tags:
+      - Reviews
+      responses:
+        '200':
+          description: The review.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+              example:
+                id: rev_1042
+                status: active
+                name: Example review
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateReview
+      summary: Update a review
+      tags:
+      - Reviews
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example review
+      responses:
+        '200':
+          description: The updated review.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteReview
+      summary: Delete a review
+      tags:
+      - Reviews
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The review was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /tickets:
+    get:
+      operationId: listTickets
+      summary: List tickets
+      description: 'Returns tickets in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Tickets
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return tickets with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of tickets.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createTicket
+      summary: Create a ticket
+      tags:
+      - Tickets
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example ticket
+      responses:
+        '201':
+          description: The new ticket.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+              example:
+                id: tic_1042
+                status: active
+                name: Example ticket
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /tickets/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the ticket.
+      schema:
+        type: string
+    get:
+      operationId: getTicket
+      summary: Retrieve a ticket
+      tags:
+      - Tickets
+      responses:
+        '200':
+          description: The ticket.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+              example:
+                id: tic_1042
+                status: active
+                name: Example ticket
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateTicket
+      summary: Update a ticket
+      tags:
+      - Tickets
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example ticket
+      responses:
+        '200':
+          description: The updated ticket.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteTicket
+      summary: Delete a ticket
+      tags:
+      - Tickets
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The ticket was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /messages:
+    get:
+      operationId: listMessages
+      summary: List messages
+      description: 'Returns messages in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Messages
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return messages with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of messages.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createMessage
+      summary: Create a message
+      tags:
+      - Messages
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example message
+      responses:
+        '201':
+          description: The new message.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+              example:
+                id: mes_1042
+                status: active
+                name: Example message
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /messages/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the message.
+      schema:
+        type: string
+    get:
+      operationId: getMessage
+      summary: Retrieve a message
+      tags:
+      - Messages
+      responses:
+        '200':
+          description: The message.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+              example:
+                id: mes_1042
+                status: active
+                name: Example message
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateMessage
+      summary: Update a message
+      tags:
+      - Messages
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example message
+      responses:
+        '200':
+          description: The updated message.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteMessage
+      summary: Delete a message
+      tags:
+      - Messages
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The message was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /teams:
+    get:
+      operationId: listTeams
+      summary: List teams
+      description: 'Returns teams in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Teams
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return teams with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of teams.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createTeam
+      summary: Create a team
+      tags:
+      - Teams
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeamInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example team
+      responses:
+        '201':
+          description: The new team.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Team'
+              example:
+                id: tea_1042
+                status: active
+                name: Example team
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /teams/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the team.
+      schema:
+        type: string
+    get:
+      operationId: getTeam
+      summary: Retrieve a team
+      tags:
+      - Teams
+      responses:
+        '200':
+          description: The team.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Team'
+              example:
+                id: tea_1042
+                status: active
+                name: Example team
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateTeam
+      summary: Update a team
+      tags:
+      - Teams
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeamInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example team
+      responses:
+        '200':
+          description: The updated team.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Team'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteTeam
+      summary: Delete a team
+      tags:
+      - Teams
+      deprecated: true
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The team was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /members:
+    get:
+      operationId: listMembers
+      summary: List members
+      description: 'Returns members in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Members
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return members with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of members.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createMember
+      summary: Create a member
+      tags:
+      - Members
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example member
+      responses:
+        '201':
+          description: The new member.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+              example:
+                id: mem_1042
+                status: active
+                name: Example member
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /members/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the member.
+      schema:
+        type: string
+    get:
+      operationId: getMember
+      summary: Retrieve a member
+      tags:
+      - Members
+      responses:
+        '200':
+          description: The member.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+              example:
+                id: mem_1042
+                status: active
+                name: Example member
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateMember
+      summary: Update a member
+      tags:
+      - Members
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example member
+      responses:
+        '200':
+          description: The updated member.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteMember
+      summary: Delete a member
+      tags:
+      - Members
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The member was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /projects:
+    get:
+      operationId: listProjects
+      summary: List projects
+      description: 'Returns projects in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Projects
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return projects with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of projects.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createProject
+      summary: Create a project
+      tags:
+      - Projects
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example project
+      responses:
+        '201':
+          description: The new project.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+              example:
+                id: pro_1042
+                status: active
+                name: Example project
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /projects/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the project.
+      schema:
+        type: string
+    get:
+      operationId: getProject
+      summary: Retrieve a project
+      tags:
+      - Projects
+      responses:
+        '200':
+          description: The project.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+              example:
+                id: pro_1042
+                status: active
+                name: Example project
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateProject
+      summary: Update a project
+      tags:
+      - Projects
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example project
+      responses:
+        '200':
+          description: The updated project.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteProject
+      summary: Delete a project
+      tags:
+      - Projects
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The project was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /tasks:
+    get:
+      operationId: listTasks
+      summary: List tasks
+      description: 'Returns tasks in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Tasks
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return tasks with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of tasks.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createTask
+      summary: Create a task
+      tags:
+      - Tasks
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example task
+      responses:
+        '201':
+          description: The new task.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+              example:
+                id: tas_1042
+                status: active
+                name: Example task
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /tasks/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the task.
+      schema:
+        type: string
+    get:
+      operationId: getTask
+      summary: Retrieve a task
+      tags:
+      - Tasks
+      responses:
+        '200':
+          description: The task.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+              example:
+                id: tas_1042
+                status: active
+                name: Example task
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateTask
+      summary: Update a task
+      tags:
+      - Tasks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example task
+      responses:
+        '200':
+          description: The updated task.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteTask
+      summary: Delete a task
+      tags:
+      - Tasks
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The task was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /reports:
+    get:
+      operationId: listReports
+      summary: List reports
+      description: 'Returns reports in reverse creation order.
+
+        Use `cursor` to read the next page.'
+      tags:
+      - Reports
+      parameters:
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      - name: status
+        in: query
+        description: Only return reports with this status.
+        schema:
+          type: string
+          enum:
+          - active
+          - pending
+          - archived
+      responses:
+        '200':
+          description: A page of reports.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createReport
+      summary: Create a report
+      tags:
+      - Reports
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example report
+      responses:
+        '201':
+          description: The new report.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+              example:
+                id: rep_1042
+                status: active
+                name: Example report
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+  /reports/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      description: Identifier of the report.
+      schema:
+        type: string
+    get:
+      operationId: getReport
+      summary: Retrieve a report
+      tags:
+      - Reports
+      responses:
+        '200':
+          description: The report.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+              example:
+                id: rep_1042
+                status: active
+                name: Example report
+                total:
+                  amount: 1250
+                  currency: EUR
+                score: 0.75
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateReport
+      summary: Update a report
+      tags:
+      - Reports
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportInput'
+            examples:
+              basic:
+                summary: Minimal request
+                value:
+                  name: Example report
+      responses:
+        '200':
+          description: The updated report.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteReport
+      summary: Delete a report
+      tags:
+      - Reports
+      deprecated: false
+      security:
+      - oauth:
+        - write
+      responses:
+        '204':
+          description: The report was deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/Error'
+components:
+  schemas:
+    Error:
+      type: object
+      required:
+      - code
+      - message
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code.
+        message:
+          type: string
+          description: Explanation for a developer.
+        details:
+          type: array
+          items:
+            $ref: '#/components/schemas/ErrorDetail'
+    ErrorDetail:
+      type: object
+      properties:
+        field:
+          type: string
+          example: email
+        reason:
+          type: string
+        cause:
+          $ref: '#/components/schemas/Error'
+    Money:
+      type: object
+      required:
+      - amount
+      - currency
+      properties:
+        amount:
+          type: integer
+          format: int64
+          description: Amount in the smallest currency unit.
+          minimum: 0
+          exclusiveMinimum: false
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          pattern: ^[A-Z]{3}$
+          example: EUR
+    Address:
+      type: object
+      properties:
+        line1:
+          type: string
+          nullable: false
+          maxLength: 200
+        line2:
+          type: string
+          nullable: true
+          maxLength: 200
+        city:
+          type: string
+          nullable: false
+          maxLength: 200
+        postal_code:
+          type: string
+          nullable: false
+          maxLength: 200
+        country:
+          type: string
+          nullable: false
+          maxLength: 200
+    Timestamps:
+      type: object
+      properties:
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+    Metadata:
+      type: object
+      additionalProperties:
+        type: string
+      maxProperties: 50
+      description: Set of key-value pairs for your own use.
+    Account:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the account.
+            example: acc_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          report:
+            $ref: '#/components/schemas/Report'
+          invoice_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    AccountInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the account.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    AccountList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Account'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Invoice:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the invoice.
+            example: inv_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          account:
+            $ref: '#/components/schemas/Account'
+          payment_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    InvoiceInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the invoice.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    InvoiceList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Invoice'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Payment:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the payment.
+            example: pay_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          invoice:
+            $ref: '#/components/schemas/Invoice'
+          refund_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    PaymentInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the payment.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    PaymentList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Payment'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Refund:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the refund.
+            example: ref_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          payment:
+            $ref: '#/components/schemas/Payment'
+          customer_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    RefundInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the refund.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    RefundList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Refund'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Customer:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the customer.
+            example: cus_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          refund:
+            $ref: '#/components/schemas/Refund'
+          product_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    CustomerInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the customer.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    CustomerList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Customer'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Product:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the product.
+            example: pro_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          customer:
+            $ref: '#/components/schemas/Customer'
+          price_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    ProductInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the product.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    ProductList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Price:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the price.
+            example: pri_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          product:
+            $ref: '#/components/schemas/Product'
+          coupon_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    PriceInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the price.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    PriceList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Price'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Coupon:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the coupon.
+            example: cou_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          price:
+            $ref: '#/components/schemas/Price'
+          order_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    CouponInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the coupon.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    CouponList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Coupon'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Order:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the order.
+            example: ord_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          coupon:
+            $ref: '#/components/schemas/Coupon'
+          shipment_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    OrderInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the order.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    OrderList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Shipment:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the shipment.
+            example: shi_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          order:
+            $ref: '#/components/schemas/Order'
+          warehouse_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    ShipmentInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the shipment.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    ShipmentList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Shipment'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Warehouse:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the warehouse.
+            example: war_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          shipment:
+            $ref: '#/components/schemas/Shipment'
+          supplier_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    WarehouseInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the warehouse.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    WarehouseList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Warehouse'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Supplier:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the supplier.
+            example: sup_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          warehouse:
+            $ref: '#/components/schemas/Warehouse'
+          review_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    SupplierInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the supplier.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    SupplierList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Supplier'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Review:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the review.
+            example: rev_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          supplier:
+            $ref: '#/components/schemas/Supplier'
+          ticket_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    ReviewInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the review.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    ReviewList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Review'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Ticket:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the ticket.
+            example: tic_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          review:
+            $ref: '#/components/schemas/Review'
+          message_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    TicketInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the ticket.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    TicketList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Ticket'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Message:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the message.
+            example: mes_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          ticket:
+            $ref: '#/components/schemas/Ticket'
+          team_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    MessageInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the message.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    MessageList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Message'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Team:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the team.
+            example: tea_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          message:
+            $ref: '#/components/schemas/Message'
+          member_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    TeamInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the team.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    TeamList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Team'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Member:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the member.
+            example: mem_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          team:
+            $ref: '#/components/schemas/Team'
+          project_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    MemberInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the member.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    MemberList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Member'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Project:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the project.
+            example: pro_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          member:
+            $ref: '#/components/schemas/Member'
+          task_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    ProjectInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the project.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    ProjectList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Project'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Task:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the task.
+            example: tas_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          project:
+            $ref: '#/components/schemas/Project'
+          report_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    TaskInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the task.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    TaskList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Task'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+    Report:
+      allOf:
+      - $ref: '#/components/schemas/Timestamps'
+      - type: object
+        required:
+        - id
+        - status
+        properties:
+          id:
+            type: string
+            description: Unique identifier of the report.
+            example: rep_1042
+            readOnly: true
+          status:
+            type: string
+            enum:
+            - active
+            - pending
+            - archived
+            default: active
+          name:
+            type: string
+            minLength: 1
+            maxLength: 120
+          total:
+            $ref: '#/components/schemas/Money'
+          address:
+            $ref: '#/components/schemas/Address'
+          metadata:
+            $ref: '#/components/schemas/Metadata'
+          task:
+            $ref: '#/components/schemas/Task'
+          account_ids:
+            type: array
+            items:
+              type: string
+            maxItems: 100
+          score:
+            type: number
+            minimum: 0
+            exclusiveMinimum: true
+            maximum: 1.5
+            nullable: true
+    ReportInput:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          description: Display name of the report.
+        total:
+          $ref: '#/components/schemas/Money'
+        address:
+          $ref: '#/components/schemas/Address'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        notify:
+          type: boolean
+          default: false
+    ReportList:
+      type: object
+      required:
+      - data
+      - has_more
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Report'
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      description: Page size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema:
+        type: string
+        format: uuid
+  headers:
+    RequestId:
+      description: Quote this in support requests.
+      schema:
+        type: string
+  responses:
+    Unauthorized:
+      description: Credentials are missing or wrong.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: No such record.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Invalid:
+      description: The body is not valid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    TooManyRequests:
+      description: Slow down.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+    Error:
+      description: Any other error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+    oauth:
+      type: oauth2
+      flows:
+        authorizationCode:
+          authorizationUrl: https://example.com/authorize
+          tokenUrl: https://example.com/token
+          scopes:
+            read: Read data
+            write: Change data

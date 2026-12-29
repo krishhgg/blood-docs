@@ -8,9 +8,9 @@ priv fn read_version(mut st: State) -> bool {
     if !expect_kind(mut st, ROOT, .Object) { return false }
     let .Some(c) = child_of(st, ROOT, "openapi") else {
         if child_of(st, ROOT, "swagger") is .Some(old) {
-            report(mut st, .Error, old, "BD_OAS_VERSION", "OpenAPI 2.0 (Swagger) is not supported", .Some("convert it to OpenAPI 3"))
+            report(mut st, .Error, old, "BD_OAS_VERSION", "OpenAPI 2.0 (Swagger) is not supported", [], .Some("convert it to OpenAPI 3"))
         } else {
-            report_error(mut st, ROOT, "BD_OAS_VERSION", "missing `openapi` version field")
+            report_error(mut st, ROOT, "BD_OAS_VERSION", "missing `openapi` version field", [])
         }
         return false
     }
@@ -24,7 +24,8 @@ priv fn read_version(mut st: State) -> bool {
         .Error,
         c,
         "BD_OAS_VERSION",
-        "OpenAPI version `$text` is not supported",
+        "OpenAPI version `{}` is not supported",
+        [.Text(c)],
         .Some("use a string such as \"3.0.3\" or \"3.1.0\""),
     )
     false
@@ -44,7 +45,7 @@ priv fn is_version(text: str) -> bool {
 
 priv fn lower_info(mut st: State) -> Info {
     let .Some(n) = child_of(st, ROOT, "info") else {
-        report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `info`")
+        report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `info`", [])
         return Info {}
     }
     if !expect_kind(mut st, n, .Object) { return Info {} }
@@ -94,17 +95,90 @@ priv fn lower_components(mut st: State, n: NodeRef, load: str -> Option<str>) ->
         let schema = named_schema_at(mut st, c, .Some(name.clone()), load)
         out.schemas.push(NamedSchema { name, schema })
     }
-    out.extras = extras_of(mut st, n, ["schemas"])
+    for c in members(mut st, n, "parameters") {
+        if parameter_at(mut st, c, load) is .Some(parameter) {
+            out.parameters.push(NamedParameter { name: key_of(mut st, c), parameter })
+        }
+    }
+    out.headers = header_entries(mut st, n, load)
+    for c in members(mut st, n, "requestBodies") {
+        if request_body_at(mut st, c, load) is .Some(request_body) {
+            out.request_bodies.push(NamedRequestBody { name: key_of(mut st, c), request_body })
+        }
+    }
+    for c in members(mut st, n, "responses") {
+        if response_at(mut st, c, load) is .Some(response) {
+            out.responses.push(NamedResponse { name: key_of(mut st, c), response })
+        }
+    }
+    for c in members(mut st, n, "examples") {
+        if lower_example(mut st, c, load) is .Some(example) { out.examples.push(example) }
+    }
+    if child_of(st, n, "pathItems") is .Some(c) {
+        if st.v31 {
+            report(mut st, .Info, c, "BD_OAS_UNSUPPORTED", "`pathItems` components are read only where a path references them", [], .None)
+            out.extras.push(Extra { name: "pathItems", json: json_at(mut st, c) })
+        } else {
+            keep_extra(mut st, c, mut out.extras)
+        }
+    }
+    out.extras.append_move(extras_of(mut st, n, [
+        "schemas", "parameters", "headers", "requestBodies", "responses", "examples", "securitySchemes", "pathItems",
+    ]))
     out
 }
 
 priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
     let spec = ApiSpec { version: if st.v31 { .V31 } else { .V30 }, info: lower_info(mut st) }
+    spec.servers = lower_servers(mut st, ROOT)
+    if spec.servers.is_empty() { spec.servers.push(Server {}) }
+    spec.tags = lower_tags(mut st)
+    spec.external_docs = external_docs_field(mut st, ROOT)
+    spec.security = lower_security(mut st, ROOT)
     if child_of(st, ROOT, "components") is .Some(c) {
-        if expect_kind(mut st, c, .Object) { spec.components = lower_components(mut st, c, load) }
+        if expect_kind(mut st, c, .Object) {
+            spec.components = lower_components(mut st, c, load)
+            spec.security_schemes = lower_security_schemes(mut st, c, load)
+        }
     }
-    spec.extras = extras_of(mut st, ROOT, ["openapi", "info", "components"])
+    let paths: Vec<NodeRef> = []
+    let shapes: Map<str, NodeRef> = Map.new()
+    for c in members(mut st, ROOT, "paths") {
+        let key = key_of(mut st, c)
+        if key.starts_with("/") {
+            paths.push(c)
+            let shape = path_shape(key)
+            if shapes.lookup(shape) is .Some(first) {
+                // The specification forbids this, but GitHub's own description does it and both pages can be drawn.
+                warn_at(mut st, c, "BD_OAS_DUPLICATE_PATH", "path `{}` differs from `{}` only in parameter names", [.Key(c), .Key(first)])
+            } else {
+                shapes.insert(shape, c)
+            }
+        } else {
+            if !key.starts_with("x-") { report_error(mut st, c, "BD_OAS_VALUE", "path `{}` must start with `/`", [.Key(c)]) }
+            spec.extras.push(Extra { name: key, json: json_at(mut st, c) })
+        }
+    }
+    spec.paths = lower_paths(mut st, paths, load)
+    let known: Vec<str> = ["openapi", "info", "servers", "tags", "externalDocs", "security", "components", "paths"]
+    if st.v31 {
+        known.push("webhooks")
+        let hooks = members(mut st, ROOT, "webhooks")
+        spec.webhooks = lower_paths(mut st, hooks, load)
+        if child_of(st, ROOT, "paths").is_none() && child_of(st, ROOT, "webhooks").is_none() && child_of(st, ROOT, "components").is_none() {
+            report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `paths`, `webhooks` or `components`", [])
+        }
+    } else {
+        require(mut st, ROOT, "paths", "an API description")
+    }
+    spec.extras.append_move(extras_of(mut st, ROOT, known))
+    // Schemas last: headers and everything above can add them, but schemas add nothing else.
+    lower_headers(mut st, load)
     lower_schemas(mut st, load)
     spec.schemas = std.mem.take(mut st.schemas)
+    spec.parameters = std.mem.take(mut st.parameters)
+    spec.headers = std.mem.take(mut st.headers)
+    spec.request_bodies = std.mem.take(mut st.request_bodies)
+    spec.responses = std.mem.take(mut st.responses)
     spec
 }
