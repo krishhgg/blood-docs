@@ -31,8 +31,12 @@ priv enum Source {
 }
 
 priv struct OldFile {
-    digest: bdocs.graph.Digest,
-    stamp: Stamp,
+    /// Its digest, and how it looked when that was taken.
+    seen: Seen,
+    /// This build read it. Otherwise it only looks like the file that an earlier build read.
+    is_read: bool,
+    /// It has the digest that the last build saved for it.
+    is_saved: bool,
 }
 
 /// What a build finds in the output folder.
@@ -45,6 +49,8 @@ priv struct OldSite {
     /// Folders that a killed build had emptied but not removed.
     empty: Vec<str>,
 }
+
+pub fn OldSite.none() -> OldSite { OldSite { files: Map.new(), list: "", list_stamp: Stamp {}, listed: Map.new(), empty: [] } }
 
 @derive(Copy)
 priv struct Published {
@@ -139,7 +145,7 @@ priv fn is_list_start(bytes: [u8]) -> bool {
 }
 
 /// Reads a list, which must be a regular file of a sane size.
-priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { PageError } { read_source(path, MAX_LIST_BYTES)? }
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { PageError } { read_source(path, MAX_LIST_BYTES)?.0 }
 
 /// Hashes a regular file in pieces, so its size does not matter.
 priv fn hash_file(path: str, mut buf: std.bytes.Bytes) -> (bdocs.graph.Digest, Stamp) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -148,13 +154,17 @@ priv fn hash_file(path: str, mut buf: std.bytes.Bytes) -> (bdocs.graph.Digest, S
     let st = std.sys.Fs.stat_fd(fd)?
     // A pipe without a writer would read like an empty file.
     if st.kind != .File { fail std.sys.io(.Invalid, path) }
+    (hash_open(fd, mut buf)?, Stamp.from_stat(st))
+}
+
+priv fn hash_open(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest needs { std.sys.Fs } fails { std.sys.IoError } {
     let hash = std.hash.Blake3.new()
     loop {
         buf.clear()
         if std.sys.Fs.read_some(fd, mut buf)? == 0u64 { break }
         hash.update(buf.view_of())
     }
-    (bdocs.graph.Digest { bytes: hash.finish() }, Stamp.from_output(st))
+    bdocs.graph.Digest { bytes: hash.finish() }
 }
 
 /// Every folder that the listed files need.
@@ -167,57 +177,95 @@ priv fn folders_of(listed: Map<str, Listed>) -> Set<str> {
     needed
 }
 
-/// Reads what the output folder holds. Refuses the folder when it holds a file that a build did not
-/// write, or no longer as it was written.
-priv fn inspect_output(output: Output, workers: u64) -> OldSite needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+/// The file list of the output folder, with what it says when it can be read.
+priv struct OutputList {
+    text: str,
+    stamp: Stamp,
+    files: Option<Map<str, Listed>>,
+}
+
+/// Nothing when there is no list.
+priv fn read_output_list(output: Output) -> Option<OutputList> needs { std.sys.Fs } {
+    let path = "${output.folder.at}/$LIST_NAME"
+    let st = (try std.sys.Fs.lstat(path)).ok()?
+    let text = (try read_text(path)).ok() ?? ""
+    let files = parse_list(text)
+    .Some(OutputList { text, stamp: Stamp.from_stat(st), files })
+}
+
+/// Lists the output folder without the list and the stage.
+priv fn walk_output(output: Output, workers: u64) -> Listing needs { std.sys.Fs, std.tasks.Tasks } {
+    let found = walk(Folder { shown: output.shown.clone(), path: output.folder.at.clone() }, workers, false)
+    let files = Vec.with_capacity<FoundFile>(found.files.len())
+    for file in move found.files { if file.path != LIST_NAME { files.push(file) } }
+    Listing { files, folders: [], empty: found.empty, problems: found.problems }
+}
+
+priv const EDITED: str = "this file changed after Blood Docs wrote it. Nothing was deleted. Move your copy away or delete it, then build again."
+
+/// Refuses the output folder when it holds a file that a build did not write, or no longer as it was
+/// written. A file that still looks as it did for a digest in `saved` is not read again.
+priv fn check_output(output: Output, move found: Listing, move list: Option<OutputList>, saved: Vec<SavedOutput>, workers: u64) -> OldSite
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
     let code = "BD_BUILD_OUTPUT"
-    let root = Folder { shown: output.shown.clone(), path: output.folder.at.clone() }
-    let found = walk(root, workers, false)
     if !found.problems.is_empty() { fail BuildStopped { problems: found.problems } }
-    let files: Vec<FoundFile> = []
-    // Even when it is a folder.
-    let has_list = (try std.sys.Fs.lstat("${root.path}/$LIST_NAME")).is_ok()
-    for file in move found.files { if file.path != LIST_NAME && !file.path.starts_with("$LIST_NAME/") { files.push(file) } }
-    let old = OldSite { files: Map.with_capacity<str, OldFile>(files.len()), list: "", list_stamp: Stamp {}, listed: Map.new(), empty: [] }
-    if !has_list {
-        if files.is_empty() { return old }
+    let files = move found.files
+    let .Some(OutputList { text, stamp: list_stamp, files: names }) = move list else {
+        if files.is_empty() { return OldSite.none() }
         fail stopped(code, output.shown, "the output folder holds files that Blood Docs did not write, such as '${files[0u64].path}'. Nothing was changed. Choose an empty folder with --out, or move them away.")
     }
-    let list_path = "${root.path}/$LIST_NAME"
-    if (try std.sys.Fs.lstat(list_path)) is .Ok(st) { old.list_stamp = Stamp.from_output(st) }
-    old.list = (try read_text(list_path)).ok() ?? ""
-    let .Some(listed) = parse_list(old.list) else {
-        fail stopped(code, "${output.shown}/$LIST_NAME", "this list of the files in the output folder is damaged or from another version, so nothing here can be replaced safely. Nothing was changed. Move what you want to keep out of '${output.shown}', delete the rest, then build again.")
+    let .Some(listed) = move names else {
+        fail stopped(code, "${output.shown}/$LIST_NAME", "this list of the files in the output folder is damaged or from another version, so nothing here can be replaced safely. Nothing was changed. Delete '${output.shown}' yourself and build again.")
     }
 
+    let expected = Vec.filled<Option<u64>>(files.len(), .None)
+    let seen = Vec.filled<Option<Seen>>(files.len(), .None)
+    let unread: Vec<u64> = []
+    let k = 0u64
+    for i in 0u64..files.len() {
+        while k < saved.len() && saved[k].path < files[i].path { k += 1u64 }
+        if k < saved.len() && saved[k].path == files[i].path {
+            expected[i] = .Some(k)
+            if saved[k].seen.is_same(files[i].stamp) {
+                seen[i] = .Some(saved[k].seen.clone())
+                continue
+            }
+        }
+        if listed.contains(files[i].path) { unread.push(i) }
+    }
+    let is_read = Vec.filled<bool>(files.len(), false)
     let next = Atomic.new(0u64)
-    let parts = std.tasks.run_workers<Vec<(u64, OldFile)>>(workers) { _ =>
-        let part: Vec<(u64, OldFile)> = []
+    let parts = std.tasks.run_workers<Vec<(u64, Seen)>>(batches(unread.len(), workers)) { _ =>
+        let part: Vec<(u64, Seen)> = []
         let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
-        while claim(next, files.len()) is .Some((from, to)) {
+        while claim(next, unread.len()) is .Some((from, to)) {
             for i in from..to {
-                let .Some(want) = listed.get_cloned(files[i].path) else { continue }
-                if (try hash_file(files[i].real, mut buf)) is .Ok((digest, stamp)) && (digest == want.now || digest == want.other) {
-                    part.push((i, OldFile { digest, stamp }))
-                }
+                let at = std.sys.Clock.wall().ns
+                if (try hash_file(files[unread[i]].real, mut buf)) is .Ok((digest, st)) { part.push((unread[i], Seen { stamp: st, at, digest })) }
             }
         }
         part
     }
     for part in move parts {
-        for (i, file) in move part { old.files.insert(files[i].path.clone(), file) }
+        for (i, read) in move part {
+            seen[i] = .Some(read)
+            is_read[i] = true
+        }
     }
+    let old = OldSite { files: Map.with_capacity<str, OldFile>(files.len()), list: text, list_stamp, listed: Map.new(), empty: [] }
     let problems: Vec<bdocs.core.Diagnostic> = []
-    let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
-    for file in files {
-        if old.files.contains(file.path) { continue }
-        let shown = "${output.shown}/${file.path}"
-        problems.push(problem(code, shown, if !listed.contains(file.path) {
-            "Blood Docs did not write this file. Nothing was deleted. Move it away, or into the content folder to publish it, then build again."
-        } else if (try hash_file(file.real, mut buf)) is .Err(err) && err.kind is .Denied {
-            "this file cannot be read (${err.kind}), so it is not clear whether it is still as Blood Docs wrote it. Nothing was deleted. Allow reading it or move it away, then build again."
+    for i in 0u64..files.len() {
+        let path = files[i].path
+        let want = listed.get_cloned(path)
+        if want is .Some(names) && seen[i] is .Some(was) && (was.digest == names.now || was.digest == names.other) {
+            let is_saved = expected[i] is .Some(n) && saved[n].seen.digest == was.digest
+            old.files.insert(path.clone(), OldFile { seen: was, is_read: is_read[i], is_saved })
+            continue
+        }
+        problems.push(problem(code, "${output.shown}/$path", if want.is_some() {
+            EDITED
         } else {
-            "this file changed after Blood Docs wrote it. Nothing was deleted. Move your copy away or delete it, then build again."
+            "Blood Docs did not write this file. Nothing was deleted. Move it away, or into the content folder to publish it, then build again."
         }))
     }
     if !problems.is_empty() { fail BuildStopped { problems } }
@@ -228,6 +276,29 @@ priv fn inspect_output(output: Output, workers: u64) -> OldSite needs { std.sys.
     }
     old.listed = listed
     old
+}
+
+/// Reads the files in `paths` unless this build already did, because they are about to leave the
+/// output folder. A file that only looks unchanged may stay, but may not be replaced or removed.
+priv fn confirm_old(output: Output, old: OldSite, paths: Vec<str>, workers: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    let unread = [path.clone() for path in paths if old.files.get_view(path) is .Some(was) && !was.is_read]
+    let next = Atomic.new(0u64)
+    let parts = std.tasks.run_workers<Vec<bdocs.core.Diagnostic>>(batches(unread.len(), workers)) { _ =>
+        let part: Vec<bdocs.core.Diagnostic> = []
+        let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
+        while claim(next, unread.len()) is .Some((from, to)) {
+            for i in from..to {
+                let is_same = old.files.get_view(unread[i]) is .Some(was)
+                    && (try hash_file("${output.folder.at}/${unread[i]}", mut buf)) is .Ok((digest, st))
+                    && digest == was.seen.digest && st == was.seen.stamp
+                if !is_same { part.push(problem("BD_BUILD_OUTPUT", "${output.shown}/${unread[i]}", EDITED)) }
+            }
+        }
+        part
+    }
+    let problems: Vec<bdocs.core.Diagnostic> = []
+    for part in move parts { problems.append_move(move part) }
+    if !problems.is_empty() { fail BuildStopped { problems } }
 }
 
 /// Whether the file at `path` holds the first bytes of `source`, or all of them.
@@ -267,8 +338,7 @@ priv fn are_pieces(path: str, mut buf: std.bytes.Bytes, check: (u64, [u8]) -> Re
 }
 
 /// Copies through a buffer rather than with the system's own copy, which would also copy the
-/// permissions of the source.
-/// The source must still have the contents that the list names.
+/// permissions of the source. The source must still have the contents that the list names.
 priv fn copy_open(source: std.os.Fd, target: std.os.Fd, want: bdocs.graph.Digest, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let hash = std.hash.Blake3.new()
     let copied = 0u64
@@ -334,36 +404,51 @@ priv fn write_new(stage: Held, files: Vec<NewFile>, old: OldSite, workers: u64) 
     stamps
 }
 
-/// Replaces the site in `output` with `files`. When anything goes wrong, the old one stays.
-priv fn publish_site(output: Output, move files: Vec<NewFile>, workers: u64, mut warnings: Vec<bdocs.core.Diagnostic>) -> Published needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
-    let old = inspect_output(output, workers)?
+/// Replaces the site in `output` with `files`. When anything goes wrong, the old one stays. Returns
+/// what the next build may believe about the files. `saved` is what this one could.
+priv fn publish_site(output: Output, move old: OldSite, saved: Vec<SavedOutput>, move files: Vec<NewFile>, workers: u64, mut warnings: Vec<bdocs.core.Diagnostic>) -> (Vec<SavedOutput>, Published)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
     // A file can have a second name in the stage. Its stamp changes when that is deleted.
-    if output.clean_up(old, files, workers, mut warnings)? { old = inspect_output(output, workers)? }
+    if output.clean_up(old, files, workers, mut warnings)? { old = check_output(output, walk_output(output, workers), read_output_list(output), saved, workers)? }
     files.sort_unstable_by { a, b => a.path.cmp(b.path) }
     let done = Published { written: 0u64, unchanged: 0u64, removed: 0u64 }
     let current = Set.new<str>()
     let after = ListText.new()
     let both = ListText.new()
     let new: Vec<NewFile> = []
+    let outputs = Vec.with_capacity<SavedOutput>(files.len())
+    // Files of the old site that will move.
+    let leaving: Vec<str> = []
     for file in move files {
         current.insert(file.path.clone())
-        let was = old.files.get_view(file.path)
-        if was is .Some(was) && was.digest != file.digest { both.add(file.path, was.digest) }
-        both.add(file.path, file.digest)
         after.add(file.path, file.digest)
-        if was is .Some(was) && was.digest == file.digest { done.unchanged += 1u64 } else { new.push(move file) }
+        if old.files.get_view(file.path) is .Some(was) {
+            if was.seen.digest == file.digest {
+                both.add(file.path, file.digest)
+                outputs.push(SavedOutput { path: file.path.clone(), seen: was.seen.clone() })
+                done.unchanged += 1u64
+                continue
+            }
+            both.add(file.path, was.seen.digest)
+            leaving.push(file.path.clone())
+        }
+        both.add(file.path, file.digest)
+        outputs.push(SavedOutput { path: file.path.clone(), seen: Seen { digest: file.digest } })
+        new.push(move file)
     }
     done.written = new.len()
     let removed = [path.clone() for path in old.files.keys_view() if !current.contains(path)]
     removed.sort()
     // Also those that are gone already, since their folders can still be there.
     for (path, want) in old.listed.entries() {
-        if !current.contains(path) { both.add(path, if old.files.get_view(path) is .Some(was) { was.digest } else { want.now }) }
+        if !current.contains(path) { both.add(path, if old.files.get_view(path) is .Some(was) { was.seen.digest } else { want.now }) }
     }
     done.removed = removed.len()
     let texts = ListTexts { before: old.list.clone(), both: (move both).finish(), after: (move after).finish() }
-    if new.is_empty() && removed.is_empty() && old.empty.is_empty() && old.list == texts.after { return done }
+    if new.is_empty() && removed.is_empty() && old.empty.is_empty() && old.list == texts.after { return (outputs, done) }
     if texts.both.len() > MAX_LIST_BYTES { fail stopped("BD_BUILD_LIMIT", output.shown, "the list of the site's files would be larger than $MAX_LIST_BYTES bytes") }
+    for path in removed { leaving.push(path.clone()) }
+    confirm_old(output, old, leaving, workers)?
     output.replace_site(old, new, removed, texts, workers, mut warnings)?
-    done
+    (outputs, done)
 }

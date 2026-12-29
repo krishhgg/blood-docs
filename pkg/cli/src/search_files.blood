@@ -1,7 +1,10 @@
 namespace bdocs.cli
 
-// Writes the search index of a site. Browsers load `search.bin` from this folder, and it names the other
-// files to load for each query. pkg/search/FORMAT.md describes them all.
+// Writes the search index of a site. Browsers load `search.bin` from its folder, and that names the
+// other files to load for each query. pkg/search/FORMAT.md describes them all.
+//
+// The index is made from every page at once, so a build first finds out whether anything that search
+// shows has changed. For that it needs the text of the changed pages only.
 
 /// Holds nothing but the index, so a page or an asset that wants a path here is refused.
 priv const SEARCH_FOLDER: str = "assets/bdocs-search"
@@ -10,14 +13,13 @@ priv const SEARCH_FOLDER: str = "assets/bdocs-search"
 /// of 10,000 pages, no query was cut short at 158,000 bytes, and all of them at 250,000.
 priv const LARGE_SEARCH_ROOT: u64 = 180_000u64
 
-/// Builds the index from pages that are already compiled and adds its files to the site. Drafts and
-/// hidden pages are left out.
+/// Adds the files of the search index to the site. Drafts and hidden pages are left out.
 priv fn add_search(
-    project: Project, pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan, workers: u64,
+    project: Project, output: Output, mut site: Site, cache: Option<Cache>, old: OldSite, workers: u64,
     mut files: Vec<NewFile>, mut problems: Vec<bdocs.core.Diagnostic>,
-) needs { std.tasks.Tasks } fails { BuildStopped } {
+) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
     if !project.config.search.enabled { return }
-    let taken = plan.outputs_in(SEARCH_FOLDER)
+    let taken = site.plan.outputs_in(SEARCH_FOLDER)
     if !taken.is_empty() {
         fail BuildStopped { problems: [
             problem("BD_BUILD_OUTPUT_NAME", "${project.content.shown}/$source",
@@ -25,54 +27,177 @@ priv fn add_search(
             for (source, path) in taken
         ] }
     }
-    let index = try { index_pages(pages, plan, workers)? } catch {
-        bdocs.search.TooManySections { sections } => fail stopped("BD_BUILD_SEARCH", project.config_shown,
-            "the site has $sections sections, more than the search index can hold. Set enabled = false under [search]."),
+    let shown = [i for i in 0u64..site.pages.len() if site.plan.site.pages[i].address.is_some() && !site.plan.site.pages[i].hidden]
+    let texts = Vec.filled<Option<bdocs.search.SearchDocument>>(site.pages.len(), .None)
+    let unknown = [i for i in shown if site.pages[i].searched == bdocs.graph.Digest.none()]
+    for (i, text) in move read_texts(site, unknown, cache, workers)? {
+        site.pages[i].searched = text_digest(text)
+        texts[i] = .Some(text)
     }
-    let saved = index.save_parallel(workers)
-    if large_root(project, index, saved.sizes.root) is .Some(warning) { problems.push(warning) }
-    for file in saved.files { files.push(new_text("$SEARCH_FOLDER/${file.name}", file.bytes.view_of(), project.config_shown)) }
+
+    let input = search_input(site, shown)
+    let there: Vec<(str, bdocs.graph.Digest)> = []
+    for path in old.files.keys_view() {
+        if path.starts_with("$SEARCH_FOLDER/") && old.files.get_view(path) is .Some(file) { there.push((path.clone(), file.seen.digest)) }
+    }
+    if site.search.input == input && site.search.files == files_digest(mut there) {
+        for (path, digest) in there { files.push(kept_file(output, path, digest, project.config_shown)) }
+    } else {
+        let index = index_pages(project, site, shown, texts, cache, workers)?
+        let saved = index.save_parallel(workers)
+        let made: Vec<(str, bdocs.graph.Digest)> = []
+        for file in saved.files {
+            let new = new_text(output, old, "$SEARCH_FOLDER/${file.name}", file.bytes.view_of(), project.config_shown)
+            made.push((new.path.clone(), new.digest))
+            files.push(new)
+        }
+        let size = SearchSize { first_file: saved.sizes.root, words: index.term_count(), pages: index.page_count() }
+        site.search = SavedSearch { input, files: files_digest(mut made), size }
+    }
+    if large_index(project, site.search.size) is .Some(warning) { problems.push(warning) }
 }
 
-priv fn index_pages(pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan, workers: u64) -> bdocs.search.Index
-    needs { std.tasks.Tasks } fails { bdocs.search.TooManySections } {
-    // One range of pages per worker, because the index keeps the order of its parts.
-    let n = std.num.clamp<u64>(workers, 1u64, std.num.max<u64>(pages.len(), 1u64))
-    let built = std.tasks.run_workers<Result<bdocs.search.IndexPart, bdocs.search.TooManySections>>(n) { w =>
-        let docs: Vec<bdocs.search.SearchDocument> = []
-        for i in pages.len() * w / n..pages.len() * (w + 1u64) / n {
-            if search_document(plan, i, pages[i]) is .Some(doc) { docs.push(doc) }
+/// What search knows of page `i` before the site gives it an address. Reads a page that this build
+/// did not compile from the cache, and nothing when the cache does not have it.
+priv fn read_text_of(site: Site, i: u64, cache: Option<Cache>, mut buf: std.bytes.Bytes) -> Option<bdocs.search.SearchDocument> needs { std.sys.Fs } {
+    let options = bdocs.search.PageOptions { page_id: "", route: "" }
+    if site.pages[i].compiled is .Some(at) { return .Some(bdocs.search.SearchDocument.from_compiled_page(site.compiled[at], options)) }
+    let page = read_compiled(cache, site.pages[i].packed, mut buf)?
+    .Some(bdocs.search.SearchDocument.from_compiled_page(page, options))
+}
+
+priv fn read_texts(site: Site, wanted: Vec<u64>, cache: Option<Cache>, workers: u64) -> Vec<(u64, bdocs.search.SearchDocument)>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    let next = Atomic.new(0u64)
+    let parts = std.tasks.run_workers<Vec<(u64, bdocs.search.SearchDocument)>>(batches(wanted.len(), workers)) { _ =>
+        let part: Vec<(u64, bdocs.search.SearchDocument)> = []
+        let buf = std.bytes.Bytes.new()
+        while claim(next, wanted.len()) is .Some((from, to)) {
+            for k in from..to {
+                if read_text_of(site, wanted[k], cache, mut buf) is .Some(text) { part.push((wanted[k], text)) }
+            }
         }
-        try bdocs.search.IndexPart.build(docs.view_of())
+        part
+    }
+    let all: Vec<(u64, bdocs.search.SearchDocument)> = []
+    for part in move parts { all.append_move(move part) }
+    if all.len() != wanted.len() { fail bad_cache() }
+    all
+}
+
+/// Indexes the pages in `shown`. Those without an entry in `texts` are read again.
+priv fn index_pages(
+    project: Project, site: Site, shown: Vec<u64>, texts: Vec<Option<bdocs.search.SearchDocument>>, cache: Option<Cache>, workers: u64,
+) -> bdocs.search.Index needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    // One range of pages per worker, because the index keeps the order of its parts.
+    let n = std.num.clamp<u64>(workers, 1u64, std.num.max<u64>(shown.len(), 1u64))
+    let built = std.tasks.run_workers<Option<Result<bdocs.search.IndexPart, bdocs.search.TooManySections>>>(n) { w =>
+        let docs: Vec<bdocs.search.SearchDocument> = []
+        let buf = std.bytes.Bytes.new()
+        for k in shown.len() * w / n..shown.len() * (w + 1u64) / n {
+            let i = shown[k]
+            let text: Option<bdocs.search.SearchDocument> = if texts[i] is .Some(known) { .Some(known.clone()) } else { read_text_of(site, i, cache, mut buf) }
+            let .Some(doc) = text else { return .None }
+            docs.push(place_text(site.plan, i, doc))
+        }
+        .Some(try bdocs.search.IndexPart.build(docs.view_of()))
     }
     let parts = Vec.with_capacity<bdocs.search.IndexPart>(n)
-    for part in move built { parts.push(part?) }
-    bdocs.search.Index.from_parts(move parts)?
+    for part in move built {
+        let .Some(done) = move part else { fail bad_cache() }
+        match move done {
+            .Ok(ready) => parts.push(ready),
+            .Err(err) => fail too_large(project, err),
+        }
+    }
+    match move try bdocs.search.Index.from_parts(move parts) {
+        .Ok(index) => index,
+        .Err(err) => fail too_large(project, err),
+    }
 }
 
-/// What search knows about page `i`, or nothing for a draft or a hidden page.
-priv fn search_document(plan: bdocs.site.Plan, i: u64, page: bdocs.compiler.CompiledPage) -> Option<bdocs.search.SearchDocument> {
-    let at = plan.site.pages[i]
-    let address = at.address?
-    if at.hidden { return .None }
-    let scope = plan.site.scopes[at.scope]
-    let doc = bdocs.search.SearchDocument.from_compiled_page(page, bdocs.search.PageOptions {
-        page_id: at.source_path.clone(),
-        route: address.href.clone(),
-        version: if scope.version is .Some(v) { plan.config.versions.versions[v].id.clone() } else { "" },
-        locale: if scope.locale is .Some(l) { plan.config.i18n.locales[l].code.clone() } else { "" },
-    })
+priv fn too_large(project: Project, err: bdocs.search.TooManySections) -> BuildStopped {
+    stopped("BD_BUILD_SEARCH", project.config_shown,
+        "the site has ${err.sections} sections, more than the search index can hold. Set enabled = false under [search].")
+}
+
+/// The version and the language of page `i`, or empty names on a site without them.
+priv fn scope_names(plan: bdocs.site.Plan, i: u64) -> (str, str) {
+    let scope = plan.site.scopes[plan.site.pages[i].scope]
+    (if scope.version is .Some(v) { plan.config.versions.versions[v].id.clone() } else { "" },
+        if scope.locale is .Some(l) { plan.config.i18n.locales[l].code.clone() } else { "" })
+}
+
+priv fn href_of(plan: bdocs.site.Plan, i: u64) -> str {
+    if plan.site.pages[i].address is .Some(at) { at.href.clone() } else { "" }
+}
+
+/// Adds what the site knows about page `i`.
+priv fn place_text(plan: bdocs.site.Plan, i: u64, move doc: bdocs.search.SearchDocument) -> bdocs.search.SearchDocument {
+    let page = plan.site.pages[i]
+    let (version, locale) = scope_names(plan, i)
+    doc.page_id = page.source_path.clone()
+    doc.route = href_of(plan, i)
+    doc.version = version
+    doc.locale = locale
     // The site also names a page without a title or a heading.
-    if doc.title.is_empty() { doc.title = at.title.clone() }
-    .Some(doc)
+    if doc.title.is_empty() { doc.title = page.title.clone() }
+    doc
 }
 
-priv fn large_root(project: Project, index: bdocs.search.Index, bytes: u64) -> Option<bdocs.core.Diagnostic> {
-    if bytes < LARGE_SEARCH_ROOT { return .None }
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u64_le(text.len())
+    out.push_str(text)
+}
+
+/// Covers every field that [[place_text]] leaves alone.
+priv fn text_digest(doc: bdocs.search.SearchDocument) -> bdocs.graph.Digest {
+    let out = std.bytes.Bytes.new()
+    push_text(mut out, doc.title)
+    push_text(mut out, doc.description)
+    out.push_u64_le(doc.tags.len())
+    for tag in doc.tags { push_text(mut out, tag) }
+    out.push_u64_le(doc.sections.len())
+    for section in doc.sections {
+        push_text(mut out, section.heading_id)
+        push_text(mut out, section.heading)
+        out.push_u32_le(section.level)
+        push_text(mut out, section.body)
+        push_text(mut out, section.code)
+    }
+    bdocs.graph.Digest.from_bytes(out.view_of())
+}
+
+/// Covers everything the index is made from. The cache belongs to one program, so how it makes the
+/// index counts as well.
+priv fn search_input(site: Site, shown: Vec<u64>) -> bdocs.graph.Digest {
+    let out = std.bytes.Bytes.new()
+    for i in shown {
+        let (version, locale) = scope_names(site.plan, i)
+        let page = site.plan.site.pages[i]
+        for text in [page.source_path.clone(), href_of(site.plan, i), page.title.clone(), version, locale] { push_text(mut out, text) }
+        out.push_bytes(site.pages[i].searched.bytes)
+    }
+    bdocs.graph.Digest.from_bytes(out.view_of())
+}
+
+/// The order of `files` does not matter.
+priv fn files_digest(mut files: Vec<(str, bdocs.graph.Digest)>) -> bdocs.graph.Digest {
+    files.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.new()
+    for (path, digest) in files {
+        push_text(mut out, path)
+        out.push_bytes(digest.bytes)
+    }
+    bdocs.graph.Digest.from_bytes(out.view_of())
+}
+
+priv fn large_index(project: Project, size: SearchSize) -> Option<bdocs.core.Diagnostic> {
+    if size.first_file < LARGE_SEARCH_ROOT { return .None }
     .Some(bdocs.core.Diagnostic {
         severity: .Warning,
         hint: .Some("set hidden: true on generated pages, which also takes them out of the navigation, or enabled = false under [search]"),
         ..problem("BD_BUILD_SEARCH_LARGE", project.config_shown,
-            "the search index holds ${index.term_count()} different words from ${plural(index.page_count(), "page")}, so its first file takes ${bytes / 1_000u64} kB of the ${bdocs.search.DOWNLOAD_LIMIT / 1_000u64} kB that a search may load. Some searches will show only the best matches."),
+            "the search index holds ${size.words} different words from ${plural(size.pages, "page")}, so its first file takes ${size.first_file / 1_000u64} kB of the ${bdocs.search.DOWNLOAD_LIMIT / 1_000u64} kB that a search may load. Some searches will show only the best matches."),
     })
 }

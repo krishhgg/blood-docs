@@ -1,7 +1,7 @@
 namespace bdocs.site
 
 /// Where a published page or asset lives.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Address {
     /// Canonical route with locale and version prefixes but without the base path.
     pub route: str,
@@ -12,7 +12,7 @@ pub struct Address {
     pub output_path: str,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Page {
     pub source_path: str,
     pub title: str,
@@ -26,7 +26,7 @@ pub struct Page {
     pub address: Option<Address>,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Asset {
     pub source_path: str,
     /// Index into [[Site.scopes]].
@@ -37,14 +37,14 @@ pub struct Asset {
 }
 
 /// One locale and version combination. Indexes point into the configuration.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct Scope {
     pub locale: Option<u64> = .None,
     pub version: Option<u64> = .None,
 }
 
 /// The route table for one site. Pages keep the order they were passed in.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Site {
     pub pages: Vec<Page>,
     /// Also in input order, without the ones whose path was refused.

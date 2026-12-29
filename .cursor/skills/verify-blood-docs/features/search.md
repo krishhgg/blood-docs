@@ -12,6 +12,8 @@ Find the section of a documentation site that answers a query, despite typos, ac
 - Pages that don't compile are skipped. The report names each one with its reason and counts them, so an unmodified public docs folder works.
 - Every query also runs through the saved files with a new reader, which must answer exactly as the index in memory does within three calls.
 - One query downloads at most 256,000 bytes, compressed and with the first file. An answer that lost words or results to this limit says that it is incomplete, and `Index.search_as_saved` gives the same one from memory.
+- That limit counts `search.bin` as zlib makes it at level 6, whatever words a site has: hashes, error codes, identifiers or several scripts.
+- An index holds up to 4,194,303 sections. `Index.build` and `Index.build_parallel` count a page once when it is given several times, because only the last one stays. `Index.from_parts` counts it in every part that holds it.
 - `bdocs-search bench` times builds, one-page updates and queries, checks that an updated index saves the same bytes as a rebuild, and with `--save` records what first queries download, among them the worst ones it can build.
 
 ## How to get to it (user POV)
@@ -78,6 +80,8 @@ sys.exit(worst * 1024 > LIMIT)
 ```
 
 Compare with the limits: 150 ms to build with four workers, 5 ms p95 to update one page, 2 ms p95 for exact and prefix queries, 10 ms p95 for typos, and 256,000 bytes (250 KiB) for any first query, which `search-download` enforces with the real gzip sizes. The `long` queries have 4 to 24 words and no time limit of their own. The bench reports numbers and doesn't enforce the times, because they depend on the machine. Record the load beside them. Each kind has 1,000 queries, with words that one section shows together, and `--save` records 250 first queries of each kind. The `worst` ones have up to 24 words in different large files, or one very common word, with limits of 5, 10 and 100. Some of them are incomplete, and the line `first queries` counts these.
+
+`blood test pkg/search -k "section limit"` checks how repeated pages count: once in one build and across workers, and once in every part for `from_parts`. `blood test pkg/search -k zlib` compares the sizes that the index states with those that Python's zlib made of the same bytes.
 
 `blood test pkg/search pkg/searchtool` covers the rest: random edits against rebuilds, saved files against memory, scope isolation, changed or truncated files, and forged data behind valid checksums.
 

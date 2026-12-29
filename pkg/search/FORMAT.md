@@ -36,7 +36,7 @@ A new build replaces every file, so a client with an old root may ask for one th
 10. Postings files: `varint` count, then for each file the `varint` number of words in it, at least one, and its `varint` size. Words fill the files in order, and the numbers add up to the number of words.
 11. Page files: for each of the `ceil(pages / 8)` files its `varint` size.
 
-**Sizes** count units of 64 bytes, after compression and rounded up. They include 2.5% to spare, because encoders differ. Those of postings and page files are at least 1 and at most 16,777,216. Sizes only steer the download limit, so nothing else depends on them. A client can't check them before it downloads the file, and must accept a wrong one.
+**Sizes** count units of 64 bytes, after compression and rounded up. They include something to spare, because encoders differ: 0.5% and up to 128 bytes for the root file, whose size at level 6 is counted as zlib does it, and 2.5% for the others. Those of postings and page files are at least 1 and at most 16,777,216. Sizes only steer the download limit, so nothing else depends on them. A client can't check them before it downloads the file, and must accept a wrong one.
 
 **Words** ascend by bytes, are distinct, and take 1 to 48 bytes, none below 32. Each word is a mark, then the bytes that differ from the word before it. A mark of 1 to 30 means that this word shares `previous shared length + mark - 16` bytes with the word before. A mark of 31 is followed by a `u8` with the shared length itself. The shared length is at least 0 and at most the length of the word before. The first word starts from an empty word and a previous shared length of zero. A word ends where a byte below 32 follows: the next mark, or the zero byte after the last word.
 

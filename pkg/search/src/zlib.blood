@@ -1,0 +1,260 @@
+namespace bdocs.search
+
+// How many bytes zlib makes of a file at level 6, without making them. Servers compress with zlib, and
+// Blood's encoder at level 4 makes root files from 5% larger to 9% smaller than zlib does, depending on
+// their words. A margin for the worst of them would cost every other site results. This follows
+// `deflate_slow` and the block sizes of `trees.c` in zlib 1.3.
+
+priv const WINDOW: u64 = 32_768u64
+/// zlib keeps this much less than the window between a match and its copy.
+priv const FARTHEST: u64 = 32_506u64
+priv const LONGEST: u64 = 258u64
+/// What level 6 sets: candidates tried, the length that ends the search, the length after which only a
+/// quarter of the candidates are tried, and the length after which the next byte isn't tried at all.
+priv const TRIES: u64 = 128u64
+priv const NICE: u64 = 128u64
+priv const GOOD: u64 = 8u64
+priv const LAZY: u64 = 16u64
+/// A match of three bytes from farther away costs more than its letters.
+priv const FAR_FOR_THREE: u64 = 4_096u64
+/// Letters and matches in a block.
+priv const BLOCK: u64 = 16_383u64
+
+priv const END_OF_BLOCK: u64 = 256u64
+
+/// The bytes of the gzip file that zlib makes of `data` at level 6. A Huffman code longer than the format
+/// allows is counted at the longest allowed length, and equally good codes can take a few bits more or
+/// less to describe, so the result can be a few bytes off.
+priv fn zlib_size(data: [u8]) -> u64 {
+    let len = data.len()
+    // Zero means none, so like in zlib nothing matches the first byte.
+    let heads = Vec.filled<u32>(WINDOW, 0u32)
+    let before = Vec.filled<u32>(WINDOW, 0u32)
+    let block = Block.new()
+    let bits: u64 = 0u64
+    let at: u64 = 0u64
+    // The match found at the byte before `at`, and whether that byte still waits to be counted.
+    let held: u64 = 2u64
+    let held_from: u64 = 0u64
+    let waiting = false
+    while at < len {
+        let candidate = enter(data, at, mut heads, mut before)
+        let found: u64 = 2u64
+        let from: u64 = 0u64
+        if candidate != 0u64 && held < LAZY && at - candidate <= FARTHEST {
+            let (length, place) = longest_match(data, at, candidate, held, before.view_of())
+            if length != 3u64 || at - place <= FAR_FOR_THREE {
+                found = length
+                from = place
+            }
+        }
+        if held >= 3u64 && found <= held {
+            block.add_match(held, at - 1u64 - held_from)
+            let end = at + held - 1u64
+            at += 1u64
+            while at < end {
+                let _ = enter(data, at, mut heads, mut before)
+                at += 1u64
+            }
+            held = 2u64
+            waiting = false
+            if block.symbols == BLOCK { bits = block.finish(bits, at) }
+            continue
+        }
+        if waiting {
+            block.add_letter(data[at - 1u64])
+            if block.symbols == BLOCK { bits = block.finish(bits, at) }
+        }
+        waiting = true
+        held = found
+        held_from = from
+        at += 1u64
+    }
+    if waiting { block.add_letter(data[len - 1u64]) }
+    bits = block.finish(bits, len)
+    // The gzip header and trailer.
+    (bits + 7u64) / 8u64 + 18u64
+}
+
+/// Note the three bytes at `at` and return where they, or others with the same hash, were seen last.
+priv fn enter(data: [u8], at: u64, mut heads: Vec<u32>, mut before: Vec<u32>) -> u64 {
+    if at + 3u64 > data.len() { return 0u64 }
+    let hash = ((data[at].to_u64() << 10u64) ^ (data[at + 1u64].to_u64() << 5u64) ^ data[at + 2u64].to_u64()) % WINDOW
+    let last = heads[hash]
+    before[at % WINDOW] = last
+    heads[hash] = at.to_u32()
+    last.to_u64()
+}
+
+/// The length and place of the first longest match, if it is longer than `held`.
+priv fn longest_match(data: [u8], at: u64, first: u64, held: u64, before: [u32]) -> (u64, u64) {
+    let most = std.num.min<u64>(LONGEST, data.len() - at)
+    let nice = std.num.min<u64>(NICE, most)
+    let tries = if held >= GOOD { TRIES / 4u64 } else { TRIES }
+    let best = held
+    let from: u64 = 0u64
+    let candidate = first
+    while best < most {
+        if data[candidate + best] == data[at + best] && data[candidate + best - 1u64] == data[at + best - 1u64] {
+            let n: u64 = 0u64
+            while n < most && data[candidate + n] == data[at + n] { n += 1u64 }
+            if n > best {
+                best = n
+                from = candidate
+                if n >= nice { break }
+            }
+        }
+        tries -= 1u64
+        let next = before[candidate % WINDOW].to_u64()
+        if tries == 0u64 || next == 0u64 || next >= candidate || at - next > FARTHEST { break }
+        candidate = next
+    }
+    (std.num.min<u64>(best, most), from)
+}
+
+/// What a block holds so far.
+priv struct Block {
+    priv start: u64,
+    priv symbols: u64,
+    /// Bits after the codes that give exact lengths and distances.
+    priv extra: u64,
+    priv letters: Vec<u32>,
+    priv distances: Vec<u32>,
+}
+
+priv fn Block.new() -> Block {
+    Block { start: 0u64, symbols: 0u64, extra: 0u64, letters: Vec.filled<u32>(286u64, 0u32), distances: Vec.filled<u32>(30u64, 0u32) }
+}
+
+priv fn Block.add_letter(mut b: Block, letter: u8) {
+    b.letters[letter.to_u64()] += 1u32
+    b.symbols += 1u64
+}
+
+priv fn Block.add_match(mut b: Block, length: u64, distance: u64) {
+    b.symbols += 1u64
+    if length == LONGEST {
+        b.letters[285u64] += 1u32
+    } else {
+        // Eight codes without extra bits, then four for each number of them.
+        let (code, extra) = code_of(length - 3u64, 4u64)
+        b.letters[257u64 + code] += 1u32
+        b.extra += extra
+    }
+    let (code, extra) = code_of(distance - 1u64, 2u64)
+    b.distances[code] += 1u32
+    b.extra += extra
+}
+
+/// The code for `value` and its number of extra bits, when `per` codes share each number of bits.
+priv fn code_of(value: u64, per: u64) -> (u64, u64) {
+    let extra: u64 = 0u64
+    let rest = value
+    while rest >= 2u64 * per {
+        rest = rest / 2u64
+        extra += 1u64
+    }
+    (extra * per + rest, extra)
+}
+
+/// `bits` with the block added, in the smallest of the three forms, and an empty block after it.
+priv fn Block.finish(mut b: Block, bits: u64, end: u64) -> u64 {
+    b.letters[END_OF_BLOCK] = 1u32
+    let letters = code_lengths(b.letters.view_of(), 15u64)
+    let distances = code_lengths(b.distances.view_of(), 15u64)
+    let fixed: u64 = 3u64 + b.extra
+    let dynamic: u64 = 3u64 + b.extra + table_bits(letters.view_of(), distances.view_of())
+    for i in 0u64..letters.len() {
+        let n = b.letters[i].to_u64()
+        dynamic += n * letters[i].to_u64()
+        fixed += n * (if i < 144u64 { 8u64 } else if i < 256u64 { 9u64 } else if i < 280u64 { 7u64 } else { 8u64 })
+    }
+    for i in 0u64..distances.len() {
+        dynamic += b.distances[i].to_u64() * distances[i].to_u64()
+        fixed += b.distances[i].to_u64() * 5u64
+    }
+    let coded = std.num.min<u64>(fixed, dynamic)
+    let raw = end - b.start
+    let total = bits + coded
+    // Stored bytes begin at a whole byte, after their length.
+    if raw + 4u64 <= (coded + 7u64) / 8u64 { total = (bits + 3u64 + 7u64) / 8u64 * 8u64 + (raw + 4u64) * 8u64 }
+    b = Block { start: end, ..Block.new() }
+    total
+}
+
+/// The bits that describe both codes: their lengths, with runs shortened, in a code of their own.
+priv fn table_bits(letters: [u8], distances: [u8]) -> u64 {
+    let counts = Vec.filled<u32>(19u64, 0u32)
+    let bits: u64 = 14u64
+    for lengths in [letters, distances] {
+        let end = lengths.len()
+        while end > 1u64 && lengths[end - 1u64] == 0u8 { end -= 1u64 }
+        let i: u64 = 0u64
+        while i < end {
+            let length = lengths[i]
+            let run: u64 = 1u64
+            while i + run < end && lengths[i + run] == length { run += 1u64 }
+            i += run
+            if length != 0u8 {
+                counts[length.to_u64()] += 1u32
+                run -= 1u64
+            }
+            while run >= 3u64 {
+                let most: u64 = if length == 0u8 { 138u64 } else { 6u64 }
+                let (code, extra) = if length != 0u8 { (16u64, 2u64) } else if run <= 10u64 { (17u64, 3u64) } else { (18u64, 7u64) }
+                counts[code] += 1u32
+                bits += extra
+                run -= std.num.min<u64>(run, most)
+            }
+            counts[length.to_u64()] += run.to_u32()
+        }
+    }
+    let lengths = code_lengths(counts.view_of(), 7u64)
+    for i in 0u64..19u64 { bits += counts[i].to_u64() * lengths[i].to_u64() }
+    // Three bits for each length up to the last one used, in the order of the format.
+    let sent: u64 = 19u64
+    for symbol in [15u64, 1u64, 14u64, 2u64, 13u64, 3u64, 12u64, 4u64, 11u64, 5u64, 10u64, 6u64, 9u64, 7u64, 8u64] {
+        if lengths[symbol] != 0u8 { break }
+        sent -= 1u64
+    }
+    bits + 3u64 * sent
+}
+
+/// The length of each symbol's Huffman code, zero for unused ones.
+priv fn code_lengths(counts: [u32], longest: u64) -> Vec<u8> {
+    let lengths = Vec.filled<u8>(counts.len(), 0u8)
+    let used: Vec<u32> = []
+    for i in 0u64..counts.len() { if counts[i] > 0u32 { used.push(i.to_u32()) } }
+    // zlib makes at least two codes.
+    for i in 0u64..2u64 { if used.len() < 2u64 && counts[i] == 0u32 { used.push(i.to_u32()) } }
+    used.sort_by { a, b => if counts[a.to_u64()] != counts[b.to_u64()] { counts[a.to_u64()].cmp(counts[b.to_u64()]) } else { a.cmp(b) } }
+    // Join the two lightest nodes until one is left. Joined ones come out in order of weight.
+    let n = used.len()
+    let weights: Vec<u64> = []
+    for symbol in used { weights.push(counts[symbol.to_u64()].to_u64()) }
+    let parents = Vec.filled<u32>(2u64 * n, 0u32)
+    let leaf: u64 = 0u64
+    let joined = n
+    while weights.len() < 2u64 * n - 1u64 {
+        let weight: u64 = 0u64
+        for _ in 0u64..2u64 {
+            let pick = joined
+            if leaf < n && (joined == weights.len() || weights[leaf] <= weights[joined]) {
+                pick = leaf
+                leaf += 1u64
+            } else {
+                joined += 1u64
+            }
+            parents[pick] = weights.len().to_u32()
+            weight += weights[pick]
+        }
+        weights.push(weight)
+    }
+    let depths = Vec.filled<u64>(2u64 * n, 0u64)
+    for k in 1u64..2u64 * n - 1u64 {
+        let i = 2u64 * n - 2u64 - k
+        depths[i] = depths[parents[i].to_u64()] + 1u64
+        if i < n { lengths[used[i].to_u64()] = std.num.min<u64>(depths[i], longest).to_u8() }
+    }
+    lengths
+}

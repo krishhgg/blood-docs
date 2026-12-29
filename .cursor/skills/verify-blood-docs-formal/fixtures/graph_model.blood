@@ -43,13 +43,22 @@ pub enum FileT {
     Cyclic,
 }
 
-/// The files and the compile options.
+@derive(Copy, Eq, Show)
+pub enum Settings {
+    Plain,
+    /// Another compile option.
+    OtherOptions,
+    /// Another site title, which every page shows. The graph only gets it from `set_site`.
+    OtherTitle,
+}
+
+/// The files and the settings.
 @derive(Copy, Eq, Show)
 pub struct World {
     pub a: PageA,
     pub s: FileS,
     pub t: FileT,
-    pub other_options: bool,
+    pub settings: Settings,
 }
 
 @derive(Copy, Eq, Show)
@@ -128,11 +137,15 @@ priv fn source_a(a: PageA) -> str {
 priv fn compile_page(w: World, path: u64) -> str {
     let source = if path == 1u64 { "b" } else { source_a(w.a) }
     let imports = if w.s == .Missing { "missing" } else { "${w.s} ${w.t}" }
-    "${PATHS[path]}: $source [$imports] options ${w.other_options}"
+    "${PATHS[path]}: $source [$imports] options ${w.settings == .OtherOptions}"
 }
 
+priv fn title_of(w: World) -> str { if w.settings == .OtherTitle { "other" } else { "site" } }
+
+/// What every page shows about the site.
 priv fn navigation_of(w: World) -> str {
-    if w.s == .Broken { "" } else if w.a == .Shown { "a b" } else { "b" }
+    let pages = if w.s == .Broken { "" } else if w.a == .Shown { "a b" } else { "b" }
+    "${title_of(w)}: $pages"
 }
 
 /// Everything a page's output shows: its compiled text, navigation and the state of its links.
@@ -182,7 +195,7 @@ priv fn facts_of(w: World, path: u64) -> PageFacts {
 
 priv fn env_of(w: World) -> BuildEnv {
     BuildEnv {
-        options: Digest.from_str("${w.other_options}"),
+        options: Digest.from_str("${w.settings == .OtherOptions}"),
         config: Digest.none(),
         compiler_version: Digest.none(),
         plugins: Digest.none(),
@@ -191,6 +204,7 @@ priv fn env_of(w: World) -> BuildEnv {
 
 priv fn report_files(mut g: Graph, w: World) {
     g.set_env(env_of(w))
+    g.set_site(Digest.from_str(title_of(w)))
     let a = page_a(w.a)
     for path in [0u64, 2u64] {
         if a is .Some(page) && page.path == path {
@@ -308,6 +322,7 @@ priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
     let outputs = g.outputs.keys_view()
     buf.push_bytes(g.env_digest.bytes)
     buf.push_bytes(g.navigation.bytes)
+    buf.push_bytes(g.site.bytes)
     push_option(mut buf, g.built_navigation)
     for flag in [g.edges_changed, g.keys_stale, g.nav_stale] { push_flag(mut buf, flag) }
     // `by_path` is empty after a restore, so sort the nodes here.
@@ -409,7 +424,7 @@ pub struct SiteModel {}
 
 impl verify.Model<State, Action> for SiteModel {
     fn init(_m: Self, mut out: Vec<State>) {
-        let world = World { a: .Text, s: .Good, t: .Good, other_options: false }
+        let world = World { a: .Text, s: .Good, t: .Good, settings: .Plain }
         let s = State {
             graph: Graph.new(env_of(world)),
             compiled: ["", "", ""],
@@ -424,11 +439,13 @@ impl verify.Model<State, Action> for SiteModel {
     }
 
     fn actions(_m: Self, s: State, mut out: Vec<Action>) {
-        for other_options in [false, true] {
+        for settings in [Settings.Plain, Settings.OtherOptions, Settings.OtherTitle] {
             for t in FILES_T {
                 for file in FILES_S {
+                    // The title has nothing to do with the shared files, and all of them would take too long.
+                    if settings == .OtherTitle && (file != .Good || t != .Good) { continue }
                     for a in PAGES {
-                        let world = World { a, s: file, t, other_options }
+                        let world = World { a, s: file, t, settings }
                         out.push(.Build(world))
                         if s.interrupted < MAX_INTERRUPTED {
                             for steps in [0u64, 1u64, 9u64] {
@@ -468,7 +485,7 @@ test "formal: every build of the small site equals a clean build" {
         _ => "INCONCLUSIVE",
     }
     // The exact size shows that no part of the site or its actions went missing.
-    if result != "PROVED 28196 states 6595920 edges" {
+    if result != "PROVED 33583 states 8037760 edges" {
         std.test.fail_msg(result)
     }
     assert result.starts_with("PROVED")

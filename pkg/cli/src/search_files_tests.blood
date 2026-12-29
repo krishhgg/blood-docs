@@ -31,7 +31,7 @@ priv fn answers(files: Map<str, Vec<u8>>, text: str) -> Vec<str> fails { bdocs.s
 @tag("native")
 test "a built site can be searched from its own files" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
-        put("/p/blood-docs.toml", "base_path = \"/docs/\"\n")?
+        put("/p/blood-docs.toml", "base_path = \"/docs\"\n")?
         put("/p/docs/index.md", "# Home\n\nWelcome.\n\n## Install it\n\nRun the zeppelin.\n")?
         put("/p/docs/guide/plain.md", "Only a quokka here.\n")?
         assert build(["/p"]) == "ok"
@@ -125,17 +125,118 @@ test "the folder of the search files is refused to pages and assets" {
     }
 }
 
+/// Puts numbers into the cache that no index has. A build that makes a new index replaces them, and one
+/// that doesn't warns with them.
+priv fn plant_size(root: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let folder = "$root/p/.blood-docs/cache"
+    let .Some(state) = load_state(folder, "test") else { fail std.sys.io(.NotFound, folder) }
+    let parts: Vec<StatePart> = []
+    for k in 0u64..STATE_PARTS { if state.part(k) is .Some(part) { parts.push(part) } }
+    let head = state.head.clone()
+    head.search.size = SearchSize { first_file: LARGE_SEARCH_ROOT, words: 77u64, pages: 1u64 }
+    replace_state(folder, encode_state(head, parts).view_of())?
+}
+
+/// Builds and says whether that made a new index. The site must be the one of a build without a cache.
+priv fn makes_index(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (is_ok, lines) = build_with(root, "dist", .Some("test"))
+    assert is_ok
+    let (_, _, want) = clean_build(root)?
+    assert tree("$root/dist")? == want
+    let text = std.text.join(lines, "\n")
+    let is_kept = text.contains(": warning: BD_BUILD_SEARCH_LARGE") && text.contains("77 different words from 1 page,")
+    if is_kept {
+        assert text.contains("180 kB of the 256 kB") && text.contains("hidden: true") && text.contains("enabled = false under [search]")
+    } else {
+        assert text.is_empty()
+        plant_size(root)?
+    }
+    !is_kept
+}
+
 @tag("native")
-test "a large first file is a warning that names what helps" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+test "a build makes a new index only when search sees a change" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
         first_site("/p")?
-        let problems: Vec<bdocs.core.Diagnostic> = []
-        let project = load_project(site_args(["/p"])?, mut problems)?
-        let index = bdocs.search.Index.build([bdocs.search.SearchDocument { page_id: "a", route: "/a", title: "Two words" }])?
-        assert large_root(project, index, LARGE_SEARCH_ROOT - 1u64) is .None
-        let found = large_root(project, index, LARGE_SEARCH_ROOT)
-        let text = if found is .Some(warning) { format_problem(warning) } else { "" }
-        assert text.contains(": warning: BD_BUILD_SEARCH_LARGE") && text.contains("2 different words from 1 page") && text.contains("180 kB of the 256 kB")
-        assert text.contains("hidden: true") && text.contains("enabled = false under [search]")
+        put("/p/docs/other.md", "# Other\n\nSome text.\n")?
+        put("/p/docs/secret.md", "---\nhidden: true\n---\n# Secret\n")?
+        assert makes_index("")?
+        assert !makes_index("")?
+
+        // Changes that search does not show.
+        put("/p/docs/index.md", "# Home\n\n[Guide](old/deep/gone.md)\n")?
+        assert !makes_index("")?
+        put("/p/docs/secret.md", "---\nhidden: true\n---\n# Secret\n\nzeppelin\n")?
+        assert !makes_index("")?
+        put("/p/docs/img/a.txt", "two")?
+        assert !makes_index("")?
+        put("/p/blood-docs.toml", "[theme]\naccent_light = \"#005\"\n")?
+        assert !makes_index("")?
+
+        // Changes that it does.
+        put("/p/docs/other.md", "# Other\n\nSome other text.\n")?
+        assert makes_index("")?
+        put("/p/docs/other.md", "# Other\n\n## Part\n\nSome other text.\n")?
+        assert makes_index("")?
+        put("/p/docs/other.md", "---\ndescription: more\n---\n# Other\n\n## Part\n\nSome other text.\n")?
+        assert makes_index("")?
+        put("/p/docs/secret.md", "# Secret\n\nzeppelin\n")?
+        assert makes_index("")?
+        put("/p/docs/secret.md", "---\ndraft: true\n---\n# Secret\n\nzeppelin\n")?
+        assert makes_index("")?
+        put("/p/blood-docs.toml", "base_path = \"/docs\"\n")?
+        assert makes_index("")?
+        std.sys.Fs.rename("/p/docs/other.md", "/p/docs/moved.md")?
+        assert makes_index("")?
+
+        // One of its files is gone. The others alone would be of no use.
+        std.sys.Fs.remove("/dist/$SEARCH_FOLDER/${bdocs.search.ROOT_FILE}")?
+        assert makes_index("")?
+        assert !makes_index("")?
+    }
+}
+
+@tag("native")
+test "after search was off, or a build failed, the index is that of the site" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        first_site("/p")?
+        assert makes_index("")?
+        put("/p/blood-docs.toml", "[search]\nenabled = false\n")?
+        put("/p/docs/index.md", "# Home\n\nzeppelin\n")?
+        let (off, _) = build_with("", "dist", .Some("test"))
+        assert off && search_files("/dist")?.is_empty()
+        put("/p/blood-docs.toml", "\n")?
+        assert makes_index("")?
+
+        // The build that knows the new text does not publish it.
+        put("/p/docs/index.md", "# Home\n\nquokka\n")?
+        put("/p/docs/bad.md", "---\nslug: /\n---\n# The same address\n")?
+        assert !build_with("", "dist", .Some("test")).0
+        std.sys.Fs.remove("/p/docs/bad.md")?
+        assert makes_index("")?
+        assert answers(search_files("/dist")?, "quokka")?.len() == 1u64
+
+        // Nor does one that fails while it writes.
+        put("/p/docs/index.md", "# Home\n\nmarmalade\n")?
+        assert !(provide { Faults(20u64, true, true) } { build_with("", "dist", .Some("test")) }).0
+        let _ = build_with("", "dist", .Some("test"))
+        assert answers(search_files("/dist")?, "marmalade")?.len() == 1u64
+        let (_, _, want) = clean_build("")?
+        assert tree("/dist")? == want
+    }
+}
+
+@tag("native")
+test "a page that is damaged in the cache is not indexed" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        first_site("/p")?
+        assert makes_index("")?
+        let pack = "/p/.blood-docs/cache/pages-1"
+        let bytes = std.sys.Fs.read(pack)?
+        // In the first page. The plan comes after all of them.
+        bytes[40u64] = bytes[40u64] ^ 1u8
+        put_same_file(pack, bytes.view_of())?
+        put("/p/docs/old/deep/gone.md", "# Gone\n\nzeppelin\n")?
+        assert makes_index("")?
     }
 }

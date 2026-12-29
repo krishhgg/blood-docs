@@ -304,6 +304,15 @@ test "the section limit counts a repeated page once" {
     }
 }
 
+test "the section limit counts a page in every part that holds it" {
+    let page = SearchDocument { page_id: "a", route: "/a" }
+    let pages = [page]
+    assert Index.from_parts([IndexPart.build(pages)?, IndexPart.build(pages)?])?.section_count() == 1u64
+    let large = IndexPart.build(pages)?
+    large.norms = Vec.filled<u8>(MAX_SECTIONS, 0u8)
+    assert (try Index.from_parts([IndexPart.build(pages)?, large])) is .Err(TooManySections { sections: 4_194_304 })
+}
+
 test "building on several workers gives the same index" {
     let words = WORDS.split(" ")
     verify.property(seed: 17u64, trials: 60u64) { mut t =>
@@ -343,6 +352,33 @@ test "pages without words also pay for a rewrite" {
     for i in 0u64..3_900u64 { assert index.remove("p$i") }
     assert index.core.docs.len() <= 2u64 * index.page_count() + SPARE + 2u64
     assert index.core.norms.len() <= 2u64 * index.page_count() + SPARE + 2u64
+    check_counters(index)
+}
+
+test "each edit pays for its sections and its page" {
+    // Without words, so only sections and the page count.
+    let page = SearchDocument { page_id: "a", route: "/a", sections: [SearchSection {}, SearchSection { level: 2u32 }, SearchSection { level: 2u32 }] }
+    let index = Index.new()
+    index.put(page)?
+    assert index.section_count() == 3u64 && index.changes == 4u64
+    assert index.remove("a") && index.changes == 8u64
+}
+
+test "a rewrite waits until edits pay for pages as well" {
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..2_000u64 { docs.push(SearchDocument { page_id: "p$i", route: "/p" }) }
+    let index = Index.build(docs.view_of())?
+    for i in 0u64..1_600u64 {
+        assert index.remove("p$i")
+        index.changes = 0u64
+    }
+    // 2,000 sections and 2,000 pages, for 16 of which one change pays.
+    index.changes = 249u64
+    compact_if_sparse(mut index)
+    assert index.core.docs.len() == 2_000u64
+    index.changes = 250u64
+    compact_if_sparse(mut index)
+    assert index.core.docs.len() == 400u64 && index.core.norms.len() == 400u64
     check_counters(index)
 }
 

@@ -4,7 +4,7 @@ namespace bdocs.js
 @derive(Copy, Eq, Show)
 pub struct ParseLimits {
     pub max_input_bytes: u64 = 4_194_304u64,
-    /// Nested statements, functions, brackets and right-associative operators.
+    /// Nested statements, functions, brackets and `**`. Chains of `else if`, `? :` or `=` do not count.
     pub max_depth: u64 = 512u64,
 }
 
@@ -12,6 +12,7 @@ pub struct ParseLimits {
 pub struct ParseOptions {
     /// Modules are strict and allow import, export and top-level await.
     pub module: bool = true,
+    pub jsx: bool = false,
     pub limits: ParseLimits = ParseLimits {},
 }
 
@@ -80,6 +81,7 @@ priv struct Parser {
     priv last_end: u64 = 0u64,
     priv nodes: Vec<Node>,
     priv module: bool,
+    priv jsx: bool,
     priv max_depth: u64,
     priv depth: u64 = 0u64,
     priv ctx: Context = Context {},
@@ -328,6 +330,10 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 ///
 /// Bindings and regular expression patterns are not checked, so a program that declares a name
 /// twice or writes `/(/` still produces a tree. Decorators and `import.source` are refused.
+///
+/// Nested code uses the native stack. At the default `max_depth` that takes at most about 1.5 MiB in
+/// a release build and 2.5 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
+/// Lower the limit before parsing on a smaller stack.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
     // Node IDs have 32 bits, and no byte leads to more than four nodes.
@@ -339,6 +345,7 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         src: src.clone(),
         nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
         module: options.module,
+        jsx: options.jsx,
         max_depth: options.limits.max_depth,
     }
     match try parse_program(mut p) {

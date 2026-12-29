@@ -383,6 +383,94 @@ test "a reader of a replaced index gives no mixed answer" {
 
 priv fn gzip_size(file: SavedFile) -> u64 { std.compress.gzip.compress(file.bytes.view_of()).len() }
 
+/// Words that people don't spell: `hashes` and error codes, identifiers (`code`), or several `scripts`.
+priv fn odd_word(kind: str, mut seed: u64) -> str {
+    let (from, letters, length) = match kind {
+        "hashes" => (0u32, 16u64, 10u64),
+        "code" => (0u32, 36u64, 8u64),
+        // Cyrillic, Greek, Arabic and Latin.
+        _ => ([0x430u32, 0x3B1u32, 0x628u32, 0x61u32][(seed >> 8u64) % 4u64], 24u64, 7u64),
+    }
+    let word = if kind == "scripts" || seed % 2u64 == 0u64 { "" } else if kind == "code" { "fn_" } else { "err_" }
+    for _ in 0u64..length {
+        seed = std.hash.mix64(seed + 1u64)
+        let n = ((seed >> 8u64) % letters).to_u32()
+        word.push(std.text.from_scalar(if from > 0u32 { from + n } else if n < 10u32 { 48u32 + n } else { 87u32 + n }))
+    }
+    word
+}
+
+/// The root file, and the size that it states, of 600 pages with 6,000 such words. The `code` pages
+/// have four versions.
+priv fn odd_site(kind: str) -> (Vec<u8>, u64) fails { TooManySections } {
+    let seed: u64 = 7u64
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..600u64 {
+        let text = "deploy the config"
+        for _ in 0u64..9u64 { text.push(" ${odd_word(kind, mut seed)}") }
+        docs.push(SearchDocument {
+            page_id: "p$i", route: "/p$i", title: "Release ${odd_word(kind, mut seed)}",
+            version: if kind == "code" { "${i % 4u64}" } else { "" }, description: move text,
+        })
+    }
+    let saved = Index.build(docs.view_of())?.save()
+    (saved.files[0].bytes.clone(), saved.sizes.root)
+}
+
+/// Bytes for each way to write a block: nothing, a few bytes, one long run, noise that is stored, a
+/// repeat from far away, and more than one block of skewed letters.
+priv fn odd_bytes(kind: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seed: u64 = 5u64
+    let length: u64 = match kind { "nothing" => 0u64, "few" => 5u64, "run" => 5_000u64, "letters" => 40_000u64, _ => 20_000u64 }
+    for i in 0u64..length {
+        seed = std.hash.mix64(seed + 1u64)
+        let n = seed >> 8u64
+        out.push((match kind {
+            "run" => 97u64,
+            "letters" => 97u64 + std.num.min<u64>(n % 26u64, (n >> 8u64) % 26u64),
+            "repeat" => if i < 12_000u64 { n % 256u64 } else { out[i - 12_000u64].to_u64() },
+            _ => n % 256u64,
+        }).to_u8())
+    }
+    out
+}
+
+// The zlib sizes below are what Python's `len(gzip.compress(data, 6))`, or 9, gave for exactly these
+// bytes. When a change to the format changes the bytes, measure them again.
+
+test "the root file states a size that covers zlib, whatever its words" {
+    for (kind, crc, level_6, level_9) in [
+        ("hashes", 0xAEBA_47C9u32, 43_765u64, 43_760u64),
+        ("code", 0x168A_4591u32, 39_787u64, 39_785u64),
+        ("scripts", 0x67E5_621Eu32, 31_396u64, 31_393u64),
+    ] {
+        let (bytes, stated) = odd_site(kind)?
+        // Without the header, which holds the stated size.
+        assert std.hash.crc32(bytes.view_of()[17u64..bytes.len()]) == crc
+        // Not much more either, because results pay for it.
+        assert stated >= std.num.max<u64>(level_6, level_9) && stated <= level_6 + level_6 / 100u64
+        // Among equally good Huffman codes, zlib may pick one that takes a few bits more or less to describe.
+        let counted = zlib_size(bytes.view_of())
+        assert counted + 8u64 >= level_6 && counted <= level_6 + 8u64
+    }
+}
+
+test "zlib sizes are right for every form of block" {
+    for (kind, crc, level_6) in [
+        ("nothing", 0u32, 20u64),
+        ("few", 0x5346_D0F4u32, 25u64),
+        ("run", 0x4CF4_5976u32, 41u64),
+        ("noise", 0xC3DB_4DFFu32, 20_028u64),
+        ("repeat", 0x5A8E_6217u32, 12_153u64),
+        ("letters", 0x3054_A3E2u32, 24_750u64),
+    ] {
+        let bytes = odd_bytes(kind)
+        assert std.hash.crc32(bytes.view_of()) == crc
+        assert zlib_size(bytes.view_of()) == level_6
+    }
+}
+
 test "saved sizes cover zlib, which makes some files larger" {
     // Letters, the early ones more often.
     let payload: Vec<u8> = []
