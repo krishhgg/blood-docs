@@ -321,6 +321,11 @@ priv fn find_address(lookup: Lookup, site: Site, only: Option<u64>, route: str) 
 priv fn find_in_scope(lookup: Lookup, site: Site, scope: u64, want: Wanted) -> Option<Target> {
     let own = find_public(lookup.all.routes, site, want)
     let inside = find_public(lookup.all.folders, site, want)
+    if own is .Some((i, _)) && inside is .Some((j, _)) {
+        // Pages whose folder is also their address are only among the routes. The longer folder wins.
+        let folder = scope_folder(site.pages[i])
+        if folder == site.prefixes[site.pages[i].scope] && folder.len() > scope_folder(site.pages[j]).len() { inside = .None }
+    }
     let source = find_file(lookup, site, scope, [(.None, want.route.clone())])
     let moved: Option<(u64, bool)> = if source is .Some(i) && site.pages[i].address.is_some() { .Some((i, true)) } else { .None }
     for (found, any) in [(own, false), (inside, false), (moved, false), (own, true), (inside, true)] {

@@ -267,6 +267,10 @@ test "an address is compared with whole addresses, and never with folders" {
         (false, [("v2", "")], [("a.md", "---\nslug: /p/q/r\n---\n[x](../../b/)"), ("b.md", "")], "'/b'"),
         (false, [("v2", "")], [("d/e/a.md", "---\nslug: /x\n---\n[x](../../../b/)"), ("b.md", "")], "/b/"),
         (false, [("v2", "")], [("a.md", "[x](%2E%2e/../b/)"), ("b.md", draft.clone())], "'b.md', which is a draft"),
+        // A slug gives a page a new name in its folder, but a file that has the name wins.
+        (false, [("v2", "new"), ("v1", "")], [("b.md", "---\nslug: /v1/a\n---\n[x](v1/a/)")], "/new/v1/a/"),
+        (false, [("v2", "new"), ("v1", "")], [("b.md", "---\nslug: /v1/a\n---\n[x](v1/a/)"), ("v1/a.md", "")], "/v1/a/"),
+        (false, [("v2", "new"), ("v1", "old")], [("b.md", "---\nslug: /v1/a\n---\n[x](v1/a/)"), ("v1/a.md", "")], "/old/a/"),
         // From the folder `fr/d/` these are files at the root, and the folder comes before the address.
         (true, [("v2", ""), ("v1", "legacy/1")], [("fr/d/a.md", "---\nslug: /x\n---\n[x](../../legacy/1/basics/)"), ("legacy/1/basics.md", draft.clone()), ("v1/basics.md", "---\nslug: /new\n---\n")], "'legacy/1/basics.md', which is a draft"),
         (true, [("v2", ""), ("v1", "v2")], [("fr/d/a.md", "---\nslug: /x\n---\n[x](../../v2/basics/)"), ("v2/basics.md", ""), ("v1/basics.md", "---\nslug: /v1-new\n---\n")], "/basics/"),
