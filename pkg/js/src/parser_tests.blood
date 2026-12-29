@@ -23,7 +23,11 @@ priv fn show_node(tree: Tree, id: u64, src: str, mut out: std.bytes.Bytes) {
 }
 
 priv fn show_with(src: str, module: bool) -> str {
-    let result = parse("a.js", src, ParseOptions { module })
+    show_options(src, ParseOptions { module })
+}
+
+priv fn show_options(src: str, options: ParseOptions) -> str {
+    let result = parse("a.js", src, options)
     for d in result.diagnostics { return "${d.line}:${d.col} ${d.message}" }
     let out = std.bytes.Bytes.new()
     show_node(result.tree, result.tree.root(), src, mut out)
@@ -129,6 +133,8 @@ test "expression and function errors have a position" {
         ("super.a", "1:1 `super` is only valid in a method"),
         ("async a\n=> b", "2:1 Expected `=>`"),
         ("a => {}()", "1:8 Unexpected `(`"),
+        ("a => {} ? b : c", "1:9 Unexpected `?`"),
+        ("[a = { b = 1 }] = c", "1:10 Only a destructuring pattern allows this in an object literal"),
         ("a => b ? c : d => ", "1:19 Unexpected end of input"),
         ("x = {a b}", "1:8 Expected `,` or `}`"),
         ("function eval() {}", "1:10 This name cannot be bound or assigned here"),
@@ -201,17 +207,39 @@ test "input over a limit gives one diagnostic and no tree" {
     }
 }
 
+test "chains have exact ranges" {
+    let src = "if (a) b; else if (c = d ? e : f ? g : h) i"
+    let tree = parse("a.js", src, ParseOptions {}).tree
+    let texts: Vec<str> = []
+    for id in 1u64..tree.len() {
+        if tree.node(id).kind is .If | .Conditional | .Assign { texts.push(tree.text(id, src).clone()) }
+    }
+    assert texts == ["f ? g : h", "d ? e : f ? g : h", "c = d ? e : f ? g : h", "if (c = d ? e : f ? g : h) i", src]
+}
+
 test "every pair of nested constructs stops at the limit" {
     // Each step leaves off where another expression can begin.
     let steps = [
         "(", "[", "[...", "({ a: ", "({ [", "({ a() { ", "({ get a() { ", "({ a = ", "({ ...", "a => ", "a => { ", "async a => ", "(a = ",
         "async (a = ", "(function () { ", "(function (a = ", "(function ({ a = ", "(function ([a = ", "(function ({ [", "function* a(b = ",
-        "a(", "a[", "a?.[", "new a(", "`$${", "a`$${", "a ? ", "a ? b : ", "- (", "++a[", "a ** (", "a = ", "a ||= ", "import(",
+        "a(", "a[", "a?.[", "new a(", "`$${", "a`$${", "a ? ", "[a ? b : ", "- (", "++a[", "a ** (", "[a = ", "[a ||= ", "import(",
     ]
     for a in steps {
         for b in steps {
             assert parse("a.js", "$a$b".repeat(600u64), ParseOptions {}).diagnostics[0u64].code == "BD_JS_LIMIT"
         }
+    }
+}
+
+test "chains of any length fit" {
+    assert show_expression("a = [b] = c ? d : e += f ? (g) : h => i") ==
+        "(Assign:Eq a (Assign:Eq (ArrayPattern b) (Conditional c d (Assign:PlusEq e (Conditional f (Paren g) (Arrow _ (Params h) i))))))"
+    for step in ["a = ", "a ||= ", "[a] = ", "a ? b : ", "a = b ? c : "] {
+        let chain = step.repeat(20000u64)
+        assert parse("a.js", "${chain}1", ParseOptions {}).diagnostics.is_empty()
+        assert parse("a.js", "$chain{ a = 1 }", ParseOptions {}).diagnostics[0u64].code == "BD_JS_SYNTAX"
+        let nested = "(${step.repeat(9u64)}"
+        assert parse("a.js", nested.repeat(600u64), ParseOptions {}).diagnostics[0u64].code == "BD_JS_LIMIT"
     }
 }
 

@@ -25,7 +25,7 @@ const BINARY = ['+', '-', '*', '/', '%', '**', '<', '>', '<=', '>=', '==', '!=',
 const ASSIGN = ['=', '=', '=', '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=', '&=', '|=', '^=', '&&=', '||=', '??='];
 const UNARY = ['!', '~', '+', '-', '++', '--', 'typeof ', 'void ', 'delete ', 'await ', 'new ', 'yield ', 'yield* '];
 
-export function program(seed, module) {
+export function program(seed, module, jsx = false) {
   const r = random(seed);
   const { pick, chance, count } = r;
   const wild = seed % 2 === 1;
@@ -123,10 +123,28 @@ export function program(seed, module) {
     return Array.from({ length: 2 + count(4) }, () => `${name()} ${pick(chance(0.2) ? ['**'] : operators)} `).join('') + name();
   }
 
+  function element() {
+    if (--budget < 0) return '<a/>';
+    // Hyphens can repeat, and anything that continues a name can follow one.
+    const odd = () => `a${Array.from({ length: 1 + count(4) }, () => pick(['-', '-', '--', '1', 'b', '\u0661', '\u0300', '\u00b7', '\u200c', '\u{20bb7}', '\u{e0100}', ...(wild ? ['-\\u0031'] : [])])).join('')}`;
+    const word = () => pick(['a', 'b-c', 'if', 'x', 'd:e', 'Menu.Item', 'b-2', odd(), odd()]);
+    const space = () => pick(['', '', ' ', '\n', wild ? '/* c */' : ' ']);
+    const holder = () => `{${gap()}${expr()}}`;
+    const value = () => pick([() => pick(['"\\"', "'\n>{'", '""']), holder, holder, element])();
+    const attribute = () => ` ${pick([
+      () => word().replace('.', ':'), () => `${word().replace('.', '-')}${space()}=${space()}${value()}`, () => `{...${expr()}}`,
+    ])()}`;
+    const open = chance(0.2) ? '' : `${word()}${many(2, attribute, space())}`;
+    if (open && chance(0.3)) return `<${open}${space()}/>`;
+    const child = () => pick([holder, element, () => '{}', () => '{/* } */}', () => pick(['text', ' ', "\n it's // \\ &lt; \n", '"', 'π😀', ...(wild ? ['>', '}'] : [])])])();
+    const close = wild && chance(0.1) ? word() : /^[^\s{]*/.exec(open)[0];
+    return `<${open}${open ? space() : ''}>${many(3, child)}<${space()}/${space()}${close}${space()}>`;
+  }
+
   function expr() {
     if (--budget < 0) return chance(0.5) ? name() : literal();
     return gap() + pick([
-      name, name, literal, chain,
+      name, name, literal, chain, ...(jsx ? [element, element, element] : []),
       () => `${operand()} ${pick(BINARY)} ${operand()}`, () => `${operand()}${pick(BINARY)}${operand()}`,
       unary, () => `${target()}${wild ? gap() : ''}${pick(['++', '--'])}`,
       () => `(${expr()})`, () => `(${expr()}, ${expr()})`,

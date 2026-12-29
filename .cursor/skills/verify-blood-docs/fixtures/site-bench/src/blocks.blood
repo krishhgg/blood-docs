@@ -1,0 +1,220 @@
+/// The parts that sections are made of, as Markdown and as the HTML they must become.
+/// `@i` stands for the page number and `@n` for the section number.
+namespace bdocs.site_bench
+
+priv struct Snippet {
+    /// The text after the opening fence.
+    priv info: str,
+    priv text: str,
+    /// The whole HTML, with every color. It is written out here and never made by the compiler, so
+    /// a change to the highlighter must also be made and read here.
+    priv html: str,
+}
+
+/// Code in the languages that the Kubernetes and MDN docs use most. The compiler colors all of
+/// them but HTML.
+priv fn snippets() -> Vec<Snippet> {
+    [
+        Snippet {
+            info: "js title=\"send-@n.js\" {2}",
+            text: r#"// Send one record and wait for its position.
+import { connect } from "kestrel";
+
+const client = await connect({ host: "localhost", port: 7400 });
+try {
+  const answer = await client.send("orders-@i", { id: @n, total: 1890 });
+  if (answer.position > @i) {
+    console.log(`stored at ${answer.position}`);
+  }
+} finally {
+  await client.close();
+}
+"#,
+            html: r#"<figure class="bdocs-figure"><figcaption>send-@n.js</figcaption><pre class="bdocs-code"><code class="language-js"><span class="bdocs-line"><span class="tok-cmt">// Send one record and wait for its position.</span>
+</span><span class="bdocs-line bdocs-line-hl"><span class="tok-kw">import</span> { connect } <span class="tok-kw">from</span> <span class="tok-str">&quot;kestrel&quot;</span>;
+</span><span class="bdocs-line">
+</span><span class="bdocs-line"><span class="tok-kw">const</span> client = <span class="tok-kw">await</span> <span class="tok-fn">connect</span>({ host: <span class="tok-str">&quot;localhost&quot;</span>, port: <span class="tok-num">7400</span> });
+</span><span class="bdocs-line"><span class="tok-kw">try</span> {
+</span><span class="bdocs-line">  <span class="tok-kw">const</span> answer = <span class="tok-kw">await</span> client.<span class="tok-fn">send</span>(<span class="tok-str">&quot;orders-@i&quot;</span>, { id: <span class="tok-num">@n</span>, total: <span class="tok-num">1890</span> });
+</span><span class="bdocs-line">  <span class="tok-kw">if</span> (answer.<span class="tok-prop">position</span> &gt; <span class="tok-num">@i</span>) {
+</span><span class="bdocs-line">    console.<span class="tok-fn">log</span>(<span class="tok-str">`stored at ${answer.position}`</span>);
+</span><span class="bdocs-line">  }
+</span><span class="bdocs-line">} <span class="tok-kw">finally</span> {
+</span><span class="bdocs-line">  <span class="tok-kw">await</span> client.<span class="tok-fn">close</span>();
+</span><span class="bdocs-line">}
+</span></code></pre></figure>
+"#,
+        },
+        Snippet {
+            info: "yaml",
+            text: r#"# One writer and two readers for the orders of shop @i.
+stream: orders-@i
+storage:
+  size: 512
+  keep: 30
+  compress: true
+readers:
+  - name: billing-@n
+    limit: 200
+    timeout: "15s"
+  - name: shipping-@n
+    limit: 50
+    timeout: "60s"
+"#,
+            html: r#"<pre class="bdocs-code"><code class="language-yaml"><span class="tok-cmt"># One writer and two readers for the orders of shop @i.</span>
+<span class="tok-prop">stream</span>: orders-@i
+<span class="tok-prop">storage</span>:
+  <span class="tok-prop">size</span>: <span class="tok-num">512</span>
+  <span class="tok-prop">keep</span>: <span class="tok-num">30</span>
+  <span class="tok-prop">compress</span>: <span class="tok-const">true</span>
+<span class="tok-prop">readers</span>:
+  - <span class="tok-prop">name</span>: billing-@n
+    <span class="tok-prop">limit</span>: <span class="tok-num">200</span>
+    <span class="tok-prop">timeout</span>: <span class="tok-str">&quot;15s&quot;</span>
+  - <span class="tok-prop">name</span>: shipping-@n
+    <span class="tok-prop">limit</span>: <span class="tok-num">50</span>
+    <span class="tok-prop">timeout</span>: <span class="tok-str">&quot;60s&quot;</span>
+</code></pre>
+"#,
+        },
+        Snippet {
+            info: "sh",
+            text: r#"# Start with a small limit and watch the log.
+export KESTREL_HOME="/var/lib/kestrel"
+kestrel create orders-@i --size 512 --keep 30
+kestrel send --stream orders-@i --limit @n < records.txt | tee out.log
+if grep "refused" out.log; then
+  echo "raise the limit and send the rest again"
+  kestrel send --stream orders-@i --limit 200 --resume
+fi
+kestrel stats orders-@i --every 60
+"#,
+            html: r#"<pre class="bdocs-code"><code class="language-sh"><span class="tok-cmt"># Start with a small limit and watch the log.</span>
+<span class="tok-kw">export</span> KESTREL_HOME=<span class="tok-str">&quot;/var/lib/kestrel&quot;</span>
+kestrel create orders-<span class="tok-num">@i</span> --size <span class="tok-num">512</span> --keep <span class="tok-num">30</span>
+kestrel send --stream orders-<span class="tok-num">@i</span> --limit <span class="tok-num">@n</span> &lt; records.<span class="tok-prop">txt</span> | tee out.<span class="tok-prop">log</span>
+<span class="tok-kw">if</span> grep <span class="tok-str">&quot;refused&quot;</span> out.<span class="tok-prop">log</span>; <span class="tok-kw">then
+  echo</span> <span class="tok-str">&quot;raise the limit and send the rest again&quot;</span>
+  kestrel send --stream orders-<span class="tok-num">@i</span> --limit <span class="tok-num">200</span> --resume
+<span class="tok-kw">fi</span>
+kestrel stats orders-<span class="tok-num">@i</span> --every <span class="tok-num">60</span>
+</code></pre>
+"#,
+        },
+        Snippet {
+            info: "html",
+            text: r#"<form action="/orders/@i" method="post">
+  <label for="amount-@n">Amount</label>
+  <input id="amount-@n" name="amount" type="number" min="1" required>
+  <label for="note-@n">Note for the driver</label>
+  <textarea id="note-@n" name="note" rows="3"></textarea>
+  <p class="hint">Orders before noon arrive on the same day.</p>
+  <button type="submit">Send the order</button>
+</form>
+"#,
+            html: r#"<pre class="bdocs-code"><code class="language-html">&lt;form action=&quot;/orders/@i&quot; method=&quot;post&quot;&gt;
+  &lt;label for=&quot;amount-@n&quot;&gt;Amount&lt;/label&gt;
+  &lt;input id=&quot;amount-@n&quot; name=&quot;amount&quot; type=&quot;number&quot; min=&quot;1&quot; required&gt;
+  &lt;label for=&quot;note-@n&quot;&gt;Note for the driver&lt;/label&gt;
+  &lt;textarea id=&quot;note-@n&quot; name=&quot;note&quot; rows=&quot;3&quot;&gt;&lt;/textarea&gt;
+  &lt;p class=&quot;hint&quot;&gt;Orders before noon arrive on the same day.&lt;/p&gt;
+  &lt;button type=&quot;submit&quot;&gt;Send the order&lt;/button&gt;
+&lt;/form&gt;
+</code></pre>
+"#,
+        },
+        Snippet {
+            info: "json",
+            text: r#"{
+  "stream": "orders-@i",
+  "position": @n,
+  "record": {
+    "id": 4711,
+    "customer": "c-@i-@n",
+    "items": [
+      { "sku": "tea-250", "count": 2, "price": 890 },
+      { "sku": "cup-300", "count": 1, "price": 1450 }
+    ],
+    "paid": true
+  }
+}
+"#,
+            html: r#"<pre class="bdocs-code"><code class="language-json">{
+  <span class="tok-prop">&quot;stream&quot;</span>: <span class="tok-str">&quot;orders-@i&quot;</span>,
+  <span class="tok-prop">&quot;position&quot;</span>: <span class="tok-num">@n</span>,
+  <span class="tok-prop">&quot;record&quot;</span>: {
+    <span class="tok-prop">&quot;id&quot;</span>: <span class="tok-num">4711</span>,
+    <span class="tok-prop">&quot;customer&quot;</span>: <span class="tok-str">&quot;c-@i-@n&quot;</span>,
+    <span class="tok-prop">&quot;items&quot;</span>: [
+      { <span class="tok-prop">&quot;sku&quot;</span>: <span class="tok-str">&quot;tea-250&quot;</span>, <span class="tok-prop">&quot;count&quot;</span>: <span class="tok-num">2</span>, <span class="tok-prop">&quot;price&quot;</span>: <span class="tok-num">890</span> },
+      { <span class="tok-prop">&quot;sku&quot;</span>: <span class="tok-str">&quot;cup-300&quot;</span>, <span class="tok-prop">&quot;count&quot;</span>: <span class="tok-num">1</span>, <span class="tok-prop">&quot;price&quot;</span>: <span class="tok-num">1450</span> }
+    ],
+    <span class="tok-prop">&quot;paid&quot;</span>: <span class="tok-const">true</span>
+  }
+}
+</code></pre>
+"#,
+        },
+    ]
+}
+
+priv const TABLE: str = r#"| Setting | Default | Meaning |
+|---|---:|---|
+| `size` | @i | Bytes in one segment |
+| `wait` | @n | Seconds before an empty answer |
+| `keep` | 30 | Days until a segment is removed |
+
+"#
+
+priv const TABLE_HTML: str = r#"<div class="bdocs-scroll"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th style="text-align:right">Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>size</code></td>
+<td style="text-align:right">@i</td>
+<td>Bytes in one segment</td>
+</tr>
+<tr>
+<td><code>wait</code></td>
+<td style="text-align:right">@n</td>
+<td>Seconds before an empty answer</td>
+</tr>
+<tr>
+<td><code>keep</code></td>
+<td style="text-align:right">30</td>
+<td>Days until a segment is removed</td>
+</tr>
+</tbody>
+</table></div>
+"#
+
+/// `@far` stands for the address of another page.
+priv const LIST: str = r#"### Details of step @n
+
+- Open the **settings** file of page @i.
+- Change `size` to @n.
+  - Smaller files are removed sooner.
+- Restart the server and [compare](@far).
+
+"#
+
+priv const LIST_HTML: str = r#"<h3 id="details-of-step-@n">Details of step @n</h3>
+<ul>
+<li>Open the <strong>settings</strong> file of page @i.</li>
+<li>Change <code>size</code> to @n.
+<ul>
+<li>Smaller files are removed sooner.</li>
+</ul>
+</li>
+<li>Restart the server and <a href="@far">compare</a>.</li>
+</ul>
+"#
+
+priv const QUOTE: str = "> A segment that is still open is never removed, whatever its age.\n\n"
+priv const QUOTE_HTML: str = "<blockquote>\n<p>A segment that is still open is never removed, whatever its age.</p>\n</blockquote>\n"

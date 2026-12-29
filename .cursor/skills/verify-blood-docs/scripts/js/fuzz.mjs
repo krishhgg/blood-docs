@@ -1,8 +1,10 @@
-// Compares bdocs.js with Acorn on random programs. Prints the seed of every mismatch. V8 settles
-// programs that only one of them accepts, or Babel those with `using`. Where it sides with bdocs.js, `acornAlone` counts them.
+// Compares bdocs.js with Acorn on random programs. Prints the seed of every mismatch. V8,
+// or Babel for JSX and `using`, settles programs that only one of them accepts. Where it sides
+// with bdocs.js, `acornAlone` counts them.
 // Every tree is then damaged once, to prove that the comparison notices.
 // Usage: node fuzz.mjs <driver> [first seed] [seeds]
-// Each seed gives four inputs: a program as a module and as a script, and a mutation of each.
+// Each seed gives six inputs: a program as a module, as a script and as a module with JSX, and a
+// mutation of each.
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import path from 'node:path';
@@ -15,11 +17,14 @@ import { uncheckedBy } from './unchecked.mjs';
 const require = createRequire(path.resolve(process.env.NODE_MODULES, 'x.js'));
 const acorn = require('acorn');
 const babel = require('@babel/parser');
+const withJsx = acorn.Parser.extend(require('acorn-jsx')());
 const [binary, first = '1', seeds = '20000'] = process.argv.slice(2);
 
-function inReference({ mode, src }) {
+// This V8 cannot read JSX or `using`, so Babel judges those. Babel and Acorn refuse characters above
+// U+FFFF in a JSX name, which the specification allows, so similar ones stand in for them.
+function secondOpinion({ mode, src }) {
   try {
-    if (/\busing\b/.test(src)) return !!babel.parse(src, { sourceType: mode === 'm' ? 'module' : 'script' });
+    if (mode === 'mx' || /\busing\b/.test(src)) return !!babel.parse(mode === 'mx' ? src.replaceAll('\u{20bb7}', '\u5409').replaceAll('\u{e0100}', '\u0300') : src, { sourceType: mode === 's' ? 'script' : 'module', plugins: mode === 'mx' ? ['jsx'] : [] });
     return !!(mode === 'm' ? new vm.SourceTextModule(src) : new vm.Script(src));
   } catch {
     return false;
@@ -31,18 +36,18 @@ function check(index, total) {
   const problems = [];
   const inputs = [];
   for (let seed = +first + index; seed < +first + +seeds; seed += total) {
-    for (const mode of ['m', 's']) {
-      const src = program(seed, mode === 'm');
+    for (const mode of ['m', 's', 'mx']) {
+      const src = program(seed, mode !== 's', mode === 'mx');
       inputs.push({ seed, mode, src }, { seed, mode, src: mutate(src, seed), mutated: true });
     }
   }
   run(binary, inputs).forEach((line, i) => {
     const input = inputs[i];
     const accepted = !line.startsWith('!');
-    const sourceType = input.mode === 'm' ? 'module' : 'script';
+    const sourceType = input.mode === 's' ? 'script' : 'module';
     let ast, error;
     try {
-      ast = acorn.parse(input.src, { ecmaVersion: 'latest', sourceType, preserveParens: true });
+      ast = (input.mode === 'mx' ? withJsx : acorn.Parser).parse(input.src, { ecmaVersion: 'latest', sourceType, preserveParens: true });
     } catch (e) { error = e.message; }
     counts.inputs++;
     let found = null;
@@ -57,7 +62,7 @@ function check(index, total) {
       }
     }
     else if (accepted && uncheckedBy(error)) return counts.unchecked++;
-    else if (accepted !== !!ast && accepted === inReference(input)) return counts.acornAlone++;
+    else if (accepted !== !!ast && accepted === secondOpinion(input)) return counts.acornAlone++;
     else if (accepted !== !!ast) found = `ours: ${accepted ? 'accepted' : line} | acorn: ${error ?? 'accepted'}`;
     if (found) {
       counts.mismatches++;
