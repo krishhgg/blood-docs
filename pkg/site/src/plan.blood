@@ -7,6 +7,7 @@ priv struct ScopeShell {
     /// From the end of the page's own metadata to the start of the sidebar's entries.
     priv masthead: str,
     priv footer: str,
+    priv has_sidebar: bool,
     priv sidebar: Sidebar,
 }
 
@@ -66,7 +67,7 @@ priv fn shared_hash(
 ) -> bdocs.core.ContentHash {
     let buf = std.bytes.Bytes.new()
     // Bump the version when the markup in shell.blood changes.
-    hash_text(mut buf, "bdocs.site.shell.v2")
+    hash_text(mut buf, "bdocs.site.shell.v3")
     hash_text(mut buf, "$config")
     for shell in shells {
         hash_text(mut buf, shell.opening)
