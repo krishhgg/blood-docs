@@ -45,6 +45,11 @@ test "settings without an effect are named once per section, and only when they 
         "3:2 BD_CFG_NO_EFFECT rss has no effect yet",
         "8:1 BD_CFG_NO_EFFECT search.mode, search.max_results have no effect yet",
     ]
+    let groups = "nav = { sidebar = [{ title = \"A\", icon = \"a\" }, { title = \"B\", icon = \"b\" }] }\n[theme]\nzero_js_reading = true\n"
+    assert problems("blood-docs.toml", groups)? == [
+        "1:35 BD_CFG_NO_EFFECT nav.sidebar.icon has no effect yet",
+        "3:1 BD_CFG_NO_EFFECT theme.zero_js_reading has no effect yet",
+    ]
     assert problems("blood-docs.json", "{\"seo\": {\"sitemap\": true, \"sitmap\": true}, \"plugins\": [{\"name\": \"a\", \"options\": {\"any\": 1}}]}")? == [
         "1:27 BD_CFG_UNKNOWN_KEY unknown key 'seo.sitmap', so it changes nothing | did you mean 'sitemap'?",
         "1:2 BD_CFG_NO_EFFECT seo has no effect yet",
