@@ -29,7 +29,7 @@ priv fn page_problem(corpus: Corpus, document: str, i: u64) -> Option<str> {
     let title = title_html(corpus, i)
     let out = std.text.Builder.new()
     out.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
-    out.push_str("<title>$title · $SITE_TITLE</title><meta name=\"description\" content=\"What page $i covers.\">")
+    out.push_str("<title>$title · $SITE_TITLE</title><meta name=\"description\" content=\"${lead(corpus, i)}\">")
     out.push_str("<link rel=\"stylesheet\" href=\"$BASE/$STYLESHEET\"><link rel=\"icon\" href=\"data:,\"></head>\n")
     out.push_str("<body><a class=\"bdocs-skip\" href=\"#bdocs:content\">Skip to content</a>\n")
     out.push_str("<header class=\"bdocs-top\"><a class=\"bdocs-brand\" href=\"$BASE/\">$SITE_TITLE</a>")
@@ -39,11 +39,11 @@ priv fn page_problem(corpus: Corpus, document: str, i: u64) -> Option<str> {
     out.push_str("${sidebar_html(corpus, i)}</nav>\n")
     if corpus.outlines[i] {
         out.push_str("<nav class=\"bdocs-outline\" aria-label=\"On this page\"><details><summary>On this page</summary><p class=\"bdocs-outline-title\">On this page</p><ol>")
-        for n in 1u64..corpus.sections[i] + 1u64 { out.push_str(outline_entry(i, n)) }
+        for n in 1u64..corpus.sections[i] + 1u64 { out.push_str(outline_entry(corpus, i, n)) }
         out.push_str("</ol></details></nav>\n")
     }
     out.push_str("<main id=\"bdocs:content\" tabindex=\"-1\">${trail_html(corpus, i)}<article>")
-    out.push_str("<h1>$title</h1>\n<p class=\"bdocs-lead\">What page $i covers.</p>\n")
+    out.push_str("<h1>$title</h1>\n<p class=\"bdocs-lead\">${lead(corpus, i)}</p>\n")
     out.push_str(article_html(corpus, i, true))
     out.push_str(page_end(corpus, i))
     let problem = difference(document, out.finish())
@@ -134,9 +134,9 @@ priv fn trail_html(corpus: Corpus, i: u64) -> str {
     out.finish()
 }
 
-priv fn outline_entry(i: u64, n: u64) -> str {
+priv fn outline_entry(corpus: Corpus, i: u64, n: u64) -> str {
     let below = if block_of(i, n) == .List { "<ol><li><a href=\"#details-of-step-$n\">Details of step $n</a></li></ol>" } else { "" }
-    "<li><a href=\"#${heading_id(n)}\">${heading_text(n)}</a>$below</li>"
+    "<li><a href=\"#${heading_id(corpus, i, n)}\">${heading_text(corpus, i, n)}</a>$below</li>"
 }
 
 /// The page's own HTML. Links lead to the finished pages, or else stay as the author wrote them,
@@ -151,16 +151,27 @@ priv fn article_html(corpus: Corpus, i: u64, published: bool) -> str {
     for n in 1u64..corpus.sections[i] + 1u64 {
         let to = distant(i, n, total)
         let far = if published { "${page_href(to)}${if n % 3u64 == 1u64 { "#step-1" } else { "" }}" } else { section_target(i, n, total) }
-        let heading = heading_text(n).replace("limit-$n", "<code>limit-$n</code>")
-        let text = prose(i, n).replace("`limit`", "<code>limit</code>").replace("*zero*", "<em>zero</em>").replace("**restart**", "<strong>restart</strong>")
-        out.push_str("<h2 id=\"${heading_id(n)}\">$heading</h2>\n<p>Note $i.$n, revision ${corpus.revisions[i]}. ")
-        out.push_str("See <a href=\"$far\">page $to</a>. $text</p>\n")
+        let heading = heading_text(corpus, i, n).replace("limit-$n", "<code>limit-$n</code>")
+        let text = code_html(prose(corpus, i, n)).replace("*zero*", "<em>zero</em>").replace("**restart**", "<strong>restart</strong>")
+        out.push_str("<h2 id=\"${heading_id(corpus, i, n)}\">$heading</h2>\n<p>Note $n, revision ${corpus.revisions[i]}. ")
+        out.push_str("See <a href=\"$far\">${link_text(corpus, i, n)}</a>. $text</p>\n")
         out.push_str(match block_of(i, n) {
-            .Code { index } => fill(codes[index].html, i, n),
-            .Table => fill(TABLE_HTML, i, n),
-            .List => fill(LIST_HTML, i, n).replace("@far", if published { page_href(distant(i, n + 1u64, total)) } else { list_target(i, n, total) }),
+            .Code { index } => fill(corpus, codes[index].html, i, n),
+            .Table => fill(corpus, TABLE_HTML, i, n),
+            .List => fill(corpus, LIST_HTML, i, n).replace("@far", if published { page_href(distant(i, n + 1u64, total)) } else { list_target(i, n, total) }),
             .Quote => QUOTE_HTML.clone(),
         })
+    }
+    out.finish()
+}
+
+/// Turns backticks into tags.
+priv fn code_html(text: str) -> str {
+    let out = std.text.Builder.new()
+    let is_code = false
+    for part in text.split("`") {
+        out.push_str(if is_code { "<code>$part</code>" } else { part.clone() })
+        is_code = !is_code
     }
     out.finish()
 }
@@ -182,7 +193,7 @@ priv fn visible_text(markup: str) -> str {
 priv fn wanted_headings(corpus: Corpus, i: u64) -> Vec<(u64, str, str)> {
     let out: Vec<(u64, str, str)> = []
     for n in 1u64..corpus.sections[i] + 1u64 {
-        out.push((2u64, heading_id(n), heading_text(n)))
+        out.push((2u64, heading_id(corpus, i, n), heading_text(corpus, i, n)))
         if block_of(i, n) == .List { out.push((3u64, "details-of-step-$n", "Details of step $n")) }
     }
     out
@@ -223,7 +234,7 @@ priv fn wanted_links(corpus: Corpus, i: u64) -> Vec<WantedLink> {
         let address = encoded(published_folder(to))
         let bare = if to == 0u64 { "/" } else { address[0u64..address.len() - 1u64].clone() }
         out.push(WantedLink {
-            text: "page $to", target: section_target(i, n, total), kind: .InternalPage,
+            text: link_text(corpus, i, n), target: section_target(i, n, total), kind: .InternalPage,
             route: .Some(if n % 3u64 == 2u64 { bare } else { file_route(to) }),
             reference: if n % 3u64 == 2u64 { .Some("far-$n") } else { .None },
         })
@@ -252,7 +263,7 @@ priv const OPTIONS_HASH: str = "ac66ba5d9c2d06a3"
 priv fn compiled_problem(corpus: Corpus, i: u64, page: bdocs.compiler.CompiledPage, summary: bdocs.site.PageSummary) -> Option<str> {
     let source = corpus.sources[i]
     let matter = bdocs.core.Frontmatter {
-        title: .Some(corpus.titles[i].clone()), description: .Some("What page $i covers."), toc: corpus.outlines[i],
+        title: .Some(corpus.titles[i].clone()), description: .Some("${lead(corpus, i)}"), toc: corpus.outlines[i],
         slug: if has_slug(i) { .Some("/short/$i") } else { .None },
         sidebar_position: if slot_of(i) != 0u64 { .Some((folder_size(i) - slot_of(i)).to_i64()) } else { .None },
     }

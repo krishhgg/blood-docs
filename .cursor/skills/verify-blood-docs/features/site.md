@@ -124,16 +124,25 @@ Each line shows the first run by itself, then the median, fastest and slowest of
 |---|---|---|---|---|
 | Pages | 10,000 | 1,792 | 14,826 | 227 |
 | Mean page size | 9.9 KB | 9.4 KB | 4.2 KB | 17.8 KB |
-| Share of code | 25% | 6% | 18% | 44% |
-| Internal links per page | 15.6 | 5.3 | 13.0 | 11.6 |
-| Headings per page | 13.6 | 7.3 | 7.3 | 12.2 |
+| Share of code | 24% | 6% | 18% | 44% |
+| Internal links per page | 14.6 | 5.3 | 13.0 | 11.6 |
+| Headings per page | 12.6 | 7.3 | 7.3 | 12.2 |
 | Headings that repeat an earlier one | 17% | 26% | 2% | none |
 | Headings with inline code | 9% | 12% | 1% | 11% |
 | Largest folder | 500 pages | 527 pages | one page per folder | 49 pages |
+| Different words, as search counts them | 40,618 | 29,392 | 105,398 | 14,594 |
+| Different words on a page, mean and median | 236 and 145 | 240 and 131 | 186 and 133 | 442 and 372 |
+| Words on a page, mean and median | 1,568 and 350 | 1,504 and 290 | 605 and 318 | 2,701 and 1,396 |
+| Words that only one page has | 54% | 53% | 56% | 52% |
+| Text made of the 10, 100 and 1,000 most common words | 21, 57 and 89% | 20, 51 and 86% | 16, 41 and 76% | 13, 43 and 81% |
 
-The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The run fails when page sizes, the share of code or the number of internal links leave this shape.
+The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The first row about words comes from the index of `pkg/search`. The other four come from one script that splits the Markdown in nearly the same way, for MDN on 10,000 pages picked at random.
 
-The pages are simpler than real ones in some ways. They have no raw HTML, no H1 and no H4 to H6. Their text and headings are ASCII and use only a few hundred different words, so a search index built from them is smaller than a real one. Frontmatter is short and folders are at most two deep.
+The run fails when page sizes, the share of code or the number of internal links leave this shape. It also fails when the first file of the search index reaches 180,000 bytes, from where a build warns, or when 10,000 pages have fewer than 25,000 or more than 45,000 different words.
+
+`words.blood` makes up the words, so nothing is copied from those sites. 36 little English words hold the sentences together. A common word is half as likely as one with half its rank, and rare words get rare faster than that, which gives as many words on one page only as real text has. Each page has its own words and uses some of them often. About one word in twelve is a name: camelCase, snake_case, a flag, an error code, a dotted name or a word with accents. Names in code, headings, titles and links use the same words.
+
+The pages are simpler than real ones in some ways. They have no raw HTML, no H1 and no H4 to H6. Their headings are ASCII. The sentences have no meaning, so they are of no use to judge ranking. Frontmatter is short and folders are at most two deep.
 
 **The check.** It runs outside the clock and covers every page, not a sample. `expect.blood` works out what a page must be from the corpus and never calls `bdocs.site`. The colored HTML of the five code snippets is written out in `blocks.blood`.
 

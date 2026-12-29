@@ -1,0 +1,142 @@
+/// The words of the benchmark site. They are made up, but they are as many, as long and as unevenly
+/// spread as in real documentation. `features/site.md` compares the numbers.
+namespace bdocs.site_bench
+
+/// The most common words are in here already. The others are made when they are needed.
+priv const KEPT_WORDS: u64 = 8192u64
+
+priv const LITTLE_WORDS: [str; 36] = [
+    "the", "a", "to", "of", "and", "is", "in", "for", "that", "you", "it", "can", "with", "on", "this", "are", "be", "by",
+    "as", "or", "an", "not", "from", "when", "if", "your", "at", "use", "will", "which", "one", "has", "set", "all", "more", "its",
+]
+priv const STARTS: [str; 45] = [
+    "b", "c", "d", "f", "g", "h", "l", "m", "n", "p", "r", "s", "t", "v", "w", "b", "c", "d", "f", "g", "h", "l", "m", "n", "p", "r", "s", "t", "v",
+    "w", "br", "cl", "cr", "dr", "fl", "gr", "pl", "pr", "st", "str", "tr", "sh", "ch", "qu", "sp",
+]
+priv const VOWELS: [str; 12] = ["a", "e", "i", "o", "u", "a", "e", "i", "o", "ea", "ou", "ai"]
+priv const ENDS: [str; 12] = ["", "n", "r", "l", "s", "t", "m", "ck", "nd", "st", "x", "ng"]
+priv const SUFFIXES: [str; 12] = ["ing", "ed", "er", "s", "ion", "able", "ly", "ment", "al", "ity", "ive", "ful"]
+
+/// A number that looks random and depends on nothing but these three.
+@overflow(wrap)
+priv fn roll(a: u64, b: u64, c: u64) -> u64 {
+    let x = (a * 0x9E37_79B9_7F4A_7C15u64) ^ ((b + 0x632B_E59B_D9B4_E019u64) * 0xD6E8_FEB8_6659_FD93u64) ^ ((c + 0x2545_F491_4F6C_DD1Du64) * 0xA076_1D64_78BD_642Fu64)
+    x = (x ^ (x >> 32u64)) * 0xFF51_AFD7_ED55_8CCDu64
+    x = (x ^ (x >> 32u64)) * 0xC4CE_B9FE_1A85_EC53u64
+    x ^ (x >> 32u64)
+}
+
+/// Turns a roll into a rank. Each power of two up to `2^common` is as likely as any other, so a word
+/// is half as common as one with half its rank. After that, words get rare much faster: about half of
+/// all the words of the site are on one page only, as in the real ones.
+priv fn rank_of(rolled: u64, common: u64) -> u64 {
+    let power = rolled % common
+    if power == common - 1u64 {
+        let more = rolled >> 40u64
+        while power < 17u64 && more % 2u64 == 0u64 {
+            more = more >> 1u64
+            power += 1u64
+        }
+    }
+    (1u64 << power) + (rolled >> 8u64) % (1u64 << power)
+}
+
+/// The word with this rank, in small ASCII letters.
+priv fn make_word(rank: u64) -> str {
+    let left = roll(rank, 1u64, 7u64)
+    let out = std.text.Builder.new()
+    let parts = if rank < 6000u64 { 2u64 } else { 3u64 }
+    for k in 0u64..parts {
+        out.push_str(STARTS[left % 45u64])
+        out.push_str(VOWELS[left / 45u64 % 12u64])
+        if k == parts - 1u64 || left / 6480u64 % 6u64 == 0u64 { out.push_str(ENDS[left / 540u64 % 12u64]) }
+        left /= 38_880u64
+    }
+    if rank >= 256u64 && left % 4u64 == 0u64 { out.push_str(SUFFIXES[left / 4u64 % 12u64]) }
+    out.finish()
+}
+
+priv fn word(corpus: Corpus, rank: u64) -> str { if rank < KEPT_WORDS { corpus.words[rank].clone() } else { make_word(rank) } }
+
+priv fn capital(word: str) -> str { "${std.text.ascii_upper_str(word[0u64..1u64].clone())}${word[1u64..word.len()]}" }
+
+/// `readRecords`, the only kind of name that every language in the snippets allows.
+priv fn camel_name(corpus: Corpus, rank: u64) -> str {
+    let made = roll(rank, 2u64, 9u64)
+    "${word(corpus, rank_of(made, 11u64))}${capital(word(corpus, rank_of(roll(made, 0u64, 0u64), 11u64)))}"
+}
+
+/// A name in the text: camelCase, snake_case, a flag, an error code, a dotted name or a word with
+/// accents, which is the only one that does not stand for code.
+priv fn text_name(corpus: Corpus, rank: u64) -> str {
+    let made = roll(rank, 3u64, 9u64)
+    let first = word(corpus, rank_of(made, 11u64))
+    let second = word(corpus, rank_of(roll(made, 0u64, 0u64), 11u64))
+    match rank % 10u64 {
+        0u64 | 1u64 | 2u64 | 3u64 => "`${camel_name(corpus, rank)}`",
+        4u64 | 5u64 => "`${first}_$second`",
+        6u64 => "`--$first-$second`",
+        7u64 => "`E${1000u64 + made % 900u64}`",
+        8u64 => "`$first.$second`",
+        _ => "${first.replace("e", "é").replace("o", "ö")}é",
+    }
+}
+
+/// One of the words that page `i` uses, the early ones more often. A longer page has more of them.
+priv fn page_rank(i: u64, rolled: u64, count: u64, common: u64) -> u64 {
+    let k = (rolled % count) * ((rolled >> 20u64) % count) / count
+    rank_of(roll(i, k, common), common)
+}
+
+priv fn page_words(i: u64) -> u64 { 20u64 + wanted_size(i) / 150u64 }
+priv fn page_word(corpus: Corpus, i: u64, rolled: u64) -> str { word(corpus, page_rank(i, rolled, page_words(i), 12u64)) }
+priv fn page_name_rank(i: u64, rolled: u64) -> u64 { page_rank(i, rolled, page_words(i) / 3u64, 10u64) }
+
+priv fn sentence(corpus: Corpus, i: u64, n: u64, k: u64) -> str {
+    let out = std.text.Builder.new()
+    for at in 0u64..9u64 + roll(i, n, k) % 9u64 {
+        let rolled = roll(i, n, 1000u64 * k + at + 100u64)
+        let rest = rolled >> 8u64
+        let kind = rolled % 100u64
+        let next = if kind < 43u64 {
+            LITTLE_WORDS[(rest % 36u64) * ((rest >> 20u64) % 36u64) / 36u64].clone()
+        } else if kind < 92u64 {
+            page_word(corpus, i, rest)
+        } else {
+            text_name(corpus, page_name_rank(i, rest))
+        }
+        if at > 0u64 { out.push_str(" ") }
+        out.push_str(if at == 0u64 && next.is_ascii() && !next.starts_with("`") { capital(next) } else { next })
+    }
+    out.push_str(".")
+    out.finish()
+}
+
+/// Counts the words of the site as search does, and the first file of its index, which is what a browser
+/// loads before it can answer. These fail the run when they leave the documented shape. Smaller sites have fewer words.
+priv fn describe_words(pages: [bdocs.compiler.CompiledPage], workers: u64, mut problems: Vec<str>) -> str needs { std.tasks.Tasks } {
+    let built = std.tasks.run_workers<Option<bdocs.search.IndexPart>>(workers) { w =>
+        let (from, to) = part(pages.len(), workers, w)
+        let docs = [bdocs.search.SearchDocument.from_compiled_page(pages[i], bdocs.search.PageOptions { page_id: page_path(i), route: page_href(i) }) for i in from..to]
+        (try bdocs.search.IndexPart.build(docs.view_of())).ok()
+    }
+    let parts: Vec<bdocs.search.IndexPart> = []
+    for made in move built { if move made is .Some(ready) { parts.push(ready) } }
+    let .Ok(index) = move try bdocs.search.Index.from_parts(move parts) else {
+        problems.push("the site has too many sections for search")
+        return ""
+    }
+    let words = index.term_count()
+    let saved = index.save_parallel(workers)
+    if index.page_count() != pages.len() || saved.sizes.root >= 180_000u64 { problems.push("the search index has ${index.page_count()} pages and a first file of ${saved.sizes.root} bytes") }
+    if pages.len() == 10_000u64 && (words < 25_000u64 || words > 45_000u64) { problems.push("$words different words") }
+    "search: $words different words, ${index.posting_count()} postings in ${index.section_count()} sections; ${saved.files.len()} files, the first one ${saved.sizes.root} bytes compressed\n"
+}
+
+/// Fills in the section number for `@n`, words of the page for `@w1` to `@w4` and names for `@c1` to `@c3`.
+priv fn fill(corpus: Corpus, text: str, i: u64, n: u64) -> str {
+    let out = text.replace("@n", "$n")
+    for k in 1u64..5u64 { if out.contains("@w$k") { out = out.replace("@w$k", page_word(corpus, i, roll(i, n, k))) } }
+    for k in 1u64..4u64 { if out.contains("@c$k") { out = out.replace("@c$k", camel_name(corpus, page_name_rank(i, roll(i, n, k + 9u64)))) } }
+    out
+}
