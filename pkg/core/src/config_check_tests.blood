@@ -127,8 +127,8 @@ test "the decoders read every key that is known" {
     check_decoder(true, "docs_group", "{\"navigation\": [{", "}]}", "navigation[0]", 0u64)
 }
 
-/// Fails when a field of the printed struct is missing from `shape`. `S { a: 1, b: T { c: 2 } }` has `a` and `b`.
-priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+/// The names of the fields of a printed struct. `S { a: 1, b: T { c: 2 } }` has `a` and `b`.
+priv fn field_names(shown: str) -> Vec<str> {
     let depth = 0u64
     let own = std.text.Builder.new()
     for c: u32 in shown.chars() {
@@ -137,8 +137,11 @@ priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
         if c == 123u32 || c == 91u32 { depth += 1u64 }
     }
     let fields = own.finish()
-    for field in fields.split(", ") {
-        let name = field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim()
+    [field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim().clone() for field in fields.split(", ")]
+}
+
+priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+    for name in field_names(shown) {
         if find_key(known_keys(shape), name, false).is_none() { std.test.fail_msg("$shape does not know '$name'") }
     }
 }
@@ -228,37 +231,59 @@ test "a hint names a key that is really close and works" {
     expect("docs.json", "{\"seo\": {\"indexing\": \"all\"}}", ["1:2 BD_CFG_NO_EFFECT seo has no effect yet"])?
 }
 
-/// Full names of the settings of `shape` that work in TOML, each kind of table once.
-priv fn working_settings(shape: str, prefix: str, mut seen: Set<str>, mut names: Vec<str>) {
+/// Full names of the settings of `shape`, each kind of table once, and whether they have an effect.
+priv fn settings_of(shape: str, prefix: str, is_used: bool, mut seen: Set<str>, mut found: Vec<(str, bool)>) {
     if shape == "item" {
-        for form in ["group", "item_link", "item_page"] { working_settings(form, prefix, mut seen, mut names) }
+        for form in ["group", "item_link", "item_page"] { settings_of(form, prefix, is_used, mut seen, mut found) }
         return
     }
     if !seen.insert(shape.clone()) { return }
-    let lists: Vec<str> = ["group", "item", "link", "version", "locale"]
+    let lists: Vec<str> = ["group", "item", "link", "version", "locale", "plugin"]
     for key in known_keys(shape) {
-        if key.json_only || key.state != .Works { continue }
+        if key.json_only || key.state is .Silent { continue }
         let name = "$prefix${key.name}"
+        let works = is_used && !(key.state is .NoEffect)
         let is_list = lists.contains(key.shape)
-        if key.shape.is_empty() || is_list { names.push(name.clone()) }
-        if !key.shape.is_empty() { working_settings(key.shape, "$name${if is_list { "[]" } else { "" }}.", mut seen, mut names) }
+        if key.shape.is_empty() || is_list { found.push((name.clone(), works)) }
+        if !key.shape.is_empty() { settings_of(key.shape, "$name${if is_list { "[]" } else { "" }}.", works, mut seen, mut found) }
     }
 }
 
-test "the reference names every setting that works, and its examples give no warning" {
+test "the reference has every setting and field, with its default, and its examples give no warning" {
     provide { std.sys.SystemFs } {
         let page = std.sys.Fs.read_text("docs/reference.md")?
-        let names: Vec<str> = []
+        let parts = page.split("\n## Frontmatter\n")
+        assert parts.len() == 2u64
+        let found: Vec<(str, bool)> = []
         let seen = Set.new<str>()
-        working_settings("root", "", mut seen, mut names)
-        assert names.contains("nav.sidebar[].items[].badge")
-        let missing = [n.clone() for n in names if !page.contains("`$n`")]
-        if !missing.is_empty() { std.test.fail_msg("docs/reference.md does not name $missing") }
+        settings_of("root", "", true, mut seen, mut found)
+        assert found.contains(("nav.sidebar[].items[].badge", true)) && found.contains(("mcp.port", false))
+        for (name, works) in found {
+            let rows = [line.clone() for line in parts[0u64].split("\n") if line.starts_with("| ") && line.split(" | ")[0u64].contains("`$name`")]
+            if rows.len() != 1u64 || rows[0u64].contains("No effect yet") == works { std.test.fail_msg("$name, which has ${if works { "an" } else { "no" }} effect: $rows") }
+        }
+        for field in field_names("${Frontmatter {}}") {
+            if field != "custom" && !parts[1u64].contains("| `$field` |") { std.test.fail_msg("no field $field") }
+        }
+
+        // Writing a default changes nothing.
+        let defaults = 0u64
+        for k in 0u64..2u64 {
+            for line in parts[k].split("\n") {
+                let cells = line.split(" | ")
+                if !line.starts_with("| `") || cells.len() != 4u64 || !cells[2u64].starts_with("`") || !cells[2u64].ends_with("`") || cells[0u64].contains("[]") { continue }
+                let setting = "${cells[0u64].split("`")[1u64]} = ${cells[2u64].split("`")[1u64]}"
+                let is_same = if k == 0u64 { parse_toml_config(setting)? == SiteConfig {} } else { split_and_parse_frontmatter("+++\n$setting\n+++\n")?.frontmatter == Frontmatter {} }
+                if !is_same { std.test.fail_msg("not the default: $setting") }
+                defaults += 1u64
+            }
+        }
+        assert defaults > 40u64
+
         let blocks = page.split("```toml\n")
         assert blocks.len() == 8u64
         for block in blocks[1u64..blocks.len()] {
-            let end = std.bytes.find(block, 0u64, block.len(), "```")
-            assert problems("blood-docs.toml", block[0u64..end])? == []
+            expect("blood-docs.toml", block[0u64..std.bytes.find(block, 0u64, block.len(), "```")], [])?
         }
     }
 }

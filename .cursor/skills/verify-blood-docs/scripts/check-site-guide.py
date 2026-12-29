@@ -13,7 +13,7 @@ env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 
 blocks = re.findall(r"^```(sh|text)\n(.*?)^```$", guide, re.M | re.S)
 assert blocks and guide.count("\n```") == 2 * len(blocks), "a block is neither sh nor text"
-where = work.resolve()
+where, links = work.resolve(), 0
 for i, (kind, text) in enumerate(blocks):
     if kind == "text":
         continue
@@ -26,4 +26,12 @@ for i, (kind, text) in enumerate(blocks):
         assert done.stdout == blocks[i + 1][1], f"expected:\n{blocks[i + 1][1]}"
     else:
         assert done.returncode == 0 and "error" not in done.stdout and "warning" not in done.stdout
-print("PASS", len(blocks), "blocks")
+    # What the guide publishes under a path must work there: every address leads to a file.
+    public = Path(where) / "public"
+    for page in public.rglob("*.html"):
+        for link in re.findall(r'(?:href|src)="(/[^"#]*)', page.read_text(encoding="utf-8")):
+            target = public / link[1:]
+            assert (target / "index.html" if link.endswith("/") else target).is_file(), f"{page}: {link}"
+            links += 1
+assert links > 50, "the published site was not checked"
+print("PASS", len(blocks), "blocks and", links, "links")

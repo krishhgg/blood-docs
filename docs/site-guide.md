@@ -4,7 +4,7 @@ description: Build a documentation site with several pages, a sidebar and your o
 
 # Build a site
 
-Make a small site with four pages from an empty folder, then change it until it is yours. Every command and every output here is run by a test, so yours should look the same.
+Go from an empty folder to a site that is ready to publish. The commands build on each other, so run them in order in one terminal. They are tested word for word, so your output should be the same.
 
 You need the `blood-docs` command on your path. The [Quickstart](quickstart.md#build-the-command) shows how to build it.
 
@@ -109,17 +109,30 @@ blood-docs build
 Built 4 pages and 1 asset in dist: 7 files written, 2 unchanged, 2 removed.
 ```
 
-## Configure the site
+## Links and images
 
-Settings are in `blood-docs.toml`, next to the `docs` folder. Give the site a name, a colour and a link to its source.
+- Link to the file of a page, as in `[install](install.md)`. The link starts in the folder of the file it stands in. Add `#` and the id of a heading for a section.
+- `[install](/guides/install)` starts at the top of the site, or of the version and language that the page belongs to.
+- An image is written `![What it shows](queue.svg)`. It must name an image file.
+
+Links from pages that were written for other tools often end in `/`. The [reference](reference.md#links-headings-and-html) says how those are read, and how a heading gets its id.
+
+## Name, colours and logo
+
+Settings are in `blood-docs.toml`, next to the `docs` folder.
 
 ```sh
+cat > docs/logo.svg <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 20"><path fill="#0f766e" d="M0 10 20 0v20zM30 5h50v10H30z"/></svg>
+EOF
 cat > blood-docs.toml <<'EOF'
 title = "Kestrel"
 
 [theme]
 accent_light = "#0f766e"
 accent_dark = "#5eead4"
+logo_light = "logo.svg"
+favicon = "logo.svg"
 
 [nav]
 repo_url = "https://example.com/kestrel"
@@ -132,7 +145,13 @@ EOF
 blood-docs build
 ```
 
-The setting `title` stands above the first `[section]`. Below one, it would belong to that section. A mistake like that gives a warning:
+```text
+Built 4 pages and 2 assets in dist: 6 files written, 4 unchanged, 1 removed.
+```
+
+Pages follow the light or dark setting of the reader's device. `dark_mode = "light"` or `"dark"` under `[theme]` fixes one, and `custom_css` adds style sheets of your own.
+
+The setting `title` stands above the first `[section]`. Below one, it would belong to that section. A mistake like that, or a wrong name, gives a warning:
 
 ```sh
 cp blood-docs.toml good.toml
@@ -145,16 +164,16 @@ blood-docs build
 ```
 
 ```text
-blood-docs.toml:15:2: warning: BD_CFG_UNKNOWN_KEY unknown key [serach], so it changes nothing
+blood-docs.toml:17:2: warning: BD_CFG_UNKNOWN_KEY unknown key [serach], so it changes nothing
   hint: did you mean 'search'?
-Built 4 pages and 1 asset in dist: 0 files written, 9 unchanged, 0 removed, with 1 warning.
+Built 4 pages and 2 assets in dist: 0 files written, 10 unchanged, 0 removed, with 1 warning.
 ```
 
 ```sh
 mv good.toml blood-docs.toml
 ```
 
-The [reference](reference.md#configuration) lists every setting. A `docs.json` from Mintlify also works, as far as Blood Docs knows its settings.
+The [reference](reference.md#configuration) lists every setting. A `docs.json` from Mintlify also works, with the settings that [the reference names](reference.md#docsjson-from-mintlify).
 
 ## Write the sidebar yourself
 
@@ -183,12 +202,98 @@ A page that is not in this sidebar, like the questions, is still built and can b
 
 `draft: true` in the frontmatter leaves a page out of the site. `hidden: true` builds it, but keeps it out of the sidebar and the search index and asks search engines to skip it.
 
-## Versions and languages
+## Add an old version
 
-Pages of an older version go into a folder of their own, such as `docs/v1`, and a translation into one named like its language, such as `docs/de`. List them in the configuration, and every page links to its counterparts. The reference has an example for [versions](reference.md#versions) and for [languages](reference.md#languages).
+Pages of another version go into a folder with its name. The current version stays where it is.
 
-## Put it online
+```sh
+mkdir -p docs/v1/guides
+cat > docs/v1/index.md <<'EOF'
+# Kestrel 1
 
-Copy the contents of `dist` to any host for static files. For a site that is not at the root of its host, such as `https://example.com/kestrel/`, set `base_path = "/kestrel"` above the first `[section]` and build again. Links in the pages stay as you wrote them.
+The old message queue. Start with the [install guide](guides/install.md).
+EOF
+cat > docs/v1/guides/install.md <<'EOF'
+# Install version 1
 
-Do not edit files in `dist`. The next build stops when it finds an edited one. Leave `dist/.blood-docs-files` there: it lists the files that the build may replace.
+Download the binary and put it on your path.
+EOF
+cat >> blood-docs.toml <<'EOF'
+
+[[versions.versions]]
+id = "v2"
+label = "2.x"
+
+[[versions.versions]]
+id = "v1"
+label = "1.x"
+deprecated = true
+sidebar = [{ title = "Version 1", items = ["index", "guides/install"] }]
+EOF
+blood-docs build
+```
+
+The first version in the list is the current one, unless `default_version` names another. Every page now has a list of versions. It leads to the same page in the other version, or to its start page. Pages of version 1 carry a note that it is deprecated. Write your own with `banner = "…"`.
+
+## Add a language
+
+A translation goes into a folder named like the language. Pages that are not translated yet are simply missing there, and the list of languages leads to a start page instead.
+
+```sh
+mkdir -p docs/de
+cat > docs/de/index.md <<'EOF'
+# Kestrel
+
+Eine kleine Warteschlange für Nachrichten.
+EOF
+cat >> blood-docs.toml <<'EOF'
+
+[[i18n.locales]]
+code = "en"
+label = "English"
+
+[[i18n.locales]]
+code = "de"
+label = "Deutsch"
+sidebar = [{ title = "Start", items = ["index"] }]
+EOF
+blood-docs build
+```
+
+The words of the page frame, such as "On this page", stay English. A language that is written from right to left needs `dir = "rtl"`.
+
+## Publish it
+
+Copy the contents of `dist` to any host for static files. If the site is not at the root of its host, tell Blood Docs the path. This makes a site for `https://example.com/kestrel/`:
+
+```sh
+{ echo 'base_path = "/kestrel"'; cat blood-docs.toml; } > new.toml
+mv new.toml blood-docs.toml
+blood-docs build
+mkdir public
+cp -R dist public/kestrel
+```
+
+To look at it, run `python3 -m http.server -d public` and open `http://localhost:8000/kestrel/`. Links in your pages stay as you wrote them.
+
+The next build stops when it has to replace a file in `dist` that somebody edited, so make changes in `docs`. Leave `dist/.blood-docs-files` there: it lists the files that the build may replace.
+
+## Keep it in Git
+
+Commit `docs` and `blood-docs.toml`, and leave out what a build makes:
+
+```sh
+rm -r public
+echo 'dist/' > .gitignore
+```
+
+`.blood-docs/cache` holds what the next build can reuse. It keeps itself out of Git. You can delete it at any time, and the next build then does all the work again.
+
+## What does not work yet
+
+- **A server that reloads while you write.** Run `blood-docs build` again after a change. It writes only what changed.
+- **Search on the page.** The build writes a search index to `assets/bdocs-search/`, but there is no search box that uses it. `enabled = false` under `[search]` leaves the index out.
+- **Components and expressions in MDX.** `.mdx` files are read as Markdown, so the page shows tags, `{expressions}` and `import` lines as text.
+- **HTML in Markdown.** It is shown as text, with a warning.
+- **Pages from an OpenAPI description, math and Mermaid diagrams.**
+- **Feeds, a sitemap and `llms.txt`.**
