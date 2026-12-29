@@ -1,8 +1,8 @@
 namespace bdocs.cli
 
-/// Wall time of each stage in nanoseconds. Finding files includes reading the cache, which happens at
-/// the same time. Reading and compiling share one pass, which is
-/// split by the time its workers spent on each half.
+/// Wall time of each stage in nanoseconds. Finding files includes reading the last plan, which happens
+/// at the same time. Reading and compiling share one pass, which is split by the time its workers
+/// spent on each half.
 @derive(Copy)
 priv struct Timings {
     cache: u64 = 0u64,
@@ -569,8 +569,9 @@ priv fn planned_files(project: Project, plan: bdocs.site.Plan) -> Vec<(str, str)
 /// Longer paths may be written, but a system that allows 4096 bytes could not read them again.
 priv const MAX_PATH_BYTES: u64 = 4000u64
 
-/// Refuses paths that are too long, names that belong to the tool, and folders whose names differ only in letter case. Those
-/// are one folder on default macOS and Windows disks, where the next build would not find its files.
+/// Refuses paths that are too long, names that belong to the tool, and folders whose names differ only
+/// in letter case. Those are one folder on default macOS and Windows disks, where the next build would
+/// not find its files.
 priv fn check_names(files: Vec<(str, str)>, mut problems: Vec<bdocs.core.Diagnostic>) {
     let folders = Map.new<str, str>()
     for (path, source) in files {

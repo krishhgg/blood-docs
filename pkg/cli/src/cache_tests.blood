@@ -326,6 +326,102 @@ test "an output that only looks unchanged may stay, but is never replaced or rem
     }
 }
 
+/// Counts how often a file with this name is opened.
+priv layer CountOpens(name: str, count: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.to_str_lossy().ends_with(name) { let _ = std.sync.Shared.with_mutex<u64, u64>(count, { mut n =>
+            n += 1u64
+            n
+        }) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+/// How often each of the next builds opens files with this name. The page changes before the last one.
+priv fn count_opens(name: str) -> [u64; 4] needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let opens: [u64; 4] = [0u64; 4]
+    std.sys.Fs.remove_tree("/p/.blood-docs")?
+    std.sys.Fs.remove_tree("/dist")?
+    put("/p/docs/index.md", "# Home\n")?
+    for k in 0u64..4u64 {
+        if k == 3u64 { put("/p/docs/index.md", "# Home\n\nmore text\n")? }
+        let count = std.sync.Shared.new_mutex<u64>(0u64)
+        provide { CountOpens(name.clone(), count) } { assert build_counts("", "test").starts_with("ok") }
+        opens[k] = std.sync.Shared.with_mutex<u64, u64>(count, { mut n => n })
+        count.release_mutex()
+    }
+    opens
+}
+
+@tag("native")
+test "files that did not change are read once and then no more" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker, SameLook(true) } {
+        put("/p/docs/photo.bin", "photo")?
+        put("/p/docs/index.md", "# Home\n")?
+        assert build_counts("", "test").starts_with("ok")
+        assert count_opens("docs/photo.bin")? == [2u64, 0u64, 0u64, 0u64]
+        assert count_opens("dist/photo.bin")? == [0u64, 1u64, 0u64, 0u64]
+        assert count_opens("dist/index.html")? == [0u64, 1u64, 0u64, 1u64]
+
+        // A build that fails forgets nothing about the files it left alone.
+        assert build_counts("", "test") == "ok 0 3 0"
+        put("/p/docs/bad.md", "# Bad\n\n[x](nowhere.md)\n")?
+        assert build_counts("", "test").contains("nowhere.md")
+        std.sys.Fs.remove("/p/docs/bad.md")?
+        let count = std.sync.Shared.new_mutex<u64>(0u64)
+        provide { CountOpens("dist/index.html", count) } { assert build_counts("", "test") == "ok 0 3 0" }
+        let opens = std.sync.Shared.with_mutex<u64, u64>(count, { mut n => n })
+        count.release_mutex()
+        assert opens == 0u64
+    }
+}
+
+/// Fails to read one file.
+priv layer Unreadable(name: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.to_str_lossy().ends_with(name) { fail std.sys.io(.Denied, name) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+@tag("native")
+test "an asset that cannot be read is named, and the old site stays" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home\n")?
+        assert build_counts("", "test") == "ok 2 0 0"
+        let before = tree("/dist")?
+        put("/p/docs/index.md", "# Other\n")?
+        put("/p/docs/photo.bin", "photo")?
+        let result = provide { Unreadable("docs/photo.bin") } { build_counts("", "test") }
+        assert result.contains("docs/photo.bin:1:1: error: BD_BUILD_READ")
+        assert tree("/dist")? == before
+    }
+}
+
+@tag("native")
+test "a build does without the cache while another one uses it" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("cache_lock")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home\n")?
+        assert build_counts(root, "test") == "ok 2 0 0"
+        let state = std.sys.Fs.read("$root/p/.blood-docs/cache/state")?
+        put("$root/p/docs/index.md", "# Other\n")?
+        let fd = std.sys.Fs.open("$root/p/.blood-docs/cache", .Read)?
+        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        let result = build_counts(root, "test")
+        std.sys.Fs.close(move fd)?
+        assert locked.is_ok()
+        assert result == "ok 1 1 0"
+        assert std.sys.Fs.read("$root/p/.blood-docs/cache/state")?.view_of() == state.view_of()
+        assert build_counts(root, "test") == "ok 0 2 0"
+        assert std.sys.Fs.read("$root/p/.blood-docs/cache/state")?.view_of() != state.view_of()
+    }
+}
+
 @tag("native")
 test "without a usable cache every output is read, and the list still says whose it is" {
     provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker, SameLook(true) } {
@@ -463,23 +559,35 @@ test "restored times, other files, backups, touched files and moved folders are 
 @tag("native")
 test "a page that is damaged in the cache is compiled again" {
     provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
-        put("/p/docs/index.md", "# Home\n\nless\n")?
-        assert build_counts("", "test") == "ok 2 0 0"
-        let pack = "/p/.blood-docs/cache/pages-1"
-        let bytes = std.sys.Fs.read(pack)?
-        let damaged = 0u64
-        for i in 0u64..bytes.len() - 4u64 {
-            if bytes[i] == 'l' && bytes[i + 1u64] == 'e' && bytes[i + 2u64] == 's' && bytes[i + 3u64] == 's' {
-                bytes[i] = 'm'
-                damaged += 1u64
+        for case in ["another title", "a lost output"] {
+            put("/p/docs/index.md", "# Home\n\nless [bad](nowhere.md)\n")?
+            put("/p/blood-docs.toml", "[markdown]\nstrict_links = false\n")?
+            assert build_counts("", "test").starts_with("ok")
+            let first = build_with("", "dist", .Some("test")).1
+            assert first.len() == 1u64
+            let pack = "/p/.blood-docs/cache/pages-1"
+            let bytes = std.sys.Fs.read(pack)?
+            let damaged = 0u64
+            for i in 0u64..bytes.len() - 4u64 {
+                if bytes[i] == 'l' && bytes[i + 1u64] == 'e' && bytes[i + 2u64] == 's' && bytes[i + 3u64] == 's' {
+                    bytes[i] = 'm'
+                    damaged += 1u64
+                }
             }
+            assert damaged > 0u64
+            put_same_file(pack, bytes.view_of())?
+            // The page did not change, but it must be shown again. Links are checked again only for
+            // the new title.
+            if case == "another title" {
+                put("/p/blood-docs.toml", "title = \"Other\"\n[markdown]\nstrict_links = false\n")?
+            } else {
+                std.sys.Fs.remove("/dist/index.html")?
+            }
+            assert build_with("", "dist", .Some("test")).1 == first
+            assert tree("/dist")? == clean_build("")?.2
+            std.sys.Fs.remove_tree("/p")?
+            std.sys.Fs.remove_tree("/dist")?
         }
-        assert damaged > 0u64
-        put_same_file(pack, bytes.view_of())?
-        // The page did not change, but it must be shown again.
-        put("/p/blood-docs.toml", "title = \"Other\"\n")?
-        assert build_counts("", "test") == "ok 1 1 0"
-        assert tree("/dist")? == clean_build("")?.2
     }
 }
 

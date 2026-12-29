@@ -59,7 +59,7 @@ echo 'Built 13 pages and 1 asset in kestrel/dist: 0 files written, 15 unchanged,
 
 echo 'One more sentence.' >> "$ROOT/kestrel/docs/index.md"
 "$SCRIPT" drive build-site-edit -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 1 files written, 14 unchanged, 0 removed.' | diff - "$EV/build-site-edit.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 1 file written, 14 unchanged, 0 removed.' | diff - "$EV/build-site-edit.stdout"
 cp -R "$ROOT/kestrel" "$ROOT/kestrel-fresh"
 rm -r -- "$ROOT/kestrel-fresh/dist" "$ROOT/kestrel-fresh/.blood-docs"
 "$SCRIPT" drive build-site-fresh -- blood-docs build kestrel-fresh

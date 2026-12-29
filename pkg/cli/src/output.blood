@@ -338,8 +338,7 @@ priv fn are_pieces(path: str, mut buf: std.bytes.Bytes, check: (u64, [u8]) -> Re
 }
 
 /// Copies through a buffer rather than with the system's own copy, which would also copy the
-/// permissions of the source.
-/// The source must still have the contents that the list names.
+/// permissions of the source. The source must still have the contents that the list names.
 priv fn copy_open(source: std.os.Fd, target: std.os.Fd, want: bdocs.graph.Digest, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let hash = std.hash.Blake3.new()
     let copied = 0u64
