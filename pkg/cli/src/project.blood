@@ -23,6 +23,7 @@ priv struct Project {
     config_path: str,
     content: Folder,
     out: Folder,
+    cache: Folder,
 }
 
 /// A build that cannot go on. Every problem is ready to print.
@@ -30,6 +31,8 @@ priv struct BuildStopped {
     problems: Vec<bdocs.core.Diagnostic>,
     /// The old site could not be put back.
     is_mixed: bool = false,
+    /// The cache disagrees with itself, so build again without what it holds.
+    is_bad_cache: bool = false,
 }
 
 priv fn problem(code: str, file: str, message: str) -> bdocs.core.Diagnostic {
@@ -102,13 +105,14 @@ priv fn resolve_folder(shown: str) -> Folder needs { std.sys.Fs } fails { BuildS
     Folder { shown: std.path.normalize(shown), path }
 }
 
-/// `path` and every folder above it that exists, each with its identity. Identities see through
+/// `path` and every folder above it, each with its identity if it exists. Identities see through
 /// upper and lower case on macOS and Windows, where a comparison of names does not.
 priv fn folders_up(path: str) -> Vec<(str, Option<std.sys.FileId>)> needs { std.sys.Fs } {
     let found: Vec<(str, Option<std.sys.FileId>)> = []
     let at = path.clone()
     loop {
-        if (try std.sys.Fs.lstat(at)) is .Ok(st) { found.push((at.clone(), st.file_id())) }
+        let id: Option<std.sys.FileId> = if (try std.sys.Fs.lstat(at)) is .Ok(st) { st.file_id() } else { .None }
+        found.push((at.clone(), id))
         let up = (try std.path.parent(at)).ok() ?? at.clone()
         if up == at { break }
         at = up
@@ -124,6 +128,16 @@ priv fn position(folders: Vec<(str, Option<std.sys.FileId>)>, path: str) -> Opti
     .None
 }
 
+/// Whether a folder below `content` would be read as part of it.
+priv fn is_content(content: Folder, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(at) = position(folders_up(path), content.path) else { return false }
+    // Names under `at` are spelled as the user wrote them, which is all the check needs.
+    for name in path[at.len()..path.len()].clone().split("/") {
+        if is_skipped(name) { return false }
+    }
+    true
+}
+
 /// Refuses an output folder that would put the author's files at risk, or be published itself.
 priv fn check_folders(content: Folder, out: Folder) needs { std.sys.Fs } fails { BuildStopped } {
     let refuse = "BD_BUILD_OUTPUT"
@@ -131,13 +145,16 @@ priv fn check_folders(content: Folder, out: Folder) needs { std.sys.Fs } fails {
         let what = if at == content.path { "is" } else { "contains" }
         fail stopped(refuse, out.shown, "the output folder $what the content folder '${content.shown}'. Choose another one with --out or out_dir.")
     }
-    if position(folders_up(out.path), content.path) is .Some(at) {
-        // Names under `at` are spelled as the user wrote them, which is all the check needs.
-        let below = out.path[at.len()..out.path.len()].clone()
-        for name in below.split("/") {
-            if is_skipped(name) { return }
-        }
+    if is_content(content, out.path) {
         fail stopped(refuse, out.shown, "the output folder is inside the content folder '${content.shown}', so the next build would read it as content. Choose a folder outside with --out or out_dir, or one whose name starts with a dot.")
+    }
+}
+
+/// The cache folder is written in every build, so it may not touch the content or the output.
+priv fn check_cache(content: Folder, out: Folder, cache: Folder) needs { std.sys.Fs } fails { BuildStopped } {
+    let is_around = position(folders_up(content.path), cache.path).is_some() || position(folders_up(out.path), cache.path).is_some()
+    if is_around || is_content(content, cache.path) || position(folders_up(cache.path), out.path).is_some() {
+        fail stopped("BD_BUILD_CACHE", cache.shown, "the cache needs a folder of its own, apart from the content and the output. Set cache_dir to one, such as '.blood-docs/cache'.")
     }
 }
 
@@ -183,7 +200,9 @@ priv fn load_project(args: SiteArgs, mut warnings: Vec<bdocs.core.Diagnostic>) -
     // A path on the command line starts at the working folder, one in the file at the project.
     let out = resolve_folder(if args.out is .Some(path) { path.clone() } else { std.path.join(args.dir, config.out_dir.trim()) })?
     check_folders(content, out)?
-    Project { config, config_shown, config_path, content, out }
+    let cache = resolve_folder(std.path.join(args.dir, config.cache_dir.trim()))?
+    check_cache(content, out, cache)?
+    Project { config, config_shown, config_path, content, out, cache }
 }
 
 /// Every printed problem names a file, a line and a column. A problem without a place is about the

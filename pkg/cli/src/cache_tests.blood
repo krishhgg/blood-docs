@@ -1,0 +1,309 @@
+namespace bdocs.cli
+
+/// A clock that is far ahead, so that files count as old and their times are trusted.
+priv layer Ahead: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + 3_600_000_000_000i64 } }
+    ..
+}
+
+/// Builds `/p` below `root` and returns every problem it prints, or "ok" lines of what it did.
+priv fn build_with(root: str, out: str, tool: Option<str>) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let problems: Vec<bdocs.core.Diagnostic> = []
+    let times = Timings {}
+    let is_ok = match move try build_site(SiteArgs { dir: "$root/p", out: .Some("$root/$out") }, tool, mut problems, mut times) {
+        .Ok(_) => true,
+        .Err(stop) => {
+            problems.append_move(move stop.problems)
+            false
+        },
+    }
+    let lines = [format_problem(d) for d in problems]
+    lines.sort()
+    (is_ok, lines)
+}
+
+/// The outcome and the whole output folder of a build that starts from nothing.
+priv fn clean_build(root: str) -> (bool, Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$root/clean")? { std.sys.Fs.remove_tree("$root/clean")? }
+    let (is_ok, lines) = build_with(root, "clean", .None)
+    (is_ok, lines, tree("$root/clean")?)
+}
+
+priv const PAGE_NAMES: [str; 8] = ["a.md", "b.md", "g/index.md", "g/one.md", "g/two.md", "h/deep/x.mdx", "readme2.markdown", "z.md"]
+
+priv fn random_page(mut r: std.rand.Rng) -> str {
+    let out = std.text.Builder.new()
+    let fields = ["title: Named ${r.below(3u64)}", "sidebar_label: Label ${r.below(2u64)}", "sidebar_position: ${r.below(4u64)}", "slug: /moved/${r.below(2u64)}", "draft: true", "hidden: true"]
+    out.push_str("---\ndescription: text ${r.below(3u64)}\n")
+    for field in fields { if r.below(7u64) == 0u64 { out.push_str("$field\n") } }
+    out.push_str("---\n\n# Page ${r.below(3u64)}\n")
+    for k in 0u64..r.below(4u64) { out.push_str("\n## Part ${r.below(3u64)}\n\ntext $k ${r.below(1000u64)}\n") }
+    for _ in 0u64..r.below(4u64) {
+        let target = PAGE_NAMES[r.below(PAGE_NAMES.len())]
+        let anchor = ["", "", "#part-${r.below(3u64)}", "#nowhere"][r.below(4u64)]
+        out.push_str("\n[link](/$target$anchor)\n")
+    }
+    if r.below(5u64) == 0u64 { out.push_str("\n![image](/img/${r.below(3u64)}.txt)\n") }
+    if r.below(3u64) == 0u64 { out.push_str("\n```blood\nlet x = ${r.below(9u64)}\n```\n\n$$a^2$$\n") }
+    out.finish()
+}
+
+priv fn random_config(mut r: std.rand.Rng) -> str {
+    let flag = if r.below(2u64) == 0u64 { "true" } else { "false" }
+    let start = "[site]\ntitle = \"Site ${r.below(2u64)}\"\n\n[markdown]\nstrict_links = ${if r.below(6u64) == 0u64 { "true" } else { "false" }}\n"
+    "$start${["", "line_numbers = $flag\n", "syntax_highlight = $flag\n", "math = $flag\n", "toc_max_depth = 2\n"][r.below(5u64)]}"
+}
+
+/// One change that an author could make.
+priv fn random_edit(root: str, mut r: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let docs = "$root/p/docs"
+    let page = "$docs/${PAGE_NAMES[r.below(PAGE_NAMES.len())]}"
+    let asset = "$docs/img/${r.below(3u64)}.txt"
+    match r.below(12u64) {
+        0u64 | 1u64 | 2u64 | 3u64 | 4u64 => put(page, random_page(mut r))?,
+        5u64 => put("$docs/index.md", random_page(mut r))?,
+        6u64 => if std.sys.Fs.exists(page)? { std.sys.Fs.remove(page)? },
+        7u64 => if std.sys.Fs.exists(page)? {
+            let to = "$docs/${PAGE_NAMES[r.below(PAGE_NAMES.len())]}"
+            std.sys.Fs.make_dir_all(std.path.parent(to) ?? ".")?
+            std.sys.Fs.rename(page, to)?
+        },
+        8u64 => put(asset, "asset ${r.below(3u64)}")?,
+        9u64 => if std.sys.Fs.exists(asset)? { std.sys.Fs.remove(asset)? },
+        10u64 => put("$root/p/blood-docs.toml", random_config(mut r))?,
+        _ => {},
+    }
+}
+
+/// Changes one byte of a file in the cache, cuts the file off, or removes it.
+priv fn damage_cache(root: str, mut r: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$root/p/.blood-docs/cache"
+    if !std.sys.Fs.exists(folder)? { return }
+    let files = std.sys.Fs.list(folder)?
+    if files.is_empty() { return }
+    let path = "$folder/${files[r.below(files.len())].name}"
+    let bytes = std.sys.Fs.read(path)?
+    match r.below(3u64) {
+        0u64 => std.sys.Fs.remove(path)?,
+        1u64 => std.sys.Fs.write_atomic(path, bytes[0u64..r.below(bytes.len() + 1u64)])?,
+        _ => if !bytes.is_empty() {
+            let at = r.below(bytes.len())
+            bytes[at] = bytes[at] ^ 0x20u8
+            std.sys.Fs.write_atomic(path, bytes.view_of())?
+        },
+    }
+}
+
+/// Edits a site at random. Builds in between fail or are killed at random points and the cache is
+/// damaged now and then. Each finished build must leave the bytes and print the problems of a
+/// clean build that has no cache. Returns how many builds succeeded and how many were refused.
+priv fn try_random_edits(root: str, seed: u64, steps: u64) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = std.rand.seeded(seed)
+    let built = 0u64
+    let refused = 0u64
+    put("$root/p/docs/index.md", "# Home\n")?
+    put("$root/p/blood-docs.toml", "[markdown]\nstrict_links = false\n")?
+    for _ in 0u64..steps {
+        for _ in 0u64..1u64 + r.below(2u64) { random_edit(root, mut r)? }
+        if r.below(12u64) == 0u64 { damage_cache(root, mut r)? }
+        if r.below(4u64) == 0u64 {
+            let at = 1u64 + r.below(60u64)
+            let stays_down = r.below(2u64) == 0u64
+            let can_swap = r.below(2u64) == 0u64
+            let _ = provide { Faults(at, stays_down, can_swap) } { build_with(root, "dist", .Some("test")) }
+        }
+        let tool = if r.below(20u64) == 0u64 { "other" } else { "test" }
+        let (is_ok, lines) = build_with(root, "dist", .Some(tool))
+        let (want_ok, want_lines, want) = clean_build(root)?
+        // A cache that someone damaged so badly that it no longer looks like one is left alone.
+        assert [l.clone() for l in lines if !l.contains("BD_BUILD_CACHE")] == want_lines
+        assert is_ok == want_ok
+        if is_ok {
+            assert tree("$root/dist")? == want
+            built += 1u64
+        } else {
+            refused += 1u64
+        }
+        
+        if lines.any({ l => l.contains("BD_BUILD_CACHE") }) { std.sys.Fs.remove_tree("$root/p/.blood-docs")? }
+    }
+    (built, refused)
+}
+
+@tag("native")
+test "after random edits, failures and kills a build equals a clean one, in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        for seed in 1u64..5u64 {
+            let (built, refused) = try_random_edits("/$seed", seed, 60u64)?
+            assert built > 20u64
+            assert refused > 0u64
+        }
+    }
+}
+
+@tag("native")
+test "after random edits, failures and kills a build equals a clean one, on disk" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_random")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        for seed in 11u64..14u64 {
+            let (built, refused) = try_random_edits("$root/$seed", seed, 60u64)?
+            assert built > 20u64
+            assert refused > 0u64
+        }
+    }
+}
+
+/// How many bytes of compiled pages the cache has taken so far.
+priv fn packed_bytes(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(state) = load_state("$root/p/.blood-docs/cache", "test") else { return 0u64 }
+    state.pack_len
+}
+
+@tag("native")
+test "only a changed page is read, compiled and written" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_reuse")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home\n\n[Guide](guide.md#part)\n\n[bad](nowhere.md)\n")?
+        put("$root/p/docs/guide.md", "# Guide\n\n## Part\n")?
+        put("$root/p/docs/other.md", "# Other\n")?
+        put("$root/p/blood-docs.toml", "[markdown]\nstrict_links = false\n")?
+        let (_, first) = build_with(root, "dist", .Some("test"))
+        assert first.len() == 1u64
+        let list = "$root/dist/$LIST_NAME"
+        let home = std.sys.Fs.stat("$root/dist/index.html")?
+        let full = packed_bytes(root)?
+        assert full > 0u64
+
+        // Nothing changed: the warning is printed again and no page is compiled.
+        let (_, again) = build_with(root, "dist", .Some("test"))
+        assert again == first
+        assert packed_bytes(root)? == full
+
+        // Text changed: only that page is compiled, and other files are the same ones as before.
+        put("$root/p/docs/other.md", "# Other\n\nmore\n")?
+        let (_, third) = build_with(root, "dist", .Some("test"))
+        assert third == first
+        let grown = packed_bytes(root)? - full
+        assert grown > 0u64 && grown < full / 2u64
+        assert std.sys.Fs.stat("$root/dist/index.html")?.inode == home.inode
+        assert std.sys.Fs.read_text("$root/dist/other/index.html")?.contains("more")
+
+        // A heading went away: the page that links to it is not compiled, but its link is checked.
+        let before = packed_bytes(root)?
+        put("$root/p/docs/guide.md", "# Guide\n\n## Changed\n")?
+        let (_, fourth) = build_with(root, "dist", .Some("test"))
+        assert fourth.len() == 2u64
+        assert packed_bytes(root)? - before < full / 2u64
+
+        // The file has its old size and time, but the system knows that it was written.
+        let source = "$root/p/docs/other.md"
+        let was = std.sys.Fs.stat(source)?
+        put(source, "# Other\n\nless\n")?
+        std.sys.Fs.set_times(source, .Omit, .At { value: was.modified })?
+        let _ = build_with(root, "dist", .Some("test"))
+        assert std.sys.Fs.read_text("$root/dist/other/index.html")?.contains("less")
+
+        // An edited output is still found, and so is a list that no longer names it.
+        let page = "$root/dist/other/index.html"
+        let text = std.sys.Fs.read_text(page)?
+        put(page, std.text.replace(text, "less", "mine"))?
+        let (is_ok, lines) = build_with(root, "dist", .Some("test"))
+        assert !is_ok && std.text.join(lines, "\n").contains("this file changed after Blood Docs wrote it")
+        put(page, text)?
+        put(list, "x")?
+        let (list_ok, _) = build_with(root, "dist", .Some("test"))
+        assert !list_ok
+    }
+}
+
+@tag("native")
+test "a change to any compile option compiles and writes every page again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home\n\n$$a^2$$\n\n```blood\nlet x = 1\n```\n\n```mermaid\ngraph TD\n```\n\n### Deep\n")?
+        let seen = Set.new<str>()
+        for line in ["math = true", "mermaid = true", "syntax_highlight = false", "line_numbers = true", "toc_max_depth = 2", "toc_min_depth = 3"] {
+            put("/p/blood-docs.toml", "[markdown]\n$line\n")?
+            let before = packed_bytes("")?
+            let (is_ok, _) = build_with("", "dist", .Some("test"))
+            let (_, _, want) = clean_build("")?
+            assert is_ok && tree("/dist")? == want
+            assert packed_bytes("")? > before
+            seen.insert(std.sys.Fs.read_text("/dist/index.html")?)
+        }
+        assert seen.len() >= 4u64
+    }
+}
+
+@tag("native")
+test "a cache folder with other files is left alone, and the build goes on without" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        put("/p/mine/state", "my own notes")?
+        put("/p/mine/pages-7", "my own pages")?
+        put("/p/blood-docs.toml", "cache_dir = \"mine\"\n")?
+        for _ in 0u64..2u64 {
+            let (is_ok, lines) = build_with("", "dist", .Some("test"))
+            assert is_ok && lines.len() == 1u64
+            assert lines[0u64].contains("warning: BD_BUILD_CACHE cannot use this cache folder (it holds files that Blood Docs did not write)")
+            assert tree("/p/mine")? == ["pages-7 = my own pages", "state = my own notes"]
+        }
+        std.sys.Fs.remove("/p/mine/state")?
+        assert build_with("", "dist", .Some("test")).1.len() == 1u64
+        assert tree("/p/mine")? == ["pages-7 = my own pages"]
+    }
+}
+
+@tag("native")
+test "the cache may not touch the content or the output" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        for folder in [".", "..", "docs", "docs/cache", "../dist/cache", "../dist"] {
+            put("/p/blood-docs.toml", "cache_dir = \"$folder\"\n")?
+            let before = tree("/")?
+            assert !build_with("", "dist", .Some("test")).0
+            assert tree("/")? == before
+        }
+        put("/p/blood-docs.toml", "cache_dir = \"docs/.cache\"\n")?
+        assert build_with("", "dist", .Some("test")).0
+        let first = tree("/dist")?
+        assert build_with("", "dist", .Some("test")).0
+        assert tree("/dist")? == first
+    }
+}
+
+@tag("native")
+test "a saved state reads back, and any damage makes it unreadable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        first_site("/p")?
+        assert build(["/p"]) == "ok"
+        let bytes = std.sys.Fs.read("/p/.blood-docs/cache/state")?
+        assert decode_state(bytes.view_of()) is .Some(state) && encode_state(state).view_of() == bytes.view_of()
+        for at in 0u64..bytes.len() {
+            assert decode_state(bytes[0u64..at]).is_none()
+            bytes[at] = bytes[at] ^ 1u8
+            assert decode_state(bytes.view_of()).is_none()
+            bytes[at] = bytes[at] ^ 1u8
+        }
+    }
+}
+
+test "a source is trusted only when it was old enough to have settled" {
+    let stamp = Stamp { len: 5u64, modified: 10_000_000_000i64, changed: 11_000_000_000i64, inode: 3u64 }
+    let seen = Seen { stamp, at: 13_000_000_001i64, digest: bdocs.graph.Digest.none() }
+    assert seen.is_same(stamp)
+    assert !(Seen { at: 13_000_000_000i64, ..seen }).is_same(stamp)
+    for other in [
+        Stamp { len: 6u64, ..stamp }, Stamp { modified: 9i64, ..stamp }, Stamp { changed: 9i64, ..stamp },
+        Stamp { inode: 4u64, ..stamp }, Stamp { inode_high: 1u64, ..stamp },
+    ] { assert !seen.is_same(other) }
+    for blind in [Stamp { inode: 0u64, ..stamp }, Stamp { modified: 0i64, ..stamp }] {
+        assert !(Seen { stamp: blind, ..seen }).is_same(blind)
+    }
+    // Whole seconds come from a disk with coarse times.
+    assert !stamp.is_fine()
+    assert (Stamp { modified: 10_000_000_001i64, ..stamp }).is_fine()
+}

@@ -1,0 +1,289 @@
+namespace bdocs.cli
+
+// The cache holds statements that stay true whatever happens later: this file, with this size and
+// these times, has this digest; this page compiled to these bytes; this output was made for this
+// key. A statement about a file that has changed since no longer applies to anything, so a cache
+// that is old or was cut off costs time and never makes a wrong site. The list in the output
+// folder, not this cache, says which files belong to Blood Docs.
+
+priv const STATE_NAME: str = "state"
+priv const PACK_PREFIX: str = "pages-"
+priv const STATE_MARK: str = "blood-docs state "
+priv const STATE_HEADER: str = "blood-docs state 1\n"
+/// File times are this coarse on some disks, so a file that changed this shortly before it was read
+/// could change again and look the same.
+priv const COARSEST_TIME_NS: i64 = 2_000_000_000i64
+/// Unused bytes that are always allowed in the pack.
+priv const SPARE_BYTES: u64 = 67_108_864u64
+
+/// What shows that a file changed, without reading it.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Stamp {
+    len: u64 = 0u64,
+    modified: i64 = 0i64,
+    /// Zero for an output, because moving a file into place counts as a change.
+    changed: i64 = 0i64,
+    inode: u64 = 0u64,
+    inode_high: u64 = 0u64,
+}
+
+pub fn Stamp.of_source(st: std.sys.Stat) -> Stamp {
+    Stamp { len: st.len, modified: st.modified.ns, changed: st.changed.ns, inode: st.inode, inode_high: st.inode_hi }
+}
+
+pub fn Stamp.of_output(st: std.sys.Stat) -> Stamp {
+    Stamp { changed: 0i64, ..Stamp.of_source(st) }
+}
+
+/// A disk without times or file numbers cannot show that a file changed.
+pub fn Stamp.is_telling(stamp: Stamp) -> bool { stamp.modified != 0i64 && stamp.inode != 0u64 }
+
+/// A build writes many files right after each other, so an output is only recognized by its time
+/// where times are fine. A whole second means that they are not, or that something set the time.
+pub fn Stamp.is_fine(stamp: Stamp) -> bool { stamp.is_telling() && stamp.modified % 1_000_000_000i64 != 0i64 }
+
+/// A file from the content folder as it was when its digest was taken.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Seen {
+    stamp: Stamp = Stamp {},
+    /// Wall time before the file was read.
+    at: i64 = 0i64,
+    digest: bdocs.graph.Digest = bdocs.graph.Digest.none(),
+}
+
+/// Whether a file that now looks like `stamp` still has the digest it had.
+pub fn Seen.is_same(seen: Seen, stamp: Stamp) -> bool {
+    seen.stamp == stamp && stamp.is_telling()
+        && std.num.max<i64>(stamp.modified, stamp.changed) < seen.at - COARSEST_TIME_NS
+}
+
+/// Where a compiled page is in the pack.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct PackedAt {
+    start: u64 = 0u64,
+    len: u64 = 0u64,
+    digest: bdocs.graph.Digest = bdocs.graph.Digest.none(),
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct SavedPage {
+    path: str,
+    source: Seen,
+    packed: PackedAt,
+    /// Digest of the headings that links can name.
+    anchors: bdocs.graph.Digest,
+    /// The compiler's warnings and the broken links, ready to print.
+    problems: Vec<bdocs.core.Diagnostic>,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct SavedAsset {
+    path: str,
+    source: Seen,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct SavedOutput {
+    path: str,
+    stamp: Stamp,
+    digest: bdocs.graph.Digest,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct State {
+    /// Identifies the program that wrote this. Another one may compile or save differently.
+    tool: str,
+    pack: u64,
+    pack_len: u64,
+    /// The configuration that the problems in `pages` were found with.
+    config: bdocs.graph.Digest,
+    graph: bdocs.graph.Snapshot,
+    /// In path order, like `summaries`, which leave out links and headings.
+    pages: Vec<SavedPage>,
+    summaries: Vec<bdocs.site.PageSummary>,
+    assets: Vec<SavedAsset>,
+    /// In path order. The keys in `graph` belong to files with these digests.
+    outputs: Vec<SavedOutput>,
+}
+
+/// The cache folder, locked for this build, with its pack: compiled pages in one file that only
+/// grows. Workers add to it at the same time.
+pub linear struct Cache {
+    folder: str,
+    lock: std.os.Fd,
+    pack: std.os.Fd,
+    number: u64,
+    /// How much of the pack is in use.
+    end: std.sync.Shared<Atomic<u64>>,
+    /// How many writes to the pack failed.
+    failures: std.sync.Shared<Atomic<u64>>,
+}
+
+pub fn Cache.close(move cache: Cache) needs { std.sys.Fs } {
+    let Cache { folder: _, lock, pack, number: _, end, failures } = move cache
+    end.release_atomic()
+    failures.release_atomic()
+    std.sys.Fs.close_quiet(move pack)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// Makes sure that everything in `folder` is ours to replace.
+priv fn claim_folder(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = std.path.join(folder, STATE_NAME)
+    if std.sys.Fs.exists(state)? {
+        let start = std.bytes.Bytes.new()
+        let fd = std.sys.Fs.open(state, .ReadNonBlockNoFollow)?
+        let got = try std.sys.Fs.read_at(fd, 0u64, STATE_MARK.len(), mut start)
+        std.sys.Fs.close_quiet(move fd)
+        let _ = got?
+        let mark: [u8] = STATE_MARK
+        if start.view_of() != mark { fail std.sys.io(.Exists, state) }
+        return
+    }
+    if std.sys.Fs.exists(folder)? {
+        if !std.sys.Fs.list(folder)?.is_empty() { fail std.sys.io(.Exists, folder) }
+    } else {
+        std.sys.Fs.make_dir_all(folder)?
+    }
+    std.sys.Fs.write_atomic(state, STATE_HEADER)?
+    // Nobody wants a cache in a repository.
+    std.sys.Fs.write_atomic(std.path.join(folder, ".gitignore"), "*\n")?
+}
+
+/// Opens the cache with what the last build saved. There is no cache while another build uses it.
+priv fn open_cache(folder: str, tool: str) -> (Option<Cache>, Option<State>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    claim_folder(folder)?
+    let lock = std.sys.Fs.open(folder, .Read)?
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move lock)
+        return (.None, .None)
+    }
+    let state = load_state(folder, tool)
+    if state is .Some(old) {
+        match move try std.sys.Fs.open(pack_path(folder, old.pack), .ReadWriteNoFollow) {
+            .Ok(pack) => {
+                let cache = Cache { folder: folder.clone(), lock, pack, number: old.pack, end: std.sync.Shared.new_atomic<u64>(old.pack_len), failures: std.sync.Shared.new_atomic<u64>(0u64) }
+                return (.Some(move cache), state)
+            },
+            .Err(_) => {},
+        }
+    }
+    match move try create_pack(folder) {
+        .Ok((pack, number)) => {
+            (.Some(Cache { folder: folder.clone(), lock, pack, number, end: std.sync.Shared.new_atomic<u64>(0u64), failures: std.sync.Shared.new_atomic<u64>(0u64) }), .None)
+        },
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail std.sys.io(err.kind, folder)
+        },
+    }
+}
+
+/// The last saved state, unless it is damaged, from another program, or its pack is mostly unused.
+/// Then the build starts over with a new pack, and the old one stays until a new state is saved.
+priv fn load_state(folder: str, tool: str) -> Option<State> needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(std.path.join(folder, STATE_NAME), mut bytes)).is_err() { return .None }
+    let .Some(state) = decode_state(bytes.view_of()) else { return .None }
+    let used = 0u64
+    for page in state.pages { used += page.packed.len }
+    if state.tool != tool || state.pack_len > 2u64 * used + SPARE_BYTES { return .None }
+    .Some(state)
+}
+
+priv fn create_pack(folder: str) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last = 0u64
+    for entry in std.sys.Fs.list(folder)? { last = std.num.max<u64>(last, pack_number(entry.name) ?? 0u64) }
+    let pack = std.sys.Fs.open(pack_path(folder, last + 1u64), .ReadWriteCreateNew)?
+    (move pack, last + 1u64)
+}
+
+pub fn Cache.pack_len(cache: Cache) -> u64 { cache.end.with { n => n.load(.Relaxed) } }
+
+/// Adds `bytes` to the pack and returns where they start. After a failure nothing is saved.
+pub fn Cache.append(cache: Cache, bytes: [u8]) -> u64 needs { std.sys.Fs } {
+    let start = cache.end.with { n => n.fetch_add(bytes.len(), .Relaxed) }
+    let done = 0u64
+    while done < bytes.len() {
+        let got = (try std.sys.Fs.write_at(cache.pack, start + done, bytes[done..bytes.len()])).ok() ?? 0u64
+        if got == 0u64 {
+            let _ = cache.failures.with { n => n.fetch_add(1u64, .Relaxed) }
+            break
+        }
+        done += got
+    }
+    start
+}
+
+/// Reads one page back. Nothing when its bytes are not the ones that were written.
+pub fn Cache.read(cache: Cache, at: PackedAt, mut buf: std.bytes.Bytes) -> Option<bdocs.compiler.CompiledPage> needs { std.sys.Fs } {
+    buf.clear()
+    if at.len == 0u64 || (try std.sys.Fs.read_at(cache.pack, at.start, at.len, mut buf)) != .Ok(at.len) { return .None }
+    let bytes = buf.view_of()
+    if bdocs.graph.Digest.from_bytes(bytes) != at.digest { return .None }
+    let page: Option<bdocs.compiler.CompiledPage> = try {
+        let r = bind.reader_with_limit(bytes, bytes.len())?
+        let page = bdocs.compiler.CompiledPage.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        page
+    }
+    page
+}
+
+priv fn pack_number(name: str) -> Option<u64> {
+    if !name.starts_with(PACK_PREFIX) { return .None }
+    (try std.text.parse_u64(name[PACK_PREFIX.len()..name.len()].clone())).ok()
+}
+
+priv fn pack_path(folder: str, pack: u64) -> str { std.path.join(folder, "$PACK_PREFIX$pack") }
+
+/// The running program, so that a new build of it never trusts the cache of another one. Without an
+/// answer there is no cache.
+priv fn tool_id() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let started_as = (try std.os.args_bytes()[0u64].clone().into_str()).ok() ?? ""
+    let path = (try std.sys.Fs.resolve("/proc/self/exe")).ok() ?? std.sys.which(started_as, .BinaryOnly) ?? ""
+    let file = (try std.sys.Fs.resolve(path)).ok() ?? ""
+    if (try std.sys.Fs.lstat(file)) is .Ok(st) && st.kind is .File {
+        return .Some("${bdocs.core.version_banner()} ${Stamp.of_source(st)}")
+    }
+    .None
+}
+
+priv fn encode_state(state: State) -> std.bytes.Bytes {
+    let body: buf<u8> = std.buf.new<u8>()
+    state.pack(mut body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    out.push_str(STATE_HEADER)
+    out.push_bytes(std.hash.blake3(body.view_of()))
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Nothing for a file that is damaged or from another version.
+priv fn decode_state(bytes: [u8]) -> Option<State> {
+    let start = STATE_HEADER.len() + 32u64
+    let header: [u8] = STATE_HEADER
+    if bytes.len() < start || bytes[0u64..STATE_HEADER.len()] != header { return .None }
+    let body = bytes[start..bytes.len()]
+    let sum: [u8] = std.hash.blake3(body)
+    if sum != bytes[STATE_HEADER.len()..start] { return .None }
+    let state: Option<State> = try {
+        let r = bind.reader_with_limit(body, body.len())?
+        let state = State.unpack(body, mut r)?
+        bind.finished(body, r)?
+        state
+    }
+    state
+}
+
+/// Replaces the saved state, then removes packs that it does not name. A failure leaves the old
+/// state, which is still true.
+pub fn Cache.save(cache: Cache, state: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cache.failures.with({ n => n.load(.Relaxed) }) != 0u64 { fail std.sys.io(.BrokenPipe, cache.folder) }
+    std.sys.Fs.write_atomic(std.path.join(cache.folder, STATE_NAME), encode_state(state).view_of())?
+    for entry in std.sys.Fs.list(cache.folder)? {
+        if pack_number(entry.name) is .Some(number) && number != state.pack {
+            std.sys.Fs.remove(std.path.join(cache.folder, entry.name))?
+        }
+    }
+}

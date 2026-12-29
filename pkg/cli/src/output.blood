@@ -21,13 +21,22 @@ priv struct Listed {
 priv struct SiteFile {
     path: str,
     digest: bdocs.graph.Digest,
+    stamp: Stamp,
     /// In the stage. Otherwise the file in the output folder is already right.
     staged: bool,
 }
 
+@derive(Copy)
+priv struct OldFile {
+    digest: bdocs.graph.Digest,
+    stamp: Stamp,
+    /// It has the digest that the last build saved for it.
+    is_saved: bool,
+}
+
 /// What a build finds in the output folder.
 priv struct OldSite {
-    files: Map<str, bdocs.graph.Digest>,
+    files: Map<str, OldFile>,
     /// Folders that a killed build had emptied but not removed.
     empty: Vec<str>,
 }
@@ -99,6 +108,10 @@ priv fn parse_list(text: str) -> Option<Map<str, Listed>> {
 priv fn hash_file(path: str, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer { std.sys.Fs.close_quiet(move fd) }
+    hash_open(fd, mut buf)?
+}
+
+priv fn hash_open(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest needs { std.sys.Fs } fails { std.sys.IoError } {
     let hash = std.hash.Blake3.new()
     loop {
         buf.clear()
@@ -108,51 +121,62 @@ priv fn hash_file(path: str, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest nee
     bdocs.graph.Digest { bytes: hash.finish() }
 }
 
-/// Reads what the output folder holds. Refuses the folder when it holds a file that
-/// a build did not write, or no longer as it was written.
-priv fn inspect_output(out: Folder, workers: u64) -> OldSite
+/// Reads what the output folder holds. Refuses the folder when it holds a file that a build did not
+/// write, or no longer as it was written. A file that still looks as it did for the digest in
+/// `saved` is not read again.
+priv fn inspect_output(out: Folder, workers: u64, saved: Vec<SavedOutput>) -> OldSite
     needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
     let code = "BD_BUILD_OUTPUT"
     let found = walk(out, workers, false)
     if !found.problems.is_empty() { fail BuildStopped { problems: found.problems } }
-    let files: Vec<FoundFile> = []
+    let files = Vec.with_capacity<FoundFile>(found.files.len())
     let has_list = false
     for file in move found.files {
-        if file.path == LIST_NAME { has_list = true } else { files.push(file) }
+        if file.path == LIST_NAME { has_list = true } else if !file.path.starts_with("$STAGE_NAME/") { files.push(file) }
     }
-    let digests = Map.with_capacity<str, bdocs.graph.Digest>(files.len())
-    let list_path = std.path.join(out.path, LIST_NAME)
     if !has_list {
-        if files.is_empty() { return OldSite { files: digests, empty: [] } }
+        if files.is_empty() { return OldSite { files: Map.new(), empty: [] } }
         fail stopped(code, out.shown, "the output folder holds files that Blood Docs did not write, such as '${files[0u64].path}'. Choose an empty folder with --out, or move them away.")
     }
-    let text = (try std.sys.Fs.read_text(list_path)).ok() ?? ""
+    let text = (try std.sys.Fs.read_text(std.path.join(out.path, LIST_NAME))).ok() ?? ""
     let .Some(listed) = parse_list(text) else {
         fail stopped(code, "${out.shown}/$LIST_NAME", "this list of the files in the output folder is damaged or from another version, so nothing here can be replaced safely. Delete '${out.shown}' yourself and build again.")
     }
 
+    let digests = Vec.filled<Option<bdocs.graph.Digest>>(files.len(), .None)
+    let expected = Vec.filled<Option<bdocs.graph.Digest>>(files.len(), .None)
+    let unread: Vec<u64> = []
+    let k = 0u64
+    for i in 0u64..files.len() {
+        while k < saved.len() && saved[k].path < files[i].path { k += 1u64 }
+        if k < saved.len() && saved[k].path == files[i].path { expected[i] = .Some(saved[k].digest) }
+        if expected[i].is_some() && saved[k].stamp == files[i].stamp && files[i].stamp.is_fine() {
+            digests[i] = expected[i]
+        } else if listed.contains(files[i].path) {
+            unread.push(i)
+        }
+    }
     let next = Atomic.new(0u64)
-    let parts = std.tasks.run_workers<Vec<(u64, Option<bdocs.graph.Digest>)>>(workers) { _ =>
+    let parts = std.tasks.run_workers<Vec<(u64, Option<bdocs.graph.Digest>)>>(batches(unread.len(), workers)) { _ =>
         let part: Vec<(u64, Option<bdocs.graph.Digest>)> = []
         let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
-        while claim(next, files.len()) is .Some((from, to)) {
-            for i in from..to {
-                if listed.contains(files[i].path) { part.push((i, (try hash_file(files[i].real, mut buf)).ok())) }
-            }
+        while claim(next, unread.len()) is .Some((from, to)) {
+            for i in from..to { part.push((unread[i], (try hash_file(files[unread[i]].real, mut buf)).ok())) }
         }
         part
     }
     for part in parts {
-        for (i, digest) in part {
-            let entry = listed.get_cloned(files[i].path)
-            if entry is .Some(want) && digest is .Some(got) && (got == want.now || got == want.other) {
-                digests.insert(files[i].path.clone(), got)
-            }
+        for (i, digest) in part { digests[i] = digest }
+    }
+    let old = OldSite { files: Map.with_capacity<str, OldFile>(files.len()), empty: move found.empty }
+    for i in 0u64..files.len() {
+        if listed.get_cloned(files[i].path) is .Some(want) && digests[i] is .Some(got) && (got == want.now || got == want.other) {
+            old.files.insert(files[i].path.clone(), OldFile { digest: got, stamp: files[i].stamp, is_saved: digests[i] == expected[i] })
         }
     }
     let problems: Vec<bdocs.core.Diagnostic> = []
     for file in files {
-        if digests.contains(file.path) { continue }
+        if old.files.contains(file.path) { continue }
         let shown = "${out.shown}/${file.path}"
         problems.push(problem(code, shown, if listed.contains(file.path) {
             "this file changed after Blood Docs wrote it. Move your copy away or delete it, then build again."
@@ -161,7 +185,9 @@ priv fn inspect_output(out: Folder, workers: u64) -> OldSite
         }))
     }
     if !problems.is_empty() { fail BuildStopped { problems } }
-    OldSite { files: digests, empty: move found.empty }
+    // A killed build leaves its stage behind, which is not part of the old site.
+    old.empty = [path.clone() for path in old.empty if path != STAGE_NAME && !path.starts_with("$STAGE_NAME/")]
+    old
 }
 
 /// Creates the folder of `path` unless `last` says this worker already did.
@@ -177,12 +203,17 @@ priv fn create_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys
     std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, FILE_MODE)?
 }
 
-priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_file(path: str, bytes: [u8]) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = create_file(path)?
     let written = try std.sys.Fs.write_all(fd, bytes)
+    let st = try std.sys.Fs.stat_fd(fd)
     let closed = try std.sys.Fs.close(move fd)
     if written is .Err(err) { fail std.sys.io(err.kind, path) }
     if closed is .Err(err) { fail std.sys.io(err.kind, path) }
+    match st {
+        .Ok(found) => Stamp.of_output(found),
+        .Err(err) => fail std.sys.io(err.kind, path),
+    }
 }
 
 /// Puts `from` where `to` is and keeps the old file at `from`, so that either name always works.
@@ -259,16 +290,18 @@ priv fn switch_site(root: str, stage: str, old: OldSite, files: Vec<SiteFile>, r
     let final_list = format_list([(f.path.clone(), f.digest) for f in files])
     let lines: Vec<(str, bdocs.graph.Digest)> = []
     for file in files {
-        if old.files.get_cloned(file.path) is .Some(digest) && digest != file.digest { lines.push((file.path.clone(), digest)) }
+        if old.files.get_cloned(file.path) is .Some(was) && was.digest != file.digest { lines.push((file.path.clone(), was.digest)) }
         lines.push((file.path.clone(), file.digest))
     }
-    for path in removed { lines.push((path.clone(), old.files.get_cloned(path) ?? bdocs.graph.Digest.none())) }
+    for path in removed {
+        if old.files.get_cloned(path) is .Some(was) { lines.push((path.clone(), was.digest)) }
+    }
     let both = std.path.join(stage, "both")
-    write_file(both, format_list(lines))?
+    let _ = write_file(both, format_list(lines))?
     if std.sys.Fs.exists(list)? {
         // Unlike other files, the list may not be missing for even a moment, so rename over it.
         let backup = std.path.join(stage, "before")
-        write_file(backup, std.sys.Fs.read(list)?.view_of())?
+        let _ = write_file(backup, std.sys.Fs.read(list)?.view_of())?
         std.sys.Fs.rename(both, list)?
         steps.push(.Replaced { path: list.clone(), backup })
     } else {
@@ -281,7 +314,7 @@ priv fn switch_site(root: str, stage: str, old: OldSite, files: Vec<SiteFile>, r
     }
     for path in old.empty { remove_empty_folders(root, path, mut steps) }
     merge_folder(std.path.join(stage, "new"), root, mut steps)?
-    write_file(std.path.join(stage, "list"), final_list)?
+    let _ = write_file(std.path.join(stage, "list"), final_list)?
     std.sys.Fs.rename(std.path.join(stage, "list"), list)?
 }
 
@@ -298,11 +331,9 @@ priv fn make_output(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.
     missing
 }
 
-/// Replaces the site in `out` with the files that `write` puts in the stage. When anything goes
-/// wrong, the output folder is left as it was.
-priv fn publish_site(
-    out: Folder, workers: u64, write: (str, Map<str, bdocs.graph.Digest>) -> Result<Vec<SiteFile>, BuildStopped>,
-) -> Published needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+/// Locks the output folder while `run` builds in it. `run` gets the path of the stage, which it may
+/// create. When it fails, the output folder is left as it was.
+priv fn with_output<T>(out: Folder, run: str -> Result<T, BuildStopped>) -> T needs { std.sys.Fs } fails { BuildStopped } {
     let made = try { make_output(out.path)? } catch {
         err => fail stopped("BD_BUILD_WRITE", out.shown, "cannot create the output folder (${err.kind})"),
     }
@@ -319,22 +350,18 @@ priv fn publish_site(
     }
     let stage = std.path.join(out.path, STAGE_NAME)
     clear_stage(out, stage)?
-    let old = inspect_output(out, workers)?
+    let result = run(stage)
+    // Files of the old site are still in the stage when it could not be put back.
+    if !(result is .Err(stop) && stop.is_mixed) { remove_stage(stage) }
+    result?
+}
+
+priv fn create_stage(out: Folder, stage: str) needs { std.sys.Fs } fails { BuildStopped } {
     try {
         for folder in [stage.clone(), "$stage/new", "$stage/old"] { std.sys.Fs.create_dir(folder)? }
     } catch {
-        err => {
-            remove_stage(stage)
-            fail stage_error(out, err)
-        },
+        err => fail stage_error(out, err),
     }
-    let keep_stage = false
-    let result: Result<Published, BuildStopped> = match move write("$stage/new", old.files) {
-        .Ok(files) => try replace_site(out, stage, old, move files, mut keep_stage),
-        .Err(err) => .Err(err),
-    }
-    if !keep_stage { remove_stage(stage) }
-    result?
 }
 
 priv fn remove_folders(made: Vec<str>) needs { std.sys.Fs } {
@@ -360,10 +387,8 @@ priv fn clear_stage(out: Folder, stage: str) needs { std.sys.Fs } fails { BuildS
     }
 }
 
-priv fn replace_site(
-    out: Folder, stage: str, old: OldSite, move files: Vec<SiteFile>, mut keep_stage: bool,
-) -> Published needs { std.sys.Fs } fails { BuildStopped } {
-    files.sort_unstable_by { a, b => a.path.cmp(b.path) }
+/// Replaces the site in `out` with `files`, which are in path order.
+priv fn replace_site(out: Folder, stage: str, old: OldSite, files: Vec<SiteFile>) -> Published needs { std.sys.Fs } fails { BuildStopped } {
     let done = Published { written: 0u64, unchanged: 0u64, removed: 0u64 }
     let current = Set.new<str>()
     for file in files {
@@ -380,7 +405,6 @@ priv fn replace_site(
     let steps: Vec<Step> = []
     if (try switch_site(out.path, stage, old, files, removed, mut steps)) is .Err(err) {
         if (try undo(steps)) is .Err(again) {
-            keep_stage = true
             fail BuildStopped { is_mixed: true, problems: [
                 problem("BD_BUILD_WRITE", if err.path.is_empty() { out.shown } else { err.path }, "cannot switch to the new site (${err.kind})"),
                 problem("BD_BUILD_WRITE", if again.path.is_empty() { out.shown } else { again.path }, "cannot switch back to the old site either (${again.kind})"),

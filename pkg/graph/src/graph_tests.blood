@@ -54,6 +54,29 @@ test "Digest: BLAKE3 vectors, order and hex" {
     assert Digest.none() != Digest.from_str("")
 }
 
+test "a change to the site writes every page again without compiling any, and is saved" {
+    let g = Graph.new(test_env("o"))
+    for page in ["a", "b"] { g.set_page(page, Digest.from_str(page)) }
+    let facts = Map.new<str, PageFacts>()
+    g.set_site(Digest.from_str("one"))
+    let _ = build(mut g, facts)
+    let (none, still) = build(mut g, facts)
+    assert none.is_empty() && still.render.is_empty()
+    g.set_site(Digest.from_str("two"))
+    let (compiled, plan) = build(mut g, facts)
+    assert compiled.is_empty()
+    assert rendered(plan) == ["a", "b"]
+    assert plan.navigation_changed
+    let saved = g.snapshot()
+    for (site, want) in [("two", 0u64), ("three", 2u64)] {
+        let later = Graph.restore(saved)?
+        later.set_site(Digest.from_str(site))
+        let (again, next) = build(mut later, facts)
+        assert again.is_empty()
+        assert next.render.len() == want
+    }
+}
+
 test "every shared input recompiles the site, an equal one does not" {
     let base = test_env("o")
     let other = Digest.from_str("other")

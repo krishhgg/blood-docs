@@ -32,6 +32,14 @@ priv layer Faults(at: u64, stays_down: bool, can_swap: bool): std.sys.Fs needs {
         count_change(count, at, stays_down)?
         std.sys.Fs.rename(from, to)?
     }
+    fn write_at(fd: std.os.Fd, at_byte: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.write_at(fd, at_byte, bytes)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.rename_os(from, to)?
+    }
     fn exchange(from: str, to: str) fails { std.sys.IoError } {
         if !can_swap { fail std.sys.io_of(std.os.ENOSYS, from) }
         count_change(count, at, stays_down)?
@@ -85,7 +93,7 @@ priv fn build(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.task
     let problems: Vec<bdocs.core.Diagnostic> = []
     let times = Timings {}
     let parsed = try { site_args(args.view_of())? } catch { err => return err.message }
-    match move try build_site(parsed, mut problems, mut times) {
+    match move try build_site(parsed, .Some("test"), mut problems, mut times) {
         .Ok(_) => "ok",
         .Err(stop) => {
             problems.append_move(move stop.problems)
@@ -356,8 +364,16 @@ test "any error stops the build before the output folder changes" {
         assert tree("/p/dist")? == before
         // A failed first build leaves no folder behind.
         put("/q/docs/index.md", "# Q")?
-        assert (provide { Faults(4u64, false, true) } { build(["/q", "--out", "/new/deep/out"]) }) != "ok"
-        assert !std.sys.Fs.exists("/new")?
+        let failed = 0u64
+        for at in 1u64..40u64 {
+            if (provide { Faults(at, false, true) } { build(["/q", "--out", "/new/deep/out"]) }) == "ok" {
+                std.sys.Fs.remove_tree("/new")?
+            } else {
+                failed += 1u64
+                assert !std.sys.Fs.exists("/new")?
+            }
+        }
+        assert failed > 8u64
     }
 }
 

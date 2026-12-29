@@ -51,6 +51,22 @@ pub fn Plan.link_issues(plan: Plan, i: u64) -> Vec<Issue> {
     check_page_links(plan.config, plan.site, plan.lookup, plan.summaries.view_of(), i)
 }
 
+/// The other pages that links on page `i` name a heading of. [[Plan.link_issues]] looks at the
+/// headings of these and of page `i`, and at no others.
+pub fn Plan.linked_pages(plan: Plan, i: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let page = plan.summaries[i]
+    for link in page.links {
+        if link.anchor.is_none() { continue }
+        let .Some(route) = link.route else { continue }
+        let target = resolve_link(plan.site, plan.lookup, page.source_path, link.target, link.kind, link.is_image, route)
+        if target is .Some(.Page { index }) && index != i { found.push(index) }
+    }
+    found.sort()
+    found.dedup()
+    found
+}
+
 /// Covers every input of [[Plan.render_page]] except the page itself. Links resolve through source
 /// paths and scopes, so those count even where no page shows them. Every value is packed with its
 /// length, so two different sites cannot run together into the same bytes.
