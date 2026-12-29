@@ -127,7 +127,7 @@ const ok = true;
     assert !page.html.contains("onclick=")
 
     // Table with alignment, escaped pipes, code pipes, and padded ragged row
-    assert page.html.contains("<table>\n<thead>\n<tr>\n<th>Plain</th>\n<th style=\"text-align:left\">Left</th>\n<th style=\"text-align:center\">Center</th>\n<th style=\"text-align:right\">Right</th>\n</tr>\n</thead>\n<tbody>\n")
+    assert page.html.contains("<div class=\"bdocs-scroll\"><table>\n<thead>\n<tr>\n<th>Plain</th>\n<th style=\"text-align:left\">Left</th>\n<th style=\"text-align:center\">Center</th>\n<th style=\"text-align:right\">Right</th>\n</tr>\n</thead>\n<tbody>\n")
     assert page.html.contains("<td>a</td>\n<td style=\"text-align:left\"><code>x|y</code></td>\n<td style=\"text-align:center\">p|q</td>\n<td style=\"text-align:right\"><strong>9</strong></td>\n")
     assert page.html.contains("<td>short</td>\n<td style=\"text-align:left\"></td>\n<td style=\"text-align:center\"></td>\n<td style=\"text-align:right\"></td>\n")
 }
@@ -1230,4 +1230,20 @@ test "link truncation follows the retained prefix when an incomplete heading rol
         assert page.html == compile_markdown("p.md", prefix, opts).html
         assert !page.links_truncated
     }
+}
+
+test "each link records where its destination starts in the HTML" {
+    let options = CompileOptions { allow_raw_html: true }
+    let src = "[a](x&y.md \"t\") ![b](p.png) [![c](q.png)](z.md) <https://w.test/?a=1&b> me@x.test\n\n<a href=\"x&y.md\">raw</a>\n\n# [h](#h)\n\n| [t](t.md) |\n| - |\n"
+    let page = compile_markdown("a.md", src, options)
+    let at: Vec<str> = []
+    let last = 0u64
+    for link in page.links {
+        let open = if link.is_image { "<img src=\"" } else { "<a href=\"" }
+        assert link.html_start > last && page.html[0u64..link.html_start].ends_with(open)
+        let bytes: [u8] = page.html
+        last = link.html_start
+        at.push(page.html[last..std.bytes.find_byte(bytes, last, bytes.len(), '"')].clone())
+    }
+    assert at == ["x&amp;y.md", "p.png", "z.md", "q.png", "https://w.test/?a=1&amp;b", "mailto:me@x.test", "#h", "t.md"]
 }

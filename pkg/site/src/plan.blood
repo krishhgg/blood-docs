@@ -1,0 +1,113 @@
+namespace bdocs.site
+
+/// The parts of a page that are the same for every page of one locale and version.
+priv struct ScopeShell {
+    /// Everything before the page title.
+    priv opening: str,
+    /// From the end of the page's own metadata to the start of the sidebar's entries.
+    priv masthead: str,
+    priv footer: str,
+    priv sidebar: Sidebar,
+}
+
+/// A whole site, ready to render one page at a time. It holds a summary per page and never a
+/// page's HTML, so memory grows with the number of pages and not with their length.
+pub struct Plan {
+    pub config: bdocs.core.SiteConfig,
+    pub summaries: Vec<PageSummary>,
+    pub site: Site,
+    pub lookup: Lookup,
+    pub nav: Navigation,
+    pub stylesheet: OutputFile,
+    /// Every problem except those from [[Plan.link_issues]].
+    pub issues: Vec<Issue>,
+    priv shells: Vec<ScopeShell>,
+    priv shared: bdocs.core.ContentHash,
+}
+
+pub fn Plan.new(
+    config: bdocs.core.SiteConfig, move summaries: Vec<PageSummary>, assets: [str],
+) -> Plan {
+    let site = plan_site(config, summaries.view_of(), assets)
+    let lookup = Lookup.new(site)
+    let nav = plan_navigation(config, site, summaries.view_of(), lookup)
+    let issues: Vec<Issue> = []
+    for issue in site.issues { issues.push(issue.clone()) }
+    for issue in nav.issues { issues.push(issue.clone()) }
+    let stylesheet = build_stylesheet(config.theme, mut issues)
+    let shells: Vec<ScopeShell> = []
+    for s in 0u64..site.scopes.len() {
+        shells.push(scope_shell(config, site, lookup, nav, s, stylesheet, mut issues))
+    }
+    let shared = shared_hash(config, summaries.view_of(), site, nav, shells.view_of())
+    Plan { config: config.clone(), summaries, site, lookup, nav, stylesheet, issues, shells, shared }
+}
+
+/// Broken links on page `i`. See [[check_page_links]].
+pub fn Plan.link_issues(plan: Plan, i: u64) -> Vec<Issue> {
+    check_page_links(plan.config, plan.site, plan.lookup, plan.summaries.view_of(), i)
+}
+
+priv fn hash_text(mut buf: std.bytes.Bytes, text: str) {
+    buf.push_u64_le(text.len())
+    buf.push_str(text)
+}
+
+/// A missing text differs from an empty one.
+priv fn hash_option(mut buf: std.bytes.Bytes, text: Option<str>) {
+    buf.push_byte(if text.is_some() { 1u8 } else { 0u8 })
+    hash_text(mut buf, text ?? "")
+}
+
+/// Covers every input of [[Plan.render_page]] except the page itself. Links resolve through source
+/// paths and scopes, so those count even where no page shows them.
+priv fn shared_hash(
+    config: bdocs.core.SiteConfig, pages: [PageSummary], site: Site, nav: Navigation, shells: [ScopeShell],
+) -> bdocs.core.ContentHash {
+    let buf = std.bytes.Bytes.new()
+    // Bump the version when the markup in shell.blood changes.
+    hash_text(mut buf, "bdocs.site.shell.v2")
+    hash_text(mut buf, "$config")
+    for shell in shells {
+        hash_text(mut buf, shell.opening)
+        hash_text(mut buf, shell.masthead)
+        hash_text(mut buf, shell.footer)
+    }
+    buf.push_u64_le(site.pages.len())
+    for i in 0u64..site.pages.len() {
+        let page = site.pages[i]
+        buf.push_u64_le(page.scope)
+        buf.push_byte(if page.hidden { 1u8 } else { 0u8 })
+        hash_text(mut buf, page.source_path)
+        hash_text(mut buf, page.title)
+        // Breadcrumbs show it even for a page outside the sidebar.
+        hash_option(mut buf, pages[i].sidebar_label)
+        hash_option(mut buf, if page.address is .Some(at) { .Some(at.href.clone()) } else { .None })
+    }
+    buf.push_u64_le(site.assets.len())
+    for asset in site.assets {
+        buf.push_u64_le(asset.scope)
+        hash_text(mut buf, asset.source_path)
+        hash_text(mut buf, asset.address.href)
+    }
+    for tree in nav.trees {
+        buf.push_u64_le(tree.nodes.len())
+        for node in tree.nodes {
+            buf.push_u64_le(node.parent)
+            buf.push_byte((if node.is_group { 1u8 } else { 0u8 }) + (if node.collapsed { 2u8 } else { 0u8 }))
+            hash_text(mut buf, node.label)
+            hash_option(mut buf, node.href)
+            hash_option(mut buf, node.badge)
+        }
+    }
+    bdocs.core.ContentHash.from_bytes(buf.view_of())
+}
+
+/// Identifies the exact output of page `i`. When it matches the key from the last build, the
+/// file on disk is still right. Editing text changes one key. Changing a title, a route, a file
+/// name, the sidebar order or the configuration changes every key.
+pub fn Plan.page_key(plan: Plan, i: u64) -> bdocs.core.ContentHash {
+    let path = bdocs.core.ContentHash.from_str(plan.site.pages[i].source_path)
+    bdocs.core.ContentHash.combine(
+        bdocs.core.ContentHash.combine(plan.shared, path), plan.summaries[i].fingerprint)
+}
