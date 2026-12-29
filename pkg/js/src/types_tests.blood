@@ -130,6 +130,20 @@ test "a long list of comparisons is not nested" {
     assert show_ts("${src}c")[0u64..72u64].clone() == "(Program (ExpressionStatement (Sequence (Binary:Lt a b) (Binary:Lt a b) "
 }
 
+test "a line break ends a type or keeps an operator out" {
+    for (src, expected) in [
+        ("type A = (b)\n[c]", "(Program (TypeAlias!16384 A (ParenType (TypeRef b))) (ExpressionStatement (Array c)))"),
+        ("interface A { a: B\nextends: C }",
+            "(Program (Interface!16384 A (ObjectType (PropertySignature a (TypeAnnotation (TypeRef B))) (PropertySignature extends (TypeAnnotation (TypeRef C))))))"),
+        ("type A = () => a\nis", "(Program (TypeAlias!16384 A (FunctionType (Params) (TypeRef a))) (ExpressionStatement is))"),
+        ("a\n!b", "(Program (ExpressionStatement a) (ExpressionStatement (Unary:Bang b)))"),
+        ("type\nA = 1", "(Program (ExpressionStatement type) (ExpressionStatement (Assign:Eq A 1)))"),
+        ("if (a) type B = c", "1:8 A declaration needs a block here"),
+    ] {
+        assert show_ts(src) == expected
+    }
+}
+
 test "types that are not read yet are refused" {
     for (src, expected) in [
         ("class A { b: C }", "1:12 Unexpected `:`"),
