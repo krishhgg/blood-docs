@@ -11,7 +11,7 @@ pub struct Options {
 }
 
 pub fn help_text() -> str {
-    "Usage: bdocs-search --docs DIR --queries FILE [options]\n       bdocs-search bench [--pages N] [--workers W] [--runs R] [--samples N] [--versions N] [--docs DIR] [--save DIR]\n\nIndex the .md and .mdx files below DIR, run each query and print ranked sections.\n\nOptions:\n  --limit N    Results per query (default: 5, range: 1..=100)\n  --quiet      Print only queries that missed, and the totals\n  -h, --help   Show this help message\n\nQuery file: plain text or one JSON object per line.\n  {\"query\": \"deploy\", \"expect\": [\"/guides/deploy#steps\"], \"kind\": \"exact\", \"version\": \"2.0\", \"locale\": \"en\"}\n  Only \"query\" is required. \"expect\" lists every acceptable route or route#heading-id,\n  and [] means nothing should match. Pages set version, locale, hidden and draft in frontmatter.\n\nbench times builds, updates and queries over generated pages, or over DIR. --save writes the\nsaved files with the list of files that each of 750 first queries fetched.\n\nExit status: 0 on success, 1 when judged queries miss a limit (recall@5 0.95, mrr@5 0.85,\n0 hidden pages, saved files that answer like memory) or a file cannot be read, 2 for invalid arguments.\n"
+    "Usage: bdocs-search --docs DIR --queries FILE [options]\n       bdocs-search bench [--pages N] [--workers W] [--runs R] [--samples N] [--versions N] [--docs DIR] [--save DIR]\n\nIndex the .md and .mdx files below DIR, run each query and print ranked sections.\n\nOptions:\n  --limit N    Results per query (default: 5, range: 1..=100)\n  --quiet      Print only queries that missed, and the totals\n  -h, --help   Show this help message\n\nQuery file: plain text or one JSON object per line.\n  {\"query\": \"deploy\", \"expect\": [\"/guides/deploy#steps\"], \"kind\": \"exact\", \"version\": \"2.0\", \"locale\": \"en\"}\n  Only \"query\" is required. \"expect\" lists every acceptable route or route#heading-id,\n  and [] means nothing should match. Pages set version, locale, hidden and draft in frontmatter.\n\nPages that don't compile are skipped and listed first in the report.\n\nbench times builds, updates and queries over generated pages, or over DIR. --save writes the\nsaved files with the list of files that each of 1,000 first queries fetched.\n\nExit status: 0 on success, 1 when judged queries miss a limit (recall@5 0.95, mrr@5 0.85,\nnothing for [], 0 hidden pages, saved files that answer like memory) or a file cannot be read, 2 for invalid arguments.\n"
 }
 
 pub fn parse_args(args: [str]) -> Options fails { ToolError } {
@@ -54,7 +54,7 @@ priv fn format_result(rank: u64, r: bdocs.search.SearchResult) -> str {
     "  $rank. ${std.text.fmt_f64_fixed(r.score.to_f64(), 3u64)} ${r.route}$anchor  ${r.title}$heading$scope\n"
 }
 
-/// Run every case and return the report and overall totals.
+/// Index the pages, run every case and return the report and overall totals.
 pub fn run_queries(
     docs: [bdocs.search.SearchDocument], cases: [QueryCase], options: Options,
 ) -> (str, Tally) fails { bdocs.search.TooManySections } {
@@ -63,7 +63,13 @@ pub fn run_queries(
         if doc.hidden { let _ = hidden.insert(doc.page_id.clone()) }
     }
     let index = bdocs.search.Index.build(docs)?
-    let saved = Saved.open(index.save())
+    judge(index, index.save().view_of(), hidden, cases, options)
+}
+
+/// Run the cases on an index and on the files published for it.
+priv fn judge(
+    index: bdocs.search.Index, files: [bdocs.search.SavedFile], hidden: Set<str>, cases: [QueryCase], options: Options,
+) -> (str, Tally) {
     let out = std.text.Builder.new()
     out.push_str("indexed: pages=${index.page_count()} sections=${index.section_count()} hidden=${hidden.len()}\n")
     let total = Tally {}
@@ -75,15 +81,15 @@ pub fn run_queries(
             limit: std.num.max<u64>(options.limit, 5u64),
         }
         let results = index.search(query)
-        // The published files must answer exactly as the index in memory does.
-        if saved.search(query) is .Some(again) && std.text.show(again) == std.text.show(results) {
-            total.agreed += 1u64
-        } else {
-            total.disagreed += 1u64
+        let again: Option<Vec<bdocs.search.SearchResult>> = match answer_from_files(files, query) {
+            .Some(answer) => .Some(answer.results.clone()),
+            .None => .None,
         }
-        let leaked: u64 = 0u64
-        for r in results { if hidden.contains(r.page_id) { leaked += 1u64 } }
-        total.hidden += leaked
+        let one = Tally {}
+        one.check(results, again, hidden)
+        total.agreed += one.agreed
+        total.disagreed += one.disagreed
+        total.hidden += one.hidden
         let verdict = ""
         if case_.expect is .Some(expect) {
             total.add(expect.view_of(), results.view_of())
@@ -91,7 +97,7 @@ pub fn run_queries(
             while k < kinds.len() && kinds[k].kind != case_.kind { k += 1u64 }
             if k == kinds.len() { kinds.push(Tally { kind: case_.kind.clone() }) }
             kinds[k].add(expect.view_of(), results.view_of())
-            kinds[k].hidden += leaked
+            kinds[k].hidden += one.hidden
             verdict = if expect.is_empty() {
                 if results.is_empty() { "ok" } else { "MISS want no results" }
             } else {
@@ -99,27 +105,28 @@ pub fn run_queries(
                 if rank <= 5u64 { "ok rank=$rank" } else { "MISS want ${std.text.join(expect, " or ")}" }
             }
         }
-        if options.quiet && !verdict.starts_with("MISS") && leaked == 0u64 { continue }
+        if one.hidden > 0u64 { verdict.push(" HIDDEN") }
+        if one.disagreed > 0u64 { verdict.push(" DISAGREED") }
+        if options.quiet && one.hidden + one.disagreed == 0u64 && !verdict.starts_with("MISS") { continue }
         let scope = "${case_.version.clone() ?? "*"}/${case_.locale.clone() ?? "*"}"
         out.push_str("query: ${case_.query}  ($scope) ${case_.kind} $verdict\n")
         for i in 0u64..std.num.min<u64>(results.len(), options.limit) { out.push_str(format_result(i + 1u64, results[i])) }
     }
-    if !kinds.is_empty() {
-        for kind in kinds { out.push_str("kind ${kind.kind}: ${kind.format()}\n") }
-        out.push_str("total: ${total.format()}\n")
-        out.push_str("saved files: agreed=${total.agreed} disagreed=${total.disagreed}\n")
-        out.push_str(if total.passes() { "limits: pass\n" } else { "limits: FAIL\n" })
-    }
+    for kind in kinds { out.push_str("kind ${kind.kind}: ${kind.format()}\n") }
+    if !kinds.is_empty() { out.push_str("total: ${total.format()}\n") }
+    // Queries without expected answers still must agree and hide what is hidden.
+    out.push_str("saved files: agreed=${total.agreed} disagreed=${total.disagreed} hidden=${total.hidden}\n")
+    out.push_str(if total.passes() { "limits: pass\n" } else { "limits: FAIL\n" })
     (out.finish(), total)
 }
 
 priv fn run(options: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError, std.sys.IoError } {
     let cases = parse_queries(read_file(options.queries)?)?
-    let docs = load_documents(options.docs)?
-    let outcome = try run_queries(docs.view_of(), cases.view_of(), options)
+    let loaded = load_documents(options.docs)?
+    let outcome = try run_queries(loaded.docs.view_of(), cases.view_of(), options)
     match outcome {
         .Ok((report, total)) => {
-            std.sys.Stdio.write_out(report)?
+            std.sys.Stdio.write_out("${loaded.format_skipped()}skipped: pages=${loaded.skipped.len()}\n$report")?
             if total.passes() { 0u8 } else { 1u8 }
         },
         .Err(e) => { fail ToolError { message: "too many sections: ${e.sections}" } },

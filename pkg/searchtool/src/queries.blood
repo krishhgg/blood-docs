@@ -85,20 +85,22 @@ pub fn Tally.recall(t: Tally) -> f64 { ratio(t.recalled.to_f64(), t.answerable) 
 
 pub fn Tally.mrr(t: Tally) -> f64 { ratio(t.reciprocal, t.answerable) }
 
-/// Share of all judged queries that went right, counting silence as right when nothing matches.
-pub fn Tally.correct(t: Tally) -> f64 {
-    ratio((t.recalled + t.silent).to_f64(), t.answerable + t.unanswerable)
+/// Count a query whose saved files gave `again`, and results that point to a hidden page.
+pub fn Tally.check(
+    mut t: Tally, results: Vec<bdocs.search.SearchResult>, again: Option<Vec<bdocs.search.SearchResult>>, hidden: Set<str>,
+) {
+    if again is .Some(same) && std.text.show(same) == std.text.show(results) { t.agreed += 1u64 } else { t.disagreed += 1u64 }
+    for r in results { if hidden.contains(r.page_id) { t.hidden += 1u64 } }
 }
 
-/// Required: Recall@5 of 95% with and without the unanswerable queries, MRR@5 of 0.85, no
-/// hidden page, and saved files that agree with the index they came from.
+/// Required: Recall@5 of 95%, MRR@5 of 0.85, silence for every query without an answer, no hidden
+/// page, and saved files that agree with the index they came from.
 pub fn Tally.passes(t: Tally) -> bool {
-    t.recall() >= 0.95 && t.correct() >= 0.95 && t.mrr() >= 0.85 && t.hidden == 0u64 && t.disagreed == 0u64
+    t.recall() >= 0.95 && t.mrr() >= 0.85 && t.silent == t.unanswerable && t.hidden == 0u64 && t.disagreed == 0u64
 }
 
 pub fn Tally.format(t: Tally) -> str {
     let recall = std.text.fmt_f64_fixed(t.recall(), 4u64)
     let mrr = std.text.fmt_f64_fixed(t.mrr(), 4u64)
-    let correct = std.text.fmt_f64_fixed(t.correct(), 4u64)
-    "recall@5=$recall (${t.recalled}/${t.answerable}) mrr@5=$mrr no_answer=${t.silent}/${t.unanswerable} correct=$correct hidden=${t.hidden}"
+    "recall@5=$recall (${t.recalled}/${t.answerable}) mrr@5=$mrr no_answer=${t.silent}/${t.unanswerable} hidden=${t.hidden}"
 }

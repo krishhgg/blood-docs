@@ -119,7 +119,7 @@ pub fn synthetic_page(v: Vocabulary, i: u64, revision: u64) -> bdocs.search.Sear
         let code_words = if r.below(3u64) == 0u64 { 10u64 + r.below(40u64) } else { 0u64 }
         let code = prose(v, mut r, topic.view_of(), code_words)
         sections.push(bdocs.search.SearchSection {
-            heading_id: "${heading.replace(" ", "-")}-$s", heading, level: 2u64 + r.below(2u64),
+            heading_id: "${heading.replace(" ", "-")}-$s", heading, level: 2u32 + r.below(2u64).to_u32(),
             body: prose(v, mut r, topic.view_of(), words), code,
         })
     }
@@ -131,19 +131,24 @@ pub fn synthetic_page(v: Vocabulary, i: u64, revision: u64) -> bdocs.search.Sear
     }
 }
 
-/// Damage a word the way typing does: swap, drop, double or replace a letter after the first.
+/// Damage a word the way typing does: swap, drop, double or replace one letter. Always gives a
+/// different word, except for one of fewer than two bytes.
 pub fn misspell(word: str, mut r: Random) -> str {
     let b = std.bytes.of_str(word)
-    if b.len() < 5u64 { return word.clone() }
-    let at = 1u64 + r.below(b.len() - 2u64)
-    match r.below(4u64) {
-        0u64 => b.swap(at, at + 1u64),
-        1u64 => { assert (try b.remove(at)) is .Ok(_) },
-        2u64 => {
-            let x = b[at]
-            assert (try b.insert(at, x)) is .Ok(_)
-        },
-        _ => { b[at] = 97u8 + r.below(26u64).to_u8() },
+    if b.len() < 2u64 { return word.clone() }
+    while true {
+        let at = r.below(b.len() - 1u64)
+        let bad = b.clone()
+        match r.below(4u64) {
+            0u64 => bad.swap(at, at + 1u64),
+            1u64 => { assert (try bad.remove(at)) is .Ok(_) },
+            2u64 => {
+                let x = bad[at]
+                assert (try bad.insert(at, x)) is .Ok(_)
+            },
+            _ => { bad[at] = 97u8 + r.below(26u64).to_u8() },
+        }
+        if bad != b { return std.text.from_utf8_lossy(bad.view_of()) }
     }
-    std.text.from_utf8_lossy(b.view_of())
+    word.clone()
 }

@@ -42,28 +42,66 @@ priv fn find_pages(root: str) -> Vec<str> needs { std.sys.Fs } fails { ToolError
     pages
 }
 
+/// The pages of a folder, and those left out with the reason.
+pub struct Loaded {
+    pub docs: Vec<bdocs.search.SearchDocument>,
+    pub skipped: Vec<SkippedPage>,
+}
+
+@derive(Eq, Show)
+pub struct SkippedPage {
+    pub path: str,
+    pub reason: str,
+}
+
+/// The report's line for each page left out, so that nobody mistakes a part of a site for all of it.
+pub fn Loaded.format_skipped(loaded: Loaded) -> str {
+    let out = std.text.Builder.new()
+    for page in loaded.skipped { out.push_str("skipped ${page.path}: ${page.reason}\n") }
+    out.finish()
+}
+
 /// Compile every page below `root`. The path is the page id. `version` and `locale` come from
-/// the frontmatter, and `slug` overrides the route.
-pub fn load_documents(root: str) -> Vec<bdocs.search.SearchDocument> needs { std.sys.Fs } fails { ToolError } {
+/// the frontmatter, and `slug` overrides the route. A page that isn't UTF-8 or doesn't compile is
+/// skipped, as other generators accept frontmatter and sizes that Blood Docs refuses.
+pub fn load_documents(root: str) -> Loaded needs { std.sys.Fs } fails { ToolError } {
     let compiler = bdocs.compiler.MarkdownCompiler.new()
-    let docs: Vec<bdocs.search.SearchDocument> = []
+    let loaded = Loaded { docs: [], skipped: [] }
     for path in find_pages(root)? {
-        let text = read_file(std.path.join(root, path))?
+        let full = std.path.join(root, path)
+        let read: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { kind, .. } => { fail ToolError { message: "cannot read $full: $kind" } }
+            std.Malformed { at } => {
+                loaded.skipped.push(SkippedPage { path: path.clone(), reason: "not UTF-8 (byte $at)" })
+                .None
+            }
+        }
+        let .Some(text) = read else { continue }
         let options = bdocs.compiler.CompileOptions { dialect: bdocs.compiler.DocDialect.from_path(path) }
         let page = compiler.compile_page(path, text, options)
+        let problem = ""
         for diag in page.diagnostics {
-            if diag.severity == .Error { fail ToolError { message: bdocs.core.format_diagnostic(diag) } }
+            if diag.severity == .Error && problem.is_empty() { problem = bdocs.core.format_diagnostic(diag) }
+        }
+        if !problem.is_empty() {
+            loaded.skipped.push(SkippedPage { path: path.clone(), reason: move problem })
+            continue
         }
         let route = match page.frontmatter.slug {
             .Some(slug) => bdocs.core.slug_to_route(slug, bdocs.core.RouteOptions.default()),
             .None => bdocs.core.source_path_to_route(path, bdocs.core.RouteOptions.default()),
         }
-        docs.push(bdocs.search.SearchDocument.from_compiled_page(page, bdocs.search.PageOptions {
+        loaded.docs.push(bdocs.search.SearchDocument.from_compiled_page(page, bdocs.search.PageOptions {
             page_id: path.clone(), route: route.path.clone(),
             version: page.frontmatter.custom.get_cloned("version") ?? "",
             locale: page.frontmatter.custom.get_cloned("locale") ?? "",
         }))
     }
-    if docs.is_empty() { fail ToolError { message: "no .md or .mdx files below $root" } }
-    docs
+    if loaded.docs.is_empty() {
+        let why = if loaded.skipped.is_empty() { "no .md or .mdx files" } else { "no page that compiles" }
+        fail ToolError { message: "$why below $root\n${loaded.format_skipped()}".trim() }
+    }
+    loaded
 }

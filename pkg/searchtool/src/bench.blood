@@ -66,38 +66,52 @@ priv fn report(label: str, move samples: Vec<u64>) needs { std.sys.Stdio } fails
     std.sys.Stdio.write_out("$label: median_ms=${ms(percentile(s, 50u64))} p95_ms=${ms(percentile(s, 95u64))} max_ms=${ms(percentile(s, 100u64))} n=${s.len()}\n")?
 }
 
-/// Words from titles, headings and body text. Short ones count only if the pages hold little else.
-priv fn query_words(docs: [bdocs.search.SearchDocument], mut r: Random, count: u64) -> Vec<str> {
+/// Kinds of query, and the most words each has. People paste whole questions and error messages.
+priv const KINDS: [(str, u64); 4] = [("exact", 3u64), ("prefix", 3u64), ("typo", 3u64), ("long", 24u64)]
+
+/// Distinct words that one section shows together, so an exact query has an answer. Half come from
+/// the title and heading and half from the text, common words included. Words of fewer than `least`
+/// bytes count only if the pages hold little else.
+priv fn query_words(docs: [bdocs.search.SearchDocument], mut r: Random, count: u64, least: u64) -> Vec<str> {
     let words: Vec<str> = []
     let tries: u64 = 0u64
-    while words.len() < count {
-        tries += 1u64
+    while words.is_empty() {
         let doc = docs[r.below(docs.len())]
-        let text = if doc.sections.is_empty() || r.below(3u64) == 0u64 {
-            doc.title.clone()
-        } else {
-            let s = r.below(doc.sections.len())
-            if r.below(3u64) == 0u64 { doc.sections[s].body.clone() } else { doc.sections[s].heading.clone() }
+        let names = doc.title.split(" ")
+        let text: Vec<str> = []
+        if !doc.sections.is_empty() {
+            let section = doc.sections[r.below(doc.sections.len())]
+            for word in section.heading.split(" ") { names.push(word.clone()) }
+            for word in section.body.split_whitespace() { text.push(word.clone()) }
         }
-        let parts = text.split(" ")
-        let word = parts[r.below(parts.len())]
-        if word.len() >= 3u64 || tries > 200u64 { words.push(word.clone()) } else { continue }
+        for _ in 0u64..8u64 * count {
+            tries += 1u64
+            let from = if text.is_empty() || r.below(2u64) == 0u64 { names.view_of() } else { text.view_of() }
+            let picked = from[r.below(from.len())]
+            let word = if picked.ends_with(".") { picked[0u64..picked.len() - 1u64].clone() } else { picked.clone() }
+            if word.len() < least && tries <= 200u64 || word.is_empty() || words.contains(word) { continue }
+            words.push(word)
+            if words.len() == count { return words }
+        }
+        assert tries < 1_000_000u64
     }
     words
 }
 
-/// One to three words from a page, with the last one cut short or every one misspelled.
-priv fn random_query(docs: [bdocs.search.SearchDocument], mut r: Random, kind: str, versions: u64) -> bdocs.search.SearchQuery {
-    let count = 1u64 + r.below(3u64)
-    let parts = query_words(docs, mut r, count)
+/// Words of a page as typed: whole, with the last one cut short, or each with one mistake.
+priv fn random_query(
+    docs: [bdocs.search.SearchDocument], mut r: Random, kind: str, most: u64, versions: u64,
+) -> bdocs.search.SearchQuery {
+    let count = if kind == "long" { 4u64 + r.below(most - 3u64) } else { 1u64 + r.below(most) }
+    // Shorter words have no spelling correction to measure.
+    let parts = query_words(docs, mut r, count, if kind == "typo" { 5u64 } else { 3u64 })
     let last = parts.len() - 1u64
     if kind == "prefix" {
-        let keep = 1u64 + r.below(6u64)
         let word = parts[last].clone()
-        parts[last] = word[0u64..word.floor_char_boundary(std.num.min<u64>(keep, word.len()))].clone()
+        let keep = 1u64 + r.below(std.num.min<u64>(6u64, word.len()))
+        parts[last] = word[0u64..word.floor_char_boundary(keep)].clone()
     } else if kind == "typo" {
         for part in mut parts { part = misspell(part, mut r) }
-        parts[last] = misspell(parts[last], mut r)
     }
     bdocs.search.SearchQuery {
         text: std.text.join(parts, " "),
@@ -123,12 +137,11 @@ priv fn save_files(index: bdocs.search.Index, docs: [bdocs.search.SearchDocument
     // Each line is a new reader: the kind of query, then every file its answer needed.
     let r = Random.new(9u64)
     let out = std.text.Builder.new()
-    for kind in ["exact", "prefix", "typo"] {
+    for (kind, most) in KINDS {
         for _ in 0u64..250u64 {
-            let query = random_query(docs, mut r, kind, options.versions)
-            let saved = Saved.open(files.clone())
-            let .Some(results) = saved.search(query) else { fail ToolError { message: "saved files cannot answer '${query.text}'" } }
-            if std.text.show(results) != std.text.show(index.search(query)) {
+            let query = random_query(docs, mut r, kind, most, options.versions)
+            let .Some(saved) = answer_from_files(files.view_of(), query) else { fail ToolError { message: "saved files cannot answer '${query.text}'" } }
+            if std.text.show(saved.results) != std.text.show(index.search(query)) {
                 fail ToolError { message: "saved files disagree about '${query.text}'" }
             }
             out.push_str("$kind ${std.text.join(saved.fetched, " ")}\n")
@@ -153,7 +166,9 @@ pub fn run_bench(options: BenchOptions) -> ()
         for i in 0u64..options.pages { docs.push(versioned_page(vocabulary, i, 0u64, options.versions)) }
         docs
     } else {
-        load_documents(options.docs)?
+        let loaded = load_documents(options.docs)?
+        std.sys.Stdio.write_out("${loaded.format_skipped()}skipped: pages=${loaded.skipped.len()}\n")?
+        loaded.docs.clone()
     }
     let bytes: u64 = 0u64
     let words: u64 = 0u64
@@ -208,11 +223,11 @@ pub fn run_bench(options: BenchOptions) -> ()
     if index.save() != bdocs.search.Index.build(docs.view_of())?.save() { fail ToolError { message: "the updated index differs from a rebuild" } }
     std.sys.Stdio.write_out("updated index: saves the same bytes as a rebuild\n")?
 
-    for kind in ["exact", "prefix", "typo"] {
+    for (kind, most) in KINDS {
         let samples: Vec<u64> = []
         let answered: u64 = 0u64
         for _ in 0u64..options.samples {
-            let query = random_query(docs.view_of(), mut r, kind, options.versions)
+            let query = random_query(docs.view_of(), mut r, kind, most, options.versions)
             let start = std.perf.now_ns()
             let results = index.search(query)
             samples.push(std.perf.now_ns() - start)

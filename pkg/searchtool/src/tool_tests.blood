@@ -41,7 +41,7 @@ test "query files mix plain text and judged queries" {
 
 priv fn hit(route: str, heading_id: str) -> bdocs.search.SearchResult {
     bdocs.search.SearchResult {
-        page_id: route.clone(), route: route.clone(), title: "", heading_id: heading_id.clone(), heading: "", level: 2u64,
+        page_id: route.clone(), route: route.clone(), title: "", heading_id: heading_id.clone(), heading: "", level: 2u32,
         version: "", locale: "", score: 1.0,
     }
 }
@@ -84,11 +84,13 @@ test "generated pages repeat for the same number and revision" {
 test "the development queries meet every limit" {
     provide { std.sys.Host } {
         let root = "pkg/searchtool/fixtures"
-        let docs = load_documents(std.path.join(root, "docs"))?
+        let loaded = load_documents(std.path.join(root, "docs"))?
+        assert loaded.skipped.is_empty()
+        let docs = loaded.docs.view_of()
         let hidden: u64 = 0u64
         for doc in docs { if doc.hidden { hidden += 1u64 } }
         let cases = parse_queries(read_file(std.path.join(root, "queries.jsonl"))?)?
-        let (report, total) = run_queries(docs.view_of(), cases.view_of(), Options { quiet: true })?
+        let (report, total) = run_queries(docs, cases.view_of(), Options { quiet: true })?
         assert hidden == 2u64 && cases.len() == 153u64 && total.agreed == 153u64
         if !total.passes() { std.sys.Stdio.eprintln(report) }
         assert total.passes()
@@ -98,10 +100,10 @@ test "the development queries meet every limit" {
 
 test "pages with only short words still give queries" {
     let docs = [bdocs.search.SearchDocument {
-        page_id: "a", route: "/a", title: "Hi", sections: [bdocs.search.SearchSection { heading: "Hi", level: 1u64, body: "go" }],
+        page_id: "a", route: "/a", title: "Hi", sections: [bdocs.search.SearchSection { heading: "Hi", level: 1u32, body: "go" }],
     }]
     let r = Random.new(1u64)
-    assert query_words(docs, mut r, 3u64).len() == 3u64
+    assert query_words(docs, mut r, 3u64, 3u64).len() == 2u64
 }
 
 @tag("native")
@@ -111,7 +113,83 @@ test "slugs route like the site does" {
         defer { temp.close_quiet() }
         std.sys.Fs.write_atomic(std.path.join(temp.path(), "a.md"), "---\nslug: /reference/index\n---\n# A")?
         std.sys.Fs.write_atomic(std.path.join(temp.path(), "index.md"), "# B")?
-        let docs = load_documents(temp.path())?
+        let docs = load_documents(temp.path())?.docs.clone()
         assert docs[0].route == "/reference/index" && docs[1].route == "/"
     }
+}
+
+@tag("native")
+test "pages that don't compile are skipped and named" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("search_skip")?
+        defer { temp.close_quiet() }
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "blog.md"), "---\nauthor:\n  name: Ann\n---\n# Post")?
+        assert (try load_documents(temp.path())) is .Err(_)
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "good.md"), "# Good")?
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "latin.md"), [35u8, 32u8, 0xE9u8])?
+        let loaded = load_documents(temp.path())?
+        assert loaded.docs.len() == 1u64 && loaded.docs[0].route == "/good"
+        assert loaded.skipped.len() == 2u64 && loaded.skipped[0].path == "blog.md" && loaded.skipped[1].path == "latin.md"
+        assert loaded.format_skipped().contains("skipped blog.md: error[BD_FM_ERROR] blog.md:2:1")
+    }
+}
+
+priv fn page(id: str, title: str, hidden: bool) -> bdocs.search.SearchDocument {
+    bdocs.search.SearchDocument { page_id: id.clone(), route: "/$id", title: title.clone(), hidden }
+}
+
+test "a leaked page or a different saved answer fails even plain queries" {
+    let plain = [QueryCase { query: "walrus" }]
+    let index = bdocs.search.Index.build([page("a", "Walrus", false)])?
+    let other = bdocs.search.Index.build([page("a", "Otter", false)])?
+    let none = Set.new<str>()
+    let (_, good) = judge(index, index.save().view_of(), none, plain, Options {})
+    assert good.passes() && good.agreed == 1u64
+    let (report, bad) = judge(index, other.save().view_of(), none, plain, Options { quiet: true })
+    assert !bad.passes() && bad.disagreed == 1u64
+    assert report.contains("DISAGREED") && report.contains("disagreed=1") && report.contains("limits: FAIL")
+
+    // The index holds a page that the caller calls hidden.
+    let secret = Set.new<str>()
+    let _ = secret.insert("a")
+    let (leak, leaked) = judge(index, index.save().view_of(), secret, plain, Options { quiet: true })
+    assert !leaked.passes() && leaked.hidden == 1u64 && leak.contains("HIDDEN") && leak.contains("limits: FAIL")
+    let judged = [QueryCase { query: "walrus", expect: .Some(["/a"]) }]
+    let (_, hidden) = run_queries([page("a", "Walrus", true), page("a", "Walrus", false)], judged, Options {})?
+    assert hidden.recalled == 1u64 && hidden.hidden == 1u64 && !hidden.passes()
+}
+
+test "one answer to a query without one fails the limits" {
+    let t = Tally { answerable: 100u64, recalled: 100u64, reciprocal: 100.0, unanswerable: 2u64, silent: 2u64 }
+    assert t.passes()
+    t.silent = 1u64
+    assert !t.passes()
+}
+
+test "misspelled words differ by one mistake, in any place" {
+    let r = Random.new(3u64)
+    let first: u64 = 0u64
+    for word in ["letter", "aaaaa", "configuration", "ab"] {
+        for _ in 0u64..200u64 {
+            let bad = misspell(word, mut r)
+            assert bad != word && bad.len() + 1u64 >= word.len() && bad.len() <= word.len() + 1u64
+            if bad.len() > 0u64 && std.bytes.of_str(bad)[0] != std.bytes.of_str(word)[0] { first += 1u64 }
+        }
+    }
+    assert first > 0u64
+}
+
+test "bench queries come from one page and exact ones find an answer" {
+    let v = Vocabulary.new(3_000u64)
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    for i in 0u64..60u64 { docs.push(synthetic_page(v, i, 0u64)) }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let r = Random.new(4u64)
+    let answered: u64 = 0u64
+    let longest: u64 = 0u64
+    for _ in 0u64..100u64 {
+        if !index.search(random_query(docs.view_of(), mut r, "exact", 3u64, 1u64)).is_empty() { answered += 1u64 }
+        longest = std.num.max<u64>(longest, random_query(docs.view_of(), mut r, "long", 24u64, 1u64).text.split(" ").len())
+    }
+    assert answered == 100u64 && longest > 15u64
 }
