@@ -199,14 +199,28 @@ priv fn parse_condition(mut p: Parser) -> u64 fails { SyntaxError } {
     id
 }
 
+/// Reads a whole `else if` chain in one loop, because generated code can have thousands of links.
 priv fn parse_if(mut p: Parser) -> u64 fails { SyntaxError } {
-    let start = p.token.start
-    advance(mut p)?
-    let list = Children {}
-    add(mut p, mut list, parse_condition(mut p)?)
-    add(mut p, mut list, parse_statement(mut p, .If, false)?)
-    add(mut p, mut list, if eat_word(mut p, .Else)? { parse_statement(mut p, .If, false)? } else { absent_at(mut p, p.last_end) })
-    finish(mut p, .If, start, list, 0u16)
+    let chain: Vec<(u64, Children)> = []
+    let last = 0u64
+    loop {
+        let start = p.token.start
+        advance(mut p)?
+        let parts = Children {}
+        add(mut p, mut parts, parse_condition(mut p)?)
+        add(mut p, mut parts, parse_statement(mut p, .If, false)?)
+        chain.push((start, parts))
+        let has_else = eat_word(mut p, .Else)?
+        if has_else && at_word(p, .If) { continue }
+        last = if has_else { parse_statement(mut p, .If, false)? } else { absent_at(mut p, p.last_end) }
+        break
+    }
+    while (try chain.pop()) is .Ok((start, first)) {
+        let parts = first
+        add(mut p, mut parts, last)
+        last = finish(mut p, .If, start, parts, 0u16)
+    }
+    last
 }
 
 /// An unnamed label marks the loop or switch itself, for a plain `break` or `continue`.

@@ -65,9 +65,9 @@ for workers in 1 4; do
     digest="${digest:-$current}"
     test "$current" = "$digest"
     test "$digest" != 9df72b44c0c1fe94
-    test "$(grep -Ec "^(warmup|run) .* input_bytes=18883965 output_bytes=26400428 errors=0 checksum=${digest}$" "$report")" -eq "$((5 + warmup))"
+    test "$(grep -Ec "^(warmup|run) .* input_bytes=18883965 output_bytes=26720428 errors=0 checksum=${digest}$" "$report")" -eq "$((5 + warmup))"
     grep -Fxq '  total_input_bytes: 18883965' "$report"
-    grep -Fxq '  total_output_bytes: 26400428' "$report"
+    grep -Fxq '  total_output_bytes: 26720428' "$report"
     grep -Fxq '  errors: 0' "$report"
     for metric in cold_ms measured_median_ms measured_p95_ms; do
       grep -Eq "^  ${metric}: [0-9]+[.][0-9]+$" "$report"
