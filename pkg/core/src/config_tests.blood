@@ -9,6 +9,12 @@ priv fn has_diag_code(diags: Vec<Diagnostic>, code: str) -> bool {
     false
 }
 
+/// Reads a configuration in which every key must be known.
+priv fn clean_json(src: str) -> SiteConfig fails { ConfigError } {
+    assert unknown_keys("docs.json", src)? == []
+    parse_json_config(src)?
+}
+
 test "SiteConfig.default has expected defaults and passes validation cleanly" {
     let cfg = SiteConfig.default()
     assert cfg.src_dir == "docs"
@@ -191,6 +197,7 @@ options_json = "{\"mode\":\"strict\"}"
 "##
 
     let cfg = parse_config_auto("blood-docs.toml", toml_src)?
+    assert unknown_keys("blood-docs.toml", toml_src)? == []
     assert cfg.title == "Blood Docs"
     assert cfg.description == "Native documentation engine"
     assert cfg.base_url == "https://docs.blood-lang.org"
@@ -322,6 +329,7 @@ test "parse_json_config parses native blood-docs.json schema" {
     }"##
 
     let cfg = parse_config_auto("blood-docs.json", json_src)?
+    assert unknown_keys("blood-docs.json", json_src)? == []
     assert cfg.title == "Native JSON Docs"
     assert cfg.base_path == "/guide"
     assert cfg.src_dir == "pages"
@@ -417,6 +425,7 @@ test "parse_json_config supports Mintlify docs.json drop-in compatibility" {
     }"##
 
     let cfg = parse_config_auto("docs.json", mintlify_src)?
+    assert unknown_keys("docs.json", mintlify_src)? == ["35:21 BD_CFG_UNSUPPORTED_KEY Blood Docs does not support 'footer.links[0].header' from docs.json, so it changes nothing"]
     assert cfg.title == "Acme Developer Hub"
     assert cfg.description == "SDK and API documentation"
     assert cfg.theme.preset == "minimal"
@@ -465,7 +474,7 @@ test "parse_json_config supports Mintlify single-string openapi, navigation.grou
         }
     }"##
 
-    let cfg = parse_json_config(src)?
+    let cfg = clean_json(src)?
     assert cfg.title == "Native Title Wins"
     assert cfg.theme.accent_light == "#16A34A"
     assert cfg.theme.accent_dark == "#16A34A"
@@ -547,7 +556,7 @@ test "parse_json_config supports legacy Mintlify navigation array, anchors, and 
         ]
     }"##
 
-    let cfg = parse_json_config(legacy)?
+    let cfg = clean_json(legacy)?
     assert cfg.title == "Legacy Mint"
     assert cfg.theme.logo_light == .Some("/brand/logo.svg")
     assert cfg.theme.logo_dark == .Some("/brand/logo.svg")
@@ -566,7 +575,7 @@ test "parse_json_config supports legacy Mintlify navigation array, anchors, and 
             ]
         }
     }"##
-    let cfg2 = parse_json_config(with_anchors)?
+    let cfg2 = clean_json(with_anchors)?
     assert cfg2.nav.sidebar.len() == 1u64
     assert cfg2.nav.sidebar[0u64].title == "Documentation"
     assert cfg2.nav.header_links.len() == 1u64
@@ -596,7 +605,7 @@ test "parse_json_config preserves Mintlify per-version default sidebar, pages, b
         }
     }"##
 
-    let cfg = parse_json_config(versioned)?
+    let cfg = clean_json(versioned)?
     assert cfg.versions.enabled
     assert cfg.versions.default_version == "v2"
     assert cfg.versions.versions.len() == 2u64
@@ -643,7 +652,7 @@ test "parse_json_config preserves Mintlify per-version default sidebar, pages, b
         }
     }"##
 
-    let lcfg = parse_json_config(localized)?
+    let lcfg = clean_json(localized)?
     assert lcfg.i18n.default_locale == "fr"
     assert lcfg.i18n.locales.len() == 3u64
     assert lcfg.i18n.locales[0u64].sidebar.len() == 1u64
@@ -757,7 +766,7 @@ test "parse_json_config resolves Mintlify sidebar deterministically across overr
             "default_version": "v2"
         }
     }"##
-    let cfg_ver = parse_json_config(ver_override)?
+    let cfg_ver = clean_json(ver_override)?
     assert cfg_ver.versions.default_version == "v2"
     assert !cfg_ver.nav.auto_sidebar
     assert cfg_ver.nav.sidebar.len() == 1u64
@@ -783,7 +792,7 @@ test "parse_json_config resolves Mintlify sidebar deterministically across overr
             "default_locale": "fr"
         }
     }"##
-    let cfg_loc = parse_json_config(loc_override)?
+    let cfg_loc = clean_json(loc_override)?
     assert cfg_loc.i18n.default_locale == "fr"
     assert !cfg_loc.nav.auto_sidebar
     assert cfg_loc.nav.sidebar.len() == 1u64
@@ -814,8 +823,8 @@ test "parse_json_config resolves Mintlify sidebar deterministically across overr
             "groups": [{ "group": "Top Group", "pages": ["top/intro"] }]
         }
     }"##
-    let cfg_a = parse_json_config(order_a)?
-    let cfg_b = parse_json_config(order_b)?
+    let cfg_a = clean_json(order_a)?
+    let cfg_b = clean_json(order_b)?
     assert cfg_a == cfg_b
     assert cfg_a.nav.sidebar.len() == 1u64
     assert cfg_a.nav.sidebar[0u64].title == "Top Group"
@@ -845,7 +854,7 @@ test "parse_json_config resolves Mintlify sidebar deterministically across overr
             ]
         }
     }"##
-    let cfg_scoped = parse_json_config(scoped_links)?
+    let cfg_scoped = clean_json(scoped_links)?
     assert cfg_scoped.nav.header_links.is_empty()
     assert cfg_scoped.versions.versions[0u64].header_links.len() == 1u64
     assert cfg_scoped.versions.versions[0u64].header_links[0u64].label == "V1 Changelog"
@@ -886,7 +895,7 @@ header_links = [{ label = "V1 Notes", href = "https://example.com/v1", external 
         }
     }"##
     let tv = parse_toml_config(toml_ver)?
-    let jv = parse_json_config(json_ver)?
+    let jv = clean_json(json_ver)?
     assert tv == jv
     assert !tv.nav.auto_sidebar
     assert tv.nav.sidebar.len() == 1u64
@@ -920,7 +929,7 @@ sidebar = [{ title = "Francais", items = ["fr/debut"] }]
         }
     }"##
     let tl = parse_toml_config(toml_loc)?
-    let jl = parse_json_config(json_loc)?
+    let jl = clean_json(json_loc)?
     assert tl == jl
     assert !tl.nav.auto_sidebar
     assert tl.nav.sidebar.len() == 1u64
@@ -954,8 +963,8 @@ test "parse_json_config preserves key-order invariance inside nested Mintlify ta
             ]
         }
     }"##
-    let ta = parse_json_config(tab_a)?
-    let tb = parse_json_config(tab_b)?
+    let ta = clean_json(tab_a)?
+    let tb = clean_json(tab_b)?
     assert ta == tb
     assert ta.nav.sidebar[0u64].items.len() == 2u64
 
@@ -994,8 +1003,8 @@ test "parse_json_config preserves key-order invariance inside nested Mintlify ta
             ]
         }
     }"##
-    let va = parse_json_config(ver_a)?
-    let vb = parse_json_config(ver_b)?
+    let va = clean_json(ver_a)?
+    let vb = clean_json(ver_b)?
     assert va == vb
     assert va.versions.versions[0u64].header_links.len() == 2u64
     assert va.versions.versions[0u64].header_links[0u64].label == "TabLink"
@@ -1026,8 +1035,8 @@ test "parse_json_config preserves key-order invariance inside nested Mintlify ta
             ]
         }
     }"##
-    let la = parse_json_config(lang_a)?
-    let lb = parse_json_config(lang_b)?
+    let la = clean_json(lang_a)?
+    let lb = clean_json(lang_b)?
     assert la == lb
     assert la.i18n.locales[0u64].header_links.len() == 2u64
     assert la.i18n.locales[0u64].header_links[0u64].label == "TabL"
@@ -1100,7 +1109,7 @@ test "parse_json_config collects Mintlify group and nested subgroup openapi spec
             ]
         }
     }"##
-    let cfg = parse_json_config(grouped)?
+    let cfg = clean_json(grouped)?
     assert cfg.openapi.specs == [
         "specs/core.yaml",
         "specs/billing.yaml",
@@ -1142,8 +1151,8 @@ test "parse_json_config produces canonical openapi.specs order independent of JS
             "groups": [{ "group": "G", "pages": ["g"], "openapi": "g.yaml" }]
         }
     }"##
-    let ca = parse_json_config(nav_a)?
-    let cb = parse_json_config(nav_b)?
+    let ca = clean_json(nav_a)?
+    let cb = clean_json(nav_b)?
     assert ca == cb
     assert ca.openapi.specs == ["g.yaml", "t.yaml", "a.yaml"]
 
@@ -1194,8 +1203,8 @@ test "parse_json_config produces canonical openapi.specs order independent of JS
             ]
         }
     }"##
-    let cva = parse_json_config(vl_a)?
-    let cvb = parse_json_config(vl_b)?
+    let cva = clean_json(vl_a)?
+    let cvb = clean_json(vl_b)?
     assert cva == cvb
     assert cva.openapi.specs == [
         "v1-own.yaml",
@@ -1225,8 +1234,8 @@ test "parse_json_config produces canonical openapi.specs order independent of JS
         "api": { "openapi": "api.yaml" },
         "openapi": "top.yaml"
     }"##
-    let cta = parse_json_config(top_a)?
-    let ctb = parse_json_config(top_b)?
+    let cta = clean_json(top_a)?
+    let ctb = clean_json(top_b)?
     assert cta == ctb
     assert cta.openapi.specs == ["top.yaml", "api.yaml", "nav.yaml"]
 }
@@ -1269,8 +1278,8 @@ test "parse_json_config and parse_toml_config keep pages vs items and alias prec
             ]
         }
     }"##
-    let ga = parse_json_config(grp_a)?
-    let gb = parse_json_config(grp_b)?
+    let ga = clean_json(grp_a)?
+    let gb = clean_json(grp_b)?
     assert ga == gb
     assert ga.nav.sidebar[0u64].items.len() == 4u64
     assert ga.nav.sidebar[0u64].items[0u64] == .Page { path: "p1", label: .None, badge: .None }
@@ -1319,8 +1328,8 @@ options_json = "{}"
 
     let pta = parse_toml_config(toml_a)?
     let ptb = parse_toml_config(toml_b)?
-    let pja = parse_json_config(json_a)?
-    let pjb = parse_json_config(json_b)?
+    let pja = clean_json(json_a)?
+    let pjb = clean_json(json_b)?
     assert pta == ptb
     assert pja == pjb
     assert pta == pja
@@ -1447,7 +1456,7 @@ specs = ["a.yaml", "b.yaml", "a.yaml"]
         "openapi": { "specs": ["a.yaml", "b.yaml", "a.yaml"] }
     }"##
     let to = parse_toml_config(toml_obj)?
-    let jo = parse_json_config(json_obj)?
+    let jo = clean_json(json_obj)?
     assert to == jo
     assert to.openapi.specs == ["a.yaml", "b.yaml"]
 
@@ -1458,7 +1467,7 @@ openapi = ["a.yaml", "b.yaml", "a.yaml"]
         "openapi": ["a.yaml", "b.yaml", "a.yaml"]
     }"##
     let tt = parse_toml_config(toml_top)?
-    let jt = parse_json_config(json_top)?
+    let jt = clean_json(json_top)?
     assert tt == jt
     assert tt.openapi.specs == ["a.yaml", "b.yaml"]
 }
@@ -1563,7 +1572,7 @@ test "validate_config rejects query, fragment, backslash, control, and dot segme
             ]
         }
     }"##
-    let sv_cfg = parse_json_config(mintlify_space_ver)?
+    let sv_cfg = clean_json(mintlify_space_ver)?
     assert has_diag_code(validate_config(sv_cfg), "BD_CFG_INVALID_VERSION_PATH")
 
     // Interior encoded spaces remain valid and map cleanly to decoded output paths
@@ -1588,7 +1597,7 @@ test "validate_config rejects query, fragment, backslash, control, and dot segme
             ]
         }
     }"##
-    let mv_cfg = parse_json_config(mintlify_build_ver)?
+    let mv_cfg = clean_json(mintlify_build_ver)?
     assert mv_cfg.versions.versions.len() == 1u64
     assert mv_cfg.versions.versions[0u64].path == "v1.2.3+build.42"
     assert validate_config(mv_cfg).is_empty()

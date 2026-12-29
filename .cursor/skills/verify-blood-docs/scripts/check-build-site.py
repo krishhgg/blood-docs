@@ -206,6 +206,17 @@ for args, cwd, start in [(["w"], ".", "w/"), ([], "w", ""), ([".."], "w/docs", "
         result = subprocess.run([EXE, "build", *args], cwd=cwd, capture_output=True, check=True, timeout=60)
         assert result.stderr.decode().startswith(f"{start}docs/index.md:3:1: warning: BD_MD_RAW_HTML "), (args, result.stderr)
 
+# What a configuration says without effect is named, also when nothing changed, and errors name their line.
+put("c/docs/index.md", "# Home\n")
+put("c/blood-docs.toml", '[site]\ntitle = "T"\n\n[verions]\nenabled = true\n\n[rss]\nenabled = true\n')
+for cwd, args, file in [(".", ["c"], "c/blood-docs.toml"), ("c", [], "blood-docs.toml"), (".", ["c"], "c/blood-docs.toml")]:
+    assert build(0, *args, cwd=cwd, warns=True) == (
+        f"{file}:1:2: warning: BD_CFG_UNKNOWN_KEY unknown key [site], so it changes nothing\n  hint: 'title' belongs above the first [section] of the file\n"
+        f"{file}:4:2: warning: BD_CFG_UNKNOWN_KEY unknown key [verions], so it changes nothing\n  hint: did you mean 'versions'?\n"
+        f"{file}:7:2: warning: BD_CFG_NO_EFFECT rss has no effect yet\n")
+put("c/blood-docs.toml", '[search]\nenabled = "yes"\n')
+assert build(1, "c").startswith("c/blood-docs.toml:2:1: error: BD_CFG_TYPE search.enabled: expected boolean\n")
+
 # A cache that is old, damaged, or from another program never changes the result.
 build(0, "a")
 shutil.copytree(cache, "old-cache")

@@ -37,7 +37,7 @@ blood build bdocs.cli.main -o ./blood-docs --release
 
 This reads `docs/` and writes `dist/`. Give a project folder to build another one, and `--out` to write somewhere else: `./blood-docs build website --out public`. Every link is checked. Problems are printed as `file:line:column` with a code, and errors stop the build with exit status `1`.
 
-- **Configuration.** `blood-docs.toml`, `blood-docs.json` or `docs.json` in the project folder, whichever is found first. Without one, every setting has its default. `src_dir` and `out_dir` are relative to the project folder, `--out` to the current one.
+- **Configuration.** `blood-docs.toml`, `blood-docs.json` or `docs.json` in the project folder, whichever is found first. Without one, every setting has its default. `src_dir` and `out_dir` are relative to the project folder, `--out` to the current one. A key that is unknown or has no effect yet gives a warning with its line.
 - **Content.** `.md`, `.mdx` and `.markdown` files become pages, and every other file is copied. Names that start with a dot are skipped, except `.well-known` and `.nojekyll`, and so is `node_modules`. Symbolic links must stay inside the content folder and may not lead to skipped names. A page may have 4 MiB of Markdown and 8 MiB of HTML, and an asset 1 GiB.
 - **Versions and languages.** With more than one, each page has a list of them in its header, or in the menu on a small screen. An entry leads to the same page there, which is the one with the same path below the version's and language's folders. Without one it leads to the start page and says so. A version's `banner` is shown on all of its pages, and `deprecated = true` shows a standard text when there is no banner. Either links to the same page in the default version.
 - **Output folder.** It must be empty or come from an earlier build. The build lists its files in `.blood-docs-files` and stops if it finds a file that is not on the list or was edited since. It cannot be a symbolic link, hold the content folder, or sit inside it under a name that does not start with a dot. A path with `..` after a symbolic link is refused too.
@@ -52,7 +52,7 @@ Later builds compile and write only what changed. What they need to know is kept
 
 To find edits in the output folder without reading all of it, a build skips files whose size, times and file number are what they were when an earlier build read them. On Windows, and on disks that do not record when a file last changed, it reads every file. An edit that changes none of these goes unnoticed. It stays where it is, because a file is always read before it is replaced or removed. To check every file, delete `.blood-docs/cache` and build. The list of the build's own files is in the output folder, so this never changes which files are yours.
 
-OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
+OpenAPI pages, feeds and sitemaps are not built yet. A configuration that names them gets a warning.
 
 ## Build a page
 
