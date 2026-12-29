@@ -66,7 +66,8 @@ pub struct Tag {
     pub extras: Vec<Extra> = [],
 }
 
-/// Schemes that must all be satisfied. An empty list allows anonymous access.
+/// Schemes that must all be satisfied. An empty list allows anonymous access. A requirement that
+/// could not be read has one scheme with an empty name.
 @derive(Eq, Show)
 pub struct SecurityRequirement {
     pub schemes: Vec<SecurityUse> = [],
@@ -90,7 +91,7 @@ pub struct SecurityScheme {
 pub enum SecurityKind {
     ApiKey { name: str, location: ParameterLocation },
     Http { scheme: str, bearer_format: Option<str> },
-    OAuth2(Vec<OAuthFlow>),
+    OAuth2 { flows: Vec<OAuthFlow>, extras: Vec<Extra> },
     OpenIdConnect(str),
     MutualTls,
 }

@@ -144,36 +144,102 @@ priv fn follow_text(mut st: State, at: NodeRef, text: str, load: str -> Option<s
     })
 }
 
-/// Where a chain of references ends, with the 3.1 `summary` and `description` written beside it.
+/// The objects a chain of references passes through that say more than `$ref`, then its target.
+priv struct Chain {
+    layers: Vec<NodeRef>,
+    /// False when a reference could not be followed. `layers` then stops before it.
+    whole: bool,
+}
+
+/// Follows references from `n`. Results are kept for every object after `n`, so no part of a chain
+/// is followed twice. Fields beside a `$ref` are reported unless the caller `merges` them.
+priv fn chain_at(mut st: State, n: NodeRef, merges: bool, load: str -> Option<str>) -> Chain {
+    let chain = Chain { layers: [], whole: true }
+    let passed: Vec<NodeRef> = []
+    let cur = n
+    // Objects in `passed` from here on lead back to themselves.
+    let loop_start: Option<u64> = .None
+    loop {
+        let .Some(at) = ref_of(st, cur) else {
+            if expect_kind(mut st, cur, .Object) { chain.layers.push(cur) } else { chain.whole = false }
+            break
+        }
+        if st.chains.lookup(cur) is .Some(known) {
+            chain = known
+            break
+        }
+        if !step_allowed(mut st, cur, at, passed) {
+            chain.whole = false
+            for i in 0..passed.len() {
+                if passed[i] == cur { loop_start = .Some(i) }
+            }
+            break
+        }
+        passed.push(cur)
+        let .Some(hop) = follow(mut st, at, load) else {
+            chain.whole = false
+            break
+        }
+        cur = hop.target
+    }
+    let i = passed.len()
+    while i > 0 {
+        i -= 1
+        // Members of a loop get nothing from each other, whichever is read first.
+        if loop_start is .Some(start) && i >= start { chain.layers = [] }
+        if node_of(st, passed[i]).count > 1 {
+            let layers: Vec<NodeRef> = [passed[i]]
+            layers.append_copy(chain.layers)
+            chain.layers = layers
+            if !merges { report_siblings(mut st, passed[i]) }
+        }
+        if i > 0 || loop_start.is_some() { st.chains.insert(passed[i], chain.clone()) }
+    }
+    // The caller keeps a copy, and so does each result kept above.
+    if !charge(mut st, n, (passed.len() + 1) * chain.layers.len() * 8) { chain.whole = false }
+    chain
+}
+
+/// Only 3.1 allows fields beside a `$ref`, and only these two.
+priv fn report_siblings(mut st: State, n: NodeRef) {
+    for c in children_of(mut st, n) {
+        let key = key_of(mut st, c)
+        if key == "$$ref" || (st.v31 && (key == "summary" || key == "description")) { continue }
+        warn_at(mut st, c, "BD_OAS_REF_SIBLING", "`$key` beside `$$ref` is ignored here")
+    }
+}
+
+/// The first layer with the field `key`, or the first layer.
+priv fn layered(st: State, layers: Vec<NodeRef>, key: str) -> NodeRef {
+    for layer in layers {
+        if child_of(st, layer, key).is_some() { return layer }
+    }
+    layers[0]
+}
+
+/// An object and the 3.1 `summary` and `description` written beside references to it.
 priv struct Resolved {
     target: NodeRef,
-    summary: Option<str>,
-    description: Option<str>,
+    /// What an ID belongs to: the nearest reference with its own `description`, which needs a
+    /// separate copy of the target, or else the target.
+    owner: NodeRef,
+    layers: Vec<NodeRef>,
 }
 
 /// Follows a reference to anything except a schema or path item, which merge differently.
 priv fn resolve(mut st: State, n: NodeRef, load: str -> Option<str>) -> Option<Resolved> {
-    let out = Resolved { target: n, summary: .None, description: .None }
-    let seen: Vec<NodeRef> = []
-    while ref_of(st, out.target) is .Some(at) {
-        if !step_allowed(mut st, out.target, at, seen) { return .None }
-        seen.push(out.target)
-        for c in children_of(mut st, out.target) {
-            if c == at { continue }
-            let key = key_of(mut st, c)
-            if st.v31 && key == "summary" {
-                if out.summary.is_none() { out.summary = as_text(mut st, c) }
-            } else if st.v31 && key == "description" {
-                if out.description.is_none() { out.description = as_text(mut st, c) }
-            } else {
-                warn_at(mut st, c, "BD_OAS_REF_SIBLING", "`$key` beside `$$ref` is ignored here")
-            }
-        }
-        let .Some(hop) = follow(mut st, at, load) else { return .None }
-        out.target = hop.target
-    }
-    if !expect_kind(mut st, out.target, .Object) { return .None }
-    .Some(out)
+    let chain = chain_at(mut st, n, false, load)
+    if !chain.whole { return .None }
+    let target = chain.layers[chain.layers.len() - 1]
+    if !st.v31 { return .Some(Resolved { target, owner: target, layers: [target] }) }
+    let owner = layered(st, chain.layers, "description")
+    if child_of(st, owner, "description").is_none() { owner = target }
+    .Some(Resolved { target, owner, layers: chain.layers })
+}
+
+/// A `summary` or `description`, where the nearest reference that has one wins.
+priv fn nearest_text(mut st: State, r: Resolved, key: str) -> Option<str> {
+    text_field(mut st, layered(st, r.layers, key), key)
 }
 
 /// Whether the reference `at` in `cur` can be followed after the objects in `passed`. Reports a loop

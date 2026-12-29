@@ -116,12 +116,14 @@ priv fn lower_components(mut st: State, n: NodeRef, load: str -> Option<str>) ->
     if child_of(st, n, "pathItems") is .Some(c) {
         if st.v31 {
             report(mut st, .Info, c, "BD_OAS_UNSUPPORTED", "`pathItems` components are read only where a path references them", .None)
+            out.extras.push(Extra { name: "pathItems", json: json_at(mut st, c) })
+        } else {
+            keep_extra(mut st, c, mut out.extras)
         }
     }
-    out.extras = extras_of(mut st, n, [
-        "schemas", "parameters", "headers", "requestBodies", "responses", "examples", "securitySchemes",
-        if st.v31 { "pathItems" } else { "schemas" },
-    ])
+    out.extras.append_move(extras_of(mut st, n, [
+        "schemas", "parameters", "headers", "requestBodies", "responses", "examples", "securitySchemes", "pathItems",
+    ]))
     out
 }
 
@@ -139,10 +141,17 @@ priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
         }
     }
     let paths: Vec<NodeRef> = []
+    let shapes: Map<str, str> = Map.new()
     for c in members(mut st, ROOT, "paths") {
         let key = key_of(mut st, c)
         if key.starts_with("/") {
             paths.push(c)
+            let shape = path_shape(key)
+            if shapes.lookup(shape) is .Some(first) {
+                report_error(mut st, c, "BD_OAS_DUPLICATE_PATH", "path `$key` differs from `$first` only in parameter names")
+            } else {
+                shapes.insert(shape, key)
+            }
         } else {
             if !key.starts_with("x-") { report_error(mut st, c, "BD_OAS_VALUE", "path `$key` must start with `/`") }
             spec.extras.push(Extra { name: key, json: json_at(mut st, c) })
@@ -154,11 +163,12 @@ priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
         known.push("webhooks")
         let hooks = members(mut st, ROOT, "webhooks")
         spec.webhooks = lower_paths(mut st, hooks, load)
-        paths.append_copy(hooks)
-    } else if child_of(st, ROOT, "paths").is_none() {
-        report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `paths`")
+        if child_of(st, ROOT, "paths").is_none() && child_of(st, ROOT, "webhooks").is_none() && child_of(st, ROOT, "components").is_none() {
+            report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `paths`, `webhooks` or `components`")
+        }
+    } else {
+        require(mut st, ROOT, "paths", "an API description")
     }
-    check_operation_ids(mut st, paths)
     spec.extras.append_move(extras_of(mut st, ROOT, known))
     // Schemas last: headers and everything above can add them, but schemas add nothing else.
     lower_headers(mut st, load)

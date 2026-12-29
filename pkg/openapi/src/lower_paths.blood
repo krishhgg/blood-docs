@@ -12,11 +12,14 @@ priv fn lower_servers(mut st: State, n: NodeRef) -> Vec<Server> {
         }
         for v in members(mut st, c, "variables") {
             if !expect_kind(mut st, v, .Object) { continue }
-            let allowed = elements(mut st, v, "enum")
+            let values = elements(mut st, v, "enum")
+            let allowed = text_list(mut st, values)
+            let default_value = required_text(mut st, v, "default", "a server variable")
+            check_server_enum(mut st, v, allowed, default_value)
             server.variables.push(ServerVariable {
                 name: key_of(mut st, v),
-                default_value: required_text(mut st, v, "default", "a server variable"),
-                allowed: text_list(mut st, allowed),
+                default_value,
+                allowed,
                 description: text_field(mut st, v, "description"),
                 extras: extras_of(mut st, v, ["default", "enum", "description"]),
             })
@@ -26,12 +29,26 @@ priv fn lower_servers(mut st: State, n: NodeRef) -> Vec<Server> {
     out
 }
 
+/// 3.1 made both of these rules a MUST. In 3.0 they are a SHOULD.
+priv fn check_server_enum(mut st: State, variable: NodeRef, allowed: Vec<str>, default_value: str) {
+    let .Some(list) = child_of(st, variable, "enum") else { return }
+    if kind_of(st, list) != .Array { return }
+    let severity: bdocs.core.Severity = if st.v31 { .Error } else { .Warning }
+    if node_of(st, list).count == 0 {
+        report(mut st, severity, list, "BD_OAS_VALUE", "`enum` cannot be empty", .None)
+    } else if child_of(st, variable, "default") is .Some(c) {
+        if !allowed.contains(default_value) {
+            report(mut st, severity, c, "BD_OAS_VALUE", "default `$default_value` is not in `enum`", .None)
+        }
+    }
+}
+
 priv fn lower_tags(mut st: State) -> Vec<Tag> {
     let out: Vec<Tag> = []
     for c in elements(mut st, ROOT, "tags") {
         if !expect_kind(mut st, c, .Object) { continue }
         out.push(Tag {
-            name: required_text(mut st, c, "name", "a tag"),
+            name: required_name(mut st, c, "name", "a tag") ?? "",
             description: text_field(mut st, c, "description"),
             external_docs: external_docs_field(mut st, c),
             extras: extras_of(mut st, c, ["name", "description", "externalDocs"]),
@@ -40,13 +57,22 @@ priv fn lower_tags(mut st: State) -> Vec<Tag> {
     out
 }
 
+/// Stands for a requirement that could not be read, so that it never looks like anonymous access.
+priv fn unreadable_requirement() -> SecurityRequirement { SecurityRequirement { schemes: [SecurityUse { name: "" }] } }
+
 /// Reads a `security` list and checks that each scheme is defined.
 priv fn lower_security(mut st: State, n: NodeRef) -> Vec<SecurityRequirement> {
+    let .Some(list) = child_of(st, n, "security") else { return [] }
+    if !expect_kind(mut st, list, .Array) { return [unreadable_requirement()] }
     let out: Vec<SecurityRequirement> = []
     let defined: Option<NodeRef> = .None
     if child_of(st, ROOT, "components") is .Some(c) { defined = child_of(st, c, "securitySchemes") }
-    for c in elements(mut st, n, "security") {
-        if !expect_kind(mut st, c, .Object) || !charge(mut st, c, 64) { continue }
+    for c in children_of(mut st, list) {
+        if !charge(mut st, c, 64) { break }
+        if !expect_kind(mut st, c, .Object) {
+            out.push(unreadable_requirement())
+            continue
+        }
         let requirement = SecurityRequirement {}
         for s in children_of(mut st, c) {
             let name = key_of(mut st, s)
@@ -69,60 +95,63 @@ priv fn lower_security_schemes(mut st: State, components: NodeRef, load: str -> 
     for c in members(mut st, components, "securitySchemes") {
         let .Some(r) = resolve(mut st, c, load) else { continue }
         let t = r.target
-        let type_name = required_text(mut st, t, "type", "a security scheme")
+        let .Some(type_name) = required_name(mut st, t, "type", "a security scheme") else { continue }
         let known: Vec<str> = ["type", "description"]
         let kind: Option<SecurityKind> = .None
         match type_name {
             "apiKey" => {
                 known.append_move(["name", "in"])
-                let place = required_text(mut st, t, "in", "an API key scheme")
-                match parameter_location(place) {
-                    .Some(location) if location != .Path => {
-                        kind = .Some(.ApiKey { name: required_text(mut st, t, "name", "an API key scheme"), location })
-                    },
-                    _ => report_error(mut st, t, "BD_OAS_VALUE", "an API key must be in `query`, `header` or `cookie`"),
+                let name = required_name(mut st, t, "name", "an API key scheme") ?? ""
+                if required_name(mut st, t, "in", "an API key scheme") is .Some(place) {
+                    match parameter_location(place) {
+                        .Some(location) if location != .Path => kind = .Some(.ApiKey { name, location }),
+                        _ => report_error(mut st, child_of(st, t, "in") ?? t, "BD_OAS_VALUE", "an API key must be in `query`, `header` or `cookie`"),
+                    }
                 }
             },
             "http" => {
                 known.append_move(["scheme", "bearerFormat"])
                 kind = .Some(.Http {
-                    scheme: required_text(mut st, t, "scheme", "an HTTP scheme"),
+                    scheme: required_name(mut st, t, "scheme", "an HTTP scheme") ?? "",
                     bearer_format: text_field(mut st, t, "bearerFormat"),
                 })
             },
             "oauth2" => {
                 known.push("flows")
-                kind = .Some(SecurityKind.OAuth2(lower_flows(mut st, t)))
+                require(mut st, t, "flows", "an OAuth 2.0 scheme")
+                kind = .Some(lower_flows(mut st, t))
             },
             "openIdConnect" => {
                 known.push("openIdConnectUrl")
-                kind = .Some(SecurityKind.OpenIdConnect(required_text(mut st, t, "openIdConnectUrl", "an OpenID Connect scheme")))
+                kind = .Some(SecurityKind.OpenIdConnect(required_name(mut st, t, "openIdConnectUrl", "an OpenID Connect scheme") ?? ""))
             },
             "mutualTLS" if st.v31 => kind = .Some(.MutualTls),
-            "" => {},
             _ => report_error(mut st, child_of(st, t, "type") ?? t, "BD_OAS_VALUE", "`$type_name` is not a security scheme type"),
         }
         let .Some(found) = kind else { continue }
         out.push(SecurityScheme {
             name: key_of(mut st, c),
             kind: found,
-            description: if r.description.is_some() { r.description } else { text_field(mut st, t, "description") },
+            description: nearest_text(mut st, r, "description"),
             extras: extras_of(mut st, t, known),
         })
     }
     out
 }
 
-priv fn lower_flows(mut st: State, scheme: NodeRef) -> Vec<OAuthFlow> {
-    let out: Vec<OAuthFlow> = []
+priv fn lower_flows(mut st: State, scheme: NodeRef) -> SecurityKind {
+    let flows: Vec<OAuthFlow> = []
+    let extras: Vec<Extra> = []
     for c in members(mut st, scheme, "flows") {
         let kind = key_of(mut st, c)
         if !one_of(kind, ["implicit", "password", "clientCredentials", "authorizationCode"]) {
-            // Extensions on the flows object have no place in the model.
-            warn_at(mut st, c, "BD_OAS_UNKNOWN_FIELD", "`$kind` is not an OAuth flow and is ignored")
+            keep_extra(mut st, c, mut extras)
             continue
         }
         if !expect_kind(mut st, c, .Object) { continue }
+        if kind == "implicit" || kind == "authorizationCode" { require(mut st, c, "authorizationUrl", "`$kind`") }
+        if kind != "implicit" { require(mut st, c, "tokenUrl", "`$kind`") }
+        require(mut st, c, "scopes", "`$kind`")
         let flow = OAuthFlow {
             kind,
             authorization_url: text_field(mut st, c, "authorizationUrl"),
@@ -133,32 +162,9 @@ priv fn lower_flows(mut st: State, scheme: NodeRef) -> Vec<OAuthFlow> {
         for s in members(mut st, c, "scopes") {
             flow.scopes.push(OAuthScope { name: key_of(mut st, s), description: as_text(mut st, s) ?? "" })
         }
-        out.push(flow)
+        flows.push(flow)
     }
-    out
-}
-
-/// Path items may add fields beside a `$ref`. The nearest definition of a field wins.
-priv fn path_layers(mut st: State, n: NodeRef, load: str -> Option<str>) -> Vec<NodeRef> {
-    let layers: Vec<NodeRef> = []
-    let seen: Vec<NodeRef> = []
-    let cur = n
-    loop {
-        if !expect_kind(mut st, cur, .Object) { return layers }
-        layers.push(cur)
-        let .Some(at) = ref_of(st, cur) else { return layers }
-        if !step_allowed(mut st, cur, at, seen) { return layers }
-        seen.push(cur)
-        let .Some(hop) = follow(mut st, at, load) else { return layers }
-        cur = hop.target
-    }
-}
-
-priv fn layered(st: State, layers: Vec<NodeRef>, key: str) -> NodeRef {
-    for layer in layers {
-        if child_of(st, layer, key).is_some() { return layer }
-    }
-    layers[0]
+    .OAuth2 { flows, extras }
 }
 
 priv const METHODS: [(str, HttpMethod); 8] = [
@@ -173,18 +179,23 @@ priv fn method_named(name: str) -> Option<HttpMethod> {
     .None
 }
 
+/// Path items may add fields beside a `$ref`. The nearest definition of a field wins.
 priv fn lower_paths(mut st: State, items: Vec<NodeRef>, load: str -> Option<str>) -> Vec<PathItem> {
     let out: Vec<PathItem> = []
     for c in items {
         if st.stopped { break }
-        let layers = path_layers(mut st, c, load)
+        let layers = chain_at(mut st, c, true, load).layers
+        // A path whose only reference is broken is still listed.
+        if layers.is_empty() && kind_of(st, c) == .Object { layers.push(c) }
         if layers.is_empty() || !charge(mut st, c, 256) { continue }
         let item = PathItem {
             path: key_of(mut st, c),
             summary: text_field(mut st, layered(st, layers, "summary"), "summary"),
             description: text_field(mut st, layered(st, layers, "description"), "description"),
         }
-        let servers = lower_servers(mut st, layered(st, layers, "servers"))
+        // Read here so that mistakes are reported even if every operation has its own servers.
+        let shared_servers = layered(st, layers, "servers")
+        let _ = lower_servers(mut st, shared_servers)
         let shared = parameter_list(mut st, layered(st, layers, "parameters"), load)
         for depth in 0..layers.len() {
             for field in children_of(mut st, layers[depth]) {
@@ -203,7 +214,9 @@ priv fn lower_paths(mut st: State, items: Vec<NodeRef>, load: str -> Option<str>
                 let op = lower_operation(mut st, field, method, load)
                 if !charge(mut st, field, shared.len() * 64) { break }
                 op.parameters = merge_parameters(st, shared, op.parameters)
-                if op.servers.is_empty() { op.servers = servers.clone() }
+                // Read again, which charges for each copy.
+                if op.servers.is_empty() { op.servers = lower_servers(mut st, shared_servers) }
+                if child_of(st, field, "operationId") is .Some(c) { claim_operation_id(mut st, c, op, item.path) }
                 item.operations.push(op)
             }
         }
@@ -269,16 +282,23 @@ priv fn lower_operation(mut st: State, n: NodeRef, method: HttpMethod, load: str
     op.tags = text_list(mut st, tags)
     op.parameters = parameter_list(mut st, n, load)
     if child_of(st, n, "requestBody") is .Some(c) { op.request_body = request_body_at(mut st, c, load) }
+    let listed = false
     for c in members(mut st, n, "responses") {
         let status = key_of(mut st, c)
         if status.starts_with("x-") {
             keep_extra(mut st, c, mut op.extras)
             continue
         }
+        listed = true
         if !is_status(status) {
             report_error(mut st, c, "BD_OAS_VALUE", "`$status` is not a status code, a range such as `4XX`, or `default`")
         }
         if response_at(mut st, c, load) is .Some(response) { op.responses.push(ResponseEntry { status, response }) }
+    }
+    if child_of(st, n, "responses") is .Some(c) {
+        if !listed && kind_of(st, c) == .Object { report_error(mut st, c, "BD_OAS_MISSING", "`responses` needs at least one response") }
+    } else if !st.v31 {
+        require(mut st, n, "responses", "an operation")
     }
     if child_of(st, n, "security").is_some() { op.security = .Some(lower_security(mut st, n)) }
     op.servers = lower_servers(mut st, n)
@@ -298,24 +318,27 @@ priv fn is_status(text: str) -> bool {
     (is_digit(b[1]) && is_digit(b[2])) || (b[1] == 'X' && b[2] == 'X')
 }
 
-/// `operationId` names pages and links, so two operations cannot share one.
-priv fn check_operation_ids(mut st: State, items: Vec<NodeRef>) {
-    let ids: Vec<(str, NodeRef)> = []
-    for item in items {
-        for field in children_of(mut st, item) {
-            if child_of(st, field, "operationId") is .Some(c) {
-                if kind_of(st, c) == .Str { ids.push((text_of(mut st, c), c)) }
-            }
-        }
+/// `operationId` names pages and links, so two operations cannot share one. This runs on finished
+/// operations: one path item can serve several paths, and one path can replace another's operation.
+priv fn claim_operation_id(mut st: State, at: NodeRef, op: Operation, path: str) {
+    let .Some(id) = op.operation_id else { return }
+    if !charge(mut st, at, path.len() + id.len()) { return }
+    let user = "${op.method.label()} $path"
+    if st.operation_ids.lookup(id) is .Some(first) {
+        report_error(mut st, at, "BD_OAS_DUPLICATE_OPERATION", "operationId `$id` of `$user` is already used by `$first`")
+    } else {
+        st.operation_ids.insert(id.clone(), user)
     }
-    ids.sort_by { (a: (str, NodeRef), b: (str, NodeRef)) -> Ordering =>
-        let by_name = compare_bytes(a.0, b.0)
-        if by_name == .Equal { a.1.node.cmp(b.1.node) } else { by_name }
+}
+
+/// `path` without its parameter names. Two paths with one shape match the same requests.
+priv fn path_shape(path: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let named = false
+    for c in path {
+        if c == '}' { named = false }
+        if !named { out.push_byte(c) }
+        if c == '{' { named = true }
     }
-    for i in 1..ids.len() {
-        if ids[i].0 == ids[i - 1].0 {
-            let name = ids[i].0.clone()
-            report_error(mut st, ids[i].1, "BD_OAS_DUPLICATE_OPERATION", "operationId `$name` is already used")
-        }
-    }
+    owned(out.view_of())
 }

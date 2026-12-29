@@ -2,7 +2,7 @@
 namespace bdocs.openapi
 
 /// A value in one of the open files.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 priv struct NodeRef { file: u32, node: u32 }
 
 priv struct SourceFile {
@@ -53,10 +53,14 @@ priv struct State {
     schema_nodes: Vec<Option<NodeRef>>,
     parameters: Vec<Parameter>,
     headers: Vec<Header>,
-    /// Source of each header, and the description written beside its reference.
-    header_nodes: Vec<(NodeRef, Option<str>)>,
+    /// Source of each header.
+    header_nodes: Vec<Resolved>,
     request_bodies: Vec<RequestBody>,
     responses: Vec<Response>,
+    /// Where each reference that other references lead to ends.
+    chains: Map<NodeRef, Chain>,
+    /// The first operation to use each `operationId`, such as `GET /pets`.
+    operation_ids: Map<str, str>,
 }
 
 /// Applies the rule that a caller can lower a limit but never raise one. Positions, counts and
@@ -96,6 +100,8 @@ priv fn state_new(wanted: Limits) -> State {
         header_nodes: [],
         request_bodies: [],
         responses: [],
+        chains: Map.new(),
+        operation_ids: Map.new(),
     }
 }
 
@@ -376,11 +382,12 @@ priv fn text_field(mut st: State, n: NodeRef, key: str) -> Option<str> {
     as_text(mut st, c)
 }
 
+priv fn require(mut st: State, n: NodeRef, key: str, what: str) {
+    if child_of(st, n, key).is_none() { report_error(mut st, n, "BD_OAS_MISSING", "$what needs `$key`") }
+}
+
 priv fn required_text(mut st: State, n: NodeRef, key: str, what: str) -> str {
-    if child_of(st, n, key).is_none() {
-        report_error(mut st, n, "BD_OAS_MISSING", "$what needs `$key`")
-        return ""
-    }
+    require(mut st, n, key, what)
     text_field(mut st, n, key) ?? ""
 }
 
