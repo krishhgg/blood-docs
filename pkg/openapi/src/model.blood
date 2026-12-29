@@ -1,0 +1,25 @@
+/// The typed API description. It is the same for OpenAPI 3.0 and 3.1, and for JSON and YAML.
+///
+/// Schemas live in a list on [[ApiSpec]] and are named by ID. A shared component has one ID, and a
+/// schema that contains itself is a repeated ID. Follow IDs with a visited set.
+///
+/// Fields called `*_json`, and every [[Extra]], hold compact JSON text with the original key order.
+namespace bdocs.openapi
+
+@derive(Eq, Show)
+pub struct ApiSpec {
+    pub version: SpecVersion,
+    pub info: Info,
+    pub components: Components = Components {},
+    pub schemas: Vec<Schema> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+/// Reusable components in declaration order.
+@derive(Eq, Show)
+pub struct Components {
+    pub schemas: Vec<NamedSchema> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+pub fn ApiSpec.schema(spec: ApiSpec, id: SchemaId) -> view Schema { spec.schemas[id.index.to_u64()] }

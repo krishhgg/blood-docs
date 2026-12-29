@@ -1,0 +1,134 @@
+namespace bdocs.search
+
+priv fn terms_of(text: str) -> str {
+    let t = tokens_new()
+    tokens_add(mut t, text)
+    let out: Vec<str> = []
+    for i in 0u64..t.list.len() { out.push(std.text.from_utf8_lossy(tokens_term(t, i))) }
+    std.text.join(out, " ")
+}
+
+test "words, compounds and unspaced runs" {
+    for (text, want) in [
+        ("Hello, World.", "hello world"),
+        ("max_connections", "max connections maxconnections"),
+        ("getUserById", "get user by id getuserbyid"),
+        ("HTTPServer APIs", "http server httpserver apis"),
+        ("next.js v2.1 end. Next", "next js nextjs v2 1 v21 end next"),
+        // Four parts still join. Longer names are found by their parts.
+        ("a_b_c_d a-b-c-d-e", "a b c d abcd a b c d e"),
+        ("--dry-run", "dry run dryrun"),
+        ("don't l'image qu\u{2019}il", "dont l image qu il"),
+        ("Straße ÆON Œuvre Ångström Łódź", "strasse aeon oeuvre angstrom lodz"),
+        ("e\u{301}cole ΛΌΓΟΣ Ёлка", "ecole λογοσ елка"),
+        ("ҐАНОК Ґанок ԱՐԵՎ Ა ᲐᲑ Ⴀ Ꭰ Ⰰ Ⲁ Ꙁ Ꝑ 𐐀 ӀӁ", "ґанок ґанок արեվ ა აბ ⴀ ꭰ ⰰ ⲁ ꙁ ꝑ 𐐨 ӏӂ"),
+        ("Ｆｕｌｌ １２", "full 12"),
+        ("設定方法", "設定 定方 方法 法"),
+        ("APIの鍵", "api の鍵 鍵"),
+        ("설정을 키", "설정 정을 을 키"),
+        ("🚀 a—b", "a b"),
+        ("ΑΒΓ \u{2126} \u{212A} \u{212B} 𞤀𞤁", "αβγ ω k a 𞤢𞤣"),
+    ] {
+        assert terms_of(text) == want
+    }
+}
+
+test "punctuation and unspaced text after a word don't make it a compound" {
+    for (text, want) in [
+        ("world.\u{201D} next", "world next"), ("foo-\u{2014}", "foo"), ("foo-🚀", "foo"), ("foo.\u{A0}bar", "foo bar"),
+        ("foo.…", "foo"), ("v1.設定", "v1 設定 定"), ("APIs\u{201D} APIs\u{2014}", "apis apis"), ("APIsの", "apis の"),
+        ("URLs、", "urls"), ("foo-état", "foo etat fooetat"), ("foo-\u{AD}bar", "foo bar foobar"),
+    ] {
+        assert terms_of(text) == want
+    }
+}
+
+test "an apostrophe joins the same words in any case, accent or encoding" {
+    for (a, b, want) in [
+        ("don't", "DON'T", "dont"), ("doesn\u{2019}t", "DOESN\u{2019}T", "doesnt"), ("you're", "You'Re", "youre"),
+        ("jusqu'à", "jusqu'a\u{300}", "jusqua"), ("jusqu'a", "JUSQU'À", "jusqua"), ("аб'x", "АБ'X", "аб x"),
+        ("ab'x", "AB'X", "ab x"), ("абв'x", "АБВ'X", "абвx"), ("l'été", "L'ÉTÉ", "l ete"), ("rust'5", "RUST'5", "rust 5"),
+    ] {
+        assert terms_of(a) == want
+        assert terms_of(b) == want
+    }
+}
+
+test "composed and decomposed text give the same words" {
+    for (composed, decomposed, want) in [
+        ("データベース", "テ\u{3099}ータヘ\u{3099}ース", "デー ータ タベ ベー ース ス"),
+        ("が ぱヴゔヷヾ", "か\u{3099} は\u{309A}ウ\u{3099}う\u{3099}ワ\u{3099}ヽ\u{3099}", "が ぱヴ ヴゔ ゔヷ ヷヾ ヾ"),
+        ("배포 각", "\u{1107}\u{1162}\u{1111}\u{1169} \u{1100}\u{1161}\u{11A8}", "배포 포 각"),
+        ("caféBar", "cafe\u{301}Bar", "cafebar"), ("barÉcole", "barE\u{301}cole", "barecole"),
+        ("HTTPSéparé", "HTTPSe\u{301}pare\u{301}", "httpsepare"), ("interfaceñB", "interfacen\u{303}B", "interfacenb"),
+        ("أحمد آن مؤمن", "ا\u{654}حمد ا\u{653}ن مو\u{654}من", "احمد ان مومن"),
+    ] {
+        assert terms_of(composed) == want
+        assert terms_of(decomposed) == want
+    }
+    // A mark with nothing to join vanishes, as it does in every other script.
+    assert terms_of("あ\u{3099}い") == "あい い" && terms_of("\u{3099}か") == "か"
+}
+
+test "Hebrew punctuation separates words and points vanish" {
+    assert terms_of("בית\u{05BE}ספר שלום\u{05C3}עולם") == "בית ספר שלום עולם"
+    assert terms_of("שָׁלוֹם") == "שלום"
+}
+
+test "words over 48 bytes are dropped" {
+    let longest = std.text.repeat("a", 48u64)
+    assert terms_of("$longest ${longest}a") == longest
+    let long_cyrillic = std.text.repeat("д", 25u64)
+    assert terms_of("${std.text.repeat("д", 24u64)} $long_cyrillic") == std.text.repeat("д", 24u64)
+}
+
+test "the word-at-a-time path yields the tokens of the general one" {
+    let pieces = ["a", "word", "eightlet", "exactlysixteenab", "seventeenletterss", "Capital", "ALLCAPS", "camelCase", "snake_case",
+        "end.", "mid.dot", "naïve", "設定", "x9", "9x", ",", "-", "'", "\n", "  ", "(", "é", "."]
+    verify.property(seed: 5u64, trials: 1_000u64) { mut t =>
+        let text = ""
+        for _ in 0u64..t.pick(12u64) {
+            text.push(pieces[t.pick(pieces.len())])
+            if t.pick(3u64) > 0u64 { text.push(" ") }
+        }
+        let fast = tokens_new()
+        tokens_add(mut fast, text)
+        let slow = tokens_new()
+        let s: [u8] = text
+        let i: u64 = 0u64
+        while i < s.len() {
+            if starts_word(s, i) && s[i] < 128u8 { add_word(mut slow, s, mut i) } else {
+                let next = i
+                match classify(next_scalar(s, mut next)) {
+                    .Letter { .. } => add_word(mut slow, s, mut i),
+                    .Unspaced { .. } => add_unspaced(mut slow, s, mut i),
+                    .Separator | .Apostrophe | .Mark => { i = next },
+                }
+            }
+        }
+        if fast.list.len() != slow.list.len() { return false }
+        for k in 0u64..fast.list.len() {
+            let (a, b) = (fast.list[k], slow.list[k])
+            if !std.bytes.eq(tokens_term(fast, k), tokens_term(slow, k)) { return false }
+            if a.hash != b.hash || a.key != b.key || a.chunk != b.chunk || a.kind != b.kind { return false }
+            if a.hash != hash_term(tokens_term(fast, k)) || a.key != load_key(tokens_term(fast, k), 0u64) { return false }
+        }
+        true
+    }
+}
+
+test "edit distance counts swaps once and agrees with prefixes" {
+    let rows: Vec<u64> = []
+    for (a, b, whole, prefix) in [
+        ("confgiuration", "configuration", 1u64, 1u64), ("srevre", "server", 2u64, 2u64), ("kitten", "sitting", 3u64, 2u64),
+        ("deploy", "deployment", 4u64, 0u64), ("abc", "abc", 0u64, 0u64), ("", "ab", 2u64, 0u64),
+    ] {
+        let x: Vec<u32> = []
+        let y: Vec<u32> = []
+        letters_of(a, mut x)
+        letters_of(b, mut y)
+        let d = edit_distance(x.view_of(), y.view_of(), 9u64, mut rows)
+        assert d.whole == whole
+        assert d.prefix == prefix
+    }
+}

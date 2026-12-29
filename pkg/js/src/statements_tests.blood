@@ -1,0 +1,186 @@
+namespace bdocs.js
+
+test "classes and import expressions become trees" {
+    for (src, expected) in [
+        ("import('a', b), import.defer('c'), import.meta.d",
+            "(Sequence (ImportCall 'a' b) (ImportCall!8192 'c') (Member import.meta d))"),
+        ("class A extends (b) { #c = 1; static d; static { this.e } get f() { return #c in this } constructor() { super() } static async *'g'() {} 1n = 2 }",
+            "(Class A (Paren b) (ClassBody (Field #c 1) (Field!4 d _) (StaticBlock!4 (ExpressionStatement (Member this e))) (Method!8 f (Function _ (Params) (Block (Return (Binary:In #c this))))) (Method constructor (Function _ (Params) (Block (ExpressionStatement (Call super))))) (Method!7 'g' (Function!3 _ (Params) (Block))) (Field 1n 2)))"),
+    ] {
+        assert show_expression(src) == expected
+    }
+}
+
+test "statements and module items become trees" {
+    for (src, expected) in [
+        ("var a, { b } = c; let d = 1; const [e] = f\n",
+            "(Program (VariableDeclaration:Var (Declarator a _) (Declarator (ObjectPattern (Property!128 b)) c)) (VariableDeclaration:Let (Declarator d 1)) (VariableDeclaration:Const (Declarator (ArrayPattern e) f)))"),
+        ("if (a) b; else { c }", "(Program (If a (ExpressionStatement b) (Block (ExpressionStatement c))))"),
+        ("for (;;) {} for (let a = 1; b; c++) d; for (var e in f, g); for (const h of i);",
+            "(Program (For _ _ _ (Block)) (For (VariableDeclaration:Let (Declarator a 1)) b (Update:PlusPlus c) (ExpressionStatement d)) (ForIn (VariableDeclaration:Var (Declarator e _)) (Sequence f g) ;) (ForOf (VariableDeclaration:Const (Declarator h _)) i ;))"),
+        ("for await (a of b); for ([a.b, c] of d);",
+            "(Program (ForOf!1024 a b ;) (ForOf (ArrayPattern (Member a b) c) d ;))"),
+        ("while (a) { continue; } do b; while (c) d",
+            "(Program (While a (Block (Continue _))) (DoWhile (ExpressionStatement b) c) (ExpressionStatement d))"),
+        ("a: b: for (;;) { continue a; break b; break }",
+            "(Program (Labeled a (Labeled b (For _ _ _ (Block (Continue a) (Break b) (Break _))))))"),
+        ("switch (a) { case 1: b; default: case 2: { c } }",
+            "(Program (Switch a (Case 1 (ExpressionStatement b)) (Case _) (Case 2 (Block (ExpressionStatement c)))))"),
+        ("try { a } catch { b } try {} catch ({ c }) {} finally {} debugger; throw d;;",
+            "(Program (Try (Block (ExpressionStatement a)) (CatchClause _ (Block (ExpressionStatement b))) _) (Try (Block) (CatchClause (ObjectPattern (Property!128 c)) (Block)) (Block)) debugger; (Throw d) ;)"),
+        ("using a = b, c = d; await using e = f",
+            "(Program (VariableDeclaration:Using (Declarator a b) (Declarator c d)) (VariableDeclaration:AwaitUsing (Declarator e f)))"),
+        ("function a() { return } async function b() { return c } class C {}",
+            "(Program (Function a (Params) (Block (Return _))) (Function!1 b (Params) (Block (Return c))) (Class C _ {}))"),
+        ("import a, { b as c, d, default as e, 'f' as g } from 'h' with { type: 'json' }",
+            "(Program (ImportDeclaration (ImportDefault a) (ImportSpecifier b c) (ImportSpecifier!128 d) (ImportSpecifier default e) (ImportSpecifier 'f' g) 'h' (Attributes (Attribute type 'json'))))"),
+        ("import * as a from 'b'; import 'c'; import defer * as d from 'e'; import defer, * as f from 'g'",
+            "(Program (ImportDeclaration (ImportNamespace a) 'b') (ImportDeclaration 'c') (ImportDeclaration!8192 (ImportNamespace d) 'e') (ImportDeclaration (ImportDefault defer) (ImportNamespace f) 'g'))"),
+        ("export { a, b as c, d as 'e' }; export * from 'f'; export * as g from 'h'; export {} from 'i'",
+            "(Program (ExportNamed (ExportSpecifier!128 a) (ExportSpecifier b c) (ExportSpecifier d 'e')) (ExportAll _ 'f') (ExportAll g 'h') (ExportNamed 'i'))"),
+        ("export default function () {} export const a = 1; export async function b() {}",
+            "(Program (ExportDefault (Function _ (Params) (Block))) (ExportDeclaration (VariableDeclaration:Const (Declarator a 1))) (ExportDeclaration (Function!1 b (Params) (Block))))"),
+        ("export default class {} export function c() {}",
+            "(Program (ExportDefault (Class _ _ {})) (ExportDeclaration (Function c (Params) (Block))))"),
+        ("class A extends B { '\\x63onstructor'() { super() } }",
+            "(Program (Class A B (ClassBody (Method '\\x63onstructor' (Function _ (Params) (Block (ExpressionStatement (Call super))))))))"),
+        ("export default a = b", "(Program (ExportDefault (Assign:Eq a b)))"),
+        ("let\nx", "(Program (VariableDeclaration:Let (Declarator x _)))"),
+    ] {
+        assert show(src) == expected
+    }
+}
+
+test "statement, class and module errors have a position" {
+    for (src, expected) in [
+        ("delete a.#b", "1:10 A private name needs a class around it"),
+        ("import(...a)", "1:8 `import()` takes no spread"),
+        ("import()", "1:7 `import()` takes a source and optional options"),
+        ("a.#b", "1:3 A private name needs a class around it"),
+        ("with (a) b", "1:1 Strict code does not allow `with`"),
+        ("break", "1:1 There is no matching loop, switch or label to jump to"),
+        ("a: { continue a }", "1:6 There is no matching loop, switch or label to jump to"),
+        ("a: a: b", "1:4 This label is already in use"),
+        ("if (a) class B {}", "1:8 Unexpected `class`"),
+        ("if (a) let b", "1:8 `let` cannot be used as a name here"),
+        ("while (a) function b() {}", "1:11 A function declaration needs a block here"),
+        ("for (let a, b of c);", "1:6 A loop declares exactly one variable"),
+        ("for (let a = 1 of b);", "1:6 A loop variable cannot have an initializer"),
+        ("for (async of a);", "1:15 Expected `=>`"),
+        ("for (let of a);", "1:13 Expected `;`"),
+        ("for await (a in b);", "1:5 `for await` needs `of`"),
+        ("const a", "1:8 Expected an initializer"),
+        ("let { a }", "1:10 Expected an initializer"),
+        ("let let = 1", "1:5 `let` cannot be used as a name here"),
+        ("let [let] = 1", "1:6 `let` cannot be used as a name here"),
+        ("throw\na", "1:6 `throw` needs its value on the same line"),
+        ("try {}", "1:7 Expected `catch` or `finally`"),
+        ("switch (a) { b }", "1:14 Expected `case` or `}`"),
+        ("switch (a) { default: default: }", "1:23 Expected `case` or `}`"),
+        ("do a while (b) c", "1:6 Unexpected `while`"),
+        ("if (a", "1:6 Expected `)`"),
+        ("class {}", "1:7 Expected a class name"),
+        ("class A { constructor() {} constructor() {} }", "1:28 A class has one constructor"),
+        ("class A { get constructor() {} }", "1:15 A constructor cannot be async, a generator or an accessor"),
+        ("class A { '\\x63onstructor' = 1 }", "1:11 A field cannot be named `constructor`"),
+        ("class A { static 'prototyp\\x65'() {} }", "1:18 A class member cannot have this name"),
+        ("class A { constructor = 1 }", "1:11 A field cannot be named `constructor`"),
+        ("class A { static prototype() {} }", "1:18 A class member cannot have this name"),
+        ("class A { #a; #a }", "1:15 This private name is already declared"),
+        ("class A { get #a() {} static set #a(b) {} }", "1:23 This private name is already declared"),
+        ("class A { b() { this.#a } }", "1:22 No class around this private name declares it"),
+        ("class A { constructor() { super() } }", "1:27 `super()` is only valid in the constructor of a derived class"),
+        ("class A { a = arguments }", "1:15 `arguments` cannot be used as a name here"),
+        ("class A { static { await } }", "1:20 `await` cannot be used as a name here"),
+        ("class A { static { return } }", "1:20 `return` is only valid in a function"),
+        ("class A { #constructor }", "1:11 A class member cannot have this name"),
+        ("class A { a b }", "1:13 Unexpected `b`"),
+        ("class A extends b => c {}", "1:19 Expected `{`"),
+        ("{ import a from 'b' }", "1:3 `import` and `export` belong at the top level"),
+        ("import a b", "1:10 Expected `from`"),
+        ("import { if } from 'a'", "1:10 `if` is a reserved word"),
+        ("import { 'a' } from 'b'", "1:14 Expected `as`"),
+        ("import { a as eval } from 'b'", "1:15 This name cannot be bound or assigned here"),
+        ("import a from 'b' with { c: 'd', c: 'e' }", "1:34 This import attribute is already set"),
+        ("import a from 'b' with { c: 'd', '\\x63': 'e' }", "1:34 This import attribute is already set"),
+        ("import '\\01'", "1:8 Strict code does not allow octal escapes or numbers"),
+        ("export * from '\\8'", "1:15 Strict code does not allow octal escapes or numbers"),
+        ("import { '\\01' as a } from 'b'", "1:10 Strict code does not allow octal escapes or numbers"),
+        ("export { a as '\\01' }", "1:15 Strict code does not allow octal escapes or numbers"),
+        ("import 'a' with { b: '\\01' }", "1:22 Strict code does not allow octal escapes or numbers"),
+        ("import a from 'b' with { c: 1 }", "1:29 Expected a string"),
+        ("export { 'a' }", "1:10 Exporting a string name needs `from`"),
+        ("export { if }", "1:10 `if` is a reserved word"),
+        ("export a", "1:8 Unexpected `a`"),
+        ("export { '\\uD800' as a } from 'b'", "1:10 A module name cannot hold half a surrogate pair"),
+        ("@a class B {}", "1:1 Decorators are not supported"),
+        ("import source a from 'b'", "1:15 Expected `from`"),
+        ("enum A {}", "1:1 Unexpected `enum`"),
+    ] {
+        assert show(src) == expected
+    }
+}
+
+test "scripts keep the older statement rules" {
+    for (src, expected) in [
+        ("with (a) b", "(Program (With a (ExpressionStatement b)))"),
+        ("if (a) function b() {} else function c() {}",
+            "(Program (If a (Function b (Params) (Block)) (Function c (Params) (Block))))"),
+        ("f() = 1; for (g() of h);", "(Program (ExpressionStatement (Assign:Eq (Call f) 1)) (ForOf (Call g) h ;))"),
+        ("for (var a = 1 in b);", "(Program (ForIn (VariableDeclaration:Var (Declarator a 1)) b ;))"),
+        ("yield: await: async: yield + await",
+            "(Program (Labeled yield (Labeled await (Labeled async (ExpressionStatement (Binary:Plus yield await))))))"),
+        ("var arguments, eval; arguments = 010 + '\\07'",
+            "(Program (VariableDeclaration:Var (Declarator arguments _) (Declarator eval _)) (ExpressionStatement (Assign:Eq arguments (Binary:Plus 010 '\\07'))))"),
+        ("for (async in a); async\nfunction b() {}",
+            "(Program (ForIn async a ;) (ExpressionStatement async) (Function b (Params) (Block)))"),
+        ("using\na; using(b); using[c]",
+            "(Program (ExpressionStatement using) (ExpressionStatement a) (ExpressionStatement (Call using b)) (ExpressionStatement (Index using c)))"),
+        ("#!/bin/node\na", "(Program (ExpressionStatement a))"),
+        ("import a from 'b'", "1:1 `import` and `export` need a module"),
+        ("import.meta", "1:1 `import.meta` is only valid in a module"),
+        ("using a = b", "1:1 `using` needs a block, function or module around it"),
+        ("'use strict'; with (a) b", "1:15 Strict code does not allow `with`"),
+        ("{ async function a() {} } if (a) async function b() {}", "1:34 A function declaration needs a block here"),
+        ("while (a) function b() {}", "1:11 A function declaration needs a block here"),
+        ("let\nif (a) ;", "(Program (ExpressionStatement let) (If a ; _))"),
+        ("if (a) let\n{ b }", "(Program (If a (ExpressionStatement let) _) (Block (ExpressionStatement b)))"),
+        ("let let = 1", "1:5 This name cannot be bound or assigned here"),
+        ("a: function* b() {}", "1:12 Unexpected `*`"),
+        ("async () => { await: a }", "1:15 `await` cannot be used as a name here"),
+    ] {
+        assert show_with(src, false) == expected
+    }
+}
+
+test "a private name right after the class that declares it is unknown" {
+    for src in ["class A { b() { class C { #d }#d in this } }", "class A { static { class C { #d }#d\nin this } }"] {
+        assert parse("a.js", src, ParseOptions {}).diagnostics[0u64].message == "No class around this private name declares it"
+    }
+    assert parse("a.js", "class A { #a; b() { class C { #d }#a in this } }", ParseOptions {}).diagnostics.is_empty()
+}
+
+test "an escaped `of` is only a name" {
+    assert show("for (using \\u006ff of a);") == "(Program (ForOf (VariableDeclaration:Using (Declarator \\u006ff _)) a ;))"
+    assert show("for await (using \\u006ff of a);") == "(Program (ForOf!1024 (VariableDeclaration:Using (Declarator \\u006ff _)) a ;))"
+    assert show("for (using of of);") == "(Program (ForOf using of ;))"
+    assert show("for (a \\u006ff b);") == "1:8 Expected `;`"
+}
+
+test "a line break after a backslash does not part a surrogate pair" {
+    for gap in ["\\\n", "\\\r\n", "\\\r", "\\\u{2028}", "\\\u{2029}"] {
+        let pair = "'\\ud800${gap}\\udc00'"
+        for src in ["export { a as $pair } from 'm'", "import { $pair as a } from 'm'", "export * as $pair from 'm'"] {
+            assert parse("a.js", src, ParseOptions {}).diagnostics.is_empty()
+        }
+        let twice = parse("a.js", "import 'm' with { $pair: 'a', '\\u{10000}': 'b' }", ParseOptions {})
+        assert twice.diagnostics[0u64].message == "This import attribute is already set"
+    }
+    assert parse("a.js", "import 'm' with { '\u{10FFFF}55296': 'a', '\\ud800': 'b' }; export { a as '\u{10FFFF}' } from 'm'", ParseOptions {}).diagnostics.is_empty()
+}
+
+test "`do` records a semicolon that was left out" {
+    let tree = parse("a.js", "do a; while (b) do c; while (d);", ParseOptions {}).tree
+    let first = tree.first_child(tree.root())
+    assert tree.node(first).has(FLAG_NO_SEMICOLON) && !tree.node(tree.next_sibling(first)).has(FLAG_NO_SEMICOLON)
+}

@@ -1,0 +1,60 @@
+/// Full-text search over documentation sections. This package reads no files: callers
+/// supply documents and publish or load the saved files themselves.
+namespace bdocs.search
+
+/// One heading and the text beneath it, up to the next heading of any level.
+@derive(Eq, Show)
+pub struct SearchSection {
+    /// Anchor within the page. Empty for text above the first heading.
+    pub heading_id: str = "",
+    pub heading: str = "",
+    pub level: u32 = 0u32,
+    pub body: str = "",
+    pub code: str = "",
+}
+
+/// One searchable page. `page_id` identifies the page across updates and must be unique
+/// across every version and locale held by one index.
+@derive(Eq, Show)
+pub struct SearchDocument {
+    pub page_id: str,
+    pub route: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub tags: Vec<str> = [],
+    pub version: str = "",
+    pub locale: str = "",
+    /// Hidden pages are never indexed, so neither results nor saved files reveal them.
+    pub hidden: bool = false,
+    pub sections: Vec<SearchSection> = [],
+}
+
+/// A search request. A scope of `.None` accepts every value. `.Some` matches exactly, so
+/// `.Some("")` selects only pages without a version or locale.
+@derive(Eq, Show)
+pub struct SearchQuery {
+    pub text: str,
+    pub version: Option<str> = .None,
+    pub locale: Option<str> = .None,
+    pub limit: u64 = 10u64,
+}
+
+/// A ranked section. An empty `heading_id` points to the top of the page.
+@derive(Show)
+pub struct SearchResult {
+    pub page_id: str,
+    pub route: str,
+    pub title: str,
+    pub heading_id: str,
+    pub heading: str,
+    pub level: u32,
+    pub version: str,
+    pub locale: str,
+    pub score: f32,
+}
+
+/// An index holds at most 4,194,303 sections, the range a posting can address.
+@derive(Copy, Eq, Show)
+pub struct TooManySections {
+    pub sections: u64,
+}

@@ -1,0 +1,69 @@
+// Feeds bdocs.js deeply nested and very long input. Every case must finish, and doubling a long
+// input must not take much more than twice the time.
+// Usage: node hostile.mjs <driver>
+import { spawnSync } from 'node:child_process';
+
+const binary = process.argv[2];
+const NESTED = {
+  paren: ['(', '1', ')'], array: ['[', '', ']'], object: ['({a:', '1', '})'], pattern: ['[', 'a', '] = 1'],
+  arrow: ['a => ', '1', ''], asyncArrow: ['async (a) => ', '1', ''], arrowDefault: ['(a = ', '1', ') => 1'],
+  functionBody: ['(function () {', '', '})'], method: ['({ m() {', '', '} })'], block: ['{', '', '}'],
+  unary: ['- ', '1', ''], typeof: ['typeof ', '1', ''], update: ['++a[', '0', ']'], power: ['a ** ', '1', ''],
+  assign: ['a = ', '1', ''], conditional: ['a ? b : ', '1', ''], consequent: ['a ? ', '1', ' : b'],
+  call: ['f(', '', ')'], asyncCall: ['async(', '', ')'], index: ['a[', '0', ']'], template: ['`${', '1', '}`'],
+  new: ['new ', 'A', ''], await: ['await ', '1', ''], class: ['(class { x = ', '1', '})'],
+  heritage: ['(class extends ', 'A', ' {})'], heritageOnly: ['(class extends ', '', ''], staticBlock: ['class A { static {', '', '} }'],
+  if: ['if (a) ', ';', ''], elseIf: ['if (a) ; else ', ';', ''], for: ['for (;;) ', ';', ''], while: ['while (a) ', ';', ''],
+  do: ['do ', ';', ' while (a)'], label: ['', '', ''], switch: ['switch (a) { default: ', '', '}'],
+  try: ['try {', '', '} finally {}'], spread: ['[...', 'a', ']'], computed: ['({[', 'a', ']: 1})'], opens: ['([{a:', '', ''],
+};
+const LONG = {
+  statements: n => 'a = b + 1;\n'.repeat(n), binary: n => 'a + '.repeat(n) + '1', members: n => 'a' + '.b'.repeat(n * 2),
+  calls: n => 'a' + '(1)'.repeat(n), optional: n => 'a' + '?.b'.repeat(n), sequence: n => 'a, '.repeat(n) + 'a',
+  array: n => `[${'1,'.repeat(n)}]`, params: n => `(${Array.from({ length: n }, (_, i) => `a${i}`)}) => 1`,
+  sameParams: n => `function f(${'a, '.repeat(n)}a) { "use strict" }`, holes: n => `[${','.repeat(n * 4)}] = a`,
+  labels: n => Array.from({ length: n }, (_, i) => `a${i}:`).join(' ') + ';', comments: n => '/* a */ '.repeat(n),
+  openComments: n => '/*'.repeat(n * 2), lines: n => '\n'.repeat(n * 4), regexes: n => 'a = /[/]b/g;'.repeat(n),
+  strings: n => `"${'\\n'.repeat(n)}"`, template: n => '`' + '${a}'.repeat(n) + '`', divisions: n => 'a / '.repeat(n) + 'a',
+  names: n => 'ab'.repeat(n * 2), escapes: n => '\\u0061'.repeat(n), privateNames: n =>
+    'class A { static x = '.repeat(100) + `class { ${Array.from({ length: n }, (_, i) => `#a${i};`).join('')} x = this.#b }` + '}'.repeat(100),
+  privateUses: n => `class Z { #a; x = ${'class { x = '.repeat(100)}[${'this.#a,'.repeat(n)}]${'}'.repeat(100)} }`,
+  attributes: n => `import "a" with { ${Array.from({ length: n }, (_, i) => `a${i}: "b"`)} }`,
+  slashes: n => 'a\n' + '/a'.repeat(n), parens: n => '() '.repeat(n), async: n => 'async '.repeat(n), lets: n => 'let\n'.repeat(n),
+  exports: n => `export { ${'a as b, '.repeat(n)} } from "a"`, classMembers: n => `class A { ${'a(){}b;'.repeat(n)} }`,
+};
+
+function parse(mode, src, extra = []) {
+  const input = Buffer.from(`${mode} ${Buffer.byteLength(src)}\n${src}\n`);
+  const start = process.hrtime.bigint();
+  const r = spawnSync(binary, ['quiet', ...extra], { input, maxBuffer: 2 ** 28, timeout: 60_000 });
+  const ms = Number(process.hrtime.bigint() - start) / 1e6;
+  if (r.status !== 0) throw new Error(`driver died: ${r.status ?? r.signal}`);
+  return { ms, answer: r.stdout.toString().trim().slice(0, 100) };
+}
+
+let failed = 0;
+const fail = message => { failed++; console.log(`FAIL ${message}`); };
+
+for (const [name, [open, middle, close]] of Object.entries(NESTED)) {
+  const accepted = [];
+  for (const depth of [10, 100, 250, 1000, 100_000]) {
+    const parts = name === 'label' ? [Array.from({ length: depth }, (_, i) => `a${i}: `).join(''), ';', ''] : [open.repeat(depth), middle, close.repeat(depth)];
+    const { answer } = parse('m', parts.join(''), ['pool']);
+    if (!answer.startsWith('!')) accepted.push(depth);
+    if (depth === 100_000 && !answer.startsWith('!')) fail(`${name}: accepted ${depth} levels`);
+    if (depth === 100_000 && !answer.startsWith('!BD_JS_LIMIT')) fail(`${name}: ${answer}`);
+  }
+  console.log(`nested ${name}: accepts ${accepted.join(', ')}`);
+}
+for (const [name, make] of Object.entries(LONG)) {
+  const size = 160_000;
+  const best = n => Math.min(...[0, 1, 2].map(() => parse('m', make(n)).ms));
+  const [one, two] = [best(size), best(size * 2)];
+  const { answer } = parse('m', make(size));
+  if (/LIMIT.*bytes?/.test(parse('m', make(size * 2)).answer)) fail(`${name}: input is over the byte limit`);
+  const ratio = two / one;
+  console.log(`long ${name}: ${one.toFixed(0)} ms, ${two.toFixed(0)} ms, x${ratio.toFixed(2)} ${answer}`);
+  if (ratio > 3 && two > 200) fail(`${name}: doubling the input took ${ratio.toFixed(2)} times as long`);
+}
+if (failed) process.exitCode = 1;

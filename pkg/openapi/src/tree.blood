@@ -6,15 +6,22 @@ namespace bdocs.openapi
 @derive(Copy, Eq, Show)
 pub enum Format { Json, Yaml }
 
-/// Fixed ceilings for reading a file. Reaching one is `BD_OAS_LIMIT` or `BD_OAS_ALIAS_LIMIT`.
+/// Fixed ceilings for one load. Reaching one is reported as `BD_OAS_LIMIT` or
+/// `BD_OAS_ALIAS_LIMIT`, and the load returns no spec.
 @derive(Copy, Eq, Show)
 pub struct Limits {
     /// Bytes in any one file.
     pub max_file_bytes: u64 = 33_554_432,
-    /// Values, after YAML aliases are expanded.
+    /// Files in one load, including the first.
+    pub max_files: u64 = 256,
+    /// Values across all files, after YAML aliases are expanded.
     pub max_nodes: u64 = 4_000_000,
     /// Values one file may add by expanding YAML aliases. Long strings count as several.
     pub max_alias_nodes: u64 = 100_000,
+    /// Approximate bytes of model output, which bounds references that repeat a large target.
+    pub max_output_bytes: u64 = 268_435_456,
+    /// Errors kept, and separately warnings kept. The rest are counted.
+    pub max_diagnostics: u64 = 500,
 }
 
 /// Deepest nesting accepted in either format.

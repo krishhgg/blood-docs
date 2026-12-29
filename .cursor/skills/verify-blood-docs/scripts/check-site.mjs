@@ -51,6 +51,9 @@ function inspect() {
   const ids = [...document.querySelectorAll("[id]")].map((e) => e.id);
   if (new Set(ids).size !== ids.length) problems.push("duplicate id");
   if (document.querySelectorAll(".bdocs-sidebar [aria-current=page]").length > 1) problems.push("two current pages");
+  const main = document.querySelector("main").getBoundingClientRect();
+  const foot = document.querySelector(".bdocs-foot")?.getBoundingClientRect();
+  if (foot && (Math.abs(foot.left - main.left) > 1 || foot.top < main.bottom - 1)) problems.push("the footer is not below the text");
 
   const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
   const rgb = (color) => {
@@ -62,19 +65,36 @@ function inspect() {
   const luminance = ([r, g, b]) => [r, g, b]
     .map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
     .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const over = (top, under) => [0, 1, 2].map((i) => under[i] + (top[i] - under[i]) * (top[3] / 255));
+  // The page's own background covers the whole canvas. It is the root's, or the body's when the root
+  // has none, and then the body itself paints nothing.
+  const probe = root.appendChild(document.createElement("i"));
+  probe.style.backgroundColor = "Canvas";
+  const blank = rgb(getComputedStyle(probe).backgroundColor);
+  probe.remove();
+  const own = (e) => rgb(getComputedStyle(e).backgroundColor);
+  const source = own(root)[3] ? root : document.body;
+  // The color behind an element's text, before opacity.
+  const surface = (e) => {
+    if (!e) return blank;
+    if (e === root) return over(own(source), blank);
+    return e === source ? surface(root) : over(own(e), surface(e.parentElement));
+  };
   let lowest = 21;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const element = walker.currentNode.parentElement;
     if (!walker.currentNode.data.trim() || !element.checkVisibility()) continue;
-    let surface = element;
-    while (surface && rgb(getComputedStyle(surface).backgroundColor)[3] < 255) surface = surface.parentElement;
-    const back = rgb(getComputedStyle(surface ?? document.body).backgroundColor);
-    // Paint the text over its surface, counting its own alpha and the opacity of everything around it.
-    const text = rgb(getComputedStyle(element).color);
-    let alpha = text[3] / 255;
-    for (let e = element; e && e !== surface; e = e.parentElement) alpha *= Number(getComputedStyle(e).opacity);
-    const a = luminance([0, 1, 2].map((i) => text[i] * alpha + back[i] * (1 - alpha)));
+    let back = surface(element);
+    let text = over(rgb(getComputedStyle(element).color), back);
+    // Opacity fades an element's text and background together into what is behind the element.
+    for (let e = element; e; e = e.parentElement) {
+      const opacity = Number(getComputedStyle(e).opacity);
+      if (opacity === 1) continue;
+      const behind = surface(e.parentElement);
+      [text, back] = [text, back].map((color) => over([...color, opacity * 255], behind));
+    }
+    const a = luminance(text);
     const b = luminance(back);
     const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
     lowest = Math.min(lowest, contrast);
@@ -154,7 +174,7 @@ async function view(width, scheme) {
   await context.close();
 }
 
-for (const scheme of ["light", "dark"]) await Promise.all([320, 768, 1280].map((width) =>
+for (const scheme of ["light", "dark"]) await Promise.all([320, 768, 1024, 1280].map((width) =>
   view(width, scheme).catch((e) => fail(`${width}px ${scheme}`, `stopped early: ${e.message.split("\n")[0]}`))));
 
 for (const [link, from] of linked) {
