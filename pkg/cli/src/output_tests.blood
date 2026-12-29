@@ -132,6 +132,17 @@ priv fn try_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     assert build(["$root/p"]) == "ok"
 }
 
+/// A file appears in the stage at the place for a file that leaves.
+priv fn try_taken(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    small_site(root)?
+    let slot = "$STAGE_NAME/old/${key_of("sub/gone/index.html")}"
+    let said = provide { Meddler(SWITCH, "$root/p/dist", "write $slot mine", false) } { build_all(["$root/p"]) }
+    assert said.result.contains("$slot:1:1: error: BD_BUILD_OUTPUT this appeared while") && said.warnings.contains("$slot:1:1")
+    assert (try std.sys.Fs.read_text("$root/p/dist/$slot")).ok() == .Some("mine")
+    assert build(["$root/p"]) == "ok"
+    assert (try std.sys.Fs.read_text("$root/p/dist/$slot")).ok() == .Some("mine")
+}
+
 /// The file is saved in the very moment in which the build moves it.
 priv fn try_late_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     small_site(root)?
@@ -225,6 +236,11 @@ test "a file saved during a build is never replaced or deleted" {
 @tag("native")
 test "a file saved while the build moves it is put back" {
     provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } { on_disk({ root => try try_late_save(root) })? }
+}
+
+@tag("native")
+test "nothing in the stage is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } { on_disk({ root => try try_taken(root) })? }
 }
 
 @tag("native")
@@ -386,7 +402,7 @@ test "after a kill at any step and an edit, the next build works" {
     }
 }
 
-/// Overwrites a file in place, as long as before and with the old time, right before `/gone` is made.
+/// Overwrites a file in place, as long as before and with the old time, right before `SWITCH` is made.
 priv layer SameLook(path: str): std.sys.Fs needs { std.sys.Fs } {
     fn create_dir_mode(at: str, mode: u32) fails { std.sys.IoError } {
         if at.ends_with(SWITCH) {
@@ -411,6 +427,45 @@ test "an edit that keeps the length and the time of a file is not lost" {
             let result = provide { SameLook(path.clone()) } { build(["$root/p"]) }
             assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT this file changed while")
             assert tree("$root/p/dist")?.contains("a.txt = me!")
+        } })?
+        // Where names cannot be swapped, the list of both sites is renamed over.
+        on_disk({ root => try {
+            small_site(root)?
+            let list = "$root/p/dist/$LIST_NAME"
+            let result = provide { SameLook(list.clone()), Faults(1_000_000u64, false, false) } { build(["$root/p"]) }
+            assert result.contains("$list:1:1: error: BD_BUILD_OUTPUT this list changed while")
+            assert ((try std.sys.Fs.read_text(list)).ok() ?? "").starts_with("me!")
+        } })?
+    }
+}
+
+/// Saves the file whose path ends in `slot` after it was read there, and before anything else looks at it.
+priv layer SavedAfterRead(slot: str): std.sys.Fs needs { std.sys.Fs } {
+    let reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with(slot) { let _ = is_first(reads) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with(slot) && std.sync.Shared.with_mutex<u64, bool>(reads, { mut n =>
+            let is_next = n == 1u64
+            if is_next { n = 2u64 }
+            is_next
+        }) { std.sys.Fs.write_atomic(path, "mine")? }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+@tag("native")
+test "a file saved in the stage after it was read there stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let slot = "swap/${key_of("a.txt")}"
+            let said = provide { SavedAfterRead("/${key_of("a.txt")}") } { build_all(["$root/p"]) }
+            assert said.result == "ok" && said.warnings.contains("$STAGE_NAME/$slot:1:1: warning: BD_BUILD_LEFTOVER")
+            assert (try std.sys.Fs.read_text("$root/p/dist/$STAGE_NAME/$slot")).ok() == .Some("mine")
         } })?
     }
 }
