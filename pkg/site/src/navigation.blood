@@ -202,10 +202,11 @@ priv fn generated_tree(site: Site, pages: [PageSummary], members: [u64], mut iss
             continue
         }
         let id = open_folder(mut folders, mut ids, path)
-        if !is_index_name(name) {
-            folders[id].entries.push(.Page { index: i })
-        } else if folders[id].landing.is_none() {
+        if is_index_name(name) && folders[id].landing.is_none() {
             folders[id].landing = .Some(i)
+        } else {
+            // With slugs, a folder can publish both index.md and README.md.
+            folders[id].entries.push(.Page { index: i })
         }
     }
     // A hidden landing page still names and orders a folder that has visible pages.
