@@ -18,6 +18,11 @@ test "else if chains of any length fit" {
     for end in ["", "else ;", "else { }"] {
         assert parse("a.js", "$chain$end", ParseOptions {}).diagnostics.is_empty()
     }
+    assert show("for (a ? b in c : d;;);") == "(Program (For (Conditional a (Binary:In b c) d) _ _ ;))"
+    // A missing `else` stands at the end of its `if`, before the comment.
+    let tree = parse("a.js", "if (a) b; /* c */ d", ParseOptions {}).tree
+    let first = tree.first_child(tree.root())
+    assert tree.node(first).end == 9u32 && tree.node(tree.child(first, 2u64)).start == 9u32
     let nested = "if (a) { if (b) ; else if (c) ; else ".repeat(600u64)
     assert parse("a.js", nested, ParseOptions {}).diagnostics[0u64].code == "BD_JS_LIMIT"
 }
@@ -77,6 +82,7 @@ test "statement, class and module errors have a position" {
         ("while (a) function b() {}", "1:11 A function declaration needs a block here"),
         ("for (let a, b of c);", "1:6 A loop declares exactly one variable"),
         ("for (let a = 1 of b);", "1:6 A loop variable cannot have an initializer"),
+        ("if (a) b; else \\u0069f (c) d", "1:16 Unexpected `\\u0069f`"),
         ("for (a ? b : c in d;;);", "1:6 Invalid assignment or binding target"),
         ("for (async of a);", "1:15 Expected `=>`"),
         ("for (let of a);", "1:13 Expected `;`"),

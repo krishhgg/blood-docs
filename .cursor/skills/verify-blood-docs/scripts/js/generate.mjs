@@ -125,7 +125,9 @@ export function program(seed, module, jsx = false) {
 
   function element() {
     if (--budget < 0) return '<a/>';
-    const word = () => pick(['a', 'b-c', 'if', 'x', 'd:e', 'Menu.Item', 'b-2']);
+    // Hyphens can repeat, and anything that continues a name can follow one.
+    const odd = () => `a${Array.from({ length: 1 + count(4) }, () => pick(['-', '-', '--', '1', 'b', '\u0661', '\u0300', '\u00b7', '\u200c', '\u{20bb7}', '\u{e0100}', ...(wild ? ['-\\u0031'] : [])])).join('')}`;
+    const word = () => pick(['a', 'b-c', 'if', 'x', 'd:e', 'Menu.Item', 'b-2', odd(), odd()]);
     const space = () => pick(['', '', ' ', '\n', wild ? '/* c */' : ' ']);
     const holder = () => `{${gap()}${expr()}}`;
     const value = () => pick([() => pick(['"\\"', "'\n>{'", '""']), holder, holder, element])();

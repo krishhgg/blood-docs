@@ -36,6 +36,7 @@ pub fn Plan.new(
     for issue in site.issues { issues.push(issue.clone()) }
     for issue in nav.issues { issues.push(issue.clone()) }
     let stylesheet = build_stylesheet(config.theme, mut issues)
+    check_stylesheet(site, stylesheet.path, mut issues)
     let shells: Vec<ScopeShell> = []
     for s in 0u64..site.scopes.len() {
         shells.push(scope_shell(config, site, lookup, nav, s, stylesheet, mut issues))

@@ -20,10 +20,11 @@ const babel = require('@babel/parser');
 const withJsx = acorn.Parser.extend(require('acorn-jsx')());
 const [binary, first = '1', seeds = '20000'] = process.argv.slice(2);
 
-// This V8 cannot read JSX or `using`, so Babel judges those.
+// This V8 cannot read JSX or `using`, so Babel judges those. Babel and Acorn refuse characters above
+// U+FFFF in a JSX name, which the specification allows, so similar ones stand in for them.
 function secondOpinion({ mode, src }) {
   try {
-    if (mode === 'mx' || /\busing\b/.test(src)) return !!babel.parse(src, { sourceType: mode === 's' ? 'script' : 'module', plugins: mode === 'mx' ? ['jsx'] : [] });
+    if (mode === 'mx' || /\busing\b/.test(src)) return !!babel.parse(mode === 'mx' ? src.replaceAll('\u{20bb7}', '\u5409').replaceAll('\u{e0100}', '\u0300') : src, { sourceType: mode === 's' ? 'script' : 'module', plugins: mode === 'mx' ? ['jsx'] : [] });
     return !!(mode === 'm' ? new vm.SourceTextModule(src) : new vm.Script(src));
   } catch {
     return false;

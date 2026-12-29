@@ -210,3 +210,34 @@ test "pages that did not compile completely cannot be published" {
     assert [i.diagnostic.code.clone() for i in site.issues] == ["BD_SITE_PAGE_INCOMPLETE", "BD_SITE_PAGE_INCOMPLETE"]
     assert site.issues[0u64].diagnostic.file == "cut.md" && site.has_errors()
 }
+
+priv fn asset_codes(path: str) -> Vec<str> {
+    [issue.diagnostic.code.clone() for issue in plan_site(bdocs.core.SiteConfig.default(), [], [path.clone()]).issues]
+}
+
+test "output names that Windows reads differently are refused on every system" {
+    for path in [
+        "C:evil.txt", "a/b:c.txt", "nul", "sub/NUL.txt", "con.tar.gz", "Com1.log", "LPT9", "com¹.txt", "CONOUT$",
+        "aux .txt", "a./b.txt", "end.", "what?.txt", "a*b", "x|y", "say \"hi\".txt", "<b>",
+    ] {
+        assert asset_codes(path) == ["BD_SITE_OUTPUT_PATH"]
+    }
+    for path in ["console.txt", "com.txt", "com10.txt", "company/lpt.md5", "nulls", "..a", ".nojekyll", "a..b", "it's ok, 100%.txt"] {
+        assert asset_codes(path).is_empty()
+    }
+    // Routes already drop outer spaces and control characters, so only the check itself sees them.
+    for path in ["a /b.txt", "tab\t.txt"] {
+        assert asset_codes(path).is_empty() && output_problem(path).is_some()
+    }
+    let long = "é".repeat(127u64)
+    assert asset_codes("$long.").len() == 1u64 && asset_codes("${long}x").is_empty() && asset_codes("${long}xy").len() == 1u64
+}
+
+test "a slug cannot name a drive or a device" {
+    let source = "---\ntitle: x\nslug: /C:/evil\n---\n"
+    let site = plan_site(bdocs.core.SiteConfig.default(), [page_at("a.md", source), page_at("docs/aux.md", "# X")], [])
+    assert [bdocs.core.format_diagnostic(issue.locate(source)) for issue in site.issues] == [
+        "error[BD_SITE_OUTPUT_PATH] a.md:3:1: 'a.md' writes 'C:/evil/index.html', which has a name with one of < > : \" | ? * \\, which Windows does not allow",
+        "error[BD_SITE_OUTPUT_PATH] docs/aux.md:1:1: 'docs/aux.md' writes 'docs/aux/index.html', which has the name 'aux', which Windows reserves for a device",
+    ]
+}

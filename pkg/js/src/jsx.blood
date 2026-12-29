@@ -4,7 +4,7 @@ namespace bdocs.js
 // its own here. Each function says which token is current when it returns.
 
 /// Reads the next token inside a tag. Names can hold hyphens, strings take no escapes, and every
-/// punctuator is one byte.
+/// punctuator is one character.
 priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
     p.last_end = p.token.end
     let (start, newline) = skip_trivia(p.src, p.last_end, false)?
@@ -19,7 +19,8 @@ priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
         '"' | '\'' => .String,
         _ => if start >= p.src.len() { .Eof } else { .None },
     }
-    p.token = Token { kind, start, end: std.num.min(start + 1u64, p.src.len()), newline }
+    let after = if byte_at(p.src, start) < 128u8 { start + 1u64 } else { scalar_at(p.src, start).1 }
+    p.token = Token { kind, start, end: std.num.min(after, p.src.len()), newline }
     if kind == .String {
         let end = std.bytes.find_byte(p.src, start + 1u64, p.src.len(), byte_at(p.src, start))
         if end >= p.src.len() { fail syntax_error(start, "Unterminated string") }
@@ -29,10 +30,8 @@ priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
 
 priv fn jsx_name_end(b: [u8], start: u64) -> u64 {
     let end = name_end(b, start)
-    while end > start && byte_at(b, end) == '-' {
-        // Later parts may begin with a digit.
-        end = name_part_end(b, end + 1u64)
-    }
+    // After a hyphen stands anything that can continue a name, such as a digit or a mark.
+    while end > start && byte_at(b, end) == '-' { end = name_part_end(b, end + 1u64) }
     end
 }
 

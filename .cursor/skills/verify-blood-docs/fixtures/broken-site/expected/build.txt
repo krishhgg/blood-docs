@@ -1,0 +1,15 @@
+broken/blood-docs.toml:1:1: error: BD_SITE_NAV_PAGE the sidebar lists 'guides/missing', but there is no such page
+broken/blood-docs.toml:1:1: error: BD_SITE_NAV_LINK the sidebar links to '//status.example.test', which is another host's address, so it needs 'external = true'
+broken/blood-docs.toml:1:1: error: BD_SITE_NAV_LINK the sidebar links to 'javascript:alert(1)', which is not a kind of address a link can open
+broken/docs/guides/index.md:1:1: error: BD_SITE_OUTPUT_COLLISION 'guides/README.md' and 'guides/index.md' both write 'guides/index.html'
+  hint: give one of them a different slug or file name
+broken/docs/links.md:8:20: error: BD_SITE_BROKEN_LINK 'guides/missing.md' does not match any page (looked for '/guides/missing')
+broken/docs/links.md:8:55: error: BD_SITE_BROKEN_LINK 'later.md' links to 'later.md', which is a draft
+broken/docs/links.md:10:26: error: BD_SITE_BROKEN_ANCHOR '#nowhere' needs a heading with id 'nowhere', but 'links.md' has none
+broken/docs/links.md:11:27: error: BD_SITE_BROKEN_ANCHOR 'guides/install.md#Verify_It' needs a heading with id 'Verify_It', but 'guides/install.md' has none
+  hint: did you mean '#verify-it'?
+broken/docs/links.md:15:19: error: BD_SITE_MISSING_ASSET 'files/manual.pdf' does not match any file (looked for '/files/manual.pdf')
+broken/docs/links.md:17:22: error: BD_SITE_MISSING_ASSET 'images/missing.png' does not match any file (looked for '/images/missing.png')
+broken/docs/setup.md:3:1: error: BD_SITE_OUTPUT_COLLISION 'guides/install.md' and 'setup.md' both write 'guides/install/index.html'
+  hint: give one of them a different slug or file name
+Build failed with 11 errors. The output folder was not changed.
