@@ -16,6 +16,7 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - Finished pages that need no JavaScript: skip link, sidebar, breadcrumbs, outline, previous and next, footer, light and dark.
 - One shared stylesheet with light and dark colors, named after its contents.
 - A key per page that changes only when that page's output does.
+- A benchmark that builds 10,000 pages in memory, times each stage and checks every page. It can also write those pages as a project folder.
 
 ## How to get to it (user POV)
 
@@ -87,8 +88,87 @@ PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
 
 It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, a footer that is not below the text, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
+Measure speed and memory when the planner, the shell or the compiler changes. Use a quiet machine and note its load before and after.
+
+```sh
+(
+set -eu
+SKILL="$PWD/.cursor/skills/verify-blood-docs"
+SCRIPT="$SKILL/scripts/verify-blood-docs.sh"
+EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
+"$SKILL/scripts/build-site-driver.sh" "/tmp/blood-docs-verify-scratch-${RUN_ID}/bin/site-bench" site-bench
+for workers in 1 4; do
+  "$SCRIPT" drive "site-bench-$workers" -- site-bench 10000 "$workers" 7
+  grep '^checksum' "$EV/site-bench-$workers.stdout" > "$EV/site-bench-$workers.sum"
+done
+cmp "$EV/site-bench-1.sum" "$EV/site-bench-4.sum"
+
+# The same pages on disk, for measuring `blood-docs build`. A folder with anything in it is refused.
+"$SCRIPT" drive site-bench-write -- site-bench write 1000 site-bench-project
+test "$(find "/tmp/blood-docs-verify-scratch-${RUN_ID}/site-bench-project" -type f | wc -l)" -eq 1201
+"$SCRIPT" drive --expect-exit 1 site-bench-write-again -- site-bench write 1000 site-bench-project
+)
+```
+
+A run prints `PASS`, or `FAIL` with reasons and exit code 1. It times three things:
+
+- A clean build.
+- An edit of one page's text. Only that page may get a new key.
+- An edit of one page's title. Every page gets a new key and is rendered again, although only a few change.
+
+Each line shows the first run by itself, then the median, fastest and slowest of the other runs. The first clean build is the closest to what a command-line build does. The later clean builds use the edited pages, and the edited site stays in memory beside them. Stage medians come from different runs, so they do not add up to the median total.
+
+**The pages.** `fixtures/site-bench/src/corpus.blood` writes them. Their sizes are those of the English Kubernetes docs: half are under 2.5 KB, one in twenty is over 50 KB, two in a thousand are over 150 KB, and the mean is 9.9 KB. The rest is chosen near what these repositories showed on 29 December 2026:
+
+| | Benchmark | Kubernetes docs (`fc02bc0b`) | MDN (`b2fffe04`) | React docs (`3d9862bc`) |
+|---|---|---|---|---|
+| Pages | 10,000 | 1,792 | 14,826 | 227 |
+| Mean page size | 9.9 KB | 9.4 KB | 4.2 KB | 17.8 KB |
+| Share of code | 25% | 6% | 18% | 44% |
+| Internal links per page | 15.6 | 5.3 | 13.0 | 11.6 |
+| Headings per page | 13.6 | 7.3 | 7.3 | 12.2 |
+| Headings that repeat an earlier one | 17% | 26% | 2% | none |
+| Headings with inline code | 9% | 12% | 1% | 11% |
+| Largest folder | 500 pages | 527 pages | one page per folder | 49 pages |
+
+The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The run fails when page sizes, the share of code or the number of internal links leave this shape.
+
+The pages are simpler than real ones in some ways. They have no raw HTML, no H1 and no H4 to H6. Their text and headings are ASCII and use only a few hundred different words, so a search index built from them is smaller than a real one. Frontmatter is short and folders are at most two deep.
+
+**The check.** It runs outside the clock and covers every page, not a sample. `expect.blood` works out what a page must be from the corpus and never calls `bdocs.site`. The colored HTML of the five code snippets is written out in `blocks.blood`.
+
+- Every byte of every finished page is compared, and so is its output path. This is repeated after the text edits and after each title edit.
+- So is every field that the compiler and the summary give for each page, with the table of contents and the hashes. The hash of the compile options is named in `OPTIONS_HASH`.
+- The stylesheet must be the one named in `STYLESHEET`. Its name holds the hash of its contents.
+- After an edit, every page that kept its key must have kept its content.
+- A clean build of the edited site must equal what the edits led to.
+
+A site without mistakes cannot show that a stage looked at every page. `faults.blood` therefore changes all pages:
+
+| Change | What must follow |
+|---|---|
+| Break every internal link and image of every page, and repeat one broken link | One error for each, with its code, file, line and column. The timed check must count the same number |
+| Give every second page the address of the page before it, in other case and with other accents | One error for each pair |
+| Put a file where each page needs a folder | One error for each page and folder in the way |
+| Hide the outline of every page, which leaves its compiled HTML alone | A new key for every page |
+| Change one page's title, address or place, one image or the edit link | A new key for every page whose HTML changes |
+| Put a script on every page | No page may be published |
+
+The last but one needs a new plan for each try. Seven pages at the start, in the middle and at the end, three images and the edit link are tried against the whole site. After that, 1,000 pages are each tried against themselves, their neighbours, a page of the same folder and a page that links to them. A site of 10,000 pages does that for 100 of them, spread over the site. So run 1,000 pages too when you change how keys are made.
+
+Today each of these changes gives every page a new key, also where its HTML stays the same. That costs time but leaves no page out of date, so it does not fail. The run prints the new keys beside the pages that changed.
+
+When the markup of the shell changes, update `page_problem` and, for everything after the article, `page_end`. When the theme changes, run its tests and the browser check, then update `STYLESHEET`. When the compile options or the compiler version change, update `OPTIONS_HASH`. When the highlighter changes, update the snippets in `blocks.blood` and read the difference.
+
 ## Gotchas
 
+- The benchmark's times leave out finding, reading and writing files. It keeps all compiled pages in memory.
+- `Plan.new` builds the `Site`, `Lookup` and navigation itself. The benchmark times those three again right after a build, so do not add them to the total. The rest of `Plan.new` is the stylesheet, the shells and the hash of what pages share.
+- After an edit, the old plan's summaries move into the new plan, which only a program that keeps running can do. Freeing the old plan and page is on its own line outside the total. A program that starts again for each edit must also load what it saved.
+- The timed render keeps only the length of each page. The check compares that length and does the hashing.
+- Memory is what the system counts as resident, on Linux only. It includes the Markdown and freed memory that the allocator keeps, so an edit can seem to need almost none. The process needs more later, when the check holds a second build.
+- `site-bench write` writes the pages as they are before any edit.
+- `site-driver` compiles without colors. `site-bench` compiles with them, as a site with default settings does.
 - The driver is built in a temporary copy of the workspace with one extra package. Nothing in the repository depends on it.
 - `RoutePath.to_output_rel_path` would include a base path if the route had one. The site builder adds the base path to links only.
 - Two outputs that differ only in case, or in how an accent is encoded, are an error on every system. Default macOS and Windows disks would keep only one of them.

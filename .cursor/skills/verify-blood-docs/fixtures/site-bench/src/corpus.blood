@@ -1,0 +1,304 @@
+/// Writes the Markdown of the benchmark site.
+namespace bdocs.site_bench
+
+// Every area holds 500 pages. Area 1 is one long folder. Every other area holds 25 topics of 20
+// pages. Page 0 of a folder is its index.md. Two kinds of folder have no landing page: area 0,
+// whose first page is the home page, and topic 0 of every area, whose first page is the landing
+// page of the area.
+priv const AREA_PAGES: u64 = 500u64
+priv const TOPIC_PAGES: u64 = 20u64
+priv const TOPICS: u64 = 25u64
+priv const LONG_AREA: u64 = 1u64
+/// Page sizes repeat after this many pages, so a site must be a multiple of it.
+priv const SIZE_CYCLE: u64 = 1000u64
+priv const IMAGES: u64 = 200u64
+priv const BASE: str = "/docs"
+priv const SITE_TITLE: str = "Benchmark"
+priv const EDIT_BASE: str = "https://example.com/edit"
+
+/// Everything a build reads, and what the last edit left on each page. An edit changes one entry.
+priv struct Corpus {
+    priv config: bdocs.core.SiteConfig,
+    priv images: Vec<str>,
+    priv sources: Vec<str>,
+    /// Sections on each page.
+    priv sections: Vec<u64>,
+    priv titles: Vec<str>,
+    /// Appears in the text of every section, and in no heading or frontmatter.
+    priv revisions: Vec<u64>,
+    /// Whether the page shows its outline.
+    priv outlines: Vec<bool>,
+    /// Neighbours in reading order.
+    priv prev: Vec<Option<u64>>,
+    priv next: Vec<Option<u64>>,
+}
+
+priv fn new_corpus(total: u64) -> Corpus {
+    let config = bdocs.core.SiteConfig.default()
+    config.title = SITE_TITLE
+    config.base_path = BASE
+    config.nav.edit_link_base = .Some(EDIT_BASE)
+    let corpus = Corpus {
+        config, images: ["img/flow-$n.svg" for n in 0u64..IMAGES], sources: [], sections: [],
+        titles: [first_title(i) for i in 0u64..total],
+        revisions: Vec.filled<u64>(total, 0u64), outlines: Vec.filled<bool>(total, true),
+        prev: Vec.filled<Option<u64>>(total, .None), next: Vec.filled<Option<u64>>(total, .None),
+    }
+    for i in 0u64..total {
+        let (source, sections) = write_page(corpus, i, .None)
+        corpus.sources.push(source)
+        corpus.sections.push(sections)
+    }
+    let order = reading_order(total)
+    for k in 1u64..total {
+        corpus.prev[order[k]] = .Some(order[k - 1u64])
+        corpus.next[order[k - 1u64]] = .Some(order[k])
+    }
+    corpus
+}
+
+/// Writes page `i` again after an entry changed. The number of sections stays.
+priv fn rewrite(mut corpus: Corpus, i: u64) {
+    let (source, _) = write_page(corpus, i, .Some(corpus.sections[i]))
+    corpus.sources[i] = source
+}
+
+priv fn area_of(i: u64) -> u64 { i / AREA_PAGES }
+/// The first page of the page's area.
+priv fn area_top(i: u64) -> u64 { i - i % AREA_PAGES }
+priv fn in_long_area(i: u64) -> bool { area_of(i) == LONG_AREA }
+priv fn topic_of(i: u64) -> u64 { i % AREA_PAGES / TOPIC_PAGES }
+/// Place of the page in its folder.
+priv fn slot_of(i: u64) -> u64 { if in_long_area(i) { i % AREA_PAGES } else { i % TOPIC_PAGES } }
+/// Pages in the page's folder, with its landing page.
+priv fn folder_size(i: u64) -> u64 { if in_long_area(i) { AREA_PAGES } else { TOPIC_PAGES } }
+
+/// One topic in 25 and one page in 20 have a name outside ASCII.
+priv fn page_folder(i: u64) -> str {
+    if i == 0u64 { return "" }
+    if i % AREA_PAGES == 0u64 || in_long_area(i) { return "area-${area_of(i)}/" }
+    "area-${area_of(i)}/topic-${topic_of(i)}${if topic_of(i) == 5u64 { "-été" } else { "" }}/"
+}
+
+priv fn page_stem(i: u64) -> str { "${if i % 20u64 == 3u64 { "配信" } else { "page" }}-${slot_of(i)}" }
+
+priv fn page_path(i: u64) -> str {
+    "${page_folder(i)}${if slot_of(i) == 0u64 { "index" } else { page_stem(i) }}.md"
+}
+
+/// One page in twenty has a slug that moves it out of its folder.
+priv fn has_slug(i: u64) -> bool { i % 20u64 == 7u64 }
+
+/// The folder the page is published in, from the root of the site.
+priv fn published_folder(i: u64) -> str {
+    if has_slug(i) { return "/short/$i/" }
+    "/${page_folder(i)}${if slot_of(i) == 0u64 { "" } else { "${page_stem(i)}/" }}"
+}
+
+/// A path as a URL writes it. These are the only names outside ASCII.
+priv fn encoded(path: str) -> str { path.replace("été", "%C3%A9t%C3%A9").replace("配信", "%E9%85%8D%E4%BF%A1") }
+
+/// The page's address as links show it.
+priv fn page_href(i: u64) -> str { "$BASE${encoded(published_folder(i))}" }
+
+priv fn first_title(i: u64) -> str {
+    let subjects = ["Streams", "Consumers", "Retention", "Backups", "Quotas", "Tokens", "Replay"]
+    "${subjects[i % 7u64]} & limits $i"
+}
+
+priv fn has_image(i: u64) -> bool { i % 10u64 == 5u64 }
+
+/// The size to write, in bytes. These are the sizes of the 1,792 English pages in the Kubernetes
+/// docs (`content/en/docs` in kubernetes/website at fc02bc0b), at these ranks out of 1,000 and in
+/// a straight line between them. Neighbouring pages get unrelated sizes.
+priv fn wanted_size(i: u64) -> u64 {
+    let known = [
+        (0u64, 38u64), (250u64, 563u64), (500u64, 2_215u64), (600u64, 3_750u64), (700u64, 6_868u64), (800u64, 11_420u64),
+        (900u64, 19_252u64), (930u64, 30_715u64), (960u64, 66_305u64), (980u64, 81_531u64), (990u64, 98_149u64),
+        (997u64, 116_025u64), (999u64, 378_510u64), (1000u64, 463_679u64),
+    ]
+    let rank = i * 617u64 % SIZE_CYCLE
+    let k = 0u64
+    while known[k + 1u64].0 <= rank { k += 1u64 }
+    let (low, small) = known[k]
+    let (high, large) = known[k + 1u64]
+    small + (large - small) * (rank - low) / (high - low)
+}
+
+/// A page of the same folder. The home page and the landing page of an area use the next topic.
+priv fn nearby(i: u64) -> u64 {
+    let first = i - slot_of(i) + if i % AREA_PAGES == 0u64 && !in_long_area(i) { TOPIC_PAGES } else { 0u64 }
+    first + 1u64 + (slot_of(i) + 4u64) % (folder_size(i) - 1u64)
+}
+
+/// A page anywhere in the site. Each section links to another one.
+priv fn distant(i: u64, n: u64, total: u64) -> u64 { (i * 7919u64 + n * 613u64 + 13u64) % total }
+
+/// How a section's heading reads, without markup. One in four repeats, and one in ten has code.
+priv fn heading_text(n: u64) -> str {
+    if n % 4u64 == 0u64 { return "Example" }
+    if n % 10u64 == 5u64 { "Set limit-$n" } else { "Step $n" }
+}
+
+priv fn heading_id(n: u64) -> str {
+    if n == 4u64 { return "example" }
+    if n % 4u64 == 0u64 { return "example-${n / 4u64 - 1u64}" }
+    if n % 10u64 == 5u64 { "set-limit-$n" } else { "step-$n" }
+}
+
+/// What follows the text of a section.
+@derive(Copy, Eq)
+priv enum Block { Code { index: u64 }, List, Table, Quote }
+
+priv fn block_of(i: u64, n: u64) -> Block {
+    match (i + n) % 10u64 {
+        0u64 | 5u64 => .Code { index: 0u64 },
+        2u64 => .Code { index: 1u64 },
+        4u64 => .Code { index: 2u64 },
+        7u64 => .Code { index: 3u64 },
+        9u64 => .Code { index: 4u64 },
+        1u64 => .List,
+        3u64 | 6u64 => .Table,
+        _ => .Quote,
+    }
+}
+
+/// Fills in the page number for `@i` and the section number for `@n`.
+priv fn fill(text: str, i: u64, n: u64) -> str { text.replace("@i", "$i").replace("@n", "$n") }
+
+/// The sentences of a section, after its first two.
+priv fn prose(i: u64, n: u64) -> str {
+    let sentences = [
+        "The writer appends each record to the open segment and waits for the disk before it answers.",
+        "A reader keeps its own position, so a slow reader never holds up a fast one.",
+        "When the disk is full, the server refuses new records and keeps serving the old ones.",
+        "Set `limit` to *zero* to turn the check off, and **restart** the server afterwards.",
+        "Old segments are removed as a whole, which leaves the remaining files untouched.",
+        "Two clients may use the same name, but only the first of them receives anything.",
+        "Compression happens in the client, because the network is usually slower than the processor.",
+        "Metrics appear once a minute under the address that the administrator has chosen.",
+        "Choose a longer timeout for connections that cross an ocean or a crowded wireless link.",
+        "Every answer carries a checksum, and a mismatch closes the connection immediately.",
+        "Backups copy finished segments first and lock the newest one only for a moment.",
+        "An expired token fails with a clear message instead of an empty result.",
+    ]
+    let words: Vec<str> = []
+    for k in 0u64..4u64 + (i + n) % 3u64 { words.push(sentences[(i + n * 5u64 + k) % 12u64].clone()) }
+    std.text.join(words, " ")
+}
+
+/// Where a section's link leads, as its author writes it: out of the folder, from the root, or, for
+/// a link that uses a reference, to the published address.
+priv fn section_target(i: u64, n: u64, total: u64) -> str {
+    let to = distant(i, n, total)
+    match n % 3u64 {
+        0u64 => "${std.text.repeat("../", page_folder(i).split("/").len() - 1u64)}${page_path(to)}",
+        1u64 => "/${page_path(to)}#step-1",
+        _ => published_folder(to),
+    }
+}
+
+/// The page that a list links to.
+priv fn list_target(i: u64, n: u64, total: u64) -> str { "/${page_path(distant(i, n + 1u64, total))}" }
+
+/// A section's Markdown.
+priv fn section(corpus: Corpus, i: u64, n: u64) -> str {
+    let total = corpus.titles.len()
+    let to = distant(i, n, total)
+    let link = if n % 3u64 == 2u64 { "[page $to][far-$n]" } else { "[page $to](${section_target(i, n, total)})" }
+    let heading = heading_text(n).replace("limit-$n", "`limit-$n`")
+    let out = std.text.Builder.new()
+    out.push_str("## $heading\n\nNote $i.$n, revision ${corpus.revisions[i]}. See $link. ${prose(i, n)}\n\n")
+    match block_of(i, n) {
+        .Code { index } => {
+            let code = snippets()[index]
+            out.push_str("```${fill(code.info, i, n)}\n${fill(code.text, i, n)}```\n\n")
+        },
+        .Table => out.push_str(fill(TABLE, i, n)),
+        .List => out.push_str(fill(LIST, i, n).replace("@far", list_target(i, n, total))),
+        .Quote => out.push_str(QUOTE),
+    }
+    if n % 3u64 == 2u64 { out.push_str("[far-$n]: ${section_target(i, n, total)}\n\n") }
+    out.finish()
+}
+
+/// The Markdown of page `i` and its number of sections: `fixed`, or as many as its size asks for.
+priv fn write_page(corpus: Corpus, i: u64, fixed: Option<u64>) -> (str, u64) {
+    let out = std.text.Builder.new()
+    out.push_str("---\ntitle: '${corpus.titles[i]}'\ndescription: What page $i covers.\n")
+    // Later pages of a folder come first, so an ignored position shows up as a wrong order.
+    if slot_of(i) != 0u64 { out.push_str("sidebar_position: ${folder_size(i) - slot_of(i)}\n") }
+    if has_slug(i) { out.push_str("slug: /short/$i\n") }
+    if !corpus.outlines[i] { out.push_str("toc: false\n") }
+    out.push_str("---\nRead [a page nearby](${relative_nearby(i)}#step-1), [the first step](#step-1) or [the format](https://example.com/format).\n\n")
+    if has_image(i) { out.push_str("![Flow of records](/img/flow-${i % IMAGES}.svg)\n\n") }
+    let n = 0u64
+    loop {
+        n += 1u64
+        let next = section(corpus, i, n)
+        // Stop where the size is closest to the wanted one.
+        if if fixed is .Some(count) { n > count } else { n > 1u64 && out.len() + next.len() / 2u64 > wanted_size(i) } { break }
+        out.push_str(next)
+    }
+    (out.finish(), n - 1u64)
+}
+
+priv fn relative_nearby(i: u64) -> str {
+    let path = page_path(nearby(i))
+    path[page_folder(i).len()..path.len()].clone()
+}
+
+/// Every page in the order the sidebar lists them.
+priv fn reading_order(total: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let first = 0u64
+    while first < total {
+        order.push(first)
+        let size = folder_size(first)
+        for back in 1u64..size { order.push(first + size - back) }
+        first += size
+    }
+    order
+}
+
+/// Sizes and counts of the finished Markdown, read back from the text and the compiled pages.
+/// They fail the run when they leave the documented shape, so a mistake above cannot shrink the work.
+priv fn describe(corpus: Corpus, pages: [bdocs.compiler.CompiledPage], mut problems: Vec<str>) -> str {
+    let sizes = [s.len() for s in corpus.sources]
+    sizes.sort()
+    let total = sizes.len()
+    let bytes = 0u64
+    let code = 0u64
+    for source in corpus.sources {
+        bytes += source.len()
+        let parts = source.split("```")
+        for k in 0u64..parts.len() / 2u64 { code += parts[2u64 * k + 1u64].len() }
+    }
+    let links = 0u64
+    let headings = 0u64
+    for page in pages {
+        headings += page.headings.len()
+        for link in page.links {
+            if link.kind != .External && !link.is_image { links += 1u64 }
+        }
+    }
+    let large = 0u64
+    let huge = 0u64
+    for size in sizes {
+        if size > 50_000u64 { large += 1u64 }
+        if size > 150_000u64 { huge += 1u64 }
+    }
+    let share = code * 100u64 / bytes
+    let mean = bytes / total
+    if mean < 9_000u64 || mean > 10_500u64 || sizes[total / 2u64] > 3_000u64 { problems.push("the pages have the wrong sizes") }
+    if share < 22u64 || share > 28u64 { problems.push("$share% of the Markdown is code") }
+    if links / total < 14u64 || links / total > 16u64 { problems.push("${links / total} internal links on an average page") }
+    if large * 100u64 / total != 5u64 || huge * 1000u64 / total != 2u64 { problems.push("$large pages over 50 KB and $huge over 150 KB") }
+    let spread = "mean $mean, median ${sizes[total / 2u64]}, largest ${sizes[total - 1u64]}; $large pages over 50 KB, $huge over 150 KB"
+    "Markdown: $bytes bytes; page size $spread\naverage page: $share% code, ${tenths(links, total)} internal links, ${tenths(headings, total)} headings\n"
+}
+
+priv fn tenths(sum: u64, count: u64) -> str {
+    let rounded = (sum * 10u64 + count / 2u64) / count
+    "${rounded / 10u64}.${rounded % 10u64}"
+}
