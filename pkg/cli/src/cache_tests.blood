@@ -708,7 +708,7 @@ test "a cache folder with other files is left alone, and the build goes on witho
 @tag("native")
 test "somebody's file in the cache folder is never added to, replaced or deleted" {
     provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
-        for name in ["pages-1", "pages-7", "pages-01", "state-new", "notes.txt", ".gitignore"] {
+        for name in ["pages-1", "pages-7", "pages-01", "pages-18446744073709551615", "state-new", "notes.txt", ".gitignore"] {
             let temp = std.r#test.TempDir.with_prefix("cache_mine")?
             defer { temp.close_quiet() }
             let root = std.sys.Fs.resolve(temp.path())?

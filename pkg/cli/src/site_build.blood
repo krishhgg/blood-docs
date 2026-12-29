@@ -712,6 +712,7 @@ priv fn write_site(project: Project, output: Output, mut site: Site, cache: Opti
     times.render = t0 - begin
     if is_bad { fail bad_cache() }
     if !wrong.is_empty() { fail BuildStopped { problems: wrong } }
+    // Every page is rendered and nothing is written yet. Files made from the whole site join `files` here.
     let result = publish_site(output, move old, saved, move files, workers, mut problems)?
     site.graph.commit(work)
     times.write = std.sys.Clock.now() - t0

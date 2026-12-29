@@ -202,7 +202,7 @@ put("a/docs/next.md", "# Changed\n\n## Gone\n")
 build(0, "a")
 shutil.copytree(cache, "old-cache")
 site = tree("a/dist")
-for case in ["old", "missing", "no pack", "no state", "damaged pack", "damaged state", "other program"]:
+for case in ["old", "missing", "no pack", "no state", "damaged pack", "damaged state", "foreign pack", "foreign state", "foreign file", "other program"]:
     put("a/docs/next.md", f"# Changed\n\n## Gone\n\n{case}\n")
     if case == "old":
         build(0, "a")
@@ -223,16 +223,20 @@ for case in ["old", "missing", "no pack", "no state", "damaged pack", "damaged s
                     data[at] ^= 1
                 put(f"{cache}/{name}", bytes(data))
         put("a/docs/new.md", f"# New {case}\n")
+    elif case.startswith("foreign"):
+        names = [n for n in os.listdir(cache) if n.startswith({"foreign pack": "pages-", "foreign state": "state"}.get(case, "?"))] or ["notes"]
+        put(f"{cache}/{names[0]}", "my own file, longer than any mark")
     elif case == "other program":
         shutil.copy2(EXE, "copy")
         subprocess.run([os.path.abspath("copy"), "build", "a"], check=True, stdout=subprocess.DEVNULL)
     result = subprocess.run([EXE, "build", "a"], capture_output=True, timeout=60)
     print(case, result, flush=True)
     assert result.returncode == 0
-    # Without its state the folder could be anyone's, so it is left alone, with a warning.
-    assert (b"BD_BUILD_CACHE" in result.stderr) == (case == "no state")
+    # With somebody else's state it is not our folder, so it is left alone, with a warning.
+    assert (b"BD_BUILD_CACHE" in result.stderr) == (case == "foreign state")
     assert tree("a/dist") == clean("a")
-    if case == "no state":
+    if case.startswith("foreign"):
+        assert tree(cache)[names[0]] == b"my own file, longer than any mark"
         shutil.rmtree("a/.blood-docs")
         build(0, "a")
 # An edit of the output is found right after the build that wrote the file and after one that read it,
