@@ -186,10 +186,20 @@ priv fn make_folders(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys
         match try std.sys.Fs.create_dir(folder) {
             .Ok(_) => made.push(folder.clone()),
             .Err(err) if err.kind is .Exists => {},
-            .Err(err) => fail err,
+            .Err(err) => {
+                remove_made(made)
+                fail err
+            },
         }
     }
     made
+}
+
+/// Removes folders that this build made, innermost first, up to one that is in use.
+priv fn remove_made(made: Vec<str>) needs { std.sys.Fs } {
+    for i in 0u64..made.len() {
+        if (try remove_folder(made[made.len() - 1u64 - i])).is_err() { return }
+    }
 }
 
 /// Opens and locks the output folder, and creates it when it is missing. Nothing in it is read
@@ -228,11 +238,7 @@ pub fn Output.open(out: Folder) -> Output needs { std.sys.Fs } fails { BuildStop
 /// empty and still locked.
 pub fn Output.close(move output: Output, has_failed: bool) needs { std.sys.Fs } {
     let Output { folder, shown: _, path, made } = move output
-    if has_failed && made.contains(path) && is_still_at(folder, path) {
-        for i in 0u64..made.len() {
-            if (try remove_folder(made[made.len() - 1u64 - i])).is_err() { break }
-        }
-    }
+    if has_failed && made.contains(path) && is_still_at(folder, path) { remove_made(made) }
     folder.close()
 }
 
@@ -637,7 +643,7 @@ pub fn Output.clean_up(output: Output, listed: Map<str, Listed>, trusted: Map<st
     }
 }
 
-/// Switches to the new site, or puts everything back. Returns where the files of the old site went.
+/// Switches to the new site, or puts everything back. Returns the files that can be left in the stage.
 pub fn Output.switch(output: Output, stage: Stage, old: OldSite, files: Vec<SiteFile>, removed: Vec<str>, texts: ListTexts) -> Map<str, Stamp>
     needs { std.sys.Fs } fails { BuildStopped } {
     let steps: Vec<Step> = []
@@ -650,6 +656,8 @@ pub fn Output.switch(output: Output, stage: Stage, old: OldSite, files: Vec<Site
         std.sys.IoError { kind, path } => .Some(problem_of(output, std.sys.io(kind, path))),
     }
     let .Some(first) = stop else {
+        // A new file keeps its first name when that could not be removed.
+        for file in files { if file.place == .New { trusted.insert("new/${file.path}", file.stamp) } }
         for step in steps {
             match step {
                 .Taken { path: _, aside, was } => { trusted.insert("old/$aside", was) },

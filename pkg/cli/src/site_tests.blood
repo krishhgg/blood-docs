@@ -433,8 +433,16 @@ test "any error stops the build before the output folder changes" {
         assert tree("/p/dist")? == before
         // A failed first build leaves no folder behind.
         put("/q/docs/index.md", "# Q")?
-        assert (provide { Faults(4u64, false, true) } { build(["/q", "--out", "/new/deep/out"]) }) != "ok"
-        assert !std.sys.Fs.exists("/new")?
+        let failed = 0u64
+        for at in 1u64..60u64 {
+            if (provide { Faults(at, false, true) } { build(["/q", "--out", "/new/deep/out"]) }) == "ok" {
+                std.sys.Fs.remove_tree("/new")?
+            } else {
+                failed += 1u64
+                assert !std.sys.Fs.exists("/new")?
+            }
+        }
+        assert failed > 8u64
     }
 }
 
