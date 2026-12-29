@@ -86,13 +86,15 @@ priv fn find_collisions(mut site: Site, pages: [PageSummary]) {
     }
 }
 
-/// Whether `output` takes the place of the stylesheet or of the folder it is in.
+/// Whether `output` takes the place of the stylesheet or of the folder it is in, or needs a folder
+/// where the stylesheet is.
 priv fn blocks_stylesheet(mut keys: PathKeys, output: str, path: str, folder: str) -> bool {
-    if output.is_ascii() && output.len() != path.len() && output.len() != folder.len() {
+    let is_below = output.len() > path.len() && output.byte(path.len()) == '/'
+    if output.is_ascii() && output.len() != path.len() && output.len() != folder.len() && !is_below {
         return false
     }
     let key = path_key(mut keys, output)
-    key == path || key == folder
+    key == path || key == folder || key.starts_with(path) && key.byte(path.len()) == '/'
 }
 
 priv fn stylesheet_issue(source: str, output: str, path: str, page: Option<u64>) -> Issue {

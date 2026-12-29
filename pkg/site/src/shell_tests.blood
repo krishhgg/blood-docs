@@ -373,7 +373,7 @@ test "nothing can take the place of the stylesheet or its folder" {
     let config = bdocs.core.SiteConfig.default()
     let path = Plan.new(config, [], []).stylesheet.path
     assert Plan.new(config, [], ["Assets/other.css"]).issues.is_empty()
-    for taken in [path.clone(), "Assets"] {
+    for taken in [path.clone(), "Assets", "$path/trap.txt"] {
         assert messages(Plan.new(config, [], [taken.clone()])) == ["'$taken' writes '$taken', but the stylesheet is written to '$path'"]
     }
 }
