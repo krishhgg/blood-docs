@@ -404,13 +404,24 @@ priv fn guess_arrow(mut p: Parser, start: u64, callee: u64) -> u64 fails { Synta
     let returns = p.typescript && !has_failed(p, .Return, start)
     if !returns || p.consequent_at != start { return parse_list_or_arrow(mut p, start, callee, returns, mut began)? }
     let c = checkpoint(p)
+    // As in TypeScript, `(a: b): c => d` can only be an arrow function, whatever follows.
+    let definite = begins_parameters(p)?
     match try parse_list_or_arrow(mut p, start, callee, true, mut began) {
-        .Ok(id) => if !began || p.token.kind == .Colon { return id },
-        .Err(error) => if !began || error.code == "BD_JS_LIMIT" { fail error },
+        .Ok(id) => if !began || definite || p.token.kind == .Colon { return id },
+        .Err(error) => if !began || definite || error.code == "BD_JS_LIMIT" { fail error },
     }
     rewind(mut p, c)?
     note_failure(mut p, .Return, start)
     parse_list_or_arrow(mut p, start, callee, false, mut began)?
+}
+
+/// True at a `(` that no group can begin with.
+priv fn begins_parameters(p: Parser) -> bool fails { SyntaxError } {
+    let first = peek(p)?
+    if first.kind is .RParen | .Ellipsis { return true }
+    if first.kind != .Ident && first.word != .This { return false }
+    let next = scan_after(p, first.end)?
+    next.kind == .Colon || next.kind == .Question && scan_after(p, next.end)?.kind is .Colon | .Comma | .Eq | .RParen
 }
 
 priv fn parse_list_or_arrow(

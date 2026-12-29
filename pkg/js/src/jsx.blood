@@ -7,6 +7,10 @@ namespace bdocs.js
 /// punctuator is one character.
 priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
     p.last_end = p.token.end
+    // JavaScript reads a comment in `<//* c */ a>`, but TypeScript closes a tag.
+    if p.typescript && p.token.kind == .Lt && byte_at(p.src, p.last_end) == '/' && byte_at(p.src, p.last_end + 1u64) == '/' {
+        fail syntax_error(p.last_end, "Unexpected `//`")
+    }
     let (start, newline) = skip_trivia(p.src, p.last_end, false)?
     let end = jsx_name_end(p.src, start)
     if end > start {

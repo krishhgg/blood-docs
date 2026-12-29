@@ -154,6 +154,10 @@ test "a colon after a condition ends its branch" {
         // With one more colon, the last list in parentheses begins an arrow function.
         assert show_ts("a ? $branch: e => f : g").contains("(TypeAnnotation (TypeRef e))")
     }
+    // Types and `?` can only stand in parameters, which need no further colon.
+    assert show_typed("a ? (b): c => (d: e): f => g : h") == "(Conditional a (Arrow _ (Params b) (TypeAnnotation (TypeRef c)) (Arrow _ (Params (Typed d (TypeAnnotation (TypeRef e)))) (TypeAnnotation (TypeRef f)) g)) h)"
+    assert show_typed("a ? (b) : c => (d: e): f => g") == "(Conditional a (Paren b) (Arrow _ (Params c) (Arrow _ (Params (Typed d (TypeAnnotation (TypeRef e)))) (TypeAnnotation (TypeRef f)) g)))"
+    assert show_typed("a ? async () : b => c") == "1:23 Expected `:`"
     assert show_typed("a ? x = (d) : e => f") == "(Conditional a (Assign:Eq x (Paren d)) (Arrow _ (Params e) f))"
     assert show_typed("a ? x = (d): e => f : g") == "(Conditional a (Assign:Eq x (Arrow _ (Params d) (TypeAnnotation (TypeRef e)) f)) g)"
 }
@@ -197,15 +201,18 @@ test "words are operators, modifiers or names by what follows" {
         ("type A = () => asserts a\nis b", "(Program (TypeAlias!16384 A (FunctionType (Params) (TypePredicate asserts a (TypeRef b)))))"),
         ("interface A { b(): asserts\nc: d }",
             "(Program (Interface!16384 A (ObjectType (MethodSignature b (Params) (TypeAnnotation (TypeRef asserts))) (PropertySignature c (TypeAnnotation (TypeRef d))))))"),
-        ("interface A { get\nb(): c; readonly\nd: e }",
-            "(Program (Interface!16384 A (ObjectType (PropertySignature get) (MethodSignature b (Params) (TypeAnnotation (TypeRef c))) (PropertySignature readonly) (PropertySignature d (TypeAnnotation (TypeRef e))))))"),
+        ("interface A { get\n(): c; readonly\nd: e }",
+            "(Program (Interface!16384 A (ObjectType (MethodSignature get (Params) (TypeAnnotation (TypeRef c))) (PropertySignature readonly) (PropertySignature d (TypeAnnotation (TypeRef e))))))"),
+        ("interface A { get\nb(): c }", "(Program (Interface!16384 A (ObjectType (MethodSignature!8 b (Params) (TypeAnnotation (TypeRef c))))))"),
+        ("type await = a", "1:6 `await` cannot be used as a name here"),
+        ("type A<yield> = a", "1:8 `yield` cannot be used as a name here"),
         ("a\nas\nb", "(Program (ExpressionStatement a) (ExpressionStatement as) (ExpressionStatement b))"),
         ("type A = B extends C extends D ? E : F ? G : H", "1:22 Expected `?`"),
         ("type A<in\nout B> = C", "2:1 Unexpected `out`"),
         ("function a(this: b): asserts \\u0074his {}", "1:30 Expected `{`"),
         ("let a\n!: b", "2:2 Unexpected `:`"),
         ("for (let a: b = c in d;;);", "1:6 A loop variable cannot have an initializer"),
-        ("for (let a!: b of c);", "1:11 Unexpected `!`"),
+        ("for (let a!: b of c);", "1:11 Expected `;`"),
         ("(a?: b = 1) => c", "1:3 A parameter with a default is already optional"),
         ("a as const & b", "1:12 Put parentheses around the `as const` expression before this operator"),
         ("a as const.b", "1:11 Put parentheses around the `as const` expression before this operator"),
@@ -238,6 +245,7 @@ test "TypeScript ends an expression after a JSX element" {
     for src in ["<T extends={1}/>", "<T extends/>", "<T extends>a</T>", "<T extends></T>"] {
         assert show_options(src, options).starts_with("(Program (ExpressionStatement (Jsx")
     }
+    assert show_options("<a><//* b */ a>", options) == "1:5 Unexpected `//`"
     assert show_options("<a<<T>() => T>/>", options) == "1:3 Expected an attribute, `/>` or `>`"
 }
 

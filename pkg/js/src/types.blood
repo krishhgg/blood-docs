@@ -153,6 +153,7 @@ priv fn parse_type_params(mut p: Parser) -> u64 fails { SyntaxError } {
 /// The name a type declaration or type parameter gives.
 priv fn parse_type_name(mut p: Parser) -> u64 fails { SyntaxError } {
     if p.token.kind != .Ident { fail expected(p, "a type name") }
+    check_name(p, p.token)?
     leaf(mut p, .Ident)?
 }
 
@@ -648,7 +649,7 @@ priv fn parse_type_member(mut p: Parser) -> u64 fails { SyntaxError } {
     }
     let flags = 0u16
     if at_word(p, .Readonly) && follows_modifier(peek(p)?) { add(mut p, mut list, parse_modifier(mut p)?) }
-    if list.count == 0u64 && (at_word(p, .Get) || at_word(p, .Set)) && follows_modifier(peek(p)?) {
+    if list.count == 0u64 && (at_word(p, .Get) || at_word(p, .Set)) && precedes_key(peek(p)?) {
         flags = if at_word(p, .Get) { FLAG_GET } else { FLAG_SET }
         advance(mut p)?
     }

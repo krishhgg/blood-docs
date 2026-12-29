@@ -16,7 +16,8 @@ Read a JavaScript module or script into a syntax tree with exact source ranges, 
 | Names declared twice | Decorators |
 | Patterns inside regular expressions | `import source` |
 | Exports that repeat a name or name nothing | JSX elements followed by `(`, `[`, `.`, `?.`, `!` or a template in TypeScript, which JavaScript reads differently |
-| | `declare`, `enum`, `namespace`, `import type`, `export type`, functions without a body, and in classes field types, modifiers, `implements` and the class's own type parameters |
+| | `declare`, `enum`, `namespace`, `import type`, `export type`, functions without a body, and in classes field types, `?`, `!`, modifiers, index signatures, `implements`, type parameters of the class and type arguments of its base |
+| Type errors, and rules about where a type modifier or a reserved word can stand in a type | `<//` in TSX, where JavaScript begins a comment and TypeScript closes a tag |
 | | JSX spread children, `{...items}` between tags |
 
 ## How to get to it (user POV)
