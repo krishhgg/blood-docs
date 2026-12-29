@@ -531,10 +531,13 @@ priv fn try_arrow(mut p: Parser, head: Head, open: u64, list: Children) -> u64 f
         return parse_arrow(mut p, head.start, params, 0u64, head.before, is_async, head.returns)?
     }
     if head.likely == .No || p.token.kind != .Colon { return 0u64 }
-    let c = checkpoint(p)
+    let nodes = p.nodes.len()
     let params = finish(mut p, .Params, open, list, 0u16)
-    let annotation = parse_arrow_returns(mut p, c, head.returns, head.likely == .Yes)?
-    if annotation == 0u64 { return 0u64 }
+    let annotation = parse_arrow_returns(mut p, head.returns, head.likely == .Yes)?
+    if annotation == 0u64 {
+        p.nodes.truncate(nodes)
+        return 0u64
+    }
     p.nodes[params].next = annotation.to_u32()
     parse_arrow(mut p, head.start, params, 0u64, head.before, is_async, head.returns)?
 }
@@ -543,14 +546,16 @@ priv fn needs_parens(p: Parser) -> SyntaxError {
     syntax_error(p.token.start, "Put parentheses around the arrow function in this condition")
 }
 
-/// Reads the return type at a `:` up to its `=>`. Returns 0 at `c` when no arrow function is here.
+/// Reads the return type at a `:` up to its `=>`. Returns 0, still at the `:`, when no
+/// arrow function is here.
 ///
 /// In `a ? (b) : c => d` TypeScript first reads `(b): c => d`, and goes back unless another `:`
 /// follows. That reads whole function bodies twice, and more often inside each other. This parser
 /// takes the second reading at once and remembers where its `=>` is. Where TypeScript could still find
 /// that other `:`, the code is refused.
-priv fn parse_arrow_returns(mut p: Parser, c: Checkpoint, returns: Returns, definite: bool) -> u64 fails { SyntaxError } {
+priv fn parse_arrow_returns(mut p: Parser, returns: Returns, definite: bool) -> u64 fails { SyntaxError } {
     if returns is .Unsure { fail needs_parens(p) }
+    let c = checkpoint(p)
     if returns is .Refused {
         let found = find_return_type(mut p)?
         let unsure_at = p.unsure_at
@@ -572,10 +577,7 @@ priv fn parse_arrow_returns(mut p: Parser, c: Checkpoint, returns: Returns, defi
         return annotation
     }
     let key = guess_key(p, .Return, p.token.start)
-    if recall(p, key) is .Some(_) {
-        rewind(mut p, c)?
-        return 0u64
-    }
+    if recall(p, key) is .Some(arrow) && arrow == 0u64 { return 0u64 }
     let result = try {
         let annotation = parse_annotation(mut p, true)?
         if p.token.kind != .Arrow || p.token.newline { fail expected(p, "`=>`") }

@@ -799,7 +799,7 @@ priv fn try_generic_arrow(mut p: Parser, start: u64, is_async: bool) -> u64 fail
         return 0u64
     }
     if p.token.kind == .Colon {
-        let annotation = parse_arrow_returns(mut p, checkpoint(p), returns, p.jsx)?
+        let annotation = parse_arrow_returns(mut p, returns, p.jsx)?
         if annotation == 0u64 {
             if returns is .Refused && p.unsure_at != c.unsure_at && has_typed(p, params) { fail needs_parens(p) }
             let arrow = if returns is .Refused && p.unsure_at != c.unsure_at { p.unsure_at } else { 0u64 }
