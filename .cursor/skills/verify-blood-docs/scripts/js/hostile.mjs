@@ -70,7 +70,8 @@ for (const [name, make] of Object.entries(LONG)) {
   const [one, two] = [best(size), best(size * 2)];
   const { answer, mib } = parse(modeOf(name), make(size));
   const twice = parse(modeOf(name), make(size * 2));
-  if (/LIMIT.*bytes?/.test(twice.answer)) fail(`${name}: input is over the byte limit`);
+  // Only labels nest here.
+  if (name !== 'labels' && twice.answer.startsWith('!BD_JS_LIMIT')) fail(`${name}: ${twice.answer}`);
   const ratio = two / one;
   console.log(`long ${name}: ${one.toFixed(0)} ms, ${two.toFixed(0)} ms, x${ratio.toFixed(2)}, ${twice.mib.toFixed(0)} MiB ${answer}`);
   if (ratio > 3 && two > 200) fail(`${name}: doubling the input took ${ratio.toFixed(2)} times as long`);

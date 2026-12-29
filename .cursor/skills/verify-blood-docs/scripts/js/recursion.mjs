@@ -1,7 +1,8 @@
 // Shows that no input can recurse without limit: every cycle of calls in pkg/js must pass a call
 // made between `enter(mut p)` and `p.depth -= 1u64`, which counts the nesting and stops at the limit.
 // Reads the source, so it covers calls that no test reaches. Any mention of a function counts as a
-// call of it, and a call or a count that this script cannot follow is an error.
+// call of it, and a call or a count that this script cannot follow is an error. It does not notice
+// a callback parameter written as `f: A -> B`, or a local function value with a capital name.
 // Usage: node recursion.mjs <pkg/js/src>
 import fs from 'node:fs';
 import path from 'node:path';
@@ -60,7 +61,7 @@ function countedPart(body) {
     const stop = blockEnd(body, index);
     if (to >= 0 || index < from || index > end) return false;
     if (stop === end) to = index;
-    else if (/\n *return\b[^\n]*\n *$/.test(body.slice(index, stop))) early.push([index, stop]);
+    else if (/\n *return\b[^\n]*\n *$/.test(body.slice(index, stop)) && !/\b(?:break|continue)\b/.test(body.slice(index, stop))) early.push([index, stop]);
     else return false;
   }
   return to >= 0 && (at => at > from && at < to && !early.some(([a, b]) => at > a && at < b));
@@ -90,6 +91,7 @@ function check(sources) {
   for (const [name, body] of functions) {
     const count = name === 'enter' ? null : countedPart(body);
     if (count === false) problems.push(`${name} does not leave its level in the block that enters it`);
+    if (name !== 'parse' && /\bParser \{/.test(body)) problems.push(`${name} makes a parser, which counts from zero`);
     const open = new Set();
     for (const { 0: word, index } of body.matchAll(/\b[A-Za-z_]\w*\b/g)) {
       const before = body.slice(0, index);
@@ -98,8 +100,8 @@ function check(sources) {
       const called = /^\s*(?:<[^(){};=]*>)?\s*\(/.test(after);
       // A field, or a variable that has the name of a function.
       if (known.length && !called && (/^:(?!:)/.test(after) || /\.$/.test(before) && !/[a-z]\.js\.$/.test(before))) continue;
-      // Lists have these methods too.
-      if (/\b(?:nodes|src|labels|private_names|names)\.$/.test(before) && word === 'len') continue;
+      // `Tree.len` asks its list.
+      if (name === '.len' && /\btree\.nodes\.$/.test(before)) continue;
       if (!known.length) {
         const plain = called && !/^[A-Z]/.test(word) && !WORDS.has(word) && !/\.$/.test(before);
         if (plain && !/^\s+\(/.test(after)) problems.push(`${name} calls ${word}, which is not a function of this package`);
