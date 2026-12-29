@@ -46,7 +46,7 @@ This reads `docs/` and writes `dist/`. Give a project folder to build another on
 
 Later builds compile and write only what changed. What they need to know is kept in `.blood-docs/cache` inside the project, or in `cache_dir`. The folder can be deleted at any time. The next build then compiles every page and reads every file in the output folder again. It ignores itself in Git. A folder that holds other files is not used.
 
-To find edits in the output folder without reading all of it, a build skips files whose size, times and file number are what they were when an earlier build read them. An edit that changes none of these goes unnoticed. It stays where it is, because a file is always read before it is replaced or removed. To check every file, delete `.blood-docs/cache` and build. The list of the build's own files is in the output folder, so this never changes which files are yours.
+To find edits in the output folder without reading all of it, a build skips files whose size, times and file number are what they were when an earlier build read them. On Windows, and on disks that do not record when a file last changed, it reads every file. An edit that changes none of these goes unnoticed. It stays where it is, because a file is always read before it is replaced or removed. To check every file, delete `.blood-docs/cache` and build. The list of the build's own files is in the output folder, so this never changes which files are yours.
 
 Search, OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
 

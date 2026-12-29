@@ -35,8 +35,14 @@ pub fn Stamp.from_output(st: std.sys.Stat) -> Stamp {
     Stamp { changed: 0i64, ..Stamp.from_source(st) }
 }
 
-/// A disk without times or file numbers cannot show that a file changed.
-pub fn Stamp.is_telling(stamp: Stamp) -> bool { stamp.modified != 0i64 && stamp.inode != 0u64 }
+/// Whether a file that changed always looks different. That takes the time of the last change, which
+/// unlike the other time cannot be set back. Without it every file is read again. So it is on Windows,
+/// where Blood can answer with the time a file was created, and nothing tells the two apart.
+pub fn Stamp.is_telling_on(stamp: Stamp, os: std.os.Os) -> bool {
+    stamp.modified != 0i64 && stamp.changed != 0i64 && stamp.inode != 0u64 && !(os is .Windows)
+}
+
+pub fn Stamp.is_telling(stamp: Stamp) -> bool { stamp.is_telling_on(std.os.target()) }
 
 /// A file as it was when its digest was taken.
 @derive(Eq, Show, bind.Pack)

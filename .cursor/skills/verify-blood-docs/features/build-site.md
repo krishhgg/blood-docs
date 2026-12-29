@@ -81,7 +81,7 @@ To measure a large site, run `blood-docs build DIR --timings` on it: once withou
 
 - Files are not synced one by one. After a power loss, delete the output folder and build again.
 - A folder with no Markdown is an error, so a wrong path cannot empty a site.
-- A content file counts as unchanged when its size, times and file number are what they were when it was read. If something changed it less than two seconds before that, or the disk has no such data, the next build reads it again.
+- A content file counts as unchanged when its size, times and file number are what they were when it was read. If something changed it less than two seconds before that, or the disk has no such data, the next build reads it again. Windows always reads everything, because the time of the last change is not certain there.
 - The same rule holds for files in the output folder, which are read to find edits. Files that a build wrote are always read by the next one. A file that is about to be replaced or removed is always read first, so a wrong answer can hide an edit but never delete it. To read everything again, delete `.blood-docs/cache`. The list of our files is in the output folder and stays.
 - The cache only holds statements about files with a digest, so it is saved once, at the end. A build that is killed learns nothing, and the next one repeats its work.
 - `blood test pkg/cli -k 'random edits'` makes random edits, failures, kills and damage to the cache, and compares every build with one that has no cache.
