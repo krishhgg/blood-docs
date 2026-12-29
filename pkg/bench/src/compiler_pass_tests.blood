@@ -171,7 +171,11 @@ test "compiler digest covers nested TOC, links, dependencies and diagnostics eve
     p.toc[0u64].children[0u64].text = "C"
     assert seen.insert(digest(p))
     let span = bdocs.compiler.SourceSpan.new(1u64, 4u64)
-    p.links = [bdocs.compiler.ExtractedLink { target: "/a", kind: .InternalPage, text: "A", span }]
+    p.links = [bdocs.compiler.ExtractedLink { target: "/a", kind: .InternalPage, is_image: false, html_start: 9u64, text: "A", span }]
+    assert seen.insert(digest(p))
+    p.links[0u64].is_image = true
+    assert seen.insert(digest(p))
+    p.links[0u64].html_start = 10u64
     assert seen.insert(digest(p))
     p.links[0u64].target = "/b"
     assert seen.insert(digest(p))

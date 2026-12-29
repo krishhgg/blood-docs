@@ -1,1 +1,14 @@
 title = "Broken"
+
+[nav]
+auto_sidebar = false
+
+[[nav.sidebar]]
+title = "Guides"
+items = [
+    "guides/install",
+    "guides/missing",
+    { label = "Setup", href = "setup.md", external = false },
+    { label = "Status", href = "//status.example.test", external = false },
+    { label = "Run", href = "javascript:alert(1)", external = true },
+]

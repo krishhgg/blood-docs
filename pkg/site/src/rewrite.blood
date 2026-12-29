@@ -1,0 +1,33 @@
+namespace bdocs.site
+
+// CompiledPage.html holds links as the author wrote them, so that a cached page stays valid when
+// the base path, a slug or a prefix changes. They are replaced here, while the page is copied
+// into its shell. The compiler records where each destination starts, so nothing has to be found
+// in the HTML, and links that came from raw HTML are copied unchanged.
+
+priv fn site_href(site: Site, lookup: Lookup, from: str, link: bdocs.compiler.ExtractedLink) -> Option<str> {
+    let .Some(route) = link.resolved_route else { return .None }
+    let .Some(target) = resolve_link(site, lookup, from, link.target, link.kind, link.is_image, route.path) else { return .None }
+    let .Some(href) = site.href(target) else { return .None }
+    .Some("$href${url_suffix(link.target)}")
+}
+
+/// Appends the page's compiled HTML with every internal link and image pointing at its final URL.
+/// A link that resolves to nothing keeps the author's text. So does a link beyond the compiler's
+/// limit, but [[plan_site]] already refuses a page with `links_truncated`.
+pub fn write_article(mut out: html.Buffer, page: bdocs.compiler.CompiledPage, site: Site, lookup: Lookup) {
+    let bytes: [u8] = page.html
+    let copied = 0u64
+    let from = clean_source_path(page.source_path)
+    for link in page.links {
+        if link.kind is .External | .Mailto | .Anchor {
+            continue
+        }
+        if site_href(site, lookup, from, link) is .Some(href) {
+            out.raw_trusted(page.html[copied..link.html_start])
+            out.text(href)
+            copied = std.bytes.find_byte(bytes, link.html_start, bytes.len(), '"')
+        }
+    }
+    out.raw_trusted(page.html[copied..bytes.len()])
+}
