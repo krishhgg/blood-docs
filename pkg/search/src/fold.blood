@@ -85,7 +85,7 @@ priv const FOLD_HIGH: [u16; 512] = [
 
 // Capital letters outside those ranges, from the simple lowercase mappings in the same
 // database: first and last capital, distance between capitals, lowercase of the first.
-priv const LOWER_RUNS: [(u32, u32, u32, u32); 66] = [
+priv const LOWER_RUNS: [(u32, u32, u32, u32); 67] = [
     (0x460u32, 0x480u32, 2u32, 0x461u32), (0x48au32, 0x4beu32, 2u32, 0x48bu32),
     (0x4c0u32, 0x4c0u32, 1u32, 0x4cfu32), (0x4c1u32, 0x4cdu32, 2u32, 0x4c2u32),
     (0x4d0u32, 0x52eu32, 2u32, 0x4d1u32), (0x531u32, 0x556u32, 1u32, 0x561u32),
@@ -119,4 +119,5 @@ priv const LOWER_RUNS: [(u32, u32, u32, u32); 66] = [
     (0x1057cu32, 0x1058au32, 1u32, 0x105a3u32), (0x1058cu32, 0x10592u32, 1u32, 0x105b3u32),
     (0x10594u32, 0x10595u32, 1u32, 0x105bbu32), (0x10c80u32, 0x10cb2u32, 1u32, 0x10cc0u32),
     (0x118a0u32, 0x118bfu32, 1u32, 0x118c0u32), (0x16e40u32, 0x16e5fu32, 1u32, 0x16e60u32),
+    (0x1e900u32, 0x1e921u32, 1u32, 0x1e922u32),
 ]

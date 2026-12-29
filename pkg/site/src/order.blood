@@ -1,0 +1,55 @@
+namespace bdocs.site
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn digits_end(bytes: [u8], from: u64) -> u64 {
+    let end = from
+    while end < bytes.len() && is_digit(bytes[end]) {
+        end += 1u64
+    }
+    end
+}
+
+/// Compares names the way people number files: `page-2` before `page-10`, ignoring ASCII case.
+priv fn natural_cmp(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let i = 0u64
+    let j = 0u64
+    while i < x.len() && j < y.len() {
+        if is_digit(x[i]) && is_digit(y[j]) {
+            let x_end = digits_end(x, i)
+            let y_end = digits_end(y, j)
+            while i + 1u64 < x_end && x[i] == '0' { i += 1u64 }
+            while j + 1u64 < y_end && y[j] == '0' { j += 1u64 }
+            if x_end - i != y_end - j {
+                return (x_end - i).cmp(y_end - j)
+            }
+            while i < x_end {
+                if x[i] != y[j] { return x[i].cmp(y[j]) }
+                i += 1u64
+                j += 1u64
+            }
+            continue
+        }
+        let p = std.text.ascii_lower(x[i])
+        let q = std.text.ascii_lower(y[j])
+        if p != q { return p.cmp(q) }
+        i += 1u64
+        j += 1u64
+    }
+    let rest = (x.len() - i).cmp(y.len() - j)
+    if rest == .Equal { a.cmp(b) } else { rest }
+}
+
+/// Explicit positions first, lowest first, then everything else by name.
+priv fn position_cmp(a: Option<i64>, b: Option<i64>) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.cmp(y),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => .Equal,
+    }
+}

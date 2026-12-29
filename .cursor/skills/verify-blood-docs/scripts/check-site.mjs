@@ -1,0 +1,172 @@
+#!/usr/bin/env node
+// Check a rendered site in Chromium with JavaScript off. Everything is served from this process.
+// Usage: PLAYWRIGHT=/path/to/playwright-core node check-site.mjs SITE BASE_PATH SCREENSHOTS
+import { createServer } from "node:http";
+import { mkdir, readFile, readdir } from "node:fs/promises";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const [site, base, shots] = process.argv.slice(2);
+if (!shots) {
+  console.error("usage: PLAYWRIGHT=... check-site.mjs SITE BASE_PATH SCREENSHOTS");
+  process.exit(2);
+}
+const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT || "playwright-core");
+const failures = [];
+const fail = (where, message) => failures.push(`${where}: ${message}`);
+
+const files = (await readdir(site, { recursive: true })).filter((f) => f.endsWith(".html")).sort();
+const pages = files.map((f) => `${base}/${encodeURI(f.replace(/(^|\/)index\.html$/, "$1"))}`);
+// Shows the highlighted code contract in the real shell and stylesheet.
+const sample = await readFile(new URL("../fixtures/highlighted.html", import.meta.url), "utf8");
+const samplePath = `${base}/highlighted/`;
+const sampleHtml = (await readFile(path.join(site, "quickstart/index.html"), "utf8"))
+  .replace(/<article>[^]*<\/article>/, () => `<article>${sample}</article>`)
+  .replace(/<nav class="bdocs-outline"[^]*?<\/nav>\n/, "");
+
+const types = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".svg": "image/svg+xml" };
+const server = createServer(async (request, response) => {
+  const url = decodeURIComponent(new URL(request.url, "http://x").pathname);
+  try {
+    if (url === samplePath) return response.writeHead(200, { "content-type": types[".html"] }).end(sampleHtml);
+    if (!url.startsWith(`${base}/`)) throw new Error("outside the base path");
+    const name = url.slice(base.length + 1) + (url.endsWith("/") ? "index.html" : "");
+    const body = await readFile(path.join(site, name));
+    response.writeHead(200, { "content-type": types[path.extname(name)] ?? "application/octet-stream" }).end(body);
+  } catch {
+    response.writeHead(404).end();
+  }
+});
+await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+const origin = `http://127.0.0.1:${server.address().port}`;
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
+await mkdir(shots, { recursive: true });
+
+// Runs in the page: overflow, landmarks, link targets and the contrast of every visible piece of text.
+function inspect() {
+  const problems = [];
+  const root = document.documentElement;
+  if (root.scrollWidth > innerWidth) problems.push(`page scrolls sideways (${root.scrollWidth} > ${innerWidth})`);
+  if (document.querySelectorAll("h1").length !== 1) problems.push("expected one h1");
+  const ids = [...document.querySelectorAll("[id]")].map((e) => e.id);
+  if (new Set(ids).size !== ids.length) problems.push("duplicate id");
+  if (document.querySelectorAll(".bdocs-sidebar [aria-current=page]").length > 1) problems.push("two current pages");
+
+  const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  const rgb = (color) => {
+    canvas.clearRect(0, 0, 1, 1);
+    canvas.fillStyle = color;
+    canvas.fillRect(0, 0, 1, 1);
+    return [...canvas.getImageData(0, 0, 1, 1).data];
+  };
+  const luminance = ([r, g, b]) => [r, g, b]
+    .map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  let lowest = 21;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const element = walker.currentNode.parentElement;
+    if (!walker.currentNode.data.trim() || !element.checkVisibility()) continue;
+    let surface = element;
+    while (surface && rgb(getComputedStyle(surface).backgroundColor)[3] < 255) surface = surface.parentElement;
+    const back = rgb(getComputedStyle(surface ?? document.body).backgroundColor);
+    // Paint the text over its surface, counting its own alpha and the opacity of everything around it.
+    const text = rgb(getComputedStyle(element).color);
+    let alpha = text[3] / 255;
+    for (let e = element; e && e !== surface; e = e.parentElement) alpha *= Number(getComputedStyle(e).opacity);
+    const a = luminance([0, 1, 2].map((i) => text[i] * alpha + back[i] * (1 - alpha)));
+    const b = luminance(back);
+    const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    lowest = Math.min(lowest, contrast);
+    if (contrast < 4.5) problems.push(`contrast ${contrast.toFixed(2)} on ${element.className || element.tagName}`);
+  }
+  const links = [...document.querySelectorAll("a[href], img[src], link[href]")].map((e) => e.href || e.src);
+  return { problems, lowest, links, ids };
+}
+
+const idsByPath = new Map();
+const linked = new Map();
+let lowest = 21;
+let views = 0;
+
+async function view(width, scheme) {
+  const context = await browser.newContext({ javaScriptEnabled: false, viewport: { width, height: 800 }, colorScheme: scheme });
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const label = () => `${decodeURIComponent(new URL(page.url()).pathname)} ${width}px ${scheme}`;
+  page.on("console", (m) => fail(label(), `console ${m.type()}: ${m.text()}`));
+  page.on("pageerror", (e) => fail(label(), `page error: ${e.message}`));
+  page.on("request", (r) => {
+    if (!r.url().startsWith(origin) && !r.url().startsWith("data:")) fail(label(), `outside request: ${r.url()}`);
+  });
+  page.on("response", (r) => r.status() >= 400 && fail(label(), `${r.status()} for ${r.url()}`));
+  for (const target of [...pages, samplePath]) {
+    await page.goto(origin + target);
+    const found = await page.evaluate(inspect);
+    found.problems.forEach((p) => fail(label(), p));
+    lowest = Math.min(lowest, found.lowest);
+    views += 1;
+    if (target !== samplePath) idsByPath.set(target, found.ids);
+    for (const link of found.links) if (link.startsWith(origin)) linked.set(link, label());
+    if (/^\/[^/]+\/($|quickstart|highlighted|guides\/producers|errors|concepts\/%E9)/.test(target)) {
+      const name = decodeURIComponent(target).slice(base.length).replaceAll("/", "-").replace(/^-|-$/g, "") || "home";
+      await page.screenshot({ path: path.join(shots, `${name}-${width}-${scheme}.png`), fullPage: true });
+    }
+  }
+
+  // Keyboard only, from here on.
+  await page.goto(`${origin}${base}/guides/producers/`);
+  const active = () => page.evaluate(() => document.activeElement.textContent.trim().slice(0, 40));
+  await page.keyboard.press("Tab");
+  if ((await active()) !== "Skip to content") fail(label(), "the first Tab does not reach the skip link");
+  if (!(await page.evaluate(() => document.activeElement.getBoundingClientRect().height > 20))) fail(label(), "the skip link stays hidden");
+  await page.keyboard.press("Enter");
+  if ((await page.evaluate(() => document.activeElement.tagName)) !== "MAIN") fail(label(), "the skip link does not move focus");
+  const outline = page.locator(".bdocs-outline ol").first();
+  if (width >= 1280 && !(await outline.isVisible())) fail(label(), "the outline is closed on a wide screen");
+  if (width < 1280) {
+    await page.locator(".bdocs-outline summary").focus();
+    await page.keyboard.press("Enter");
+    if (!(await outline.isVisible())) fail(label(), "the outline does not open from the keyboard");
+  }
+  const sidebar = page.locator(".bdocs-sidebar");
+  if (width >= 960) {
+    if (!(await sidebar.isVisible())) fail(label(), "the sidebar is hidden on a wide screen");
+  } else {
+    if (await sidebar.isVisible()) fail(label(), "the sidebar starts open on a small screen");
+    await page.locator(".bdocs-menu").focus();
+    await page.keyboard.press("Enter");
+    if (!(await sidebar.isVisible())) fail(label(), "the menu does not open from the keyboard");
+    const opened = await page.evaluate(inspect);
+    opened.problems.forEach((p) => fail(`${label()} with the menu open`, p));
+    lowest = Math.min(lowest, opened.lowest);
+    await page.screenshot({ path: path.join(shots, `menu-${width}-${scheme}.png`) });
+    await page.keyboard.press("Tab");
+    if ((await active()) !== "Close") fail(label(), `Tab after opening the menu reaches '${await active()}'`);
+    await page.keyboard.press("Escape");
+    if (await sidebar.isVisible()) fail(label(), "Escape does not close the menu");
+    if ((await active()) !== "Menu") fail(label(), "focus does not return to the menu button");
+    await page.keyboard.press("Enter");
+    await page.locator(".bdocs-sidebar a", { hasText: "Quickstart" }).focus();
+    await page.keyboard.press("Enter");
+    await page.waitForURL(`${origin}${base}/quickstart/`);
+  }
+  await context.close();
+}
+
+for (const scheme of ["light", "dark"]) await Promise.all([320, 768, 1280].map((width) =>
+  view(width, scheme).catch((e) => fail(`${width}px ${scheme}`, `stopped early: ${e.message.split("\n")[0]}`))));
+
+for (const [link, from] of linked) {
+  const url = new URL(link);
+  const status = (await fetch(url)).status;
+  if (status !== 200) fail(from, `${url.pathname} answers ${status}`);
+  const id = decodeURIComponent(url.hash.slice(1));
+  if (id && url.pathname !== samplePath && !idsByPath.get(url.pathname)?.includes(id)) fail(from, `no #${id} on ${url.pathname}`);
+}
+const version = browser.version();
+await browser.close();
+server.close();
+failures.forEach((f) => console.log(`FAIL ${f}`));
+console.log(`${failures.length ? "FAIL" : "PASS"} Chromium ${version}, ${pages.length} pages, ${views} views, ${linked.size} links, lowest contrast ${lowest.toFixed(2)}`);
+process.exit(failures.length ? 1 : 0);

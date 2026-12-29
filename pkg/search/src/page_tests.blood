@@ -64,3 +64,33 @@ test "raw tags in any case and copied heading ids keep the text in place" {
     assert marked.sections[0].heading_id == "a-b-c-d-e"
     assert marked.sections.len() == 1u64 && marked.sections[0].body == "One. Copy Two."
 }
+
+test "raw HTML around a heading keeps its text in place" {
+    // An unclosed inline tag doesn't swallow the headings after it.
+    let open = compiled("# Top\n\nText <pre>unclosed\n\n## Real\n\nBody.\n", true)
+    assert open.sections.len() == 2u64 && open.sections[1].heading_id == "real" && open.sections[1].body == "Body."
+    // An unclosed block does, because Markdown reads the rest of the page as part of it.
+    let block = compiled("# Top\n\n<pre>unclosed\n\n## Not a heading\n", true)
+    assert block.sections.len() == 1u64 && block.sections[0].code.contains("## Not a heading")
+    // A closing tag typed inside a heading belongs to the heading.
+    let stray = compiled("## Hello </h2> world\n\nBody.\n", true)
+    assert stray.sections.len() == 1u64 && stray.sections[0].body == "Body."
+    // An image inside raw `<pre>` is neither prose nor code.
+    let image = compiled("# Top\n\n<pre><img src=\"x\" alt=\"leaked\">kept</pre>\n", true)
+    assert image.sections[0].body == "" && image.sections[0].code == "kept"
+    // Links to `#next` open the first element with that id, so its text belongs to that result.
+    let twin = compiled("<h2 id=\"next\">Next</h2>\n\nBetween.\n\n## Next\n\nActual.\n", true)
+    assert twin.sections.len() == 1u64 && twin.sections[0].body == "Between. Next Actual."
+}
+
+test "unclosed copies of a heading tag take linear time" {
+    // Each copy once read all the text up to the next closing tag, which took minutes here.
+    let src = std.text.Builder.new()
+    for _ in 0u64..20_000u64 { src.push_str("<h2 id=\"target\">fake\n") }
+    src.push_str("\n${std.text.repeat("prose ", 100_000u64)}\n\n## Target\n\nActual.\n")
+    let start = std.perf.now_ns()
+    let doc = compiled(src.finish(), true)
+    assert std.perf.now_ns() - start < 20_000_000_000u64
+    let last = doc.sections[doc.sections.len() - 1u64]
+    assert last.heading_id == "target" && last.body.ends_with("Actual.")
+}

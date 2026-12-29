@@ -18,6 +18,8 @@ pub struct Page {
     pub title: str,
     /// Index into [[Site.scopes]].
     pub scope: u64,
+    /// The source path below its locale and version folders.
+    pub scoped_path: str,
     /// Hidden pages are written and can be linked to, but no navigation mentions them.
     pub hidden: bool,
     /// `.None` for a draft, which is never written.
@@ -27,6 +29,10 @@ pub struct Page {
 @derive(Eq, Show)
 pub struct Asset {
     pub source_path: str,
+    /// Index into [[Site.scopes]].
+    pub scope: u64,
+    /// The source path below its locale and version folders.
+    pub scoped_path: str,
     pub address: Address,
 }
 
@@ -44,6 +50,8 @@ pub struct Site {
     /// Also in input order, without the ones whose path was refused.
     pub assets: Vec<Asset>,
     pub scopes: Vec<Scope>,
+    /// Each scope's route prefix, such as `/fr`, or nothing. Parallel to `scopes`.
+    pub prefixes: Vec<str>,
     pub issues: Vec<Issue>,
 }
 
@@ -108,6 +116,29 @@ priv fn build_scopes(config: bdocs.core.SiteConfig) -> Vec<Scope> {
     scopes
 }
 
+/// Defaults get no URL prefix unless the version sets a path.
+priv fn scope_options(config: bdocs.core.SiteConfig, scope: Scope) -> bdocs.core.RouteOptions {
+    let options = bdocs.core.RouteOptions { clean_urls: config.clean_urls }
+    if scope.locale is .Some(l) && scope.locale != default_locale(config) {
+        options.locale_prefix = .Some(config.i18n.locales[l].code.clone())
+    }
+    if scope.version is .Some(v) {
+        let entry = config.versions.versions[v]
+        if !entry.path.is_empty() {
+            options.version_prefix = .Some(entry.path.clone())
+        } else if scope.version != default_version(config) {
+            options.version_prefix = .Some(entry.id.clone())
+        }
+    }
+    options
+}
+
+/// The route prefix that pages and assets of these options share: empty, or such as `/fr/v1`.
+priv fn route_prefix(options: bdocs.core.RouteOptions) -> str {
+    let home = bdocs.core.source_path_to_route("index", bdocs.core.RouteOptions { clean_urls: true, ..options.clone() }).path
+    if home == "/" { "" } else { home }
+}
+
 /// Removes `folder/` from the front of `path`.
 priv fn strip_folder(path: str, folder: str) -> Option<str> {
     let at = folder.len()
@@ -124,13 +155,9 @@ priv fn scope_path(config: bdocs.core.SiteConfig, path: str) -> ScopedPath {
     let rest = path.clone()
     let locale = default_locale(config)
     let version = default_version(config)
-    let options = bdocs.core.RouteOptions { clean_urls: config.clean_urls }
     for i in 0u64..config.i18n.locales.len() {
         let code = config.i18n.locales[i].code
         if strip_folder(rest, code) is .Some(inner) {
-            if locale != .Some(i) {
-                options.locale_prefix = .Some(code.clone())
-            }
             locale = .Some(i)
             rest = inner
             break
@@ -145,17 +172,11 @@ priv fn scope_path(config: bdocs.core.SiteConfig, path: str) -> ScopedPath {
                 break
             }
         }
-        let entry = config.versions.versions[chosen]
-        if !entry.path.is_empty() {
-            options.version_prefix = .Some(entry.path.clone())
-        } else if chosen != default {
-            options.version_prefix = .Some(entry.id.clone())
-        }
         version = .Some(chosen)
     }
     let width = if version is .Some(_) { config.versions.versions.len() } else { 1u64 }
     let scope = (locale ?? 0u64) * width + (version ?? 0u64)
-    ScopedPath { scope, rest, options }
+    ScopedPath { scope, rest, options: scope_options(config, Scope { locale, version }) }
 }
 
 /// The base path as a link prefix: empty for `/`, otherwise `/docs` without a trailing slash.
@@ -185,11 +206,7 @@ priv fn file_route(path: str) -> str {
 }
 
 priv fn asset_address(base: str, scoped: ScopedPath) -> Address {
-    let prefix = bdocs.core.source_path_to_route("index", bdocs.core.RouteOptions {
-        clean_urls: true, ..scoped.options.clone()
-    })
-    let folder = if prefix.path == "/" { "" } else { prefix.path.clone() }
-    let route = "$folder${file_route(scoped.rest)}"
+    let route = "${route_prefix(scoped.options)}${file_route(scoped.rest)}"
     // Decode the route, so the file and the URL cannot disagree.
     let page = bdocs.core.RoutePath.from_raw(route).to_output_rel_path(true)
     let output_path = page[0u64..page.len() - "/index.html".len()].clone()
@@ -220,10 +237,12 @@ priv fn path_issue(file: str, message: str, page: Option<u64>) -> Issue {
 /// overwrite each other. `assets` holds paths relative to the content root.
 pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [str]) -> Site {
     let base = base_prefix(config)
+    let scopes = build_scopes(config)
     let site = Site {
+        prefixes: [route_prefix(scope_options(config, scope)) for scope in scopes],
         pages: Vec.with_capacity<Page>(pages.len()),
         assets: Vec.with_capacity<Asset>(assets.len()),
-        scopes: build_scopes(config),
+        scopes,
         issues: [],
     }
     for i in 0u64..pages.len() {
@@ -248,6 +267,7 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
             source_path: page.source_path.clone(),
             title: page.title.clone(),
             scope: scoped.scope,
+            scoped_path: move scoped.rest,
             hidden: page.hidden,
             address,
         })
@@ -258,8 +278,9 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
             site.issues.push(path_issue(asset, problem, .None))
             continue
         }
-        let address = asset_address(base, scope_path(config, path))
-        site.assets.push(Asset { source_path: path, address })
+        let scoped = scope_path(config, path)
+        let address = asset_address(base, scoped)
+        site.assets.push(Asset { source_path: path, scope: scoped.scope, scoped_path: move scoped.rest, address })
     }
     find_collisions(mut site, pages)
     site

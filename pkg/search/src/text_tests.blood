@@ -27,9 +27,59 @@ test "words, compounds and unspaced runs" {
         ("APIの鍵", "api の鍵 鍵"),
         ("설정을 키", "설정 정을 을 키"),
         ("🚀 a—b", "a b"),
+        ("ΑΒΓ \u{2126} \u{212A} \u{212B} 𞤀𞤁", "αβγ ω k a 𞤢𞤣"),
     ] {
         assert terms_of(text) == want
     }
+}
+
+test "punctuation and unspaced text after a word don't make it a compound" {
+    for (text, want) in [
+        ("world.\u{201D} next", "world next"), ("foo-\u{2014}", "foo"), ("foo-🚀", "foo"), ("foo.\u{A0}bar", "foo bar"),
+        ("foo.…", "foo"), ("v1.設定", "v1 設定 定"), ("APIs\u{201D} APIs\u{2014}", "apis apis"), ("APIsの", "apis の"),
+        ("URLs、", "urls"), ("foo-état", "foo etat fooetat"), ("foo-\u{AD}bar", "foo bar foobar"),
+    ] {
+        assert terms_of(text) == want
+    }
+}
+
+test "an apostrophe joins the same words in any case, accent or encoding" {
+    for (a, b, want) in [
+        ("don't", "DON'T", "dont"), ("doesn\u{2019}t", "DOESN\u{2019}T", "doesnt"), ("you're", "You'Re", "youre"),
+        ("jusqu'à", "jusqu'a\u{300}", "jusqua"), ("jusqu'a", "JUSQU'À", "jusqua"), ("аб'x", "АБ'X", "аб x"),
+        ("ab'x", "AB'X", "ab x"), ("абв'x", "АБВ'X", "абвx"), ("l'été", "L'ÉTÉ", "l ete"), ("rust'5", "RUST'5", "rust 5"),
+    ] {
+        assert terms_of(a) == want
+        assert terms_of(b) == want
+    }
+}
+
+test "composed and decomposed text give the same words" {
+    for (composed, decomposed, want) in [
+        ("データベース", "テ\u{3099}ータヘ\u{3099}ース", "デー ータ タベ ベー ース ス"),
+        ("が ぱヴゔヷヾ", "か\u{3099} は\u{309A}ウ\u{3099}う\u{3099}ワ\u{3099}ヽ\u{3099}", "が ぱヴ ヴゔ ゔヷ ヷヾ ヾ"),
+        ("배포 각", "\u{1107}\u{1162}\u{1111}\u{1169} \u{1100}\u{1161}\u{11A8}", "배포 포 각"),
+        ("caféBar", "cafe\u{301}Bar", "cafebar"), ("barÉcole", "barE\u{301}cole", "barecole"),
+        ("HTTPSéparé", "HTTPSe\u{301}pare\u{301}", "httpsepare"), ("interfaceñB", "interfacen\u{303}B", "interfacenb"),
+        ("أحمد آن مؤمن", "ا\u{654}حمد ا\u{653}ن مو\u{654}من", "احمد ان مومن"),
+    ] {
+        assert terms_of(composed) == want
+        assert terms_of(decomposed) == want
+    }
+    // A mark with nothing to join vanishes, as it does in every other script.
+    assert terms_of("あ\u{3099}い") == "あい い" && terms_of("\u{3099}か") == "か"
+}
+
+test "Hebrew punctuation separates words and points vanish" {
+    assert terms_of("בית\u{05BE}ספר שלום\u{05C3}עולם") == "בית ספר שלום עולם"
+    assert terms_of("שָׁלוֹם") == "שלום"
+}
+
+test "words over 48 bytes are dropped" {
+    let longest = std.text.repeat("a", 48u64)
+    assert terms_of("$longest ${longest}a") == longest
+    let long_cyrillic = std.text.repeat("д", 25u64)
+    assert terms_of("${std.text.repeat("д", 24u64)} $long_cyrillic") == std.text.repeat("д", 24u64)
 }
 
 test "the word-at-a-time path yields the tokens of the general one" {
