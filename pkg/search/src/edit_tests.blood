@@ -294,3 +294,66 @@ test "headings count their words without the minor ones" {
     }])?
     assert index.core.norms[1] >> 4u8 == 2u8 && index.core.norms[2] >> 4u8 == 2u8
 }
+
+priv fn show(results: [SearchResult]) -> str {
+    let out: Vec<str> = []
+    for r in results { out.push("$r") }
+    std.text.join(out, "\n")
+}
+
+priv fn random_query(mut t: std.Tape, words: [str]) -> SearchQuery {
+    let text = pick_words(mut t, words, 1u64 + t.pick(3u64))
+    if t.pick(2u64) == 0u64 {
+        // Cut or damage it, so prefixes and corrections run too.
+        let bytes = std.bytes.of_str(text)
+        if bytes.len() > 3u64 {
+            let at = t.pick(bytes.len() - 1u64)
+            if t.pick(2u64) == 0u64 { bytes.swap(at, at + 1u64) } else { bytes.truncate(at + 1u64) }
+        }
+        text = std.text.from_utf8_lossy(bytes.view_of())
+    }
+    SearchQuery {
+        text, limit: 1u64 + t.pick(12u64),
+        version: if t.pick(2u64) == 0u64 { .None } else { .Some("1") },
+        locale: if t.pick(3u64) == 0u64 { .Some("en") } else { .None },
+    }
+}
+
+test "edits give the results of a full rebuild and stay in scope" {
+    let words = WORDS.split(" ")
+    verify.property(seed: 7u64, trials: 150u64) { mut t =>
+        let (index, live) = random_edits(mut t, words.view_of()) ?? return false
+        let fresh = Index.build(live.view_of()) ?? return false
+        let half = live.len() / 2u64
+        let first = IndexPart.build(live.view_of()[0u64..half]) ?? return false
+        let second = IndexPart.build(live.view_of()[half..live.len()]) ?? return false
+        let joined = Index.from_parts([first, second]) ?? return false
+        for _ in 0u64..6u64 {
+            let query = random_query(mut t, words.view_of())
+            let results = fresh.search(query)
+            let want = show(results.view_of())
+            if show(index.search(query).view_of()) != want || show(joined.search(query).view_of()) != want { return false }
+            for r in results {
+                if query.version is .Some(version) && r.version != version { return false }
+                if query.locale is .Some(locale) && r.locale != locale { return false }
+                for d in live { if d.page_id == r.page_id && d.hidden { return false } }
+            }
+        }
+        true
+    }
+}
+
+test "a scope answers like an index that holds nothing else" {
+    let words = WORDS.split(" ")
+    verify.property(seed: 11u64, trials: 300u64) { mut t =>
+        let (index, live) = random_edits(mut t, words.view_of()) ?? return false
+        live.retain { d => d.version == "1" }
+        let alone = Index.build(live.view_of()) ?? return false
+        for _ in 0u64..4u64 {
+            let query = random_query(mut t, words.view_of())
+            query.version = .Some("1")
+            if show(index.search(query).view_of()) != show(alone.search(query).view_of()) { return false }
+        }
+        true
+    }
+}

@@ -29,6 +29,30 @@ pub struct SearchDocument {
     pub sections: Vec<SearchSection> = [],
 }
 
+/// A search request. A scope of `.None` accepts every value. `.Some` matches exactly, so
+/// `.Some("")` selects only pages without a version or locale.
+@derive(Eq, Show)
+pub struct SearchQuery {
+    pub text: str,
+    pub version: Option<str> = .None,
+    pub locale: Option<str> = .None,
+    pub limit: u64 = 10u64,
+}
+
+/// A ranked section. An empty `heading_id` points to the top of the page.
+@derive(Show)
+pub struct SearchResult {
+    pub page_id: str,
+    pub route: str,
+    pub title: str,
+    pub heading_id: str,
+    pub heading: str,
+    pub level: u32,
+    pub version: str,
+    pub locale: str,
+    pub score: f32,
+}
+
 /// An index holds at most 4,194,303 sections, the range a posting can address.
 @derive(Copy, Eq, Show)
 pub struct TooManySections {

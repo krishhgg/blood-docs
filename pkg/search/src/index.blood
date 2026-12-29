@@ -282,10 +282,11 @@ priv struct Core {
     priv order: Vec<u32>,
     priv masks: Vec<u32>,
     priv chars: Vec<u8>,
-    /// Number of sections containing each term.
-    /// Only in a saved index: the sets of scopes that terms occur in, and each term's set.
-    priv scope_sets: Vec<Vec<u32>>,
+    /// Only in a saved index: the scopes a term occurs in with its rough count in each. Many terms
+    /// share a set, so each term names one.
+    priv scope_sets: Vec<Vec<(u32, u32)>>,
     priv term_scopes: Vec<u32>,
+    /// Number of sections containing each term.
     priv counts: Vec<u32>,
     /// Start of each term's postings in `flat`, unless `own[t]` names a separate list. `NONE`
     /// when a reader hasn't loaded them.
