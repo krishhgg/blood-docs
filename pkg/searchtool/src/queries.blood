@@ -87,9 +87,9 @@ pub fn Tally.mrr(t: Tally) -> f64 { ratio(t.reciprocal, t.answerable) }
 
 /// Count a query whose saved files gave `again`, and results that point to a hidden page.
 pub fn Tally.check(
-    mut t: Tally, results: Vec<bdocs.search.SearchResult>, again: Option<Vec<bdocs.search.SearchResult>>, hidden: Set<str>,
+    mut t: Tally, results: Vec<bdocs.search.SearchResult>, agreed: bool, hidden: Set<str>,
 ) {
-    if again is .Some(same) && std.text.show(same) == std.text.show(results) { t.agreed += 1u64 } else { t.disagreed += 1u64 }
+    if agreed { t.agreed += 1u64 } else { t.disagreed += 1u64 }
     for r in results { if hidden.contains(r.page_id) { t.hidden += 1u64 } }
 }
 

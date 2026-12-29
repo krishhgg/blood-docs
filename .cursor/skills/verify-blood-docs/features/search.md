@@ -11,7 +11,8 @@ Find the section of a documentation site that answers a query, despite typos, ac
 - `bdocs-search` indexes a folder of Markdown, runs a query file, prints ranked sections and judges them against Recall@5 of 0.95, MRR@5 of 0.85, nothing for every query without an answer, and no hidden page.
 - Pages that don't compile are skipped. The report names each one with its reason and counts them, so an unmodified public docs folder works.
 - Every query also runs through the saved files with a new reader, which must answer exactly as the index in memory does within three calls.
-- `bdocs-search bench` times builds, one-page updates and queries, checks that an updated index saves the same bytes as a rebuild, and with `--save` records what a first query downloads.
+- One query downloads at most 256,000 bytes, compressed and with the first file. An answer that lost words or results to this limit says that it is incomplete, and `Index.search_as_saved` gives the same one from memory.
+- `bdocs-search bench` times builds, one-page updates and queries, checks that an updated index saves the same bytes as a rebuild, and with `--save` records what first queries download, among them the worst ones it can build.
 
 ## How to get to it (user POV)
 
@@ -59,9 +60,10 @@ Measure 10,000 generated pages, then the gzipped size of each first query:
 "$VERIFY" drive search-bench-versions -- bdocs-search bench --runs 1 --versions 4 --save saved-versions
 "$VERIFY" drive search-download -- python3 -c '
 import gzip, pathlib, sys
+LIMIT = 256000
 worst = 0
 for d in map(pathlib.Path, ("saved", "saved-versions")):
-    size = {f.name: len(gzip.compress(f.read_bytes(), 9)) for f in d.glob("*.bin")}
+    size = {f.name: len(gzip.compress(f.read_bytes(), 6)) for f in d.glob("*.bin")}
     print(d, "root KiB", round(size["search.bin"] / 1024, 1), "all MiB", round(sum(size.values()) / 2**20, 2))
     queries = {}
     for line in (d / "first-queries.txt").read_text().splitlines():
@@ -71,11 +73,11 @@ for d in map(pathlib.Path, ("saved", "saved-versions")):
         kib.sort()
         print(d, kind, "KiB median", round(kib[len(kib) // 2], 1), "p95", round(kib[len(kib) * 95 // 100], 1), "max", round(kib[-1], 1))
         worst = max(worst, kib[-1])
-sys.exit(worst > 250)
+sys.exit(worst * 1024 > LIMIT)
 '
 ```
 
-Compare with the limits: 150 ms to build with four workers, 5 ms p95 to update one page, 2 ms p95 for exact and prefix queries, 10 ms p95 for typos, and 250 KiB for any first query, which `search-download` enforces. The `long` queries have 4 to 24 words and no time limit of their own. The bench reports numbers and doesn't enforce the times, because they depend on the machine. Record the load beside them. Each kind has 1,000 queries, with words that one section shows together, and `--save` records 250 first queries of each kind.
+Compare with the limits: 150 ms to build with four workers, 5 ms p95 to update one page, 2 ms p95 for exact and prefix queries, 10 ms p95 for typos, and 256,000 bytes (250 KiB) for any first query, which `search-download` enforces with the real gzip sizes. The `long` queries have 4 to 24 words and no time limit of their own. The bench reports numbers and doesn't enforce the times, because they depend on the machine. Record the load beside them. Each kind has 1,000 queries, with words that one section shows together, and `--save` records 250 first queries of each kind. The `worst` ones have up to 24 words in different large files, or one very common word, with limits of 5, 10 and 100. Some of them are incomplete, and the line `first queries` counts these.
 
 `blood test pkg/search pkg/searchtool` covers the rest: random edits against rebuilds, saved files against memory, scope isolation, changed or truncated files, and forged data behind valid checksums.
 

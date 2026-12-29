@@ -134,21 +134,22 @@ pub fn synthetic_page(v: Vocabulary, i: u64, revision: u64) -> bdocs.search.Sear
 /// Damage a word the way typing does: swap, drop, double or replace one letter. Always gives a
 /// different word, except for one of fewer than two bytes.
 pub fn misspell(word: str, mut r: Random) -> str {
-    let b = std.bytes.of_str(word)
-    if b.len() < 2u64 { return word.clone() }
+    let letters: Vec<str> = []
+    for c in word.chars() { letters.push(std.text.from_scalar(c)) }
+    if letters.len() < 2u64 { return word.clone() }
     while true {
-        let at = r.below(b.len() - 1u64)
-        let bad = b.clone()
+        let at = r.below(letters.len() - 1u64)
+        let bad = letters.clone()
         match r.below(4u64) {
             0u64 => bad.swap(at, at + 1u64),
             1u64 => { assert (try bad.remove(at)) is .Ok(_) },
             2u64 => {
-                let x = bad[at]
+                let x = bad[at].clone()
                 assert (try bad.insert(at, x)) is .Ok(_)
             },
-            _ => { bad[at] = 97u8 + r.below(26u64).to_u8() },
+            _ => { bad[at] = std.text.from_scalar(97u32 + r.below(26u64).to_u32()) },
         }
-        if bad != b { return std.text.from_utf8_lossy(bad.view_of()) }
+        if bad != letters { return std.text.join(bad, "") }
     }
     word.clone()
 }

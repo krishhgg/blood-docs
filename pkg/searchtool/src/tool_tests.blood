@@ -103,7 +103,8 @@ test "pages with only short words still give queries" {
         page_id: "a", route: "/a", title: "Hi", sections: [bdocs.search.SearchSection { heading: "Hi", level: 1u32, body: "go" }],
     }]
     let r = Random.new(1u64)
-    assert query_words(docs, mut r, 3u64, 3u64).len() == 2u64
+    let (words, _) = query_words(docs, mut r, 3u64, 3u64)
+    assert words.len() == 2u64
 }
 
 @tag("native")
@@ -143,16 +144,16 @@ test "a leaked page or a different saved answer fails even plain queries" {
     let index = bdocs.search.Index.build([page("a", "Walrus", false)])?
     let other = bdocs.search.Index.build([page("a", "Otter", false)])?
     let none = Set.new<str>()
-    let (_, good) = judge(index, index.save().view_of(), none, plain, Options {})
+    let (_, good) = judge(index, index.save(), none, plain, Options {})
     assert good.passes() && good.agreed == 1u64
-    let (report, bad) = judge(index, other.save().view_of(), none, plain, Options { quiet: true })
+    let (report, bad) = judge(index, other.save(), none, plain, Options { quiet: true })
     assert !bad.passes() && bad.disagreed == 1u64
     assert report.contains("DISAGREED") && report.contains("disagreed=1") && report.contains("limits: FAIL")
 
     // The index holds a page that the caller calls hidden.
     let secret = Set.new<str>()
     let _ = secret.insert("a")
-    let (leak, leaked) = judge(index, index.save().view_of(), secret, plain, Options { quiet: true })
+    let (leak, leaked) = judge(index, index.save(), secret, plain, Options { quiet: true })
     assert !leaked.passes() && leaked.hidden == 1u64 && leak.contains("HIDDEN") && leak.contains("limits: FAIL")
     let judged = [QueryCase { query: "walrus", expect: .Some(["/a"]) }]
     let (_, hidden) = run_queries([page("a", "Walrus", true), page("a", "Walrus", false)], judged, Options {})?
@@ -188,8 +189,54 @@ test "bench queries come from one page and exact ones find an answer" {
     let answered: u64 = 0u64
     let longest: u64 = 0u64
     for _ in 0u64..100u64 {
-        if !index.search(random_query(docs.view_of(), mut r, "exact", 3u64, 1u64)).is_empty() { answered += 1u64 }
-        longest = std.num.max<u64>(longest, random_query(docs.view_of(), mut r, "long", 24u64, 1u64).text.split(" ").len())
+        if !index.search(random_query(docs.view_of(), mut r, "exact", 3u64)).is_empty() { answered += 1u64 }
+        longest = std.num.max<u64>(longest, random_query(docs.view_of(), mut r, "long", 24u64).text.split(" ").len())
     }
     assert answered == 100u64 && longest > 15u64
+}
+
+test "typed mistakes and prefixes keep whole characters" {
+    let r = Random.new(6u64)
+    for word in ["설정하기", "größe", "日本", "café"] {
+        for _ in 0u64..200u64 {
+            let bad = misspell(word, mut r)
+            assert bad != word && !bad.is_empty() && !bad.contains("\u{FFFD}")
+        }
+    }
+    let docs = [bdocs.search.SearchDocument { page_id: "a", route: "/a", title: "설정하기" }]
+    for _ in 0u64..50u64 {
+        let text = random_query(docs, mut r, "prefix", 1u64).text
+        assert !text.is_empty() && "설정하기".starts_with(text)
+    }
+}
+
+test "bench queries ask for the version their words come from" {
+    let v = Vocabulary.new(3_000u64)
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    for i in 0u64..60u64 { docs.push(versioned_page(v, i, 0u64, 4u64)) }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let r = Random.new(8u64)
+    for _ in 0u64..100u64 {
+        let query = random_query(docs.view_of(), mut r, "exact", 3u64)
+        assert query.version is .Some(_) && !index.search(query).is_empty()
+    }
+}
+
+test "the worst queries use many words from many files at every limit" {
+    let v = Vocabulary.new(30_000u64)
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    for i in 0u64..300u64 { docs.push(versioned_page(v, i, 0u64, 2u64)) }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let saved = index.save()
+    let limits: Vec<u64> = []
+    let most: u64 = 0u64
+    let queries = worst_queries(index, saved.files.view_of(), docs.view_of())
+    for query in queries {
+        if !limits.contains(query.limit) { limits.push(query.limit) }
+        let .Some(answer) = answer_from_files(saved.files.view_of(), query) else { fail ToolError { message: query.text.clone() } }
+        assert agrees(answer, index, saved.sizes, query, index.search(query))
+        most = std.num.max<u64>(most, answer.fetched.len())
+        assert query.version == .None || query.version == .Some("v0")
+    }
+    assert limits == [5u64, 10u64, 100u64] && most > 25u64
 }

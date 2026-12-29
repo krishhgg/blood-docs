@@ -33,8 +33,11 @@ priv const MAX_CANDIDATES: u64 = 24u64
 priv const MAX_SHORT_CANDIDATES: u64 = 8u64
 /// Unknown words of one query that are corrected. Each correction reads the whole dictionary.
 priv const MAX_CORRECTED: u64 = 8u64
-/// What one query may cost to download from a saved index, in estimated bytes: one file for each
-/// term, plus more for a frequent one.
+/// What the terms of one query may cost, in estimated bytes: one file for each, plus more for a
+/// frequent one. Every index follows this, with or without files.
+///
+/// `DOWNLOAD_LIMIT` alone would not do. Without this estimate, most long questions to a site of 10,000
+/// pages reach that limit and get an incomplete answer, and small sites rank by unlikely guesses.
 priv const QUERY_BUDGET: u64 = 74_000u64
 priv const FILE_COST: u64 = 2_500u64
 
@@ -454,7 +457,16 @@ priv fn unspaced_group(core: Core, v: View, tokens: Tokens, from: u64, to: u64) 
     Group { parts, need, optional: false }
 }
 
-priv fn plan(core: Core, v: View, text: str, budget: u64) -> Vec<Group> {
+/// The terms to look for, and the compressed size of the postings files that hold them.
+priv struct Plan {
+    priv groups: Vec<Group>,
+    priv files: Vec<u64>,
+    priv bytes: u64,
+    /// Whether the download limit left all terms in.
+    priv complete: bool,
+}
+
+priv fn plan(core: Core, v: View, text: str, budget: u64, sizes: SavedSizes) -> Plan {
     let tokens = tokens_new()
     tokens_add(mut tokens, text)
     let n = tokens.list.len()
@@ -512,8 +524,10 @@ priv fn plan(core: Core, v: View, text: str, budget: u64) -> Vec<Group> {
         }
         i = end
     }
-    limit_cost(core, mut groups, budget)
-    groups
+    let out = Plan { groups: [], files: [], bytes: 0u64, complete: true }
+    limit_cost(core, mut groups, budget, sizes, mut out)
+    out.groups = move groups
+    out
 }
 
 /// Where a candidate sits in the plan, and what it is worth.
@@ -535,7 +549,13 @@ priv struct Guess {
 ///
 /// Costs come from rough counts in the whole index, because that is what a file holds. An index in
 /// memory follows the same rule, so it answers like its saved files.
-priv fn limit_cost(core: Core, mut groups: Vec<Group>, budget: u64) {
+///
+/// Where `sizes` are known, a term also has to fit in the download, and each file counts once. The
+/// first file is always loaded, because a query without any can't answer.
+priv fn limit_cost(core: Core, mut groups: Vec<Group>, budget: u64, sizes: SavedSizes, mut out: Plan) {
+    let limited = !sizes.postings.is_empty()
+    let ranks = if limited && !core.by_page_id { saved_ranks(core) } else { [] }
+    let room = postings_room(sizes)
     let guesses: Vec<Guess> = []
     for g in 0u64..groups.len() {
         let optional = groups[g].optional
@@ -570,10 +590,23 @@ priv fn limit_cost(core: Core, mut groups: Vec<Group>, budget: u64) {
         if kept.contains(guess.term) || left_out.contains(guess.term) { continue }
         if spent + guess.cost > budget && !kept.is_empty() {
             left_out.push(guess.term)
-        } else {
-            spent += guess.cost
-            kept.push(guess.term)
+            continue
         }
+        if limited {
+            let file = file_holding(sizes.firsts.view_of(), if ranks.is_empty() { guess.term } else { ranks[guess.term.to_u64()] })
+            if !out.files.contains(file) {
+                let size = sizes.postings[file].to_u64()
+                if out.bytes + size > room && !out.files.is_empty() {
+                    left_out.push(guess.term)
+                    out.complete = false
+                    continue
+                }
+                out.bytes += size
+                out.files.push(file)
+            }
+        }
+        spent += guess.cost
+        kept.push(guess.term)
     }
     if left_out.is_empty() { return }
     for group in mut groups {
@@ -855,24 +888,28 @@ priv fn describe(core: Core, hit: Hit) -> Option<SearchResult> {
 }
 
 priv enum Found {
-    Hits { hits: Vec<Hit> },
+    Hits { hits: Vec<Hit>, complete: bool },
     /// Postings to load before trying again.
     Terms { terms: Vec<u32> },
 }
 
-priv fn find(core: Core, query: SearchQuery, budget: u64) -> Found {
+priv fn find(core: Core, query: SearchQuery, budget: u64, sizes: SavedSizes) -> Found {
     let v = scoped_view(core, query)
-    if v.sections == 0u64 || query.limit == 0u64 { return .Hits { hits: [] } }
-    let groups = plan(core, v, query.text, budget)
+    if v.sections == 0u64 || query.limit == 0u64 { return .Hits { hits: [], complete: true } }
+    let planned = plan(core, v, query.text, budget, sizes)
     let unloaded: Vec<u32> = []
-    for group in groups {
+    for group in planned.groups {
         for part in group.parts {
             for c in part.words { if !is_loaded(core, c.term.to_u64()) { unloaded.push(c.term) } }
             for c in part.names { if !is_loaded(core, c.term.to_u64()) { unloaded.push(c.term) } }
         }
     }
     if !unloaded.is_empty() { return .Terms { terms: move unloaded } }
-    .Hits { hits: if groups.is_empty() { [] } else { rank(core, v, groups.view_of(), query.limit) } }
+    let hits = if planned.groups.is_empty() { [] } else { rank(core, v, planned.groups.view_of(), query.limit) }
+    let shown = fitting_hits(core, hits.view_of(), sizes, planned.bytes)
+    let complete = planned.complete && shown == hits.len()
+    hits.truncate(shown)
+    .Hits { hits: move hits, complete }
 }
 
 priv fn describe_all(core: Core, hits: [Hit]) -> Vec<SearchResult> {
@@ -883,13 +920,16 @@ priv fn describe_all(core: Core, hits: [Hit]) -> Vec<SearchResult> {
 
 /// Rank the sections that answer `query`, best first. Equal scores order by page id and then
 /// position in the page. A query without letters or digits returns nothing.
+///
+/// This downloads nothing, so `DOWNLOAD_LIMIT` doesn't apply. `Index.search_as_saved` tells what a
+/// reader of the saved files gets.
 pub fn Index.search(index: Index, query: SearchQuery) -> Vec<SearchResult> {
     search_within(index, query, QUERY_BUDGET)
 }
 
 priv fn search_within(index: Index, query: SearchQuery, budget: u64) -> Vec<SearchResult> {
-    match find(index.core, query, budget) {
-        .Hits { hits } => describe_all(index.core, hits.view_of()),
+    match find(index.core, query, budget, no_sizes()) {
+        .Hits { hits, .. } => describe_all(index.core, hits.view_of()),
         // Every posting of an index in memory is loaded.
         .Terms { .. } => [],
     }

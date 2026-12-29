@@ -71,12 +71,14 @@ priv const KINDS: [(str, u64); 4] = [("exact", 3u64), ("prefix", 3u64), ("typo",
 
 /// Distinct words that one section shows together, so an exact query has an answer. Half come from
 /// the title and heading and half from the text, common words included. Words of fewer than `least`
-/// bytes count only if the pages hold little else.
-priv fn query_words(docs: [bdocs.search.SearchDocument], mut r: Random, count: u64, least: u64) -> Vec<str> {
+/// bytes count only if the pages hold little else. The version is that of the page.
+priv fn query_words(docs: [bdocs.search.SearchDocument], mut r: Random, count: u64, least: u64) -> (Vec<str>, str) {
     let words: Vec<str> = []
+    let version = ""
     let tries: u64 = 0u64
     while words.is_empty() {
         let doc = docs[r.below(docs.len())]
+        version = doc.version.clone()
         let names = doc.title.split(" ")
         let text: Vec<str> = []
         if !doc.sections.is_empty() {
@@ -91,62 +93,153 @@ priv fn query_words(docs: [bdocs.search.SearchDocument], mut r: Random, count: u
             let word = if picked.ends_with(".") { picked[0u64..picked.len() - 1u64].clone() } else { picked.clone() }
             if word.len() < least && tries <= 200u64 || word.is_empty() || words.contains(word) { continue }
             words.push(word)
-            if words.len() == count { return words }
+            if words.len() == count { return (words, version) }
         }
         assert tries < 1_000_000u64
     }
-    words
+    (words, version)
 }
 
 /// Words of a page as typed: whole, with the last one cut short, or each with one mistake.
 priv fn random_query(
-    docs: [bdocs.search.SearchDocument], mut r: Random, kind: str, most: u64, versions: u64,
+    docs: [bdocs.search.SearchDocument], mut r: Random, kind: str, most: u64,
 ) -> bdocs.search.SearchQuery {
     let count = if kind == "long" { 4u64 + r.below(most - 3u64) } else { 1u64 + r.below(most) }
     // Shorter words have no spelling correction to measure.
-    let parts = query_words(docs, mut r, count, if kind == "typo" { 5u64 } else { 3u64 })
+    let (parts, version) = query_words(docs, mut r, count, if kind == "typo" { 5u64 } else { 3u64 })
     let last = parts.len() - 1u64
     if kind == "prefix" {
         let word = parts[last].clone()
-        let keep = 1u64 + r.below(std.num.min<u64>(6u64, word.len()))
-        parts[last] = word[0u64..word.floor_char_boundary(keep)].clone()
+        let keep = 1u64 + r.below(std.num.min<u64>(6u64, std.text.char_count(word)))
+        let cut = ""
+        for c in word.chars() {
+            if std.text.char_count(cut) == keep { break }
+            cut.push(std.text.from_scalar(c))
+        }
+        parts[last] = move cut
     } else if kind == "typo" {
         for part in mut parts { part = misspell(part, mut r) }
     }
     bdocs.search.SearchQuery {
         text: std.text.join(parts, " "),
-        version: if versions > 1u64 { .Some("v${r.below(versions)}") } else { .None },
+        version: if version.is_empty() { .None } else { .Some(version) },
     }
+}
+
+/// Queries made to download as much as they can: up to 24 words, each in another large postings file,
+/// from one page, from pages everywhere and from words on many pages, and the most common words
+/// alone. Each has three limits, over all pages and within the first version.
+priv fn worst_queries(
+    index: bdocs.search.Index, files: [bdocs.search.SavedFile], docs: [bdocs.search.SearchDocument],
+) -> Vec<bdocs.search.SearchQuery> {
+    let queries: Vec<bdocs.search.SearchQuery> = []
+    let .Ok(reader) = try bdocs.search.SearchReader.open(files[0].bytes.view_of()) else { return queries }
+    let sizes = Map.new<str, u64>()
+    for file in files { let _ = sizes.insert(file.name.clone(), file.bytes.len()) }
+    let scopes: Vec<str> = [""]
+    if docs.len() > 0u64 && !docs[0].version.is_empty() { scopes.push(docs[0].version.clone()) }
+    for scope in scopes {
+        let version: Option<str> = if scope.is_empty() { .None } else { .Some(scope.clone()) }
+        let known = Set.new<str>()
+        let pool: Vec<Costly> = []
+        let spread: Vec<Costly> = []
+        let texts: Vec<str> = []
+        for n in 0u64..30u64 {
+            let doc = docs[n * docs.len() / 30u64]
+            // The next page of that version.
+            for i in n * docs.len() / 30u64..docs.len() {
+                if scope.is_empty() || docs[i].version == scope { doc = docs[i]; break }
+            }
+            let seen = Set.new<str>()
+            let here: Vec<Costly> = []
+            for section in doc.sections {
+                for raw in section.body.split_whitespace() {
+                    let word = if raw.ends_with(".") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() }
+                    if !seen.insert(word.clone()) { continue }
+                    let query = bdocs.search.SearchQuery { text: word.clone(), version: version.clone(), limit: 100u64 }
+                    // This reader never gets a file, so it names all of them each time.
+                    let .Missing { files: wanted } = reader.search(query) else { continue }
+                    let bytes: u64 = 0u64
+                    for name in wanted { bytes += sizes.get(name) ?? 0u64 }
+                    let costly = Costly { word: word.clone(), files: wanted.clone(), bytes }
+                    here.push(costly.clone())
+                    if !known.insert(word) { continue }
+                    if index.search(query).len() >= 30u64 { spread.push(costly.clone()) }
+                    pool.push(costly)
+                }
+            }
+            texts.push(largest_words(mut here, 24u64))
+        }
+        let rare = largest_words(mut pool, 20u64)
+        for count in [24u64, 12u64] {
+            texts.push(largest_words(mut pool, count))
+            texts.push(largest_words(mut spread, count))
+        }
+        texts.push("$rare ${largest_words(mut spread, 4u64)}")
+        for i in 0u64..std.num.min<u64>(5u64, pool.len()) { texts.push(pool[i].word.clone()) }
+        for text in texts {
+            for limit in [5u64, 10u64, 100u64] {
+                queries.push(bdocs.search.SearchQuery { text: text.clone(), version: version.clone(), limit })
+            }
+        }
+    }
+    queries
+}
+
+/// A word and the postings files it needs.
+priv struct Costly {
+    priv word: str,
+    priv files: Vec<str>,
+    priv bytes: u64,
+}
+
+/// Words that need the most bytes, no two of them the same file.
+priv fn largest_words(mut words: Vec<Costly>, count: u64) -> str {
+    words.sort_by { a, b => if a.bytes != b.bytes { b.bytes.cmp(a.bytes) } else { std.text.cmp(a.word, b.word) } }
+    let used: Vec<str> = []
+    let picked: Vec<str> = []
+    for word in words {
+        if picked.len() == count { break }
+        let shared = false
+        for file in word.files { if used.contains(file) { shared = true } }
+        if shared { continue }
+        for file in word.files { used.push(file.clone()) }
+        picked.push(word.word.clone())
+    }
+    std.text.join(picked, " ")
 }
 
 priv fn save_files(index: bdocs.search.Index, docs: [bdocs.search.SearchDocument], options: BenchOptions)
     needs { std.sys.Fs, std.sys.Stdio } fails { ToolError, std.sys.IoError }
 {
     let dir = options.save.clone()
-    let start = std.perf.now_ns()
-    let files = index.save()
-    let elapsed = std.perf.now_ns() - start
+    let saved = index.save()
+    let files = saved.files.view_of()
     let bytes: u64 = 0u64
     std.sys.Fs.make_dir_all(dir)?
     for file in files {
         bytes += file.bytes.len()
         std.sys.Fs.write(std.path.join(dir, file.name), file.bytes)?
     }
-    std.sys.Stdio.write_out("saved: files=${files.len()} raw_mib=${mib(bytes)} root_bytes=${files[0].bytes.len()} elapsed_ms=${ms(elapsed)}\n")?
+    std.sys.Stdio.write_out("saved: files=${files.len()} raw_mib=${mib(bytes)} root_bytes=${files[0].bytes.len()} root_compressed=${saved.sizes.root}\n")?
 
     // Each line is a new reader: the kind of query, then every file its answer needed.
     let r = Random.new(9u64)
     let out = std.text.Builder.new()
-    for (kind, most) in KINDS {
-        for _ in 0u64..250u64 {
-            let query = random_query(docs, mut r, kind, most, options.versions)
-            let .Some(saved) = answer_from_files(files.view_of(), query) else { fail ToolError { message: "saved files cannot answer '${query.text}'" } }
-            if std.text.show(saved.results) != std.text.show(index.search(query)) {
-                fail ToolError { message: "saved files disagree about '${query.text}'" }
-            }
-            out.push_str("$kind ${std.text.join(saved.fetched, " ")}\n")
+    let queries: Vec<(str, bdocs.search.SearchQuery)> = []
+    for (kind, most) in KINDS { for _ in 0u64..250u64 { queries.push((kind.clone(), random_query(docs, mut r, kind, most))) } }
+    for query in worst_queries(index, files, docs) { queries.push(("worst", query.clone())) }
+    let cut: u64 = 0u64
+    let cut_worst: u64 = 0u64
+    for (kind, query) in queries {
+        let .Some(answer) = answer_from_files(files, query) else { fail ToolError { message: "saved files cannot answer '${query.text}'" } }
+        if !agrees(answer, index, saved.sizes, query, index.search(query)) {
+            fail ToolError { message: "saved files disagree about '${query.text}'" }
         }
+        if !answer.complete { if kind == "worst" { cut_worst += 1u64 } else { cut += 1u64 } }
+        out.push_str("$kind ${std.text.join(answer.fetched, " ")}\n")
     }
+    std.sys.Stdio.write_out("first queries: random=1000 incomplete=$cut worst=${queries.len() - 1_000u64} incomplete=$cut_worst\n")?
     std.sys.write_text(std.path.join(dir, "first-queries.txt"), out.finish())?
 }
 
@@ -196,6 +289,16 @@ pub fn run_bench(options: BenchOptions) -> ()
         }
         report("build workers=$workers", move samples)?
     }
+    for workers in [1u64, options.workers] {
+        let samples: Vec<u64> = []
+        for _ in 0u64..options.runs {
+            let start = std.perf.now_ns()
+            let saved = index.save_parallel(workers)
+            samples.push(std.perf.now_ns() - start)
+            assert !saved.files.is_empty()
+        }
+        report("save workers=$workers", move samples)?
+    }
 
     if !options.save.is_empty() { save_files(index, docs.view_of(), options)? }
 
@@ -227,7 +330,7 @@ pub fn run_bench(options: BenchOptions) -> ()
         let samples: Vec<u64> = []
         let answered: u64 = 0u64
         for _ in 0u64..options.samples {
-            let query = random_query(docs.view_of(), mut r, kind, most, options.versions)
+            let query = random_query(docs.view_of(), mut r, kind, most)
             let start = std.perf.now_ns()
             let results = index.search(query)
             samples.push(std.perf.now_ns() - start)
