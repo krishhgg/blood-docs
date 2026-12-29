@@ -121,9 +121,9 @@ priv struct CompiledChunk {
     priv input_bytes: u64,
 }
 
-priv fn compile_chunk(corpus: [str], start: u64, end: u64) -> CompiledChunk {
+priv fn compile_chunk(corpus: [str], start: u64, end: u64, highlight: bool = false) -> CompiledChunk {
     let compiler = bdocs.compiler.MarkdownCompiler.new()
-    let options = bdocs.compiler.CompileOptions.default()
+    let options = bdocs.compiler.CompileOptions { syntax_highlight: highlight }
     let pages = Vec.with_capacity<bdocs.compiler.CompiledPage>(end - start)
     let input_bytes = 0u64
     for i in start..end {
@@ -163,15 +163,15 @@ priv fn fold_compiled(chunks: [CompiledChunk], total: u64) -> RunMetrics {
     }
 }
 
-priv fn compile_pass(corpus: [str], workers: u64) -> RunMetrics needs { std.tasks.Tasks } {
+priv fn compile_pass(corpus: [str], workers: u64, highlight: bool = false) -> RunMetrics needs { std.tasks.Tasks } {
     let total = corpus.len()
     if workers == 1u64 {
-        let chunks: Vec<CompiledChunk> = [compile_chunk(corpus, 0u64, total)]
+        let chunks: Vec<CompiledChunk> = [compile_chunk(corpus, 0u64, total, highlight)]
         return fold_compiled(chunks.view_of(), total)
     }
     let chunks = std.tasks.run_workers<CompiledChunk>(workers) { w =>
         let (start, end) = worker_chunk_range(total, workers, w)
-        compile_chunk(corpus, start, end)
+        compile_chunk(corpus, start, end, highlight)
     }
     fold_compiled(chunks.view_of(), total)
 }

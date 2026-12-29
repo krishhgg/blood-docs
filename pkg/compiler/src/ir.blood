@@ -57,6 +57,10 @@ pub struct CompileOptions {
     pub allow_raw_html: bool = false,
     pub math_enabled: bool = true,
     pub mermaid_enabled: bool = true,
+    /// Color code blocks and read titles, line ranges and line numbers from the fence.
+    pub syntax_highlight: bool = false,
+    /// Number every highlighted code block. Has no effect while `syntax_highlight` is false.
+    pub line_numbers: bool = false,
     pub toc_min_depth: u64 = 2u64,
     pub toc_max_depth: u64 = 4u64,
     pub limits: CompileLimits = CompileLimits.default(),
@@ -67,6 +71,24 @@ pub fn CompileOptions.default() -> CompileOptions {
     CompileOptions {}
 }
 
+/// Options for a site's `[markdown]` settings. `gfm` and `strict_links` have no compiler
+/// option: this compiler always reads GFM, and links are checked across pages later.
+pub fn CompileOptions.from_markdown_config(config: bdocs.core.MarkdownConfig, dialect: DocDialect) -> CompileOptions {
+    // List every field so that a new setting cannot be dropped silently.
+    let bdocs.core.MarkdownConfig {
+        gfm: _, math, mermaid, syntax_highlight, line_numbers, strict_links: _, toc_min_depth, toc_max_depth,
+    } = config
+    CompileOptions {
+        dialect,
+        math_enabled: math,
+        mermaid_enabled: mermaid,
+        syntax_highlight,
+        line_numbers,
+        toc_min_depth,
+        toc_max_depth,
+    }
+}
+
 priv fn push_bool_byte(mut buf: std.bytes.Bytes, v: bool) {
     buf.push_byte(if v { 1u8 } else { 0u8 })
 }
@@ -75,7 +97,7 @@ priv fn push_bool_byte(mut buf: std.bytes.Bytes, v: bool) {
 /// `CompileLimits`, and `compiler_version`.
 pub fn CompileOptions.fingerprint(options: CompileOptions) -> bdocs.core.ContentHash {
     let buf = std.bytes.Bytes.with_capacity(144u64 + options.compiler_version.len())
-    buf.push_bytes(b"bdocs.compiler.options.v1\0")
+    buf.push_bytes(b"bdocs.compiler.options.v2\0")
     let dialect_tag: u8 = match options.dialect {
         .Markdown => 0u8,
         .Mdx => 1u8,
@@ -84,6 +106,8 @@ pub fn CompileOptions.fingerprint(options: CompileOptions) -> bdocs.core.Content
     push_bool_byte(mut buf, options.allow_raw_html)
     push_bool_byte(mut buf, options.math_enabled)
     push_bool_byte(mut buf, options.mermaid_enabled)
+    push_bool_byte(mut buf, options.syntax_highlight)
+    push_bool_byte(mut buf, options.line_numbers)
     buf.push_u64_le(options.toc_min_depth)
     buf.push_u64_le(options.toc_max_depth)
     buf.push_u64_le(options.limits.max_input_bytes)
