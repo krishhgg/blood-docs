@@ -192,11 +192,12 @@ test "a key that only another place or another kind of entry has is reported" {
     ])?
 }
 
-test "names and banners of versions and languages have no effect yet" {
-    expect("a.toml", "[[versions.versions]]\nid = \"1\"\nlabel = \"One\"\nbanner = \"Old\"\ndeprecated = true\n[[i18n.locales]]\ncode = \"en\"\nlabel = \"English\"\n", [
-        "3:1 BD_CFG_NO_EFFECT versions.versions.label, versions.versions.banner, versions.versions.deprecated have no effect yet",
-        "8:1 BD_CFG_NO_EFFECT i18n.locales.label has no effect yet",
+test "names and banners of versions and languages have an effect, a current label and a fallback do not" {
+    expect("a.toml", "[versions]\ncurrent_label = \"New\"\n[[versions.versions]]\nid = \"1\"\nlabel = \"One\"\nbanner = \"Old\"\ndeprecated = true\n[[i18n.locales]]\ncode = \"en\"\nlabel = \"English\"\nfallback = \"en\"\n", [
+        "2:1 BD_CFG_NO_EFFECT versions.current_label has no effect yet",
+        "11:1 BD_CFG_NO_EFFECT i18n.locales.fallback has no effect yet",
     ])?
+    expect("docs.json", "{\"navigation\": {\"versions\": [{\"version\": \"1\", \"label\": \"One\", \"banner\": \"Old\", \"deprecated\": true}], \"languages\": [{\"language\": \"en\", \"label\": \"English\"}]}}", [])?
 }
 
 test "equal names in other places do not hide each other or take the blame" {

@@ -244,12 +244,12 @@ test "a build makes a new index only when search sees a change" {
         assert makes_index("")?
         for version in ["1", "2"] {
             // The only version has no part in any address.
-            put("/p/blood-docs.toml", "base_path = \"/docs\"\n[versions]\nenabled = true\ndefault_version = \"$version\"\n\n[[versions.versions]]\nid = \"$version\"\n")?
+            put("/p/blood-docs.toml", "base_path = \"/docs\"\n[versions]\nenabled = true\ndefault_version = \"$version\"\n\n[[versions.versions]]\nid = \"$version\"\nlabel = \"One\"\n")?
             assert makes_index("")?
         }
         for locale in ["en", "fr"] {
             // Nor has the only language.
-            put("/p/blood-docs.toml", "[i18n]\ndefault_locale = \"$locale\"\n\n[[i18n.locales]]\ncode = \"$locale\"\n")?
+            put("/p/blood-docs.toml", "[i18n]\ndefault_locale = \"$locale\"\n\n[[i18n.locales]]\ncode = \"$locale\"\nlabel = \"One\"\n")?
             assert makes_index("")?
         }
         // Only the names of the files change here, not the order, the addresses or the titles.

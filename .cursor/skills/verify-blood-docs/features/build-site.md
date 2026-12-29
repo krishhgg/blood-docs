@@ -75,6 +75,7 @@ diff -r "$ROOT/kestrel-fresh/dist" "$ROOT/kestrel/dist"
 # A page of the old version is hidden, so its counterpart no longer leads to it. Pages that show neither stay.
 cp -R "$SKILL/fixtures/scoped-site" "$ROOT/scoped"
 "$SCRIPT" drive build-scoped -- blood-docs build scoped
+test ! -s "$EV/build-scoped.stderr"
 grep -q 'href="/kestrel/v1/quickstart/"' "$ROOT/scoped/dist/quickstart/index.html"
 sed -i.bak '1s/^/---\nhidden: true\n---\n/' "$ROOT/scoped/docs/v1/quickstart.md" && rm "$ROOT/scoped/docs/v1/quickstart.md.bak"
 "$SCRIPT" drive build-scoped-hide -- blood-docs build scoped
