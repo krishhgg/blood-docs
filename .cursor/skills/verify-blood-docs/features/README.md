@@ -44,4 +44,4 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 - [Syntax Highlighting](syntax-highlighting.md) — build-time token classes, titles, highlighted lines and line numbers, exact code text and zero JavaScript.
 - [Site Builder](site.md) — page routes, prefixes, drafts, hidden pages and output collisions across a whole site.
 - [Dependency Graph](dependency-graph.md) — which pages to compile, render, reuse and delete after a change, broken links, import cycles, output collisions, saved state and a 10,000-page planning benchmark.
-- [Full-Text Search](search.md) — ranked sections for exact, partial, misspelled and scoped queries.
+- [Full-Text Search](search.md) — ranked sections for exact, partial, misspelled and scoped queries, saved files, and build, update, query and download measurements.

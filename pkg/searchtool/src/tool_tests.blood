@@ -1,0 +1,117 @@
+namespace bdocs.searchtool
+
+priv fn parse_error(args: [str]) -> str {
+    match try parse_args(args) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn bench_error(args: [str]) -> str {
+    match try parse_bench_args(args) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "arguments are checked before any work" {
+    let options = parse_args(["--docs", "d", "--queries", "q", "--limit", "7", "--quiet"])?
+    assert options == Options { docs: "d", queries: "q", limit: 7u64, quiet: true }
+    assert parse_args(["-h"])?.show_help
+    assert parse_error([]) == "--docs and --queries are required"
+    assert parse_error(["--docs"]) == "missing value for --docs"
+    assert parse_error(["--docs", "d", "--queries", "q", "--limit", "0"]) == "--limit must be in 1..=100, got '0'"
+    assert parse_error(["--nope"]) == "unknown argument '--nope'"
+
+    assert parse_bench_args([])? == BenchOptions {}
+    assert parse_bench_args(["--pages", "20", "--versions", "2", "--save", "out"])? == BenchOptions { pages: 20u64, versions: 2u64, save: "out" }
+    assert bench_error(["--workers", "65"]) == "--workers must be in 1..=64, got '65'"
+    assert bench_error(["--docs", "d", "--versions", "2"]) == "--versions applies to generated pages, not to --docs"
+    assert bench_error(["--pages"]) == "missing value for --pages"
+}
+
+test "query files mix plain text and judged queries" {
+    let cases = parse_queries("// note\n\nplain words\n{\"query\": \"a\", \"expect\": [], \"version\": \"2\"}\n")?
+    assert cases == [
+        QueryCase { query: "plain words" },
+        QueryCase { query: "a", expect: .Some([]), version: .Some("2") },
+    ]
+    assert (try parse_queries("ok\n{\"expect\": []}")) is .Err(_)
+}
+
+priv fn hit(route: str, heading_id: str) -> bdocs.search.SearchResult {
+    bdocs.search.SearchResult {
+        page_id: route.clone(), route: route.clone(), title: "", heading_id: heading_id.clone(), heading: "", level: 2u64,
+        version: "", locale: "", score: 1.0,
+    }
+}
+
+test "limits count rank, silence and leaks" {
+    let t = Tally {}
+    t.add(["/b#x"], [hit("/a", ""), hit("/b", "y"), hit("/b", "x")])
+    assert t.recalled == 1u64 && t.mrr() < 0.34 && !t.passes()
+    // Sixth place is a miss, even though the runner can print it.
+    let six: Vec<bdocs.search.SearchResult> = []
+    for _ in 0u64..5u64 { six.push(hit("/a", "")) }
+    six.push(hit("/b", ""))
+    let late = Tally {}
+    late.add(["/b"], six.view_of())
+    assert late.recalled == 0u64 && late.recall() == 0.0
+
+    let quiet = Tally {}
+    quiet.add([], [])
+    assert quiet.passes()
+    quiet.add([], [hit("/a", "")])
+    assert quiet.silent == 1u64 && !quiet.passes()
+    assert !(Tally { hidden: 1u64 }).passes()
+    assert !(Tally { disagreed: 1u64 }).passes()
+}
+
+test "percentiles use the nearest rank" {
+    assert percentile([], 95u64) == 0u64
+    assert percentile([7u64], 50u64) == 7u64
+    assert percentile([1u64, 2u64, 3u64, 4u64], 50u64) == 2u64
+    assert percentile([1u64, 2u64, 3u64, 4u64], 95u64) == 4u64
+}
+
+test "generated pages repeat for the same number and revision" {
+    let v = Vocabulary.new(3_000u64)
+    assert synthetic_page(v, 4u64, 0u64) == synthetic_page(v, 4u64, 0u64)
+    assert synthetic_page(v, 4u64, 0u64) != synthetic_page(v, 4u64, 1u64)
+}
+
+@tag("native")
+test "the development queries meet every limit" {
+    provide { std.sys.Host } {
+        let root = "pkg/searchtool/fixtures"
+        let docs = load_documents(std.path.join(root, "docs"))?
+        let hidden: u64 = 0u64
+        for doc in docs { if doc.hidden { hidden += 1u64 } }
+        let cases = parse_queries(read_file(std.path.join(root, "queries.jsonl"))?)?
+        let (report, total) = run_queries(docs.view_of(), cases.view_of(), Options { quiet: true })?
+        assert hidden == 2u64 && cases.len() == 153u64 && total.agreed == 153u64
+        if !total.passes() { std.sys.Stdio.eprintln(report) }
+        assert total.passes()
+        assert (try load_documents(std.path.join(root, "nowhere"))) is .Err(_)
+    }
+}
+
+test "pages with only short words still give queries" {
+    let docs = [bdocs.search.SearchDocument {
+        page_id: "a", route: "/a", title: "Hi", sections: [bdocs.search.SearchSection { heading: "Hi", level: 1u64, body: "go" }],
+    }]
+    let r = Random.new(1u64)
+    assert query_words(docs, mut r, 3u64).len() == 3u64
+}
+
+@tag("native")
+test "slugs route like the site does" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("search_docs")?
+        defer { temp.close_quiet() }
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "a.md"), "---\nslug: /reference/index\n---\n# A")?
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "index.md"), "# B")?
+        let docs = load_documents(temp.path())?
+        assert docs[0].route == "/reference/index" && docs[1].route == "/"
+    }
+}

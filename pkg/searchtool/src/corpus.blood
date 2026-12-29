@@ -1,0 +1,149 @@
+namespace bdocs.searchtool
+
+/// Deterministic xorshift generator, so every run measures the same pages and queries.
+pub struct Random { priv state: u64 }
+
+pub fn Random.new(seed: u64) -> Random { Random { state: std.hash.mix64(seed + 1u64) | 1u64 } }
+
+@overflow(wrap)
+pub fn Random.next(mut r: Random) -> u64 {
+    r.state ^= r.state << 13u64
+    r.state ^= r.state >> 7u64
+    r.state ^= r.state << 17u64
+    r.state * 2_685_821_657_736_338_717u64
+}
+
+pub fn Random.below(mut r: Random, n: u64) -> u64 { (r.next() >> 16u64) % n }
+
+// The most frequent words of technical English, in rough order of use.
+priv const COMMON: str = "the to a and of in is for you that with it can on be this are as your an if or by from not will when which have use at one all has more but any new each see also only into then so using other than must do does we its may set no how these should up run they out their first using after where before while same need because them there between default name file value type example following number time data create system user change application service configuration version request command server set list key page support add access information resource process available order returns object code function client build method project option field work start update response test path allow error host network controller policy volume string token port label status cluster storage"
+
+// Roots that combine with the endings below into a long tail of plausible words.
+priv const ROOTS: str = "abstract access account act adapt address adjust admin affect agent aggregat alert align allocat analy annotat append appl approv architect archiv argument arrang assert assign async attach audit authentic author automat balanc bandwidth baselin batch benchmark bind block boot bound branch bridg broadcast brows bucket budget buffer bundl cach calcul calendar call cancel capabilit captur cascad catalog categor certif chain channel charact chart check checksum chunk circuit classif clean clon coalesc collect column combin commit compar compat compil complet compos compress comput concat concurr condition config conflict connect consist consol constrain construct consum contain context contribut convert coordinat correct correlat cours credential crypt curat custom cycl daemon dashboard deadlin debug declar decod decorat dedicat deduplicat defer defin delegat delet deliver depend deploy deprecat deriv describ descript design detect determin develop diagnos diff digest direct disabl discover dispatch display distribut document domain download draft driv drop dump duplicat dynam edit elect element embed emit enabl encod encrypt endpoint enforc engin enqueu ensur enter environ equal escap establish estimat evaluat event evict evolv examin except exchang execut exist expand expect expir explain explor export expos express extend extens extract facet factor failover fallback featur federat fetch filter final fingerprint flag flatten flush format forward fragment framework frequen gateway generat govern grant graph group guarantee guard handl hash header health heartbeat hierarch highlight histor hook hydrat identif idempot illustrat imag implement import improv includ increment index indicat infer inherit initial inject inlin input insert inspect install instanc instruct instrument integrat interact intercept interfac interpol interpret interrupt invalid inventor invok isolat iterat journal justif kernel label languag latenc launch layer layout leas legac librar licens lifecycl limit link listen liter load local locat lock logg lookup maintain manag manifest manipulat manual map mark marshal mask match materializ measur mediat merg messag metadat metric middlewar migrat minif mirror mitigat mock model modif modul monitor mount multiplex mutat namespac navigat negotiat nest nod normal notif observ offload onboard operat optim orchestrat order organiz origin output overlap overrid overview packag paginat parallel paramet pars partial partition patch pattern paus peer perform period permiss persist pipelin plac plan platform plugin point polic poll pool popul port prefer prefetch prefix prepar present preserv prevent preview primar principal priorit privileg prob process produc profil program project promot propagat propert protect protocol provid provision proxy publish purg push qualif quer queu quot random rang rank rate read realloc rebalanc receiv recommend reconcil record recover redirect reduc refactor referenc refin refresh region regist regress regulat reject relat releas reload remov renam render replac replicat report repositor represent reproduc request requir reschedul reserv reset resiz resolv resourc respond restart restor restrict result retain retir retriev retry reus reveal revers revert review revis revok rewrit roll rollback rotat rout sampl sanitiz saturat scal scan schedul schema scop script seal search section secur segment select semant separat sequenc serializ serv session settl shard shar shell shift shrink shutdown sidecar sign simpl simulat skip slic snapshot socket sort sourc span specif split stabl stack stag standard stat stor strateg stream structur subscrib substitut suggest summar suppl suspend switch symbol synchron syntax synthes tag target task templat terminat threshold throttl throughput timeout toggl tolerat topolog trac traffic transact transfer transform transit translat transport travers trigger troubleshoot truncat tunnel typ unif unlock unmount updat upgrad upload upstream usag util validat variabl variant vault vector vendor verif version viewport visib visual volum warn watch webhook widget wildcard window wizard workflow workload workspac wrap writ yield zon"
+
+priv const ENDINGS: str = "e ed ing er ion or ions s able ation ations ment ity ive ers ings ance al ally ability ively izer less ful ness"
+
+/// A vocabulary whose word at rank `i` appears with probability proportional to 1/(i + 2.7).
+/// Technical text follows that curve closely: 4 million words use about 40,000 distinct ones.
+pub struct Vocabulary {
+    pub words: Vec<str>,
+    priv cumulative: Vec<f64>,
+}
+
+pub fn Vocabulary.new(size: u64) -> Vocabulary {
+    let words = COMMON.split(" ")
+    let seen = Set.new<str>()
+    for word in words { let _ = seen.insert(word.clone()) }
+    let roots = ROOTS.split(" ")
+    let endings = ENDINGS.split(" ")
+    let r = Random.new(11u64)
+    while words.len() < size {
+        let root = roots[r.below(roots.len())]
+        let ending = endings[r.below(endings.len())]
+        let other = roots[r.below(roots.len())]
+        // Early ranks are plain words. The tail is mostly identifiers, as in real API docs.
+        let kind = if words.len() < 5_000u64 { 0u64 } else { r.below(8u64) }
+        let word = match kind {
+            0u64 | 1u64 | 2u64 => "$root$ending",
+            3u64 => "${root}_$other",
+            4u64 => "$root${capitalized(other)}",
+            5u64 => "$root$other",
+            6u64 => "$root-$other",
+            _ => "$root${r.below(100u64)}",
+        }
+        if seen.insert(word.clone()) { words.push(move word) }
+    }
+    let cumulative = Vec.with_capacity<f64>(words.len())
+    let sum: f64 = 0.0
+    for i in 0u64..words.len() {
+        sum += 1.0 / (i.to_f64() + 2.7)
+        cumulative.push(sum)
+    }
+    Vocabulary { words, cumulative }
+}
+
+priv fn capitalized(word: str) -> str {
+    let bytes = std.bytes.of_str(word)
+    bytes[0] = bytes[0] - 32u8
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn Vocabulary.pick(v: Vocabulary, mut r: Random) -> u64 {
+    let total = v.cumulative[v.cumulative.len() - 1u64]
+    let x = total * (r.below(1_000_000_007u64).to_f64() / 1_000_000_007.0)
+    let lo: u64 = 0u64
+    let hi = v.words.len() - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if v.cumulative[mid] < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Sentences that lean on the page's own topic words, as real pages repeat their subject.
+priv fn prose(v: Vocabulary, mut r: Random, topic: [u64], words: u64) -> str {
+    let out = std.text.Builder.with_capacity(words * 8u64)
+    let sentence: u64 = 0u64
+    for i in 0u64..words {
+        if i > 0u64 { out.push_byte(' ') }
+        let id = if r.below(8u64) == 0u64 { topic[r.below(topic.len())] } else { v.pick(mut r) }
+        out.push_str(v.words[id])
+        sentence += 1u64
+        if sentence > 6u64 + r.below(16u64) {
+            out.push_byte('.')
+            sentence = 0u64
+        }
+    }
+    out.finish()
+}
+
+priv fn heading_text(v: Vocabulary, mut r: Random, topic: [u64], words: u64) -> str {
+    let parts: Vec<str> = []
+    for _ in 0u64..words { parts.push(v.words[topic[r.below(topic.len())]].clone()) }
+    std.text.join(parts, " ")
+}
+
+/// One page of 3 to 9 sections and about 420 words of prose. A third of the sections hold code.
+pub fn synthetic_page(v: Vocabulary, i: u64, revision: u64) -> bdocs.search.SearchDocument {
+    let r = Random.new(i * 1_000u64 + revision)
+    let topic: Vec<u64> = []
+    while topic.len() < 12u64 {
+        let id = v.pick(mut r)
+        if id > 60u64 { topic.push(id) }
+    }
+    let sections: Vec<bdocs.search.SearchSection> = []
+    for s in 0u64..3u64 + r.below(7u64) {
+        let heading_words = 1u64 + r.below(4u64)
+        let heading = heading_text(v, mut r, topic.view_of(), heading_words)
+        let words = 20u64 + r.below(40u64) + r.below(70u64)
+        let code_words = if r.below(3u64) == 0u64 { 10u64 + r.below(40u64) } else { 0u64 }
+        let code = prose(v, mut r, topic.view_of(), code_words)
+        sections.push(bdocs.search.SearchSection {
+            heading_id: "${heading.replace(" ", "-")}-$s", heading, level: 2u64 + r.below(2u64),
+            body: prose(v, mut r, topic.view_of(), words), code,
+        })
+    }
+    let title_words = 1u64 + r.below(4u64)
+    let title = heading_text(v, mut r, topic.view_of(), title_words)
+    bdocs.search.SearchDocument {
+        page_id: "docs/page-$i.md", route: "/docs/page-$i", title,
+        description: prose(v, mut r, topic.view_of(), 12u64), sections,
+    }
+}
+
+/// Damage a word the way typing does: swap, drop, double or replace a letter after the first.
+pub fn misspell(word: str, mut r: Random) -> str {
+    let b = std.bytes.of_str(word)
+    if b.len() < 5u64 { return word.clone() }
+    let at = 1u64 + r.below(b.len() - 2u64)
+    match r.below(4u64) {
+        0u64 => b.swap(at, at + 1u64),
+        1u64 => { assert (try b.remove(at)) is .Ok(_) },
+        2u64 => {
+            let x = b[at]
+            assert (try b.insert(at, x)) is .Ok(_)
+        },
+        _ => { b[at] = 97u8 + r.below(26u64).to_u8() },
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}

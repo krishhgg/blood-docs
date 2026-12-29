@@ -1,0 +1,170 @@
+/// Run queries against a folder of documentation and judge the ranking.
+namespace bdocs.searchtool
+
+@derive(Eq, Show)
+pub struct Options {
+    pub docs: str = "",
+    pub queries: str = "",
+    pub limit: u64 = 5u64,
+    pub quiet: bool = false,
+    pub show_help: bool = false,
+}
+
+pub fn help_text() -> str {
+    "Usage: bdocs-search --docs DIR --queries FILE [options]\n       bdocs-search bench [--pages N] [--workers W] [--runs R] [--samples N] [--versions N] [--docs DIR] [--save DIR]\n\nIndex the .md and .mdx files below DIR, run each query and print ranked sections.\n\nOptions:\n  --limit N    Results per query (default: 5, range: 1..=100)\n  --quiet      Print only queries that missed, and the totals\n  -h, --help   Show this help message\n\nQuery file: plain text or one JSON object per line.\n  {\"query\": \"deploy\", \"expect\": [\"/guides/deploy#steps\"], \"kind\": \"exact\", \"version\": \"2.0\", \"locale\": \"en\"}\n  Only \"query\" is required. \"expect\" lists every acceptable route or route#heading-id,\n  and [] means nothing should match. Pages set version, locale, hidden and draft in frontmatter.\n\nbench times builds, updates and queries over generated pages, or over DIR. --save writes the\nsaved files with the list of files that each of 750 first queries fetched.\n\nExit status: 0 on success, 1 when judged queries miss a limit (recall@5 0.95, mrr@5 0.85,\n0 hidden pages, saved files that answer like memory) or a file cannot be read, 2 for invalid arguments.\n"
+}
+
+pub fn parse_args(args: [str]) -> Options fails { ToolError } {
+    let options = Options {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1u64
+        if arg == "--help" || arg == "-h" {
+            options.show_help = true
+            return options
+        }
+        if arg == "--quiet" {
+            options.quiet = true
+            continue
+        }
+        if arg != "--docs" && arg != "--queries" && arg != "--limit" { fail ToolError { message: "unknown argument '$arg'" } }
+        if i == args.len() { fail ToolError { message: "missing value for $arg" } }
+        let value = args[i].clone()
+        i += 1u64
+        if arg == "--docs" {
+            options.docs = move value
+        } else if arg == "--queries" {
+            options.queries = move value
+        } else {
+            options.limit = std.num.parse_u64(value) ?? 0u64
+            if options.limit == 0u64 || options.limit > 100u64 {
+                fail ToolError { message: "--limit must be in 1..=100, got '$value'" }
+            }
+        }
+    }
+    if options.docs.is_empty() || options.queries.is_empty() { fail ToolError { message: "--docs and --queries are required" } }
+    options
+}
+
+priv fn format_result(rank: u64, r: bdocs.search.SearchResult) -> str {
+    let anchor = if r.heading_id.is_empty() { "" } else { "#${r.heading_id}" }
+    let heading = if r.heading.is_empty() { "" } else { " > ${r.heading}" }
+    let scope = if r.version.is_empty() && r.locale.is_empty() { "" } else { " [${r.version} ${r.locale}]" }
+    "  $rank. ${std.text.fmt_f64_fixed(r.score.to_f64(), 3u64)} ${r.route}$anchor  ${r.title}$heading$scope\n"
+}
+
+/// Run every case and return the report and overall totals.
+pub fn run_queries(
+    docs: [bdocs.search.SearchDocument], cases: [QueryCase], options: Options,
+) -> (str, Tally) fails { bdocs.search.TooManySections } {
+    let hidden = Set.new<str>()
+    for doc in docs {
+        if doc.hidden { let _ = hidden.insert(doc.page_id.clone()) }
+    }
+    let index = bdocs.search.Index.build(docs)?
+    let saved = Saved.open(index.save())
+    let out = std.text.Builder.new()
+    out.push_str("indexed: pages=${index.page_count()} sections=${index.section_count()} hidden=${hidden.len()}\n")
+    let total = Tally {}
+    let kinds: Vec<Tally> = []
+    for case_ in cases {
+        let query = bdocs.search.SearchQuery {
+            text: case_.query.clone(), version: case_.version.clone(), locale: case_.locale.clone(),
+            // Judge five results even when fewer are shown.
+            limit: std.num.max<u64>(options.limit, 5u64),
+        }
+        let results = index.search(query)
+        // The published files must answer exactly as the index in memory does.
+        if saved.search(query) is .Some(again) && std.text.show(again) == std.text.show(results) {
+            total.agreed += 1u64
+        } else {
+            total.disagreed += 1u64
+        }
+        let leaked: u64 = 0u64
+        for r in results { if hidden.contains(r.page_id) { leaked += 1u64 } }
+        total.hidden += leaked
+        let verdict = ""
+        if case_.expect is .Some(expect) {
+            total.add(expect.view_of(), results.view_of())
+            let k: u64 = 0u64
+            while k < kinds.len() && kinds[k].kind != case_.kind { k += 1u64 }
+            if k == kinds.len() { kinds.push(Tally { kind: case_.kind.clone() }) }
+            kinds[k].add(expect.view_of(), results.view_of())
+            kinds[k].hidden += leaked
+            verdict = if expect.is_empty() {
+                if results.is_empty() { "ok" } else { "MISS want no results" }
+            } else {
+                let rank = answer_rank(expect.view_of(), results.view_of()) ?? 99u64
+                if rank <= 5u64 { "ok rank=$rank" } else { "MISS want ${std.text.join(expect, " or ")}" }
+            }
+        }
+        if options.quiet && !verdict.starts_with("MISS") && leaked == 0u64 { continue }
+        let scope = "${case_.version.clone() ?? "*"}/${case_.locale.clone() ?? "*"}"
+        out.push_str("query: ${case_.query}  ($scope) ${case_.kind} $verdict\n")
+        for i in 0u64..std.num.min<u64>(results.len(), options.limit) { out.push_str(format_result(i + 1u64, results[i])) }
+    }
+    if !kinds.is_empty() {
+        for kind in kinds { out.push_str("kind ${kind.kind}: ${kind.format()}\n") }
+        out.push_str("total: ${total.format()}\n")
+        out.push_str("saved files: agreed=${total.agreed} disagreed=${total.disagreed}\n")
+        out.push_str(if total.passes() { "limits: pass\n" } else { "limits: FAIL\n" })
+    }
+    (out.finish(), total)
+}
+
+priv fn run(options: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError, std.sys.IoError } {
+    let cases = parse_queries(read_file(options.queries)?)?
+    let docs = load_documents(options.docs)?
+    let outcome = try run_queries(docs.view_of(), cases.view_of(), options)
+    match outcome {
+        .Ok((report, total)) => {
+            std.sys.Stdio.write_out(report)?
+            if total.passes() { 0u8 } else { 1u8 }
+        },
+        .Err(e) => { fail ToolError { message: "too many sections: ${e.sections}" } },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "bench" {
+            return try {
+                run_bench(parse_bench_args(args.view_of()[1u64..args.len()])?)?
+                0u8
+            } catch {
+                ToolError { message } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    2u8
+                }
+                bdocs.search.TooManySections { sections } => {
+                    std.sys.Stdio.eprintln("error: too many sections: $sections")
+                    1u8
+                }
+                std.sys.IoError { .. } => 1u8
+            }
+        }
+        let options = match try parse_args(args.view_of()) {
+            .Ok(o) => o.clone(),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${e.message}\n${help_text()}".trim())
+                return 2u8
+            },
+        }
+        try {
+            if options.show_help {
+                std.sys.Stdio.write_out(help_text())?
+                0u8
+            } else {
+                run(options)?
+            }
+        } catch {
+            ToolError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            }
+            std.sys.IoError { .. } => 1u8
+        }
+    }
+}

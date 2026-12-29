@@ -1,0 +1,41 @@
+namespace bdocs.searchtool
+
+/// Stands in for a browser: holds the published files, hands the reader only those it asks for
+/// and remembers their names.
+pub struct Saved {
+    priv files: Vec<bdocs.search.SavedFile>,
+    priv reader: Option<bdocs.search.SearchReader>,
+    pub fetched: Vec<str>,
+}
+
+pub fn Saved.open(move files: Vec<bdocs.search.SavedFile>) -> Saved {
+    let reader = (try bdocs.search.SearchReader.open(files[0].bytes.view_of())).ok()
+    Saved { files, reader, fetched: [bdocs.search.ROOT_FILE.clone()] }
+}
+
+/// Answer from the files alone, or `.None` when they turn out damaged or incomplete.
+pub fn Saved.search(mut s: Saved, query: bdocs.search.SearchQuery) -> Option<Vec<bdocs.search.SearchResult>> {
+    let .Some(reader) = move s.reader else {
+        s.reader = .None
+        return .None
+    }
+    let answer: Option<Vec<bdocs.search.SearchResult>> = .None
+    // Words, corrections and pages take one round each. More would mean the reader is stuck.
+    for _ in 0u64..6u64 {
+        match reader.search(query) {
+            .Ready { results } => {
+                answer = .Some(results.clone())
+                break
+            },
+            .Missing { files } => {
+                for name in files {
+                    for file in s.files {
+                        if file.name == name && (try reader.supply(name, file.bytes.view_of())) is .Ok(_) { s.fetched.push(name.clone()) }
+                    }
+                }
+            },
+        }
+    }
+    s.reader = .Some(move reader)
+    answer
+}

@@ -1,0 +1,69 @@
+namespace bdocs.searchtool
+
+/// A problem with the files or arguments the reader supplied.
+@derive(Eq, Show)
+pub struct ToolError {
+    pub message: str,
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail ToolError { message: "cannot read $path: $kind" } }
+        std.Malformed { at } => { fail ToolError { message: "$path is not UTF-8 (byte $at)" } }
+    }
+}
+
+/// Collect `.md` and `.mdx` files below `root` as sorted paths relative to it.
+priv fn find_pages(root: str) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
+    let pages: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? ""
+        let full = if dir.is_empty() { "$root" } else { std.path.join(root, dir) }
+        let entries = try {
+            std.sys.Fs.list(full)?
+        } catch {
+            std.sys.IoError { kind, .. } => { fail ToolError { message: "cannot list $full: $kind" } }
+        }
+        for entry in entries {
+            let path = if dir.is_empty() { "${entry.name}" } else { "$dir/${entry.name}" }
+            match entry.kind {
+                .Dir => pending.push(move path),
+                .File => {
+                    if path.ends_with(".md") || path.ends_with(".mdx") { pages.push(move path) }
+                },
+                .Symlink | .Other => {},
+            }
+        }
+    }
+    pages.sort()
+    pages
+}
+
+/// Compile every page below `root`. The path is the page id. `version` and `locale` come from
+/// the frontmatter, and `slug` overrides the route.
+pub fn load_documents(root: str) -> Vec<bdocs.search.SearchDocument> needs { std.sys.Fs } fails { ToolError } {
+    let compiler = bdocs.compiler.MarkdownCompiler.new()
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    for path in find_pages(root)? {
+        let text = read_file(std.path.join(root, path))?
+        let options = bdocs.compiler.CompileOptions { dialect: bdocs.compiler.DocDialect.from_path(path) }
+        let page = compiler.compile_page(path, text, options)
+        for diag in page.diagnostics {
+            if diag.severity == .Error { fail ToolError { message: bdocs.core.format_diagnostic(diag) } }
+        }
+        let route = match page.frontmatter.slug {
+            .Some(slug) => bdocs.core.slug_to_route(slug, bdocs.core.RouteOptions.default()),
+            .None => bdocs.core.source_path_to_route(path, bdocs.core.RouteOptions.default()),
+        }
+        docs.push(bdocs.search.SearchDocument.from_compiled_page(page, bdocs.search.PageOptions {
+            page_id: path.clone(), route: route.path.clone(),
+            version: page.frontmatter.custom.get_cloned("version") ?? "",
+            locale: page.frontmatter.custom.get_cloned("locale") ?? "",
+        }))
+    }
+    if docs.is_empty() { fail ToolError { message: "no .md or .mdx files below $root" } }
+    docs
+}

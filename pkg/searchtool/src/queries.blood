@@ -1,0 +1,104 @@
+namespace bdocs.searchtool
+
+/// One line of a query file. Without `expect`, results are printed but not judged. An empty
+/// `expect` means nothing should match.
+@derive(Eq, Show, std.Json)
+pub struct QueryCase {
+    pub query: str,
+    /// Acceptable answers as `route` or `route#heading-id`. A bare route accepts any section.
+    pub expect: Option<Vec<str>> = .None,
+    pub kind: str = "",
+    pub version: Option<str> = .None,
+    pub locale: Option<str> = .None,
+}
+
+/// Parse a query file: one JSON object per line, or plain query text. Skips blank lines and
+/// lines starting with `//`.
+pub fn parse_queries(text: str) -> Vec<QueryCase> fails { ToolError } {
+    let cases: Vec<QueryCase> = []
+    let number: u64 = 0u64
+    for raw in text.lines() {
+        number += 1u64
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        if !line.starts_with("{") {
+            cases.push(QueryCase { query: line })
+            continue
+        }
+        let parsed = try std.json.decode<QueryCase>(line)
+        match parsed {
+            .Ok(value) => cases.push(value.clone()),
+            .Err(_) => { fail ToolError { message: "line $number is not a valid query object" } },
+        }
+    }
+    cases
+}
+
+/// Position of the first acceptable result, counting from one.
+pub fn answer_rank(expect: [str], results: [bdocs.search.SearchResult]) -> Option<u64> {
+    for i in 0u64..results.len() {
+        let r = results[i]
+        for want in expect {
+            if want == r.route || want == "${r.route}#${r.heading_id}" { return .Some(i + 1u64) }
+        }
+    }
+    .None
+}
+
+/// Totals over the judged queries of one kind.
+@derive(Eq, Show)
+pub struct Tally {
+    pub kind: str = "",
+    /// Queries that have an answer, how many showed it in the top five, and the sum of 1/rank.
+    pub answerable: u64 = 0u64,
+    pub recalled: u64 = 0u64,
+    pub reciprocal: f64 = 0.0,
+    /// Queries that have no answer, and how many correctly returned nothing.
+    pub unanswerable: u64 = 0u64,
+    pub silent: u64 = 0u64,
+    /// Results that point to a hidden page. Any at all is a failure.
+    pub hidden: u64 = 0u64,
+    /// Queries whose answer from the saved files matched, or didn't match, the one from memory.
+    pub agreed: u64 = 0u64,
+    pub disagreed: u64 = 0u64,
+}
+
+pub fn Tally.add(mut t: Tally, expect: [str], results: [bdocs.search.SearchResult]) {
+    if expect.len() == 0u64 {
+        t.unanswerable += 1u64
+        if results.len() == 0u64 { t.silent += 1u64 }
+        return
+    }
+    t.answerable += 1u64
+    if answer_rank(expect, results) is .Some(rank) {
+        if rank <= 5u64 {
+            t.recalled += 1u64
+            t.reciprocal += 1.0 / rank.to_f64()
+        }
+    }
+}
+
+priv fn ratio(part: f64, whole: u64) -> f64 { if whole == 0u64 { 1.0 } else { part / whole.to_f64() } }
+
+/// Recall@5 over queries that have an answer.
+pub fn Tally.recall(t: Tally) -> f64 { ratio(t.recalled.to_f64(), t.answerable) }
+
+pub fn Tally.mrr(t: Tally) -> f64 { ratio(t.reciprocal, t.answerable) }
+
+/// Share of all judged queries that went right, counting silence as right when nothing matches.
+pub fn Tally.correct(t: Tally) -> f64 {
+    ratio((t.recalled + t.silent).to_f64(), t.answerable + t.unanswerable)
+}
+
+/// Required: Recall@5 of 95% with and without the unanswerable queries, MRR@5 of 0.85, no
+/// hidden page, and saved files that agree with the index they came from.
+pub fn Tally.passes(t: Tally) -> bool {
+    t.recall() >= 0.95 && t.correct() >= 0.95 && t.mrr() >= 0.85 && t.hidden == 0u64 && t.disagreed == 0u64
+}
+
+pub fn Tally.format(t: Tally) -> str {
+    let recall = std.text.fmt_f64_fixed(t.recall(), 4u64)
+    let mrr = std.text.fmt_f64_fixed(t.mrr(), 4u64)
+    let correct = std.text.fmt_f64_fixed(t.correct(), 4u64)
+    "recall@5=$recall (${t.recalled}/${t.answerable}) mrr@5=$mrr no_answer=${t.silent}/${t.unanswerable} correct=$correct hidden=${t.hidden}"
+}
