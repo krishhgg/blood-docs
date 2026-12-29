@@ -6,7 +6,8 @@ namespace bdocs.search
 pub const ROOT_FILE: str = "search.bin"
 
 priv const MAGIC: str = "BDSX\x01"
-/// A postings file ends with the word that takes it past this many bytes.
+/// A postings file holds as many words as fit in this many bytes, or one longer word. So a rare
+/// word never costs the download of a common one, and a plan can tell what a word costs.
 priv const POSTINGS_PER_FILE: u64 = 4_096u64
 priv const PAGES_PER_FILE: u64 = 8u64
 
@@ -91,6 +92,7 @@ priv fn save_with(index: Index, postings_per_file: u64) -> Vec<SavedFile> {
 
     let ends: Vec<u64> = []
     let out = std.bytes.Bytes.new()
+    let word = std.bytes.Bytes.new()
     let list: Vec<u32> = []
     for i in 0u64..terms.len() {
         list.clear()
@@ -105,12 +107,19 @@ priv fn save_with(index: Index, postings_per_file: u64) -> Vec<SavedFile> {
                 break
             }
         }
-        push_postings(mut out, list.view_of(), heading_words.view_of())
-        if out.len() >= postings_per_file || i + 1u64 == terms.len() {
+        word.clear()
+        push_postings(mut word, list.view_of(), heading_words.view_of())
+        if !out.is_empty() && out.len() + word.len() > postings_per_file {
             postings.push(out.view_of().to_vec())
-            ends.push(i + 1u64)
+            ends.push(i)
             out.clear()
         }
+        out.push_bytes(word.view_of())
+    }
+    if !out.is_empty() {
+        postings.push(out.view_of().to_vec())
+        ends.push(terms.len())
+        out.clear()
     }
     push_varint(mut root, ends.len())
     let start: u64 = 0u64

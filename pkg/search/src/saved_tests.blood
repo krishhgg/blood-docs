@@ -292,3 +292,26 @@ test "a scoped query asks for no postings of words found only elsewhere" {
     let here = reader.search(SearchQuery { text: "zeppelin", version: .Some("1") })
     assert here is .Missing { .. }
 }
+
+test "a rare word never shares its file with a long list" {
+    // `common` is in every section, and each rare word sorts right before or after it.
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "common commom commop" } else { "common" })) }
+    let index = Index.build(docs.view_of())?
+    let limit: u64 = 200u64
+    let files = save_with(index, limit)
+    let reader = SearchReader.open(files[0].bytes.view_of())?
+    let c = reader.core
+    let last = reader.firsts.len() - 1u64
+    let alone: u64 = 0u64
+    for i in 0u64..reader.firsts.len() {
+        let end = if i == last { terms_len(c.terms) } else { reader.firsts[i + 1u64].to_u64() }
+        // Four bytes are the checksum.
+        if files[i + 1u64].bytes.len() - 4u64 > limit {
+            assert end - reader.firsts[i].to_u64() == 1u64
+            alone += 1u64
+        }
+    }
+    // `common`, `page` and `heading`.
+    assert alone == 3u64
+}
