@@ -1,0 +1,154 @@
+// Development queries for fixtures/docs. Change the ranking, not the expected answers.
+{"query": "quickstart", "expect": ["/guides/quickstart"], "kind": "exact"}
+{"query": "webhooks", "expect": ["/guides/webhooks"], "kind": "exact"}
+{"query": "monorepos", "expect": ["/guides/projects#monorepos"], "kind": "exact"}
+{"query": "pagination", "expect": ["/reference/rest-api#pagination"], "kind": "exact"}
+{"query": "audit log", "expect": ["/guides/teams#audit-log"], "kind": "exact"}
+{"query": "cron syntax", "expect": ["/guides/scheduled-jobs#cron-syntax"], "kind": "exact"}
+{"query": "idempotency", "expect": ["/reference/rest-api#idempotency-keys"], "kind": "exact"}
+{"query": "layout shift", "expect": ["/troubleshooting/slow-site#layout-shift"], "kind": "exact"}
+{"query": "exit codes", "expect": ["/reference/cli#exit-codes"], "kind": "exact"}
+{"query": "LUMEN_COMMIT_SHA", "expect": ["/guides/environment-variables#reserved-names"], "kind": "exact"}
+{"query": "getDeploymentById", "expect": ["/reference/sdk-javascript#getdeploymentbyid"], "kind": "exact"}
+{"query": "stale-while-revalidate", "expect": ["/guides/caching#serve-stale-content-while-refreshing"], "kind": "exact"}
+{"query": "max-old-space-size", "expect": ["/troubleshooting/build-failures#out-of-memory"], "kind": "exact"}
+{"query": "OTEL_EXPORTER_OTLP_ENDPOINT", "expect": ["/guides/monitoring#tracing"], "kind": "exact"}
+{"query": "prefers-color-scheme", "expect": ["/guides/dark-mode#follow-the-system-setting"], "kind": "exact"}
+{"query": "AbortSignal", "expect": ["/reference/sdk-javascript#cancel-a-request"], "kind": "exact"}
+{"query": "504", "expect": ["/troubleshooting/http-errors#504-gateway-timeout"], "kind": "exact"}
+{"query": "CORS", "expect": ["/troubleshooting/http-errors#cors-errors"], "kind": "exact"}
+{"query": "webhoks", "expect": ["/guides/webhooks"], "kind": "typo1"}
+{"query": "authentcation", "expect": ["/guides/authentication"], "kind": "typo1"}
+{"query": "databse", "expect": ["/guides/databases"], "kind": "typo1"}
+{"query": "cachng", "expect": ["/guides/caching"], "kind": "typo1"}
+{"query": "rollbaks", "expect": ["/guides/rollbacks"], "kind": "typo1"}
+{"query": "quikstart", "expect": ["/guides/quickstart"], "kind": "typo1"}
+{"query": "encrytion", "expect": ["/security/overview#encryption"], "kind": "typo1"}
+{"query": "pagnation", "expect": ["/reference/rest-api#pagination"], "kind": "typo1"}
+{"query": "tracnig", "expect": ["/guides/monitoring#tracing"], "kind": "typo1"}
+{"query": "middelware", "expect": ["/v2/functions#middleware"], "kind": "typo1"}
+{"query": "invioces", "expect": ["/guides/billing#invoices"], "kind": "typo1"}
+{"query": "compresion", "expect": ["/concepts/edge-network#compression"], "kind": "typo1"}
+{"query": "bandwith", "expect": ["/guides/billing#bandwidth"], "kind": "typo1"}
+{"query": "monorepso", "expect": ["/guides/projects#monorepos"], "kind": "typo1"}
+{"query": "biling", "expect": ["/guides/billing"], "kind": "typo1"}
+{"query": "accessiblity", "expect": ["/guides/accessibility"], "kind": "typo1"}
+{"query": "confgiuratoin", "expect": ["/guides/configuration"], "kind": "typo2"}
+{"query": "athentcation", "expect": ["/guides/authentication"], "kind": "typo2"}
+{"query": "idempotancey", "expect": ["/reference/rest-api#idempotency-keys"], "kind": "typo2"}
+{"query": "vulnrabilty", "expect": ["/security/overview#report-a-vulnerability"], "kind": "typo2"}
+{"query": "subprocesors", "expect": ["/security/overview#subprocessors"], "kind": "typo2"}
+{"query": "acessiblity", "expect": ["/guides/accessibility"], "kind": "typo2"}
+{"query": "certifcats", "expect": ["/guides/domains#https-certificates"], "kind": "typo2"}
+{"query": "optimzaton", "expect": ["/guides/images"], "kind": "typo2"}
+{"query": "migratoins", "expect": ["/guides/databases#run-migrations"], "kind": "typo2"}
+{"query": "bandwdht", "expect": ["/guides/billing#bandwidth"], "kind": "typo2"}
+{"query": "wehboosk", "expect": ["/guides/webhooks"], "kind": "typo2"}
+{"query": "comprssoin", "expect": ["/concepts/edge-network#compression"], "kind": "typo2"}
+{"query": "enviroment varables", "expect": ["/guides/environment-variables"], "kind": "typo2"}
+{"query": "custm domian", "expect": ["/guides/domains"], "kind": "typo2"}
+{"query": "scheduld jbos", "expect": ["/guides/scheduled-jobs"], "kind": "typo2"}
+{"query": "rat limts", "expect": ["/reference/rest-api#rate-limits"], "kind": "typo2"}
+{"query": "quicks", "expect": ["/guides/quickstart"], "kind": "prefix"}
+{"query": "authen", "expect": ["/guides/authentication"], "kind": "prefix"}
+{"query": "monor", "expect": ["/guides/projects#monorepos"], "kind": "prefix"}
+{"query": "idemp", "expect": ["/reference/rest-api#idempotency-keys"], "kind": "prefix"}
+{"query": "accessib", "expect": ["/guides/accessibility"], "kind": "prefix"}
+{"query": "vulnera", "expect": ["/security/overview#report-a-vulnerability"], "kind": "prefix"}
+{"query": "rate lim", "expect": ["/reference/rest-api#rate-limits"], "kind": "prefix"}
+{"query": "shell comp", "expect": ["/reference/cli#shell-completion"], "kind": "prefix"}
+{"query": "cold st", "expect": ["/guides/functions#cold-starts"], "kind": "prefix"}
+{"query": "purg", "expect": ["/guides/caching#purge"], "kind": "prefix"}
+{"query": "dark mo", "expect": ["/guides/dark-mode"], "kind": "prefix"}
+{"query": "two-fac", "expect": ["/guides/authentication#two-factor-authentication"], "kind": "prefix"}
+{"query": "subproc", "expect": ["/security/overview#subprocessors"], "kind": "prefix"}
+{"query": "OTEL_EXP", "expect": ["/guides/monitoring#tracing"], "kind": "prefix"}
+{"query": "connect to postgres", "expect": ["/guides/databases#connect-to-postgres"], "kind": "words"}
+{"query": "too many clients", "expect": ["/guides/databases#connection-pooling"], "kind": "words"}
+{"query": "verify webhook signature", "expect": ["/guides/webhooks#verify-the-signature"], "kind": "words"}
+{"query": "undo a bad release", "expect": ["/guides/rollbacks#undo-a-bad-release"], "kind": "words"}
+{"query": "function runs longer than 10 seconds", "expect": ["/guides/functions#timeouts-and-memory"], "kind": "words"}
+{"query": "change the port of the dev server", "expect": ["/reference/cli#lumen-dev"], "kind": "words"}
+{"query": "delete a project", "expect": ["/guides/projects#rename-or-delete-a-project"], "kind": "words"}
+{"query": "spending cap", "expect": ["/guides/billing#spending-limit"], "kind": "words"}
+{"query": "wildcard certificate", "expect": ["/guides/domains#https-certificates"], "kind": "words"}
+{"query": "install python package", "expect": ["/reference/sdk-python#install-the-package"], "kind": "words"}
+{"query": "install javascript sdk", "expect": ["/reference/sdk-javascript#install-the-package"], "kind": "words"}
+{"query": "upload large file", "expect": ["/reference/limits#request-size"], "kind": "words"}
+{"query": "how do I rotate a leaked api token", "expect": ["/guides/authentication#rotate-a-leaked-token"], "kind": "words"}
+{"query": "build killed exit code 137", "expect": ["/troubleshooting/build-failures#out-of-memory"], "kind": "words"}
+{"query": "which data region is my data stored in", "expect": ["/security/overview#data-residency"], "kind": "words"}
+{"query": "resize pictures", "expect": ["/guides/images#resize-an-image"], "kind": "words"}
+{"query": "case sensitive file names", "expect": ["/troubleshooting/build-failures#works-locally-but-fails-in-ci"], "kind": "words"}
+{"query": "restore database backup", "expect": ["/guides/databases#backups"], "kind": "words"}
+{"query": "invite team member", "expect": ["/guides/teams#invite-a-member"], "kind": "words"}
+{"query": "import netlify settings", "expect": ["/guides/migrate#import-settings"], "kind": "words"}
+{"query": "web hook retry", "expect": ["/guides/webhooks#redelivery", "/guides/webhooks"], "kind": "words"}
+{"query": "darkmode", "expect": ["/guides/dark-mode"], "kind": "words"}
+{"query": "clear build cache", "expect": ["/guides/caching#build-cache"], "kind": "words"}
+{"query": "python timeout", "expect": ["/reference/sdk-python#set-a-timeout"], "kind": "words"}
+{"query": "redirects", "expect": ["/guides/configuration#redirects-and-rewrites"], "kind": "heading"}
+{"query": "logs", "expect": ["/guides/monitoring#read-logs"], "kind": "heading"}
+{"query": "roles", "expect": ["/guides/teams#roles"], "kind": "heading"}
+{"query": "compression", "expect": ["/concepts/edge-network#compression"], "kind": "heading"}
+{"query": "errors", "expect": ["/reference/rest-api#errors"], "kind": "heading"}
+{"query": "fonts", "expect": ["/guides/dark-mode#use-your-own-fonts"], "kind": "heading"}
+{"query": "backups", "expect": ["/guides/databases#backups"], "kind": "heading"}
+{"query": "region", "expect": ["/guides/functions#choose-a-region"], "kind": "heading"}
+{"query": "contrast", "expect": ["/guides/accessibility#contrast"], "kind": "heading"}
+{"query": "plans", "expect": ["/guides/billing#plans"], "kind": "heading"}
+{"query": "single sign-on", "expect": ["/guides/authentication#single-sign-on"], "kind": "heading"}
+{"query": "trailing slash", "expect": ["/guides/configuration#trailing-slashes"], "kind": "heading"}
+{"query": "環境変数", "expect": ["/ja/settei#環境変数を追加する"], "kind": "cjk", "locale": "ja"}
+{"query": "リダイレクト", "expect": ["/ja/settei#リダイレクト"], "kind": "cjk", "locale": "ja"}
+{"query": "二段階認証", "expect": ["/ja/ninshou#二段階認証"], "kind": "cjk", "locale": "ja"}
+{"query": "アクセストークンの作成", "expect": ["/ja/ninshou#アクセストークン"], "kind": "cjk", "locale": "ja"}
+{"query": "画像を変換", "expect": ["/ja/settei#画像の最適化"], "kind": "cjk", "locale": "ja"}
+{"query": "域名", "expect": ["/zh/bushu#自定义域名"], "kind": "cjk", "locale": "zh"}
+{"query": "构建失败", "expect": ["/zh/bushu#构建失败"], "kind": "cjk", "locale": "zh"}
+{"query": "回滚版本", "expect": ["/zh/bushu#回滚到旧版本"], "kind": "cjk", "locale": "zh"}
+{"query": "预览地址", "expect": ["/zh/bushu#预览环境"], "kind": "cjk", "locale": "zh"}
+{"query": "환경 변수", "expect": ["/ko/baepo#환경-변수-추가"], "kind": "cjk", "locale": "ko"}
+{"query": "미리보기", "expect": ["/ko/baepo#미리보기-만들기"], "kind": "cjk", "locale": "ko"}
+{"query": "인증", "expect": ["/ko/baepo#사용자-인증"], "kind": "cjk", "locale": "ko"}
+{"query": "배포를 되돌리려면", "expect": ["/ko/baepo#이전-버전으로-되돌리기"], "kind": "cjk", "locale": "ko"}
+{"query": "キャッシュ", "expect": ["/ja/settei#キャッシュの削除"], "kind": "cjk"}
+{"query": "证书", "expect": ["/zh/bushu#自定义域名"], "kind": "cjk"}
+{"query": "deploiement", "expect": ["/fr/deploiement"], "kind": "accent"}
+{"query": "cle d'acces", "expect": ["/fr/deploiement#clé-d-accès"], "kind": "accent"}
+{"query": "apercu", "expect": ["/fr/deploiement#créer-un-aperçu"], "kind": "accent"}
+{"query": "contrasena", "expect": ["/es/dominios#contraseña-de-la-vista-previa"], "kind": "accent"}
+{"query": "anadir dominio", "expect": ["/es/dominios#añadir-un-dominio"], "kind": "accent"}
+{"query": "GROSSENBESCHRANKUNGEN", "expect": ["/de/konfiguration#größenbeschränkungen"], "kind": "accent"}
+{"query": "Größenbeschränkung", "expect": ["/de/konfiguration#größenbeschränkungen"], "kind": "accent"}
+{"query": "revenir version précédente", "expect": ["/fr/deploiement#revenir-à-une-version-précédente"], "kind": "accent"}
+{"query": "Umgebungsvariable", "expect": ["/de/konfiguration#umgebungsvariablen"], "kind": "accent"}
+{"query": "build settings", "expect": ["/v1/configuration#build-settings"], "kind": "scope", "version": "1.0"}
+{"query": "build settings", "expect": ["/v2/configuration#build-settings"], "kind": "scope", "version": "2.0", "locale": "en"}
+{"query": "timeouts", "expect": ["/v1/functions#timeouts"], "kind": "scope", "version": "1.0", "locale": "en"}
+{"query": "timeouts", "expect": ["/v2/functions#timeouts"], "kind": "scope", "version": "2.0"}
+{"query": "timeouts", "expect": ["/guides/functions#timeouts-and-memory"], "kind": "scope", "version": "", "locale": ""}
+{"query": "middleware", "expect": [], "kind": "scope", "version": "1.0"}
+{"query": "legacy routing", "expect": [], "kind": "scope", "version": "2.0"}
+{"query": "legacy routing", "expect": ["/v1/configuration#legacy-routing-table"], "kind": "scope", "version": "1.0"}
+{"query": "dns", "expect": ["/es/dominios#añadir-un-dominio"], "kind": "scope", "locale": "es"}
+{"query": "configuration", "expect": ["/de/konfiguration"], "kind": "scope", "locale": "de"}
+{"query": "webhooks", "expect": [], "kind": "scope", "locale": "fr"}
+{"query": "handler", "expect": ["/v2/functions#write-a-handler"], "kind": "scope", "version": "2.0", "locale": "en"}
+{"query": "zanzibar escalation", "expect": [], "kind": "hidden"}
+{"query": "breakglass", "expect": [], "kind": "hidden"}
+{"query": "quicksilver replication", "expect": [], "kind": "hidden"}
+{"query": "incident runbook", "expect": [], "kind": "hidden"}
+{"query": "kubernetes ingress", "expect": [], "kind": "none"}
+{"query": "quantum entanglement", "expect": [], "kind": "none"}
+{"query": "chocolate cake recipe", "expect": [], "kind": "none"}
+{"query": "graphql subscriptions", "expect": [], "kind": "none"}
+{"query": "xyzzy", "expect": [], "kind": "none"}
+{"query": "blockchain wallet", "expect": [], "kind": "none"}
+{"query": "vuejs directives", "expect": [], "kind": "none"}
+{"query": "terraform provider", "expect": [], "kind": "none"}
+{"query": "weather forecast tomorrow", "expect": [], "kind": "none"}
+{"query": "qwertyuiop", "expect": [], "kind": "none"}
+{"query": "天気予報", "expect": [], "kind": "none"}
+{"query": "양자역학", "expect": [], "kind": "none"}
+{"query": "量子力学", "expect": [], "kind": "none"}

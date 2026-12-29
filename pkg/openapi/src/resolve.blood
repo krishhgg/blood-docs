@@ -1,9 +1,6 @@
 /// Opens files and follows `$ref`.
 namespace bdocs.openapi
 
-/// References followed from one place before giving up.
-priv const MAX_REF_HOPS: u64 = 100
-
 /// Parses a file into the state. A failed parse leaves an unusable file and a diagnostic.
 priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Option<Format>) -> u32 {
     let id = st.files.len().to_u32()
@@ -34,7 +31,7 @@ priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Optio
             .Err(e) => failure = .Some(e),
         }
     } else {
-        match move (try yaml_tree(file.text, limits)) {
+        match move (try yaml_file(file.text, limits, mut st.alias_nodes_left)) {
             .Ok(parsed) => {
                 file.tree = parsed.tree
                 file.yaml_doc = .Some(parsed.doc)
@@ -48,26 +45,11 @@ priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Optio
     file.memo = Vec.filled<u32>(file.tree.nodes.len(), 0)
     st.files.push(file)
     if failure is .Some(e) {
-        push_pending(mut st, Pending {
-            severity: .Error,
-            code: e.code.clone(),
-            file: id,
-            at: e.at,
-            in_yaml: false,
-            message: e.message.clone(),
-            hint: .None,
-        })
+        record(mut st, .Error, Place { file: id, at: e.at, in_yaml: false }, e.code, e.message, [.Word(e.name.clone())], .None)
     }
     for at in tagged {
-        push_pending(mut st, Pending {
-            severity: .Warning,
-            code: "BD_OAS_UNSUPPORTED",
-            file: id,
-            at: at.to_u64(),
-            in_yaml: true,
-            message: "custom YAML tags are ignored",
-            hint: .None,
-        })
+        let place = Place { file: id, at: at.to_u64(), in_yaml: true }
+        record(mut st, .Warning, place, "BD_OAS_UNSUPPORTED", "custom YAML tags are ignored", [], .None)
     }
     id
 }
@@ -77,7 +59,8 @@ priv fn open_file(mut st: State, from: NodeRef, path: str, load: str -> Option<s
     let known = st.file_ids.lookup(path)
     if known.is_some() { return known }
     if st.files.len() >= st.limits.max_files {
-        stop_at(mut st, from, "more than ${st.limits.max_files} files are referenced")
+        let most = st.limits.max_files
+        report_error(mut st, from, "BD_OAS_LIMIT", "more than $most files are referenced", [])
         return .None
     }
     .Some(add_file(mut st, path, load(path), .None))
@@ -109,31 +92,35 @@ priv fn follow_text(mut st: State, at: NodeRef, text: str, load: str -> Option<s
                 .Error,
                 at,
                 "BD_OAS_REF_REMOTE",
-                "remote reference `$text` was not fetched",
+                "remote reference `{}` was not fetched",
+                [.Text(at)],
                 .Some("save the file locally and reference it by a relative path"),
             ),
-            .Anchor => report_error(mut st, at, "BD_OAS_UNSUPPORTED", "`$text` names an anchor; only JSON Pointers such as `#/components/schemas/Pet` are supported"),
-            .Invalid(why) => report_error(mut st, at, "BD_OAS_REF_SYNTAX", "invalid reference `$text`: $why"),
+            .Anchor => report_error(mut st, at, "BD_OAS_UNSUPPORTED", "`{}` names an anchor; only JSON Pointers such as `#/components/schemas/Pet` are supported", [.Text(at)]),
+            .Invalid(why) => report_error(mut st, at, "BD_OAS_REF_SYNTAX", "invalid reference `{}`: {}", [.Text(at), .Word(why.clone())]),
         }
         return .None
     }
     let .Ok(parts) = parsed else { return .None }
     let file = at.file
     if !parts.file.is_empty() {
+        // Joining copies the folder of the file this is written in, for every reference in it.
+        let folders = st.files[0].path.len() + st.files[at.file.to_u64()].path.len()
+        if !charge(mut st, at, folders) { return .None }
         let .Some(path) = resolve_path(st.files[0].path, st.files[at.file.to_u64()].path, parts.file) else {
-            report_error(mut st, at, "BD_OAS_REF_OUTSIDE", "`$text` leaves the directory of the API description")
+            report_error(mut st, at, "BD_OAS_REF_OUTSIDE", "`{}` leaves the directory of the API description", [.Text(at)])
             return .None
         }
         let .Some(opened) = open_file(mut st, at, path, load) else { return .None }
         file = opened
         if !st.files[file.to_u64()].found {
-            report_error(mut st, at, "BD_OAS_FILE_MISSING", "referenced file `$path` was not found")
+            report_error(mut st, at, "BD_OAS_FILE_MISSING", "referenced file `{}` was not found", [.File(file)])
             return .None
         }
     }
     if !st.files[file.to_u64()].usable { return .None }
     let .Some(node) = tree_at(st.files[file.to_u64()].tree, parts.tokens) else {
-        report_error(mut st, at, "BD_OAS_REF_MISSING", "`$text` does not exist")
+        report_error(mut st, at, "BD_OAS_REF_MISSING", "`{}` does not exist", [.Text(at)])
         return .None
     }
     let count = parts.tokens.len()
@@ -144,16 +131,116 @@ priv fn follow_text(mut st: State, at: NodeRef, text: str, load: str -> Option<s
     })
 }
 
-/// Whether the reference `at` in `cur` can be followed after the objects in `passed`. Reports a loop
-/// or an unreasonably long chain.
-priv fn step_allowed(mut st: State, cur: NodeRef, at: NodeRef, passed: Vec<NodeRef>) -> bool {
-    if passed.contains(cur) {
-        report_error(mut st, at, "BD_OAS_REF_CYCLE", "this reference only leads back to itself")
-        return false
+/// Where a reference to anything except a schema or path item ends.
+@derive(Copy)
+priv struct Resolved {
+    target: NodeRef,
+    /// The nearest object with its own `description`, or else the target. Model IDs belong to it,
+    /// because another description needs another copy of the target.
+    owner: NodeRef,
+    /// The nearest object with its own `summary`, or else the target.
+    summarized: NodeRef,
+}
+
+/// What the `$ref` of one object leads to. It is worked out from the object it points at, never from
+/// where reading began, so the order of the file does not matter.
+@derive(Copy)
+priv struct Link {
+    /// The object that the `$ref` names, also in a loop.
+    direct: Option<NodeRef> = .None,
+    /// The next object that says more than `$ref`. A path item takes more fields from it.
+    next: Option<NodeRef> = .None,
+    /// Missing when a reference on the way cannot be followed.
+    end: Option<Resolved> = .None,
+}
+
+/// Follows references from `n`. Each object with a `$ref` is followed once and keeps its result.
+priv fn link_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Link {
+    let passed: Vec<NodeRef> = []
+    // Objects in `passed` from here on form a loop. They get nothing from each other.
+    let loop_start = std.u64.MAX
+    // What the last of `passed` names.
+    let last: Option<NodeRef> = .None
+    // What a reference to `cur` leads to.
+    let link = Link {}
+    let cur = n
+    loop {
+        let .Some(at) = ref_of(st, cur) else {
+            if expect_kind(mut st, cur, .Object) {
+                link = Link { next: .Some(cur), end: .Some(Resolved { target: cur, owner: cur, summarized: cur }) }
+            }
+            break
+        }
+        if st.links.lookup(cur) is .Some(known) {
+            loop_start = report_loop(mut st, passed, cur)
+            link = Link { next: if says_more(st, cur) { .Some(cur) } else { known.next }, end: known.end }
+            break
+        }
+        if !charge(mut st, cur, 64) { break }
+        st.links.insert(cur, Link {})
+        passed.push(cur)
+        last = .None
+        let .Some(hop) = follow(mut st, at, load) else { break }
+        cur = hop.target
+        last = .Some(cur)
     }
-    if passed.len() >= MAX_REF_HOPS {
-        report_error(mut st, at, "BD_OAS_REF_CYCLE", "more than $MAX_REF_HOPS references in a row")
-        return false
+    if passed.is_empty() {
+        return st.links.lookup(n) ?? Link { next: .None, end: link.end }
     }
-    true
+    let i = passed.len()
+    while i > 0 {
+        i -= 1
+        let p = passed[i]
+        let direct: Option<NodeRef> = if i + 1 < passed.len() { .Some(passed[i + 1]) } else { last }
+        if i >= loop_start {
+            link = Link {}
+        } else if link.end is .Some(found) && st.v31 {
+            let end = found
+            if child_of(st, p, "description").is_some() { end.owner = p }
+            if child_of(st, p, "summary").is_some() { end.summarized = p }
+            link.end = .Some(end)
+        }
+        link.direct = direct
+        st.links.insert(p, link)
+        if i > 0 && says_more(st, p) { link.next = .Some(p) }
+    }
+    link
+}
+
+priv fn says_more(st: State, n: NodeRef) -> bool { node_of(st, n).count > 1 }
+
+/// Reports a loop when `next`, which the last of `passed` leads to, is one of `passed`. Returns where
+/// the loop starts. All its members are reported, because no one of them is the cause.
+priv fn report_loop(mut st: State, passed: Vec<NodeRef>, next: NodeRef) -> u64 {
+    let start: u64 = 0
+    while start < passed.len() && passed[start] != next { start += 1 }
+    for i in start..passed.len() {
+        report_error(mut st, ref_of(st, passed[i]) ?? passed[i], "BD_OAS_REF_CYCLE", "this reference only leads back to itself", [])
+    }
+    start
+}
+
+/// Follows a reference to anything except a schema or path item, which merge differently.
+priv fn resolve(mut st: State, n: NodeRef, load: str -> Option<str>) -> Option<Resolved> {
+    let link = link_at(mut st, n, load)
+    let cur = n
+    // Everything after an object that was checked before was checked too.
+    while ref_of(st, cur).is_some() && st.siblings_checked.insert(cur) {
+        if says_more(st, cur) { check_siblings(mut st, cur) }
+        cur = link_at(mut st, cur, load).direct ?? break
+    }
+    link.end
+}
+
+/// Only 3.1 allows fields beside a `$ref`, and only these two.
+priv fn check_siblings(mut st: State, n: NodeRef) {
+    for c in children_of(mut st, n) {
+        let key = key_of(mut st, c)
+        if key == "$$ref" { continue }
+        if st.v31 && (key == "summary" || key == "description") {
+            let _ = as_text(mut st, c)
+        } else {
+            warn_at(mut st, c, "BD_OAS_REF_SIBLING", "`{}` beside `$$ref` is ignored here", [.Key(c)])
+        }
+    }
 }

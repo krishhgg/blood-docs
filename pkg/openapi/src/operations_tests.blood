@@ -1,0 +1,410 @@
+namespace bdocs.openapi
+
+priv const PATHS: str = """
+openapi: 3.0.3
+info: {title: T, version: '1'}
+servers: [{url: https://root}]
+security: [{key: []}]
+paths:
+  /a/{id}:
+    servers: [{url: https://path}]
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: q, in: query, schema: {type: string}}
+    get:
+      parameters: [{name: q, in: query, description: own, schema: {type: integer}}]
+      responses: {200: {$$ref: '#/components/responses/R'}, 404: {$$ref: '#/components/responses/R'}}
+    post:
+      servers: [{url: https://op}]
+      security: []
+      responses: {200: {description: ok}}
+components:
+  securitySchemes: {key: {type: apiKey, in: header, name: K}}
+  responses: {R: {description: shared}}
+"""
+
+test "operations merge shared parameters and servers" {
+    let r = load("a.yaml", PATHS, .Yaml, { _ => .None })
+    assert r.diagnostics.is_empty()
+    let spec = spec_of(r)?
+    let .Some(get) = spec.find_operation("GET /a/{id}") else { fail NotFound {} }
+    let .Some(post) = spec.find_operation(" post  /a/{id} ") else { fail NotFound {} }
+    assert [spec.parameter(p).name.clone() for p in get.parameters] == ["id", "q"]
+    assert spec.parameter(get.parameters[1]).description == .Some("own")
+    assert [spec.parameter(p).name.clone() for p in post.parameters] == ["id", "q"]
+    assert spec.parameter(post.parameters[1]).description.is_none()
+    assert spec.parameter(get.parameters[0]).shape.style == .Simple
+    assert spec.parameter(get.parameters[1]).shape.style == .Form && spec.parameter(get.parameters[1]).shape.explode
+    assert get.responses[0].response == get.responses[1].response
+    assert get.servers[0].url == "https://path" && post.servers[0].url == "https://op"
+    assert get.security.is_none() && post.security == .Some([])
+    assert spec.find_operation("PUT /a/{id}").is_none() && spec.find_operation("").is_none()
+}
+
+test "wrong values are located and do not hide the rest" {
+    let text = "openapi: 3.0.3\r\ninfo: {title: T, version: 1.0}\r\npaths:\r\n  /é: {get: {operationId: x, responses: {99: {description: d}}}, 'post': {operationId: x, responses: {}}}\r\n  b: {}\r\ncomponents: {schemas: {A: {type: strin}, B: {type: 'null'}, C: {maxLength: -1}}}\r\n"
+    let r = load("a.yaml", text, .Yaml, { _ => .None })
+    let got = ["${d.code} ${d.line}:${d.col}" for d in r.diagnostics]
+    assert got == [
+        "BD_OAS_TYPE 2:18",
+        "BD_OAS_VALUE 4:42",
+        "BD_OAS_DUPLICATE_OPERATION 4:75",
+        "BD_OAS_MISSING 4:91",
+        "BD_OAS_VALUE 5:3",
+        "BD_OAS_VALUE 6:28",
+        "BD_OAS_VALUE 6:46",
+        "BD_OAS_VALUE 6:65",
+    ]
+    assert spec_of(r)?.info.version == "1.0"
+}
+
+/// `uses` paths that each refer to one shared path item holding `shared`.
+priv fn fan_out(uses: u64, shared: str, components: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{")
+    for i in 0..uses {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("\"/$i\":{\"$$ref\":\"#/components/pathItems/P\"}")
+    }
+    b.push_str("},\"components\":{\"pathItems\":{\"P\":{$shared}}$components}}")
+    b.to_str() ?? ""
+}
+
+@timeout(ms: 20000)
+test "one large value referenced many times stops at the output limit" {
+    let uses: u64 = 20_000
+    let limits = Limits { max_output_bytes: 33_554_432 }
+    // Inline parameters already have IDs after the first use, and with no operation only
+    // visiting them is charged.
+    let parameters = "{\"name\":\"first\",\"in\":\"query\",\"schema\":true}"
+    for i in 0..5_000 { parameters.push(",{\"name\":\"q$i\",\"in\":\"query\",\"schema\":true}") }
+    let listed = fan_out(uses, "\"parameters\":[$parameters]", "")
+    // Each reference has its own description, so each needs its own copy.
+    let described = "{\"$$ref\":\"#/components/responses/R\",\"description\":\"d\"}"
+    let r = ",\"responses\":{\"R\":{\"description\":\"r\",\"content\":{\"a/b\":{\"example\":\"${repeat("e", 200_000)}\"}}}"
+    let body = "\"get\":{\"responses\":{\"200\":$described}}"
+    let copies = std.bytes.Bytes.new()
+    for i in 0..uses { copies.push_str(",\"D$i\":$described") }
+    let copied = fan_out(1, body, "$r${copies.to_str()?}}")
+    // One reference used by many paths needs only one.
+    let shared = load_with("api.json", fan_out(uses, body, "$r}"), .Json, limits, { _ => .None })
+    assert spec_of(shared)?.responses.len() == 2
+    for text in [listed, copied] {
+        let start = std.perf.now_ns()
+        let result = load_with("api.json", text, .Json, limits, { _ => .None })
+        assert (std.perf.now_ns() - start) / 1_000_000_000 < 10
+        assert result.spec.is_none()
+        assert codes(result).contains("BD_OAS_LIMIT")
+    }
+}
+
+/// Loads YAML that follows the version, `info` and, unless it has its own, an empty `paths`.
+priv fn load_rest(version: str, rest: str) -> LoadResult {
+    let paths = if rest.contains("paths:") { "" } else { "paths: {}\n" }
+    load("a.yaml", "openapi: $version\ninfo: {title: T, version: '1'}\n$paths$rest", .Yaml, { _ => .None })
+}
+
+/// Severity, code, position and message of each diagnostic.
+priv fn shown(r: LoadResult) -> Vec<str> {
+    ["${d.severity.label()} ${d.code} ${d.line}:${d.col} ${d.message}" for d in r.diagnostics]
+}
+
+test "a header that contains itself under another description is one more header" {
+    let r = load_rest("3.1.0", """
+components:
+  headers:
+    H:
+      content:
+        multipart/form-data:
+          encoding:
+            x:
+              headers:
+                H2: {$$ref: '#/components/headers/H', description: own}
+""")
+    let spec = spec_of(r)?
+    assert r.diagnostics.is_empty() && spec.headers.len() == 2
+    let own = spec.headers[0].shape.content[0].encoding[0].headers[0].header
+    assert spec.header(own).description == .Some("own")
+    assert spec.header(own).shape.content[0].encoding[0].headers[0].header == own
+}
+
+test "references to one described alias share one copy" {
+    let r = load_rest("3.1.0", """
+paths:
+  /a:
+    get:
+      parameters: [{$$ref: '#/components/parameters/Alias'}]
+      requestBody: {$$ref: '#/components/requestBodies/Alias'}
+      responses:
+        200: {$$ref: '#/components/responses/Alias'}
+        201: {$$ref: '#/components/responses/Far'}
+        202: {$$ref: '#/components/responses/Base'}
+components:
+  parameters:
+    Alias: {$$ref: '#/components/parameters/Base', description: alias}
+    Base: {name: p, in: query, description: base, schema: {}}
+  requestBodies:
+    Alias: {$$ref: '#/components/requestBodies/Base', description: alias}
+    Base: {content: {}}
+  responses:
+    Far: {$$ref: '#/components/responses/Alias'}
+    Alias: {$$ref: '#/components/responses/Base', description: alias}
+    Base: {description: base}
+""")
+    let spec = spec_of(r)?
+    assert r.diagnostics.is_empty()
+    assert spec.parameters.len() == 2 && spec.request_bodies.len() == 2 && spec.responses.len() == 2
+    assert [spec.response(e.response).description.clone() for e in spec.paths[0].operations[0].responses] == ["alias", "alias", "base"]
+}
+
+test "a value used as two kinds of component is read once as each" {
+    let r = load_rest("3.1.0", """
+components:
+  headers:
+    H: {$$ref: '#/components/schemas/S'}
+  schemas:
+    S:
+      content:
+        a/b:
+          encoding: {x: {headers: {H2: {$$ref: '#/components/schemas/S'}}}}
+""")
+    let spec = spec_of(r)?
+    assert spec.headers.len() == 1 && spec.schemas.len() == 1
+    assert [d.code.clone() for d in r.diagnostics if d.severity == .Error] == ["BD_OAS_REF_KIND"]
+}
+
+/// A chain of `hops` references to `last` in components of one kind.
+priv fn ref_chain(kind: str, hops: u64, last: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..hops { b.push_str("\"C$i\":{\"$$ref\":\"#/components/$kind/C${i + 1}\"},") }
+    b.push_str("\"C$hops\":$last")
+    b.to_str() ?? ""
+}
+
+test "chains to parameters and path items are followed once" {
+    let uses = ""
+    for i in 0..1_000 { uses.push("\"/$i\":{\"$$ref\":\"#/components/pathItems/C0\",\"get\":{\"parameters\":[{\"$$ref\":\"#/components/parameters/C0\"}]}},") }
+    let items = ref_chain("pathItems", 98, "{\"summary\":\"s\"}")
+    let parameters = ref_chain("parameters", 98, "{\"name\":\"p\",\"in\":\"query\",\"schema\":true}")
+    let text = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{$uses\"/\":{}},\"components\":{\"pathItems\":{$items},\"parameters\":{$parameters}}}"
+    // Following both chains for every use would need several times this.
+    let r = load_with("api.json", text, .Json, Limits { max_output_bytes: 2_000_000 }, { _ => .None })
+    let spec = spec_of(r)?
+    assert !r.has_errors() && spec.parameters.len() == 1
+    assert spec.paths[999].summary == .Some("s") && spec.paths[999].operations[0].parameters.len() == 1
+}
+
+test "path items that only lead to each other keep what they say themselves" {
+    let r = load_rest("3.1.0", """
+paths:
+  /x: {$$ref: '#/paths/~1a', x-tag: x}
+  /a: {$$ref: '#/paths/~1b', get: {}, x-tag: a}
+  /b: {$$ref: '#/paths/~1a', post: {}}
+  /lost: {$$ref: '#/paths/~1none'}
+""")
+    let spec = spec_of(r)?
+    assert codes(r) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_SIBLING", "BD_OAS_REF_CYCLE", "BD_OAS_REF_MISSING"]
+    assert [[o.method for o in p.operations] for p in spec.paths] == [[.Get], [.Get], [.Post], []]
+    assert [p.extras.len() for p in spec.paths] == [1u64, 1, 0, 0]
+}
+
+test "operation IDs are compared on finished operations" {
+    let r = load_rest("3.1.0", """
+paths:
+  /a: {$$ref: '#/components/pathItems/Shared'}
+  /b: {$$ref: '#/components/pathItems/Shared'}
+  /c:
+    get: {operationId: sharedOp}
+    x-meta: {operationId: notAnOp}
+  /d:
+    get: {operationId: notAnOp}
+    post: {operationId: 123}
+    put: {operationId: '123'}
+  /e:
+    $$ref: '#/components/pathItems/Shared'
+    get: {operationId: replaced}
+webhooks:
+  hook: {post: {operationId: notAnOp}}
+components:
+  pathItems:
+    Shared: {get: {operationId: sharedOp}}
+""")
+    assert [d.message.clone() for d in r.diagnostics if d.code == "BD_OAS_DUPLICATE_OPERATION"] == [
+        "operationId `sharedOp` of `GET /c` is already used by `GET /a`",
+        "operationId `123` of `PUT /d` is already used by `POST /d`",
+        "operationId `notAnOp` of `POST hook` is already used by `GET /d`",
+        "operationId `sharedOp` of `GET /b` is already used by `GET /a`",
+    ]
+}
+
+test "references that are not strings are errors for every component" {
+    let r = load_rest("3.0.3", """
+paths:
+  /x:
+    get:
+      parameters: [{$$ref: 123}]
+      requestBody: {$$ref: null}
+      responses: {200: {$$ref: true}}
+""")
+    assert shown(r) == [
+        "error BD_OAS_TYPE 6:21 `$$ref` must be a string, not a number",
+        "error BD_OAS_TYPE 7:21 `$$ref` must be a string, not null",
+        "error BD_OAS_TYPE 8:25 `$$ref` must be a string, not a boolean",
+    ]
+}
+
+test "names cannot be empty" {
+    let r = load_rest("3.1.0", """
+tags: [{name: ''}]
+paths:
+  /x:
+    get:
+      parameters:
+        - {name: '', in: query, schema: {}}
+        - {name: q, in: '', schema: {}}
+components:
+  securitySchemes:
+    a: {type: ''}
+    b: {type: http, scheme: ''}
+    c: {type: apiKey, name: '', in: ''}
+""")
+    assert shown(r) == [
+        "error BD_OAS_VALUE 3:9 `name` cannot be empty",
+        "error BD_OAS_VALUE 8:12 `name` cannot be empty",
+        "error BD_OAS_VALUE 9:21 `in` cannot be empty",
+        "error BD_OAS_VALUE 12:9 `type` cannot be empty",
+        "error BD_OAS_VALUE 13:21 `scheme` cannot be empty",
+        "error BD_OAS_VALUE 14:23 `name` cannot be empty",
+        "error BD_OAS_VALUE 14:33 `in` cannot be empty",
+    ]
+}
+
+test "unread path items and OAuth extensions are kept" {
+    let rest = """
+components:
+  pathItems: {Unused: {get: {}}}
+  securitySchemes:
+    oa: {type: oauth2, flows: {x-custom: true, device: 1}}
+"""
+    let r = load_rest("3.1.0", rest)
+    let spec = spec_of(r)?
+    assert spec.components.extras == [Extra { name: "pathItems", json: "{\"Unused\":{\"get\":{}}}" }]
+    let .OAuth2 { flows, extras } = spec.security_schemes[0].kind else { fail NotFound {} }
+    assert flows.is_empty() && [e.name.clone() for e in extras] == ["x-custom", "device"]
+    // The note about `pathItems` is information, not a warning.
+    assert [d.severity.label() for d in r.diagnostics] == ["info", "warning"]
+    assert r.warning_count == 1 && r.error_count == 0
+    assert codes(load_rest("3.0.3", rest)) == ["BD_OAS_UNKNOWN_FIELD", "BD_OAS_UNKNOWN_FIELD"]
+}
+
+test "copying a path's servers into its operations is paid for" {
+    let text = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/x\":{\"servers\":[{\"url\":\"https://a\",\"description\":\"${repeat("s", 90_000)}\"}],\"get\":{},\"put\":{},\"post\":{},\"delete\":{}}}}"
+    assert codes(load_with("a.json", text, .Json, Limits { max_output_bytes: 200_000 }, { _ => .None })) == ["BD_OAS_LIMIT"]
+    let spec = spec_of(load_text(text))?
+    assert [op.servers.len() for op in spec.paths[0].operations] == [1u64, 1, 1, 1]
+}
+
+test "what a load remembers is paid for" {
+    // Each reference in the chain keeps what it leads to.
+    let chain = wrap("3.1.0", ",\"components\":{\"headers\":{${ref_chain("headers", 2_000, "{\"schema\":true}")}}}")
+    // Every operation ID is kept twice.
+    let id = repeat("i", 50_000)
+    let paths = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/p\":{\"get\":{\"operationId\":\"a$id\"},\"put\":{\"operationId\":\"b$id\"},\"post\":{\"operationId\":\"c$id\"}}}}"
+    for (text, enough, short) in [(chain, 300_000u64, 200_000u64), (paths, 310_000, 290_000)] {
+        assert !load_with("a.json", text, .Json, Limits { max_output_bytes: enough }, { _ => .None }).has_errors()
+        assert codes(load_with("a.json", text, .Json, Limits { max_output_bytes: short }, { _ => .None })) == ["BD_OAS_LIMIT"]
+    }
+}
+
+test "parameters are checked against each other and their location" {
+    let r = load_rest("3.1.0", """
+paths:
+  /x/{id}:
+    get:
+      parameters:
+        - {name: id, in: path, required: false, schema: {}}
+        - {name: q, in: query, schema: {}}
+        - {name: q, in: header, schema: {}}
+        - {name: q, in: query, schema: {}}
+        - {name: r, in: query, schema: {}, content: {a/b: {}, c/d: {}}, example: 1, examples: {e: {value: 1, externalValue: u}}}
+""")
+    assert shown(r) == [
+        "error BD_OAS_VALUE 7:32 path parameter `id` must set `required: true`",
+        "error BD_OAS_DUPLICATE_PARAMETER 10:12 parameter `q` is listed twice for the same location",
+        "error BD_OAS_CONFLICT 11:44 `content` cannot be used together with `schema`",
+        "error BD_OAS_VALUE 11:63 a parameter or header can have only one media type in `content`",
+        "warning BD_OAS_CONFLICT 11:85 `examples` cannot be used together with `example`",
+        "warning BD_OAS_CONFLICT 11:110 `externalValue` cannot be used together with `value`",
+    ]
+    assert spec_of(r)?.parameters[0].required
+}
+
+test "paths, responses and servers follow the rules of their version" {
+    let rest = """
+servers:
+  - {url: a, variables: {v: {default: x, enum: [y]}, w: {default: x, enum: []}, ok: {default: x, enum: [x]}}}
+paths:
+  /pets/{id}/toys/{toy}: {get: {responses: {200: {description: ok}}}}
+  /pets/{petId}/toys/{t}: {get: {}}
+  /pets/{id}/toys: {get: {responses: {}}}
+"""
+    assert shown(load_rest("3.0.4", rest)) == [
+        "warning BD_OAS_VALUE 4:30 default `x` is not in `enum`",
+        "warning BD_OAS_VALUE 4:70 `enum` cannot be empty",
+        "warning BD_OAS_DUPLICATE_PATH 7:3 path `/pets/{petId}/toys/{t}` differs from `/pets/{id}/toys/{toy}` only in parameter names",
+        "error BD_OAS_MISSING 7:28 an operation needs `responses`",
+        "error BD_OAS_MISSING 8:27 `responses` needs at least one response",
+    ]
+    assert ["${d.severity.label()} ${d.line}" for d in load_rest("3.1.1", rest).diagnostics] == ["error 4", "error 4", "warning 7", "error 8"]
+    let bare = "\"info\":{\"title\":\"T\",\"version\":\"1\"}"
+    assert codes(load_text("{\"openapi\":\"3.1.1\",$bare}")) == ["BD_OAS_MISSING"]
+    assert codes(load_text("{\"openapi\":\"3.0.4\",$bare,\"components\":{}}")) == ["BD_OAS_MISSING"]
+    for only in ["paths", "webhooks", "components"] {
+        assert load_text("{\"openapi\":\"3.1.1\",$bare,\"$only\":{}}").diagnostics.is_empty()
+    }
+}
+
+test "security schemes need their fields" {
+    let r = load_rest("3.0.4", """
+components:
+  securitySchemes:
+    none: {type: oauth2}
+    all: {type: oauth2, flows: {implicit: {}, password: {}, clientCredentials: {}, authorizationCode: {}}}
+    good: {type: oauth2, flows: {implicit: {authorizationUrl: a, scopes: {}}, password: {tokenUrl: t, scopes: {}}}}
+    place: {type: apiKey, name: k, in: path}
+    lost: {type: apiKey, name: k}
+""")
+    assert ["${d.line}:${d.col} ${d.message}" for d in r.diagnostics] == [
+        "6:5 an OAuth 2.0 scheme needs `flows`",
+        "7:33 `implicit` needs `authorizationUrl`",
+        "7:33 `implicit` needs `scopes`",
+        "7:47 `password` needs `tokenUrl`",
+        "7:47 `password` needs `scopes`",
+        "7:61 `clientCredentials` needs `tokenUrl`",
+        "7:61 `clientCredentials` needs `scopes`",
+        "7:84 `authorizationCode` needs `authorizationUrl`",
+        "7:84 `authorizationCode` needs `tokenUrl`",
+        "7:84 `authorizationCode` needs `scopes`",
+        "9:36 an API key must be in `query`, `header` or `cookie`",
+        "10:5 an API key scheme needs `in`",
+    ]
+    assert r.error_count == 12
+}
+
+test "security that cannot be read never looks like no security" {
+    for bad in ["{}", "none", "", "[5]", "[[]]", "[key]"] {
+        // With and without a root requirement to fall back on.
+        for root in ["", "security: [{key: []}]\n"] {
+            let r = load_rest("3.1.0", "${root}paths: {/x: {get: {security: $bad}}}\ncomponents: {securitySchemes: {key: {type: http, scheme: basic}}}\n")
+            assert codes(r) == ["BD_OAS_TYPE"]
+            assert spec_of(r)?.paths[0].operations[0].security == .Some([unreadable_requirement()])
+        }
+        assert spec_of(load_rest("3.1.0", "security: $bad\n"))?.security == [unreadable_requirement()]
+    }
+    let named = load_rest("3.1.0", "paths: {/x: {get: {security: [{lost: []}, {}]}}}\n")
+    assert codes(named) == ["BD_OAS_REF_MISSING"]
+    assert spec_of(named)?.paths[0].operations[0].security == .Some([
+        SecurityRequirement { schemes: [SecurityUse { name: "lost" }] },
+        SecurityRequirement {},
+    ])
+}
