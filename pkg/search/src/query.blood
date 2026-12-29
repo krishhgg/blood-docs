@@ -12,7 +12,7 @@ priv const CODE_WEIGHT: f32 = 0.7
 priv const PAGE_SHARE: f32 = 0.35
 /// Bonus for a page title that holds the query's words, in proportion to how many of them it holds.
 /// A title names its page, so it beats a short heading elsewhere even when it says more.
-priv const TITLE_WEIGHT: f32 = 0.6
+priv const TITLE_WEIGHT: f32 = 1.0
 /// Bonus for a heading or title that says what the query says and nothing else.
 priv const FIT_WEIGHT: f32 = 0.3
 /// Bonus for a page that covers the query in several sections, so it outranks a glossary entry
@@ -201,8 +201,14 @@ priv fn is_inflection(a: [u8], b: [u8]) -> bool {
     if is_plural_pair(a, b) && short.len() > 2u64 && short[short.len() - 1u64] != 's' { return true }
     let stem = stem_len(a)
     if stem_len(b) != stem || !std.bytes.starts_with(b, a[0u64..stem]) { return false }
+    // `cookies` and `registeries` lost a `y`, so they don't come from `cook` or `register`.
+    if had_y(a, stem) != had_y(b, stem) { return false }
     // `cors` could be the plural of `cor`, but never of `core`.
     !(adds_s(a, stem) && ends_in_e(b, stem) || adds_s(b, stem) && ends_in_e(a, stem))
+}
+
+priv fn had_y(word: [u8], stem: u64) -> bool {
+    word.len() > stem && (word[stem] == 'y' || word[stem] == 'i' && word.len() > stem + 1u64 && word[stem + 1u64] == 'e')
 }
 
 priv fn adds_s(word: [u8], stem: u64) -> bool { word.len() == stem + 1u64 && word[stem] == 's' }
