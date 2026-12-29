@@ -1,0 +1,162 @@
+# A small OpenAPI 3.1 description that uses the features 3.0 does not have.
+openapi: 3.1.0
+jsonSchemaDialect: https://spec.openapis.org/oas/3.1/dialect/base
+info:
+  title: Events API
+  summary: Publish events and receive them as webhooks.
+  description: |
+    Events are **immutable**.
+
+    Use "webhooks" to receive them.
+  version: "2.10"
+  license: {name: MIT, identifier: MIT}
+  x-audience: [public, partners]
+servers:
+  - url: https://{region}.events.example.com/v2
+    description: Regional endpoint
+    variables:
+      region: {default: eu, enum: [eu, us], description: Where data is stored}
+tags:
+  - name: events
+    description: Everything about events
+    externalDocs: {url: https://example.com/events}
+security:
+  - bearer: []
+  - oauth: [events:read, events:write]
+  - {}
+paths:
+  /events:
+    summary: Event collection
+    parameters:
+      - $ref: '#/components/parameters/Trace'
+        description: Trace header for event calls
+      - {name: limit, in: query, schema: {type: integer, default: 20, exclusiveMinimum: 0, maximum: 100}}
+    get:
+      operationId: listEvents
+      tags: [events]
+      parameters:
+        - name: limit
+          in: query
+          description: Overrides the shared limit
+          schema: {type: [integer, "null"]}
+        - name: filter
+          in: query
+          style: deepObject
+          explode: true
+          schema: {type: object, additionalProperties: {type: string}}
+      responses:
+        200:
+          description: A page of events
+          headers:
+            X-Next: {$ref: '#/components/headers/Cursor', description: Cursor of the next page}
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Event'}
+              examples:
+                one: {$ref: '#/components/examples/Created', summary: One event}
+                none: {value: []}
+        4XX: &problem
+          description: The request was refused
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: *problem
+    post:
+      operationId: publishEvent
+      deprecated: true
+      security: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [event, attachment, checksum]
+              properties:
+                event: {$ref: '#/components/schemas/Event'}
+                attachment: {type: string, contentMediaType: image/png, contentEncoding: base64}
+            encoding:
+              attachment: {contentType: 'image/png, image/jpeg', headers: {X-Next: {$ref: '#/components/headers/Cursor'}}}
+      responses:
+        "202": {description: Accepted}
+      callbacks:
+        done:
+          '{$request.body#/url}':
+            post: {responses: {200: {description: OK}}}
+  /events/{id}:
+    $ref: '#/components/pathItems/OneEvent'
+    summary: One event
+webhooks:
+  eventCreated:
+    post:
+      operationId: onEventCreated
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Event'}
+      responses:
+        "204": {description: Received}
+components:
+  schemas:
+    Event:
+      type: object
+      required: [id, kind]
+      properties:
+        id: {type: string, format: uuid, readOnly: true}
+        kind: {const: event}
+        note:
+          $ref: '#/components/schemas/Note'
+          description: A note that may be null
+          deprecated: true
+        amount: {type: [number, string], minimum: 0.10, multipleOf: 1e-2, examples: [1.50, "2"]}
+        related: {type: array, items: {$ref: '#/components/schemas/Event'}, uniqueItems: true}
+        pair:
+          type: array
+          prefixItems: [{type: string}, {type: integer}]
+          items: false
+      patternProperties:
+        ^x-: true
+      if: {properties: {kind: {const: event}}}
+      then: {required: [amount]}
+    Note:
+      type: ["null", string]
+      maxLength: 500
+      pattern: ^\S.*$
+      default: null
+    Problem:
+      title: Problem
+      oneOf:
+        - $ref: '#/components/schemas/Event'
+        - {type: object, title: Unknown}
+      unevaluatedProperties: false
+  parameters:
+    Trace: {name: X-Trace, in: header, description: Trace ID, schema: {type: string}, example: abc-123}
+  headers:
+    Cursor: {schema: {type: string}, example: "0042"}
+  examples:
+    Created:
+      summary: A new event
+      value: {id: 6f9619ff-8b86-d011-b42d-00c04fc964ff, kind: event, amount: 1.50, tags: [a, null, true]}
+  pathItems:
+    OneEvent:
+      summary: Replaced by the referencing path
+      get:
+        operationId: getEvent
+        parameters:
+          - {name: id, in: path, required: true, schema: {type: string}}
+        responses:
+          "200":
+            description: The event
+            content:
+              application/json: {schema: {$ref: '#/components/schemas/Event'}}
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, bearerFormat: JWT}
+    mtls: {type: mutualTLS}
+    oauth:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://example.com/token
+          scopes: {events:read: Read events, events:write: Publish events}
