@@ -32,6 +32,10 @@ priv layer Faults(at: u64, stays_down: bool, can_swap: bool): std.sys.Fs needs {
         count_change(count, at, stays_down)?
         std.sys.Fs.rename(from, to)?
     }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.link_os(from, to)?
+    }
     fn exchange(from: str, to: str) fails { std.sys.IoError } {
         if !can_swap { fail std.sys.io_of(std.os.ENOSYS, from) }
         count_change(count, at, stays_down)?
@@ -207,6 +211,12 @@ test "arguments are a folder, one output folder and no other options" {
     for args in bad { assert (try site_args(args.view_of())).is_err() }
 }
 
+priv fn format_list(lines: Vec<(str, bdocs.graph.Digest)>) -> str {
+    let list = ListText.new()
+    for (path, digest) in lines { list.add(path, digest) }
+    list.finish()
+}
+
 test "a file list reads back what it wrote and refuses any damage" {
     let one = bdocs.graph.Digest.from_str("one")
     let two = bdocs.graph.Digest.from_str("two")
@@ -318,6 +328,42 @@ test "files that a build did not write are never touched" {
         assert build(["/p"]) == "ok"
         assert std.sys.Fs.read_text("/p/dist/index.html")?.contains("Changed")
         assert std.sys.Fs.read_text("/p/dist/.DS_Store")? == "x"
+    }
+}
+
+@tag("native")
+test "without a file swap, no backup takes the place of a new file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        let names = ["x.txt", "x.txt.old", "x.txt.old.old", "0", "0.old"]
+        put("/p/docs/index.md", "# Home")?
+        for round in ["one", "two"] {
+            for name in names { put("/p/docs/a/$name", "$name $round")? }
+            assert (provide { Faults(1_000_000u64, false, false) } { build(["/p"]) }) == "ok"
+            for name in names { assert std.sys.Fs.read_text("/p/dist/a/$name")? == "$name $round" }
+        }
+        assert build(["/p"]) == "ok"
+    }
+}
+
+@tag("native")
+test "a site can be built again however deep its pages are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_deep")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/docs/index.md", "# Home")?
+        put("$root/docs/${std.text.repeat("d/", MAX_DEPTH)}page.md", "# Deep")?
+        put("$root/docs/slug.md", "---\nslug: ${std.text.repeat("/s", 300u64)}\n---\n# Slug")?
+        assert build([root.clone()]) == "ok"
+        let first = tree("$root/dist")?
+        assert first.len() > 360u64
+        assert build([root.clone()]) == "ok"
+        assert tree("$root/dist")? == first
+        std.sys.Fs.remove("$root/docs/slug.md")?
+        assert build([root.clone()]) == "ok"
+        assert !std.sys.Fs.exists("$root/dist/s")?
+        put("$root/docs/${std.text.repeat("d/", MAX_DEPTH + 1u64)}page.md", "# Too deep")?
+        assert build([root.clone()]).contains("BD_BUILD_LIMIT")
     }
 }
 

@@ -1,0 +1,383 @@
+namespace bdocs.cli
+
+/// Hides that file numbers belong to the system, as on macOS and Windows, so that folders are
+/// reached by checked paths and not through `/proc`.
+priv layer PlainPaths: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    ..
+}
+
+/// Someone else changes the output folder in the middle of a build: right before the build makes,
+/// moves or links something whose path ends in `at`. Then that step can fail.
+priv layer Meddler(at: str, root: str, what: str, fails_then: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if path.ends_with(at) { meddle(root, what)? }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from.ends_with(at) {
+            meddle(root, what)?
+            if fails_then { fail std.sys.io_of(std.os.EIO, from) }
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        // Once, another build that made this folder fails and removes it again.
+        if at == "lock" && !std.sys.Fs.exists("$root.gone")? {
+            std.sys.Fs.remove(root)?
+            put("$root.gone", "")?
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+/// `what` is `link PATH TARGET` or `write PATH TEXT`.
+priv fn meddle(root: str, what: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words = what.split(" ")
+    let path = "$root/${words[1u64]}"
+    if words[0u64] == "link" {
+        std.sys.Fs.rename(path, "$root/aside")?
+        std.sys.Fs.symlink(words[2u64], path)?
+    } else {
+        put(path, words[2u64])?
+    }
+}
+
+/// Another build has the lock.
+priv layer Busy: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(_: std.os.Fd, _: std.os.FlockMode) fails { std.sys.IoError } { fail std.sys.io(.WouldBlock, "") }
+    ..
+}
+
+/// Runs `check` in a new folder on disk.
+priv fn on_disk(check: str -> Result<(), std.sys.IoError>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("site_out")?
+    defer { temp.close_quiet() }
+    check(std.sys.Fs.resolve(temp.path())?)?
+}
+
+priv fn small_site(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    put("$root/p/docs/index.md", "# Home")?
+    put("$root/p/docs/sub/gone.md", "# Gone")?
+    put("$root/p/docs/sub/kept.md", "# Kept")?
+    put("$root/p/docs/a.txt", "one")?
+    assert build(["$root/p"]) == "ok"
+    std.sys.Fs.remove("$root/p/docs/sub/gone.md")?
+    put("$root/p/docs/a.txt", "two")?
+    put("$root/p/docs/b.txt", "new")?
+}
+
+/// Two files of the user stand where the build expects its own: one outside the output folder,
+/// reached through a link that appears during the build.
+priv fn try_link(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    small_site(root)?
+    let dist = "$root/p/dist"
+    // The same bytes, so only the way there tells them apart.
+    put("$root/victim/gone/index.html", (try std.sys.Fs.read_text("$dist/sub/gone/index.html")).ok() ?? "")?
+    let before = tree(dist)?
+    let victim = tree("$root/victim")?
+    let result = provide { Meddler("/$STAGE_SWITCHING", root.clone(), "link p/dist/sub ${"$root/victim"}", false) } { build(["$root/p"]) }
+    assert result.contains("$dist/sub/gone/index.html:1:1: error: BD_BUILD_OUTPUT a folder on the way to this file is now a link")
+    assert tree("$root/victim")? == victim
+    std.sys.Fs.remove("$dist/sub")?
+    std.sys.Fs.rename("$root/aside", "$dist/sub")?
+    assert tree(dist)? == before
+    assert build(["$root/p"]) == "ok"
+}
+
+/// A file is saved in the output folder while the build runs.
+priv fn try_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    small_site(root)?
+    let dist = "$root/p/dist"
+    let before = tree(dist)?
+    let cases: Vec<(str, str)> = [
+        ("a.txt", "this file changed while"), ("sub/gone/index.html", "this file changed while"),
+        ("b.txt", "this appeared while"), (LIST_NAME, "this file changed while"),
+    ]
+    for (path, want) in cases {
+        let was = (try std.sys.Fs.read_text("$dist/$path")).ok()
+        // The list is replaced before anything else moves.
+        let at = if path == LIST_NAME { "/old" } else { "/$STAGE_SWITCHING" }
+        let result = provide { Meddler(at, "$root/p/dist", "write $path mine", false) } { build(["$root/p"]) }
+        assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT $want") && result.contains("Nothing was deleted")
+        assert (try std.sys.Fs.read_text("$dist/$path")).ok() == .Some("mine")
+        if was is .Some(text) { put("$dist/$path", text)? } else { std.sys.Fs.remove("$dist/$path")? }
+        assert tree(dist)? == before
+    }
+    assert build(["$root/p"]) == "ok"
+}
+
+/// The switch fails at its last step, and a file was saved where an old one has to go back.
+priv fn try_put_back(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    for (path, stays) in [("sub/gone/index.html", "old/"), ("a.txt", "swap/")] {
+        if std.sys.Fs.exists("$root/p")? { std.sys.Fs.remove_tree("$root/p")? }
+        small_site(root)?
+        let dist = "$root/p/dist"
+        let old = (try std.sys.Fs.read_text("$dist/$path")).ok() ?? ""
+        let result = provide { Meddler("/list", dist.clone(), "write $path mine", true) } { build(["$root/p"]) }
+        assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT") && result.contains("stays in '$STAGE_NAME/$stays")
+        assert (try std.sys.Fs.read_text("$dist/$path")).ok() == .Some("mine")
+        assert tree("$dist/$STAGE_NAME")?.any({ line => line.starts_with(stays) && line.ends_with(" = $old") })
+        // Nothing is lost by building again either.
+        let left = tree(dist)?
+        assert build(["$root/p"]).contains("$path:1:1: error: BD_BUILD_OUTPUT this file changed")
+        assert tree(dist)? == left
+        std.sys.Fs.remove("$dist/$path")?
+        assert build(["$root/p"]) == "ok"
+        assert build(["$root/p", "--out", "$root/clean"]) == "ok"
+        assert tree(dist)? == tree("$root/clean")?
+        std.sys.Fs.remove_tree("$root/clean")?
+    }
+}
+
+@tag("native")
+test "a folder that becomes a link during a build leads to no change outside" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try try_link(root) })?
+        // The way that macOS and Windows take.
+        provide { PlainPaths } { on_disk({ root => try try_link(root) })? }
+    }
+}
+
+@tag("native")
+test "a file saved during a build is never replaced or deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try try_save(root) })?
+        // The way that macOS and Windows take.
+        provide { PlainPaths } { on_disk({ root => try try_save(root) })? }
+    }
+}
+
+@tag("native")
+test "putting an old file back replaces nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try try_put_back(root) })?
+        // The way that macOS and Windows take.
+        provide { PlainPaths } { on_disk({ root => try try_put_back(root) })? }
+    }
+}
+
+@tag("native")
+test "a stage with anything unknown in it is never touched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_stage")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let stage = "$root/dist/$STAGE_NAME"
+        put("$root/docs/index.md", "# Home")?
+        // Without the mark, no build made it. This comes before a first build and after it.
+        for has_site in [false, true] {
+            if has_site { assert build([root.clone()]) == "ok" }
+            for path in ["mine.txt", "new/index.html", "deep/er/mine.txt", STAGE_NAMES] {
+                put("$stage/$path", "mine")?
+                let before = tree("$root/dist")?
+                assert build([root.clone()]).contains("$root/dist/$STAGE_NAME:1:1: error: BD_BUILD_OUTPUT Blood Docs needs this name")
+                assert tree("$root/dist")? == before
+                std.sys.Fs.remove_tree(stage)?
+            }
+        }
+        let names = format_list([("index.html", bdocs.graph.Digest.none()), ("a/b/index.html", bdocs.graph.Digest.none())])
+        let ours = std.sys.Fs.read_text("$root/dist/index.html")?
+        for is_switching in [false, true] {
+            for (path, text) in [("mine.txt", "mine"), ("new/mine.txt", "mine"), ("swap/mine", "mine"), ("old/0", "mine"), ("new/x/", ""), ("swap/3/", ""), ("$STAGE_MARK/x", ours.clone()), ("old/link", "->"), ("before", "mine")] {
+                std.sys.Fs.make_dir_all("$stage/$STAGE_MARK")?
+                if is_switching { std.sys.Fs.make_dir_all("$stage/$STAGE_SWITCHING")? }
+                put("$stage/$STAGE_NAMES", names)?
+                put("$stage/new/a/b/index.html", if is_switching { ours } else { "half" })?
+                put("$stage/swap/12", ours)?
+                put("$stage/old/7", ours)?
+                if text == "->" {
+                    std.sys.Fs.symlink("$root/docs", "$stage/$path")?
+                } else if text.is_empty() {
+                    std.sys.Fs.make_dir_all("$stage/$path")?
+                } else {
+                    put("$stage/$path", text)?
+                }
+                let before = tree("$root/dist")?
+                let result = build([root.clone()])
+                assert result.contains("error: BD_BUILD_OUTPUT Blood Docs did not write this") && result.contains("Nothing was deleted")
+                assert tree("$root/dist")? == before
+                if text == "->" || path == "before" { std.sys.Fs.remove("$stage/$path")? } else { std.sys.Fs.remove_tree(std.path.normalize("$stage/$path"))? }
+                assert build([root.clone()]) == "ok"
+                assert !std.sys.Fs.exists(stage)?
+            }
+        }
+        // Half written files are only possible before the switch.
+        std.sys.Fs.make_dir_all("$stage/$STAGE_MARK")?
+        std.sys.Fs.make_dir_all("$stage/$STAGE_SWITCHING")?
+        put("$stage/$STAGE_NAMES", names)?
+        put("$stage/new/index.html", "half")?
+        assert build([root.clone()]).contains("$STAGE_NAME/new/index.html:1:1: error: BD_BUILD_OUTPUT Blood Docs did not write this")
+    }
+}
+
+@tag("native")
+test "a leftover stage stays while the output folder is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        assert build(["/p"]) == "ok"
+        std.sys.Fs.make_dir_all("/p/dist/$STAGE_NAME/$STAGE_MARK")?
+        put("/p/dist/mine.txt", "mine")?
+        let before = tree("/p/dist")?
+        assert build(["/p"]).contains("Blood Docs did not write this file")
+        assert tree("/p/dist")? == before
+    }
+}
+
+priv fn sealed(body: str) -> str { "$body${bdocs.graph.Digest.from_str(body).to_hex()}\n" }
+
+@tag("native")
+test "a list is refused unless every part of it is right" {
+    let hex = std.text.repeat("ab", 32u64)
+    let head = LIST_HEADER
+    assert parse_list(sealed("$head$hex a/b.html\n")) is .Some(one) && one.len() == 1u64
+    assert parse_list(sealed(head)) is .Some(none) && none.is_empty()
+    for lines in [
+        "${hex}éfoo.html\n", "${hex}Xindex.html\n", "$hex index.html", "$hex \n", "$hex\n", "\n", "${std.text.repeat("AB", 32u64)} a\n",
+        "${std.text.repeat("é", 32u64)} a\n", "$hex ../a\n", "$hex a/../b\n", "$hex /a\n", "$hex a//b\n", "$hex a/\n", "$hex ./a\n",
+        "$hex .blood-docs-stage/a\n", "$hex .Blood-Docs-files\n", "$hex a\n$hex a\n${std.text.repeat("cd", 32u64)} a\n${std.text.repeat("ef", 32u64)} a\n",
+    ] {
+        let text = sealed("$head$lines")
+        assert parse_list(text).is_none()
+    }
+}
+
+@tag("native")
+test "only regular files are read from the output folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let buf = std.bytes.Bytes.new()
+        // Like a pipe without a writer, it reads as an empty file.
+        assert (try hash_file("/dev/null", mut buf)).is_err()
+        assert (try read_text("/dev/null")).is_err()
+
+        let temp = std.r#test.TempDir.with_prefix("site_list")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/docs/index.md", "# Home")?
+        assert build([root.clone()]) == "ok"
+        let list = "$root/dist/$LIST_NAME"
+        let text = std.sys.Fs.read_text(list)?
+        put("$root/copy", text)?
+        std.sys.Fs.remove(list)?
+        std.sys.Fs.symlink("$root/copy", list)?
+        assert build([root.clone()]).starts_with("$list:1:1: error: BD_BUILD_OUTPUT")
+        std.sys.Fs.remove(list)?
+        put(list, text)?
+        let fd = std.sys.Fs.open(list, .ReadWrite)?
+        let grown = try std.sys.Fs.truncate(fd, MAX_LIST_BYTES + 1u64)
+        std.sys.Fs.close(move fd)?
+        grown?
+        assert (try read_text(list)) is .Err(err) && err.message.contains("The limit is $MAX_LIST_BYTES")
+    }
+}
+
+@tag("native")
+test "the output folder may not be a link, or below one to nowhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_outlink")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home")?
+        std.sys.Fs.make_dir_all("$root/empty")?
+        std.sys.Fs.symlink("$root/nowhere", "$root/p/dangling")?
+        std.sys.Fs.symlink("$root/empty", "$root/p/linked")?
+        for out in ["dangling", "dangling/", "dangling/site", "linked", "linked/", "./linked"] {
+            assert build(["$root/p", "--out", "$root/p/$out"]).contains("error: BD_BUILD_OUTPUT this is a symbolic link")
+            assert !std.sys.Fs.exists("$root/nowhere")? && tree("$root/empty")?.is_empty()
+        }
+        assert build(["$root/p", "--out", "$root/p/linked/site"]) == "ok"
+        assert std.sys.Fs.exists("$root/empty/site/index.html")?
+        put("$root/file", "mine")?
+        assert build(["$root/p", "--out", "$root/file"]).contains("BD_BUILD_OUTPUT the output is not a folder")
+        assert std.sys.Fs.read_text("$root/file")? == "mine"
+    }
+}
+
+@tag("native")
+test "builds that start together do not remove each other's folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_race")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home")?
+        let out = "$root/new/out"
+        // It made the folder, but the other build has the lock.
+        assert (provide { Busy } { build(["$root/p", "--out", out.clone()]) }).contains("another build is writing")
+        assert std.sys.Fs.exists(out)?
+        // It opened the folder, but the other build removes it before the lock is free.
+        assert (provide { Meddler("lock", out.clone(), "", false) } { build(["$root/p", "--out", out.clone()]) }) == "ok"
+        assert std.sys.Fs.exists("$out.gone")?
+        assert std.sys.Fs.exists("$out/index.html")?
+    }
+}
+
+/// Puts the content folder `v1` at `path` in the site.
+priv fn version(path: str) -> str { "[versions]\nenabled = true\ndefault_version = \"v2\"\n[[versions.versions]]\nid = \"v2\"\nlabel = \"V2\"\n[[versions.versions]]\nid = \"v1\"\nlabel = \"V1\"\npath = \"$path\"\n" }
+
+@tag("native")
+test "reserved names and folders that differ in letter case are refused for every kind of file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        put("/p/docs/v1/logo.svg", "<svg/>")?
+        for name in [".blood-docs-stage", ".Blood-Docs-Stage", ".blood-docs-files"] {
+            put("/p/blood-docs.toml", version(name))?
+            assert build(["/p"]).contains("/p/docs/v1/logo.svg:1:1: error: BD_BUILD_OUTPUT_NAME")
+            assert !std.sys.Fs.exists("/p/dist")?
+        }
+        std.sys.Fs.remove("/p/blood-docs.toml")?
+        assert build(["/p"]) == "ok"
+        for path in ["V1/other.svg", "Assets/other.css"] {
+            put("/p/docs/$path", "x")?
+            assert build(["/p"]).contains("which is the same folder on macOS or Windows")
+            std.sys.Fs.remove("/p/docs/$path")?
+        }
+    }
+}
+
+@tag("native")
+test "empty folders that a user made stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        put("/p/docs/guide/page.md", "# Page")?
+        std.sys.Fs.make_dir_all("/p/dist/mine/nested")?
+        assert build(["/p"]) == "ok"
+        std.sys.Fs.make_dir_all("/p/dist/guide/mine")?
+        put("/p/docs/index.md", "# Other")?
+        assert build(["/p"]) == "ok"
+        std.sys.Fs.remove("/p/docs/guide/page.md")?
+        assert build(["/p"]) == "ok"
+        for folder in ["mine/nested", "guide/mine"] { assert std.sys.Fs.exists("/p/dist/$folder")? }
+        assert !std.sys.Fs.exists("/p/dist/guide/page")?
+    }
+}
+
+@tag("native")
+test "links lead to content only, and never to the finished site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_hidden")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/docs/index.md", "# Home")?
+        put("$root/docs/.env", "SECRET")?
+        put("$root/docs/.git/config", "SECRET")?
+        put("$root/docs-secret/file.txt", "SECRET")?
+        let args: Vec<str> = [root.clone(), "--out", "$root/docs/.site"]
+        assert build(args) == "ok"
+        let first = tree("$root/docs/.site")?
+        for (target, want) in [
+            (".env", "leads to '.env', which is not content"), (".git", "leads to '.git'"), (".git/config", "leads to '.git'"),
+            (".site", "leads to '.site'"), (".site/index.html", "leads to '.site'"), ("../docs-secret/file.txt", "leads out of the content folder"),
+        ] {
+            std.sys.Fs.symlink(target, "$root/docs/shown.txt")?
+            let result = build(args)
+            assert result.starts_with("$root/docs/shown.txt:1:1: error: BD_BUILD_LINK") && result.contains(want)
+            assert tree("$root/docs/.site")? == first
+            std.sys.Fs.remove("$root/docs/shown.txt")?
+        }
+        put("$root/docs/.well-known/a.txt", "yes")?
+        std.sys.Fs.symlink(".well-known/a.txt", "$root/docs/shown.txt")?
+        assert build(args) == "ok"
+        assert std.sys.Fs.read_text("$root/docs/.site/shown.txt")? == "yes"
+    }
+}

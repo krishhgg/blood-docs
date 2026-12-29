@@ -119,7 +119,7 @@ priv fn compile_all(project: Project, pages: Vec<FoundFile>, workers: u64, mut t
 /// it again, which only happens for a page with a problem.
 priv fn locate_issues(project: Project, file: FoundFile, page: bdocs.compiler.CompiledPage, issues: Vec<bdocs.site.Issue>) -> Vec<bdocs.core.Diagnostic>
     needs { std.sys.Fs } {
-    let source = (try read_source(file.real, std.u64.MAX)).ok() ?? ""
+    let source = (try read_source(file.real, bdocs.compiler.CompileLimits.default().max_input_bytes)).ok() ?? ""
     let same = bdocs.core.ContentHash.from_str(source) == page.source_hash
     let locator = bdocs.site.Locator.new()
     [if same { locator.locate(issue, source) } else { issue.diagnostic.clone() } for issue in issues]
@@ -167,12 +167,35 @@ priv fn check_site(project: Project, content: Content, pages: Vec<bdocs.compiler
     problems
 }
 
-/// Two names in the output folder belong to the tool.
-priv fn check_reserved(project: Project, plan: bdocs.site.Plan, mut problems: Vec<bdocs.core.Diagnostic>) {
+/// Every file of the finished site with the source to blame for its path.
+priv fn planned_files(project: Project, plan: bdocs.site.Plan) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
     for page in plan.site.pages {
-        if page.address is .Some(at) && std.text.ascii_lower_str(at.output_path).starts_with(".blood-docs") {
-            problems.push(problem("BD_BUILD_OUTPUT_NAME", "${project.content.shown}/${page.source_path}",
-                "this page writes '${at.output_path}', but names that start with '.blood-docs' are kept for Blood Docs"))
+        if page.address is .Some(at) { files.push((at.output_path.clone(), "${project.content.shown}/${page.source_path}")) }
+    }
+    for asset in plan.site.assets { files.push((asset.address.output_path.clone(), "${project.content.shown}/${asset.source_path}")) }
+    files.push((plan.stylesheet.path.clone(), project.config_shown.clone()))
+    files
+}
+
+/// Refuses names that belong to the tool, and folders whose names differ only in letter case. Those
+/// are one folder on default macOS and Windows disks, where the next build would not find its files.
+priv fn check_names(files: Vec<(str, str)>, mut problems: Vec<bdocs.core.Diagnostic>) {
+    let folders = Map.new<str, str>()
+    for (path, source) in files {
+        if is_reserved(path) {
+            problems.push(problem("BD_BUILD_OUTPUT_NAME", source, "this writes '$path', but names that start with '.blood-docs' are kept for Blood Docs"))
+        }
+        let folder = (try std.path.parent(path)).ok() ?? ""
+        while !folder.is_empty() {
+            let key = std.text.ascii_lower_str(folder)
+            if folders.get_view(key) is .Some(first) {
+                if first == folder { break }
+                problems.push(problem("BD_BUILD_OUTPUT_NAME", source, "this writes to the folder '$folder', but the site also has '$first', which is the same folder on macOS or Windows. Rename one of them."))
+                break
+            }
+            folders.insert(key, folder.clone())
+            folder = (try std.path.parent(folder)).ok() ?? ""
         }
     }
 }
@@ -203,43 +226,44 @@ priv fn copy_open(source: std.os.Fd, target: std.os.Fd, mut buf: std.bytes.Bytes
     bdocs.graph.Digest { bytes: hash.finish() }
 }
 
-priv fn copy_asset(from: str, to: str, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest needs { std.sys.Fs } fails { PageError, std.sys.IoError } {
+priv fn copy_asset(from: str, to: str, mut buf: std.bytes.Bytes) -> (bdocs.graph.Digest, Stamp) needs { std.sys.Fs } fails { PageError, std.sys.IoError } {
     let (source, _) = open_regular(from, MAX_ASSET_BYTES)?
     defer { std.sys.Fs.close_quiet(move source) }
     let target = create_file(to)?
     let copied = try copy_open(source, target, mut buf)
+    let written = try std.sys.Fs.stat_fd(target)
     let closed = try std.sys.Fs.close(move target)
     let digest = copied?
     closed?
-    digest
+    (digest, Stamp.from_output(written?))
 }
 
 /// Puts one document in the stage, unless the file in the output folder already has these bytes.
-priv fn stage_text(stage: str, old: Map<str, bdocs.graph.Digest>, path: str, text: [u8], mut folder: str) -> SiteFile
+priv fn stage_text(stage: StagePaths, old: OldSite, path: str, text: [u8], n: u64, mut folder: str) -> SiteFile
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let digest = bdocs.graph.Digest.from_bytes(text)
-    if old.get_cloned(path) == .Some(digest) { return SiteFile { path: path.clone(), digest, staged: false } }
-    let target = std.path.join(stage, path)
-    ensure_folder(target, mut folder)?
-    write_file(target, text)?
-    SiteFile { path: path.clone(), digest, staged: true }
+    if old.files.get_view(path) is .Some(was) && was.digest == digest {
+        return SiteFile { path: path.clone(), digest, stamp: was.stamp, place: .Kept }
+    }
+    let (target, place) = stage_place(stage, old, path, n, mut folder)?
+    let stamp = write_file(target, text)?
+    SiteFile { path: path.clone(), digest, stamp, place }
 }
 
-priv fn stage_asset(stage: str, old: Map<str, bdocs.graph.Digest>, asset: bdocs.site.Asset, real: str, mut folder: str, mut buf: std.bytes.Bytes) -> SiteFile
+priv fn stage_asset(stage: StagePaths, old: OldSite, asset: bdocs.site.Asset, real: str, n: u64, mut folder: str, mut buf: std.bytes.Bytes) -> SiteFile
     needs { std.sys.Fs } fails { PageError, std.sys.IoError } {
     let path = asset.address.output_path.clone()
-    if old.get_cloned(path) is .Some(digest) && (try hash_file(real, mut buf)) == .Ok(digest) {
-        return SiteFile { path, digest, staged: false }
+    if old.files.get_view(path) is .Some(was) && (try hash_file(real, mut buf)) is .Ok((digest, _)) && digest == was.digest {
+        return SiteFile { path, digest, stamp: was.stamp, place: .Kept }
     }
-    let target = std.path.join(stage, path)
-    ensure_folder(target, mut folder)?
-    let digest = copy_asset(real, target, mut buf)?
-    SiteFile { path, digest, staged: true }
+    let (target, place) = stage_place(stage, old, path, n, mut folder)?
+    let (digest, stamp) = copy_asset(real, target, mut buf)?
+    SiteFile { path, digest, stamp, place }
 }
 
 priv fn write_part(
     project: Project, content: Content, pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan,
-    stage: str, old: Map<str, bdocs.graph.Digest>, next: Atomic<u64>,
+    stage: StagePaths, old: OldSite, next: Atomic<u64>,
 ) -> WritePart needs { std.sys.Fs, std.sys.Clock } {
     let part = WritePart { files: [], problems: [], render_ns: 0u64, write_ns: 0u64 }
     let document = html.Buffer.new()
@@ -258,14 +282,14 @@ priv fn write_part(
                     plan.render_page(i, pages[i], mut document)
                     t1 = std.sys.Clock.now()
                     if document.len() > limit { fail PageError { message: "the finished page is ${document.len()} bytes. The limit is $limit." } }
-                    part.files.push(stage_text(stage, old, at.output_path, document.as_bytes(), mut folder)?)
+                    part.files.push(stage_text(stage, old, at.output_path, document.as_bytes(), i, mut folder)?)
                 } else if i < pages.len() + plan.site.assets.len() {
                     let asset = plan.site.assets[i - pages.len()]
                     shown = "${project.content.shown}/${asset.source_path}"
-                    part.files.push(stage_asset(stage, old, asset, content.assets[i - pages.len()].real, mut folder, mut buf)?)
+                    part.files.push(stage_asset(stage, old, asset, content.assets[i - pages.len()].real, i, mut folder, mut buf)?)
                 } else {
                     shown = project.out.shown.clone()
-                    part.files.push(stage_text(stage, old, plan.stylesheet.path, plan.stylesheet.contents, mut folder)?)
+                    part.files.push(stage_text(stage, old, plan.stylesheet.path, plan.stylesheet.contents, i, mut folder)?)
                 }
             } catch {
                 PageError { message } => part.problems.push(problem("BD_BUILD_PAGE", shown, message)),
@@ -278,13 +302,14 @@ priv fn write_part(
     part
 }
 
-priv fn write_site(project: Project, content: Content, pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan, workers: u64, mut times: Timings) -> Published
+priv fn write_site(project: Project, content: Content, pages: Vec<bdocs.compiler.CompiledPage>, plan: bdocs.site.Plan, names: Vec<str>, workers: u64, mut times: Timings) -> Published
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
     let start = std.sys.Clock.now()
     let render_ns = 0u64
     let write_ns = 0u64
     let pass = 0u64
-    let done = publish_site(project.out, workers, { stage, old =>
+    let output = Output.open(project.out)?
+    let result = try publish_site(output, workers, names, { stage, old =>
         let before = std.sys.Clock.now()
         let next = Atomic.new(0u64)
         let parts = std.tasks.run_workers<WritePart>(workers) { _ => write_part(project, content, pages, plan, stage, old, next) }
@@ -298,7 +323,9 @@ priv fn write_site(project: Project, content: Content, pages: Vec<bdocs.compiler
         }
         pass = std.sys.Clock.now() - before
         if problems.is_empty() { .Ok(files) } else { .Err(BuildStopped { problems }) }
-    })?
+    })
+    output.close(result.is_err())
+    let done = result?
     let (render, _) = split_time(pass, render_ns, write_ns)
     times.render = render
     times.write = std.sys.Clock.now() - start - render
@@ -332,12 +359,13 @@ priv fn build_site(args: SiteArgs, mut problems: Vec<bdocs.core.Diagnostic>, mut
     let t2 = std.sys.Clock.now()
     times.plan = t2 - t1
     problems.append_move(check_site(project, content, pages, plan, workers))
-    check_reserved(project, plan, mut problems)
+    let files = planned_files(project, plan)
+    check_names(files, mut problems)
     times.links = std.sys.Clock.now() - t2
     for diag in problems {
         if diag.severity == .Error { fail BuildStopped { problems: [] } }
     }
-    let published = write_site(project, content, pages, plan, workers, mut times)?
+    let published = write_site(project, content, pages, plan, [path.clone() for (path, _) in files], workers, mut times)?
     let written = 0u64
     for page in plan.site.pages {
         if page.address.is_some() { written += 1u64 }
@@ -403,8 +431,10 @@ priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
     let times = Timings {}
     match move try build_site(parsed, mut problems, mut times) {
         .Err(stop) => {
-            let state = if stop.is_mixed {
-                "The output folder now holds files of the old and the new site. Build again once it can be written."
+            let state = if stop.is_done {
+                "The new site is in place."
+            } else if stop.is_mixed {
+                "The output folder now holds files of the old and the new site. Build again when the problems above are solved."
             } else {
                 "The output folder was not changed."
             }
