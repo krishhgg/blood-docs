@@ -135,7 +135,7 @@ priv fn trail_html(corpus: Corpus, i: u64) -> str {
 }
 
 priv fn outline_entry(corpus: Corpus, i: u64, n: u64) -> str {
-    let below = if block_of(i, n) == .List { "<ol><li><a href=\"#details-of-step-$n\">Details of step $n</a></li></ol>" } else { "" }
+    let below = if block_of(i, n) == .List { "<ol><li><a href=\"#${slug_of(list_heading(corpus, i, n))}\">${list_heading(corpus, i, n)}</a></li></ol>" } else { "" }
     "<li><a href=\"#${heading_id(corpus, i, n)}\">${heading_text(corpus, i, n)}</a>$below</li>"
 }
 
@@ -144,21 +144,21 @@ priv fn outline_entry(corpus: Corpus, i: u64, n: u64) -> str {
 priv fn article_html(corpus: Corpus, i: u64, published: bool) -> str {
     let total = corpus.titles.len()
     let out = std.text.Builder.new()
-    let near = if published { "${page_href(nearby(i))}#step-1" } else { "${relative_nearby(i)}#step-1" }
-    out.push_str("<p>Read <a href=\"$near\">a page nearby</a>, <a href=\"#step-1\">the first step</a> or <a href=\"https://example.com/format\">the format</a>.</p>\n")
+    let near = "${if published { page_href(nearby(i)) } else { relative_nearby(i) }}#${heading_id(corpus, nearby(i), 1u64)}"
+    out.push_str("<p>Read <a href=\"$near\">a page nearby</a>, <a href=\"#${heading_id(corpus, i, 1u64)}\">the first step</a> or <a href=\"https://example.com/format\">the format</a>.</p>\n")
     if has_image(i) { out.push_str("<p><img src=\"${if published { BASE } else { "" }}/img/flow-${i % IMAGES}.svg\" alt=\"Flow of records\"></p>\n") }
     let codes = snippets()
     for n in 1u64..corpus.sections[i] + 1u64 {
         let to = distant(i, n, total)
-        let far = if published { "${page_href(to)}${if n % 3u64 == 1u64 { "#step-1" } else { "" }}" } else { section_target(i, n, total) }
-        let heading = heading_text(corpus, i, n).replace("limit-$n", "<code>limit-$n</code>")
+        let far = if published { "${page_href(to)}${if n % 3u64 == 1u64 { "#${heading_id(corpus, to, 1u64)}" } else { "" }}" } else { section_target(corpus, i, n) }
         let text = code_html(prose(corpus, i, n)).replace("*zero*", "<em>zero</em>").replace("**restart**", "<strong>restart</strong>")
-        out.push_str("<h2 id=\"${heading_id(corpus, i, n)}\">$heading</h2>\n<p>Note $n, revision ${corpus.revisions[i]}. ")
-        out.push_str("See <a href=\"$far\">${link_text(corpus, i, n)}</a>. $text</p>\n")
+        out.push_str("<h2 id=\"${heading_id(corpus, i, n)}\">${code_html(heading_source(corpus, i, n))}</h2>\n<p>Note $n, revision ${corpus.revisions[i]}. ")
+        out.push_str("See <a href=\"$far\">${link_text(corpus, i, n)}</a>.$text</p>\n")
         out.push_str(match block_of(i, n) {
             .Code { index } => fill(corpus, codes[index].html, i, n),
             .Table => fill(corpus, TABLE_HTML, i, n),
-            .List => fill(corpus, LIST_HTML, i, n).replace("@far", if published { page_href(distant(i, n + 1u64, total)) } else { list_target(i, n, total) }),
+            .List => fill(corpus, LIST_HTML, i, n).replace("@far", if published { page_href(distant(i, n + 1u64, total)) } else { list_target(i, n, total) })
+                .replace("@heading", list_heading(corpus, i, n)).replace("@id", slug_of(list_heading(corpus, i, n))),
             .Quote => QUOTE_HTML.clone(),
         })
     }
@@ -194,7 +194,7 @@ priv fn wanted_headings(corpus: Corpus, i: u64) -> Vec<(u64, str, str)> {
     let out: Vec<(u64, str, str)> = []
     for n in 1u64..corpus.sections[i] + 1u64 {
         out.push((2u64, heading_id(corpus, i, n), heading_text(corpus, i, n)))
-        if block_of(i, n) == .List { out.push((3u64, "details-of-step-$n", "Details of step $n")) }
+        if block_of(i, n) == .List { out.push((3u64, slug_of(list_heading(corpus, i, n)), list_heading(corpus, i, n))) }
     }
     out
 }
@@ -221,8 +221,8 @@ priv fn file_route(i: u64) -> str {
 priv fn wanted_links(corpus: Corpus, i: u64) -> Vec<WantedLink> {
     let total = corpus.titles.len()
     let out = [
-        WantedLink { text: "a page nearby", target: "${relative_nearby(i)}#step-1", kind: .InternalPage, route: .Some(file_route(nearby(i))) },
-        WantedLink { text: "the first step", target: "#step-1", kind: .Anchor },
+        WantedLink { text: "a page nearby", target: "${relative_nearby(i)}#${heading_id(corpus, nearby(i), 1u64)}", kind: .InternalPage, route: .Some(file_route(nearby(i))) },
+        WantedLink { text: "the first step", target: "#${heading_id(corpus, i, 1u64)}", kind: .Anchor },
         WantedLink { text: "the format", target: "https://example.com/format", kind: .External },
     ]
     if has_image(i) {
@@ -234,7 +234,7 @@ priv fn wanted_links(corpus: Corpus, i: u64) -> Vec<WantedLink> {
         let address = encoded(published_folder(to))
         let bare = if to == 0u64 { "/" } else { address[0u64..address.len() - 1u64].clone() }
         out.push(WantedLink {
-            text: link_text(corpus, i, n), target: section_target(i, n, total), kind: .InternalPage,
+            text: link_text(corpus, i, n), target: section_target(corpus, i, n), kind: .InternalPage,
             route: .Some(if n % 3u64 == 2u64 { bare } else { file_route(to) }),
             reference: if n % 3u64 == 2u64 { .Some("far-$n") } else { .None },
         })
@@ -296,7 +296,8 @@ priv fn compiled_problem(corpus: Corpus, i: u64, page: bdocs.compiler.CompiledPa
         let wanted = links[k]
         let link = page.links[k]
         let in_html = page.html[link.html_start..page.html.len()].starts_with("${wanted.target}\"")
-        let anchor: Option<str> = if wanted.target.ends_with("#step-1") { .Some("step-1") } else { .None }
+        let halves = wanted.target.split("#")
+        let anchor: Option<str> = if halves.len() == 2u64 { .Some(halves[1u64].clone()) } else { .None }
         let route: Option<str> = if link.resolved_route is .Some(r) { .Some(r.path.clone()) } else { .None }
         if link.target != wanted.target || link.text != wanted.text || link.kind != wanted.kind || link.is_image != (wanted.kind == .Asset) || !in_html
             || link.anchor != anchor || route != wanted.route || !in_block(source, link.span, "[${wanted.text}]") {

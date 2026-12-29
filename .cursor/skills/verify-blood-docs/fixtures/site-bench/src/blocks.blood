@@ -194,8 +194,8 @@ priv const TABLE_HTML: str = r#"<div class="bdocs-scroll"><table>
 </table></div>
 "#
 
-/// `@far` stands for the address of another page.
-priv const LIST: str = r#"### Details of step @n
+/// `@far` stands for the address of another page, and `@heading` for [[list_heading]].
+priv const LIST: str = r#"### @heading
 
 - Open the **settings** file of the @w1.
 - Change `size` to @n.
@@ -204,7 +204,7 @@ priv const LIST: str = r#"### Details of step @n
 
 "#
 
-priv const LIST_HTML: str = r#"<h3 id="details-of-step-@n">Details of step @n</h3>
+priv const LIST_HTML: str = r#"<h3 id="@id">@heading</h3>
 <ul>
 <li>Open the <strong>settings</strong> file of the @w1.</li>
 <li>Change <code>size</code> to @n.

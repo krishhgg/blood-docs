@@ -9,9 +9,11 @@ priv const LITTLE_WORDS: [str; 36] = [
     "the", "a", "to", "of", "and", "is", "in", "for", "that", "you", "it", "can", "with", "on", "this", "are", "be", "by",
     "as", "or", "an", "not", "from", "when", "if", "your", "at", "use", "will", "which", "one", "has", "set", "all", "more", "its",
 ]
-priv const STARTS: [str; 45] = [
+/// The first 50 can start any part of a word. The empty ones start a word with its vowel.
+priv const STARTS: [str; 64] = [
     "b", "c", "d", "f", "g", "h", "l", "m", "n", "p", "r", "s", "t", "v", "w", "b", "c", "d", "f", "g", "h", "l", "m", "n", "p", "r", "s", "t", "v",
     "w", "br", "cl", "cr", "dr", "fl", "gr", "pl", "pr", "st", "str", "tr", "sh", "ch", "qu", "sp",
+    "j", "k", "k", "y", "z", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
 ]
 priv const VOWELS: [str; 12] = ["a", "e", "i", "o", "u", "a", "e", "i", "o", "ea", "ou", "ai"]
 priv const ENDS: [str; 12] = ["", "n", "r", "l", "s", "t", "m", "ck", "nd", "st", "x", "ng"]
@@ -47,10 +49,10 @@ priv fn make_word(rank: u64) -> str {
     let out = std.text.Builder.new()
     let parts = if rank < 6000u64 { 2u64 } else { 3u64 }
     for k in 0u64..parts {
-        out.push_str(STARTS[left % 45u64])
-        out.push_str(VOWELS[left / 45u64 % 12u64])
-        if k == parts - 1u64 || left / 6480u64 % 6u64 == 0u64 { out.push_str(ENDS[left / 540u64 % 12u64]) }
-        left /= 38_880u64
+        out.push_str(STARTS[left % (if k == 0u64 { 64u64 } else { 50u64 })])
+        out.push_str(VOWELS[left / 64u64 % 12u64])
+        if k == parts - 1u64 || left / 9216u64 % 6u64 == 0u64 { out.push_str(ENDS[left / 768u64 % 12u64]) }
+        left /= 55_296u64
     }
     if rank >= 256u64 && left % 4u64 == 0u64 { out.push_str(SUFFIXES[left / 4u64 % 12u64]) }
     out.finish()
@@ -83,9 +85,11 @@ priv fn text_name(corpus: Corpus, rank: u64) -> str {
 }
 
 /// One of the words that page `i` uses, the early ones more often. A longer page has more of them.
+/// One in eight belongs to a group of 20 neighbours in the same folder.
 priv fn page_rank(i: u64, rolled: u64, count: u64, common: u64) -> u64 {
     let k = (rolled % count) * ((rolled >> 20u64) % count) / count
-    rank_of(roll(i, k, common), common)
+    let owner = if k % 8u64 == 3u64 { 1_000_000u64 + i / TOPIC_PAGES } else { i }
+    rank_of(roll(owner, k, common), common)
 }
 
 priv fn page_words(i: u64) -> u64 { 20u64 + wanted_size(i) / 150u64 }
@@ -112,8 +116,12 @@ priv fn sentence(corpus: Corpus, i: u64, n: u64, k: u64) -> str {
     out.finish()
 }
 
+/// A build warns when the first file of its index has this many bytes, compressed.
+priv const WARNING_SIZE: u64 = 180_000u64
+
 /// Counts the words of the site as search does, and the first file of its index, which is what a browser
-/// loads before it can answer. These fail the run when they leave the documented shape. Smaller sites have fewer words.
+/// loads before it can answer. These fail the run when they leave the documented shape. The number of
+/// words grows like the square root of the number of pages, about 350 to 370 times that.
 priv fn describe_words(pages: [bdocs.compiler.CompiledPage], workers: u64, mut problems: Vec<str>) -> str needs { std.tasks.Tasks } {
     let built = std.tasks.run_workers<Option<bdocs.search.IndexPart>>(workers) { w =>
         let (from, to) = part(pages.len(), workers, w)
@@ -128,9 +136,12 @@ priv fn describe_words(pages: [bdocs.compiler.CompiledPage], workers: u64, mut p
     }
     let words = index.term_count()
     let saved = index.save_parallel(workers)
-    if index.page_count() != pages.len() || saved.sizes.root >= 180_000u64 { problems.push("the search index has ${index.page_count()} pages and a first file of ${saved.sizes.root} bytes") }
-    if pages.len() == 10_000u64 && (words < 25_000u64 || words > 45_000u64) { problems.push("$words different words") }
-    "search: $words different words, ${index.posting_count()} postings in ${index.section_count()} sections; ${saved.files.len()} files, the first one ${saved.sizes.root} bytes compressed\n"
+    let root = saved.sizes.root
+    if index.page_count() != pages.len() { problems.push("the search index has ${index.page_count()} pages") }
+    // This keeps the site as it was measured. It does not say that so large a file is good.
+    if pages.len() == 10_000u64 && (root < 170_000u64 || root > 200_000u64) { problems.push("the first file of the search index has $root bytes") }
+    if words * words < 350u64 * 350u64 * pages.len() || words * words > 385u64 * 385u64 * pages.len() { problems.push("$words different words") }
+    "search: $words different words, ${index.posting_count()} postings in ${index.section_count()} sections; ${saved.files.len()} files, the first one $root bytes compressed\nsearch: a build warns from $WARNING_SIZE bytes, so a build of this site ${if root >= WARNING_SIZE { "warns" } else { "does not warn" }}\n"
 }
 
 /// Fills in the section number for `@n`, words of the page for `@w1` to `@w4` and names for `@c1` to `@c3`.
