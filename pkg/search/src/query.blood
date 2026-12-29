@@ -147,7 +147,7 @@ priv fn scoped_count(core: Core, v: View, term: u64, enough: u32) -> u32 {
     }
     if core.scopes.len() == 1u64 {
         let count = core.counts[term]
-        return if count == 0u32 { 0u32 } else { std.num.min<u32>(SCOPE_FLOORS[scope_step(count)], enough) }
+        return if count == 0u32 || !v.allowed[0] { 0u32 } else { std.num.min<u32>(SCOPE_FLOORS[scope_step(count)], enough) }
     }
     let counts = Vec.filled<u32>(core.scopes.len(), 0u32)
     for posting in core_postings(core, term) {
@@ -438,7 +438,7 @@ priv fn unspaced_group(core: Core, v: View, tokens: Tokens, from: u64, to: u64) 
         let at: u64 = 0u64
         let a = next_scalar(word, mut at)
         let b = if at < word.len() { next_scalar(word, mut at) } else { a }
-        hangul = hangul && a >= 0xAC00u32
+        hangul = hangul && a >= 0xAC00u32 && a <= 0xD7A3u32
         if tokens.list[i].kind == .Tail && to - from > 1u64 { continue }
         let part: Vec<Candidate> = []
         if tokens.list[i].kind == .Tail {

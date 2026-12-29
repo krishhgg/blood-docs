@@ -78,6 +78,119 @@ test "edits and joined parts leave the postings of a full rebuild" {
     }
 }
 
+/// Compare every number the index keeps along the way with a full count.
+priv fn check_counters(index: Index) {
+    let c = index.core
+    let words = terms_len(c.terms)
+    assert c.counts.len() == words && c.order.len() == words && c.masks.len() == words && c.chars.len() == words
+    let unused: u64 = 0u64
+    for t in 0u64..words {
+        if c.counts[t] == 0u32 { unused += 1u64 }
+        assert c.own[t] == NONE || c.lists[c.own[t].to_u64()].len() == c.counts[t].to_u64()
+        for posting in core_postings(c, t) { assert c.docs[c.section_doc[(posting >> SECTION_SHIFT).to_u64()].to_u64()].count > 0u32 }
+    }
+    assert index.unused_terms == unused
+
+    let owner = Vec.filled<u32>(c.norms.len(), NONE)
+    let sections = Vec.filled<u64>(c.scopes.len(), 0u64)
+    let lengths = Vec.filled<u64>(c.scopes.len(), 0u64)
+    let free: u64 = 0u64
+    for d in 0u64..c.docs.len() {
+        if c.docs[d].count == 0u32 {
+            free += 1u64
+            assert index.free_docs.contains(d.to_u32())
+            continue
+        }
+        let r = std.bytes.Reader.new(c.docs[d].meta.view_of())
+        assert index.slots.get_cloned(read_text(mut r) ?? "") == .Some(d.to_u32())
+        for s in c.docs[d].base.to_u64()..(c.docs[d].base + c.docs[d].count).to_u64() {
+            assert owner[s] == NONE && c.section_doc[s] == d.to_u32() && c.section_scope[s] == c.docs[d].scope
+            owner[s] = d.to_u32()
+            sections[c.docs[d].scope.to_u64()] += 1u64
+            lengths[c.docs[d].scope.to_u64()] += LENGTH_STEPS[(c.norms[s] & 15u8).to_u64()]
+        }
+    }
+    assert index.free_docs.len() == free && index.slots.len() == c.docs.len() - free
+    for i in 0u64..c.scopes.len() { assert c.scopes[i].sections == sections[i] && c.scopes[i].length == lengths[i] }
+    for (base, count) in index.free_sections {
+        for s in base.to_u64()..(base + count).to_u64() {
+            assert owner[s] == NONE
+            owner[s] = NONE - 1u32
+        }
+    }
+    assert !owner.contains(NONE)
+}
+
+test "every counter matches a full count after each edit" {
+    let words = WORDS.split(" ")
+    verify.property(seed: 11u64, trials: 200u64) { mut t =>
+        let docs: Vec<SearchDocument> = []
+        for _ in 0u64..t.pick(8u64) { docs.push(random_doc(mut t, words.view_of())) }
+        let half = t.pick(docs.len() + 1u64)
+        let first = IndexPart.build(docs.view_of()[0u64..half]) ?? return false
+        let second = IndexPart.build(docs.view_of()[half..docs.len()]) ?? return false
+        let index = Index.from_parts([first, second]) ?? return false
+        check_counters(index)
+        for _ in 0u64..t.pick(20u64) {
+            match t.pick(6u64) {
+                0u64 => compact(mut index),
+                1u64 => { let _ = index.remove("page-${t.pick(9u64)}") },
+                _ => { index.put(random_doc(mut t, words.view_of())) ?? return false },
+            }
+            check_counters(index)
+        }
+        true
+    }
+}
+
+test "a stopword from body text may move into a title, heading or code block" {
+    let first = SearchDocument { page_id: "a", route: "/a", title: "Intro", sections: [SearchSection { heading_id: "x", heading: "Start", level: 2u32, body: "the quick fox and our dog" }] }
+    let index = Index.build([first])?
+    check_counters(index)
+    index.put(SearchDocument { page_id: "b", route: "/b", title: "The Guide" })?
+    index.put(SearchDocument { page_id: "c", route: "/c", sections: [SearchSection { heading: "And then", level: 2u32, code: "our" }] })?
+    check_counters(index)
+    assert dump(index).contains("the: b/")
+}
+
+test "a rewrite is paid for by the postings that changed" {
+    let shared = ""
+    for w in 0u64..300u64 { shared.push("shared$w ") }
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..600u64 { docs.push(SearchDocument { page_id: "p$i", route: "/p", title: "Page", description: shared.clone() }) }
+    let index = Index.build(docs.view_of())?
+    let many = ""
+    for w in 0u64..1_500u64 { many.push("once$w ") }
+    // Each round adds 1,500 words to one page and takes them away, about 3,600 changes. A rewrite copies 180,000 entries.
+    let rewrites: u64 = 0u64
+    for _ in 0u64..32u64 {
+        for text in [many.clone(), "nothing"] {
+            let before = index.changes
+            index.put(SearchDocument { page_id: "p7", route: "/p", title: "Page", description: text.clone() })?
+            if index.changes < before { rewrites += 1u64 }
+            assert index.unused_terms <= 1_024u64 + index.term_count() + index.changes
+        }
+    }
+    assert rewrites > 0u64 && rewrites <= 11u64
+    check_counters(index)
+}
+
+test "a rewrite gives back page slots and scopes" {
+    // The pages share their words and leave from the end, so only slots and scopes stay behind.
+    let index = Index.new()
+    for i in 0u64..3_000u64 { index.put(SearchDocument { page_id: "p$i", route: "/p", title: "Page", version: "${i % 1_500u64}" })? }
+    for i in 0u64..3_000u64 { index.put(SearchDocument { page_id: "p$i", route: "/p", title: "Page", version: "0" })? }
+    assert index.core.docs.len() == 3_000u64 && index.core.scopes.len() <= SPARE + 2u64
+    for i in 1u64..3_000u64 { assert index.remove("p${3_000u64 - i}") }
+    assert index.core.docs.len() <= SPARE + 2u64
+    compact(mut index)
+    check_counters(index)
+    assert index.core.docs.len() == 1u64 && index.core.scopes.len() == 1u64 && index.free_docs.is_empty()
+    assert dump(index) == dump(Index.build([SearchDocument { page_id: "p0", route: "/p", title: "Page", version: "0" }])?)
+    index.put(SearchDocument { page_id: "p0", route: "/p", title: "Again", version: "v1" })?
+    assert index.page_count() == 1u64
+}
+
 test "postings count each field and hidden pages leave nothing behind" {
     let page = SearchDocument {
         page_id: "a", route: "/a", title: "Cache",
