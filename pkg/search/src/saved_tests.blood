@@ -152,6 +152,11 @@ test "a root file that contradicts itself is refused" {
         let two: [u8] = [2u8, 0u8, 0u8, 1u8, 97u8, 0u8, 2u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, step, 1u8, number, 0u8, 1u8, 1u8]
         assert ((try SearchReader.open(forged_root(two).view_of())) is .Ok(_)) == ok
     }
+    // One section in each scope makes two, which is step 2.
+    for (step, ok) in [(0u8, false), (1u8, false), (2u8, true), (3u8, false), (23u8, false), (255u8, false)] {
+        let both: [u8] = [2u8, 0u8, 0u8, 1u8, 97u8, 0u8, 2u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, step, 2u8, 0u8, 3u8, 0u8, 1u8, 1u8]
+        assert ((try SearchReader.open(forged_root(both).view_of())) is .Ok(_)) == ok
+    }
 }
 
 test "numbers have one spelling" {
