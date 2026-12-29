@@ -250,7 +250,7 @@ priv fn read_counts(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
     let floors: Vec<u32> = []
     for _ in 0u64..read_count(mut r)? {
         let step = r.u8()?
-        if !is_possible(step, c.norms.len()) { return .None }
+        if step == 0u8 || step > MAX_COUNT_STEP { return .None }
         let set: Vec<(u32, u32)> = []
         // The least and the most sections that these scopes can mean together.
         let least: u64 = 0u64
@@ -267,7 +267,7 @@ priv fn read_counts(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
             least += count.to_u64()
             most += if at + 1u64 < SCOPE_FLOORS.len() { std.num.min<u64>(SCOPE_FLOORS[at + 1u64].to_u64() - 1u64, sections) } else { sections }
         }
-        // The word's own step has to allow the sum of its scopes.
+        // The word's own step has to allow the sum of its scopes, which can't exceed their sections.
         let floor = count_floor(step)
         if least > 2u64 * floor.to_u64() - 1u64 || most < floor.to_u64() { return .None }
         c.scope_sets.push(move set)
@@ -281,11 +281,6 @@ priv fn read_counts(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
         c.term_scopes.push(id.to_u32())
     }
     .Some(())
-}
-
-/// Whether some count with this step fits among so many sections.
-priv fn is_possible(step: u8, sections: u64) -> bool {
-    step > 0u8 && step <= MAX_COUNT_STEP && count_floor(step).to_u64() <= sections
 }
 
 /// The number of postings, then each as `gap * 2 + more`. Most say "once, in the body", and
