@@ -186,16 +186,25 @@ priv fn prose(i: u64, n: u64) -> str {
     std.text.join(words, " ")
 }
 
-/// A section's Markdown. Its link climbs out of the folder, starts at the root or uses a reference.
+/// Where a section's link leads, as its author writes it: out of the folder, from the root, or, for
+/// a link that uses a reference, to the published address.
+priv fn section_target(i: u64, n: u64, total: u64) -> str {
+    let to = distant(i, n, total)
+    match n % 3u64 {
+        0u64 => "${std.text.repeat("../", page_folder(i).split("/").len() - 1u64)}${page_path(to)}",
+        1u64 => "/${page_path(to)}#step-1",
+        _ => published_folder(to),
+    }
+}
+
+/// The page that a list links to.
+priv fn list_target(i: u64, n: u64, total: u64) -> str { "/${page_path(distant(i, n + 1u64, total))}" }
+
+/// A section's Markdown.
 priv fn section(corpus: Corpus, i: u64, n: u64) -> str {
     let total = corpus.titles.len()
     let to = distant(i, n, total)
-    let up = std.text.repeat("../", page_folder(i).split("/").len() - 1u64)
-    let link = match n % 3u64 {
-        0u64 => "[page $to]($up${page_path(to)})",
-        1u64 => "[page $to](/${page_path(to)}#step-1)",
-        _ => "[page $to][far-$n]",
-    }
+    let link = if n % 3u64 == 2u64 { "[page $to][far-$n]" } else { "[page $to](${section_target(i, n, total)})" }
     let heading = heading_text(n).replace("limit-$n", "`limit-$n`")
     let out = std.text.Builder.new()
     out.push_str("## $heading\n\nNote $i.$n, revision ${corpus.revisions[i]}. See $link. ${prose(i, n)}\n\n")
@@ -205,10 +214,10 @@ priv fn section(corpus: Corpus, i: u64, n: u64) -> str {
             out.push_str("```${fill(code.info, i, n)}\n${fill(code.text, i, n)}```\n\n")
         },
         .Table => out.push_str(fill(TABLE, i, n)),
-        .List => out.push_str(fill(LIST, i, n).replace("@far", "/${page_path(distant(i, n + 1u64, total))}")),
+        .List => out.push_str(fill(LIST, i, n).replace("@far", list_target(i, n, total))),
         .Quote => out.push_str(QUOTE),
     }
-    if n % 3u64 == 2u64 { out.push_str("[far-$n]: ${published_folder(to)}\n\n") }
+    if n % 3u64 == 2u64 { out.push_str("[far-$n]: ${section_target(i, n, total)}\n\n") }
     out.finish()
 }
 

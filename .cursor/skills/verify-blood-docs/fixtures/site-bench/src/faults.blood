@@ -1,0 +1,283 @@
+/// Proofs that a stage does its work on every page. Each one breaks or changes something on all
+/// pages at once and works out from the corpus what the stage must then say.
+namespace bdocs.site_bench
+
+/// Compiles other sources for all pages.
+priv fn summarize(sources: [str], options: bdocs.compiler.CompileOptions, workers: u64) -> Vec<bdocs.site.PageSummary> needs { std.tasks.Tasks } {
+    let parts = std.tasks.run_workers<Vec<bdocs.site.PageSummary>>(workers) { w =>
+        let (from, to) = part(sources.len(), workers, w)
+        let compiler = bdocs.compiler.MarkdownCompiler.new()
+        [bdocs.site.PageSummary.from_page(compiler.compile_page(page_path(i), sources[i], options)) for i in from..to]
+    }
+    let all: Vec<bdocs.site.PageSummary> = []
+    for some in move parts {
+        for summary in move some { all.push(summary) }
+    }
+    all
+}
+
+/// The first place where two lists differ, or nothing.
+priv fn list_difference(found: [str], wanted: [str]) -> Option<str> {
+    for k in 0u64..std.num.max<u64>(found.len(), wanted.len()) {
+        let left = if k < found.len() { found[k].clone() } else { "nothing" }
+        let right = if k < wanted.len() { wanted[k].clone() } else { "nothing" }
+        if left != right { return .Some("found $left, expected $right") }
+    }
+    .None
+}
+
+/// Page `i` with every link and image pointing at something that is not there. The external link
+/// stays, because nobody follows it.
+priv fn broken_source(corpus: Corpus, i: u64) -> str {
+    corpus.sources[i].replace("#step-1)", "#gone-1)").replace(".md)", "-gone.md)").replace(".svg)", "-gone.svg)").replace("]: /", "]: /gone/")
+}
+
+/// Columns count characters and not bytes.
+priv fn characters(text: view str) -> u64 {
+    let count = 0u64
+    for _ in text.chars() { count += 1u64 }
+    count
+}
+
+/// The issues that [[broken_source]] must lead to: one per link, in order, where its target stands.
+/// A link that uses a reference counts from the start of its paragraph.
+priv fn broken_links(corpus: Corpus, i: u64, source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let links = wanted_links(corpus, i)
+    let k = 0u64
+    let number = 0u64
+    for line in source.split("\n") {
+        number += 1u64
+        let at = 0u64
+        while k < links.len() {
+            let link = links[k]
+            let (code, target) = if link.target.ends_with("#step-1") {
+                ("BROKEN_ANCHOR", link.target.replace("#step-1", "#gone-1"))
+            } else if link.kind == .Asset {
+                ("MISSING_ASSET", link.target.replace(".svg", "-gone.svg"))
+            } else if link.reference.is_some() {
+                ("BROKEN_LINK", "/gone${link.target}")
+            } else {
+                ("BROKEN_LINK", link.target.replace(".md", "-gone.md"))
+            }
+            let written = if link.reference is .Some(name) { "[${link.text}][$name]" } else { "[${link.text}]($target)" }
+            if link.kind == .External { written = "[${link.text}](${link.target})" }
+            let rest = line[at..line.len()]
+            let skipped = rest.find(written) ?? rest.len()
+            if skipped == rest.len() { break }
+            let column = if link.reference.is_some() { 1u64 } else { characters(line[0u64..at + skipped + link.text.len() + 3u64]) + 1u64 }
+            at += skipped + written.len()
+            k += 1u64
+            if link.kind != .External { out.push("BD_SITE_$code ${page_path(i)}:$number:$column '$target'") }
+        }
+    }
+    if k < links.len() { out.push("a page without a link to '${links[k].target}'") }
+    out
+}
+
+/// Breaks every link of every page. The check must report each one, and so must the timed count.
+priv fn check_links(corpus: Corpus, workers: u64, mut problems: Vec<str>) needs { std.tasks.Tasks } {
+    let total = corpus.sources.len()
+    let sources = [broken_source(corpus, i) for i in 0u64..total]
+    let plan = bdocs.site.Plan.new(corpus.config, summarize(sources.view_of(), compile_options(), workers), corpus.images.view_of())
+    if !plan.issues.is_empty() { problems.push("${plan.issues.len()} issues before the links are checked") }
+    let parts = std.tasks.run_workers<(u64, Vec<str>)>(workers) { w =>
+        let (from, to) = part(total, workers, w)
+        let count = 0u64
+        let wrong: Vec<str> = []
+        for i in from..to {
+            let wanted = broken_links(corpus, i, sources[i])
+            let locator = bdocs.site.Locator.new()
+            let found: Vec<str> = []
+            for issue in plan.link_issues(i) {
+                let at = locator.locate(issue, sources[i])
+                let parts = at.message.split("'")
+                found.push("${at.code} ${at.file}:${at.line}:${at.col} '${parts[1u64]}'${if issue.is_error() { "" } else { " as a warning" }}")
+            }
+            count += wanted.len()
+            if list_difference(found.view_of(), wanted.view_of()) is .Some(text) { wrong.push("page $i, $text") }
+        }
+        (count, wrong)
+    }
+    let wanted = 0u64
+    for (count, wrong) in parts {
+        wanted += count
+        for text in wrong { problems.push(text.clone()) }
+    }
+    let counted = count_issues(plan, workers)
+    if counted != wanted { problems.push("the timed check counts $counted broken links, expected $wanted") }
+}
+
+priv fn locate_issue(issue: bdocs.site.Issue, sources: [str]) -> str {
+    let at = if issue.page is .Some(p) { issue.locate(sources[p]) } else { issue.diagnostic.clone() }
+    "${at.code} ${at.file}:${at.line}:${at.col}${if issue.is_error() { "" } else { " as a warning" }}"
+}
+
+/// Makes every page collide, first with another page and then with a file.
+priv fn check_collisions(corpus: Corpus, build: Build, workers: u64, mut problems: Vec<str>) needs { std.tasks.Tasks } {
+    let total = corpus.sources.len()
+    // Every odd page takes the address of the page before it, in capitals and with accents apart.
+    let sources: Vec<str> = []
+    let wanted: Vec<str> = []
+    for i in 0u64..total {
+        if i % 2u64 == 0u64 {
+            sources.push("---\ntitle: Page\n---\n")
+            continue
+        }
+        let taken = std.text.ascii_upper_str("/${page_folder(i - 1u64)}${if slot_of(i - 1u64) == 0u64 { "" } else { page_stem(i - 1u64) }}").replace("é", "e\u{301}")
+        sources.push("---\ntitle: Page\nslug: $taken\n---\n")
+        wanted.push("BD_SITE_OUTPUT_COLLISION ${page_path(i)}:3:1")
+    }
+    let plan = bdocs.site.Plan.new(corpus.config, summarize(sources.view_of(), compile_options(), workers), corpus.images.view_of())
+    if list_difference([locate_issue(issue, sources.view_of()) for issue in plan.issues].view_of(), wanted.view_of()) is .Some(text) { problems.push("two pages, $text") }
+
+    // Now a file has the name of each page's folder, so it is in the way of that page, of every page
+    // below it and of the files below it.
+    let files: Vec<str> = []
+    let names = Map.new<str, u64>()
+    for i in 1u64..total {
+        let folder = published_folder(i)
+        let name = folder[1u64..folder.len() - 1u64].clone()
+        names.insert(name.clone(), i)
+        files.push(name)
+    }
+    wanted.clear()
+    for i in 0u64..total {
+        // A page is blamed at its slug, or else as a whole.
+        let line = if has_slug(i) { (corpus.sources[i].split("\nslug: ")[0u64]).split("\n").len() + 1u64 } else { 1u64 }
+        for _ in blocked_by(names, "${published_folder(i)}index.html") { wanted.push("BD_SITE_OUTPUT_COLLISION ${page_path(i)}:$line:1") }
+    }
+    for file in files {
+        for other in blocked_by(names, "/$file") { wanted.push("BD_SITE_OUTPUT_COLLISION $other:0:0") }
+    }
+    let blocked = bdocs.site.Plan.new(corpus.config, build.plan.summaries.clone(), files.view_of())
+    if list_difference([locate_issue(issue, corpus.sources.view_of()) for issue in blocked.issues].view_of(), wanted.view_of()) is .Some(text) { problems.push("a page and a file, $text") }
+}
+
+/// Puts a script on every page, which needs raw HTML. No page may then be published.
+priv fn check_scripts(corpus: Corpus, workers: u64, mut problems: Vec<str>) needs { std.tasks.Tasks } {
+    let options = compile_options()
+    options.allow_raw_html = true
+    let sources = ["$source\n<script>1</script>\n" for source in corpus.sources]
+    let plan = bdocs.site.Plan.new(corpus.config, summarize(sources.view_of(), options, workers), corpus.images.view_of())
+    let found = [locate_issue(issue, sources.view_of()) for issue in plan.issues]
+    let wanted = ["BD_SITE_PAGE_INCOMPLETE ${page_path(i)}:1:1" for i in 0u64..sources.len()]
+    if list_difference(found.view_of(), wanted.view_of()) is .Some(text) { problems.push(text) }
+}
+
+/// Which of the files `names` stand where `path` needs a folder, outermost first.
+priv fn blocked_by(names: Map<str, u64>, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = path.split("/")
+    let folder = ""
+    for k in 1u64..parts.len() - 1u64 {
+        folder = if k == 1u64 { parts[k].clone() } else { "$folder/${parts[k]}" }
+        if names.contains(folder) { out.push(folder.clone()) }
+    }
+    out
+}
+
+priv fn flip_outlines(mut corpus: Corpus) {
+    for i in 0u64..corpus.sources.len() {
+        corpus.outlines[i] = !corpus.outlines[i]
+        rewrite(mut corpus, i)
+    }
+}
+
+/// Hides or shows the outline of every page. That changes each page but not its compiled HTML, so
+/// every key must change by itself. Leaves the corpus as it was.
+priv fn check_own_keys(mut corpus: Corpus, build: Build, hashes: Vec<bdocs.core.ContentHash>, workers: u64, mut problems: Vec<str>) needs { std.tasks.Tasks } {
+    let total = corpus.sources.len()
+    flip_outlines(mut corpus)
+    let (other, _) = clean_build(corpus, workers)
+    let stale = [i for i in 0u64..total if other.keys[i] != build.keys[i]]
+    let after = hashes.clone()
+    let changed = check_edit(corpus, other, mut after, stale.view_of(), workers, mut problems)
+    if changed != total { problems.push("$changed pages have new content, expected all") }
+    flip_outlines(mut corpus)
+}
+
+/// A change to one page or file that other pages show.
+@derive(Copy, Eq)
+priv enum Change { Title, Address, Order, Image, EditLink }
+
+/// Makes one change at a time and looks at pages which show it but whose own source is the same.
+/// When their HTML changes, their keys must too. A site of 1,000 pages tries every page. A larger
+/// one tries fewer, spread over the site, because each try plans the whole site again.
+priv fn check_shared_keys(corpus: Corpus, build: Build, workers: u64, mut problems: Vec<str>) needs { std.tasks.Tasks } {
+    let total = corpus.sources.len()
+    let step = (total / SIZE_CYCLE) * (total / SIZE_CYCLE)
+    let tries: Vec<(Change, u64)> = [(.EditLink, 0u64)]
+    let from = 0u64
+    while from < total {
+        let i = from + from / step % step
+        if i < total {
+            tries.push((.Title, i))
+            tries.push((.Address, i))
+            // The home page comes first wherever it asks to be.
+            if i != 0u64 { tries.push((.Order, i)) }
+        }
+        from += step
+    }
+    for n in 0u64..IMAGES {
+        if has_image(n) { tries.push((.Image, n)) }
+    }
+    let parts = std.tasks.run_workers<Vec<str>>(workers) { w =>
+        let wrong: Vec<str> = []
+        let summaries = build.plan.summaries.clone()
+        let out = html.Buffer.new()
+        for k in 0u64..tries.len() {
+            if k % workers != w { continue }
+            let (change, i) = tries[k]
+            let config = corpus.config.clone()
+            let images = corpus.images.clone()
+            let kept = summaries[i].clone()
+            let shown_on: Vec<u64> = []
+            match change {
+                .EditLink => {
+                    config.nav.edit_link_base = .Some("https://example.com/other")
+                    shown_on.push(i)
+                },
+                .Image => {
+                    images[i] = "img/moved.svg"
+                    shown_on.push(i)
+                },
+                .Title => { summaries[i].title = "Another title" },
+                .Address => { summaries[i].slug = .Some("/moved/$i") },
+                // The first entry of a folder becomes the last, and any other the first.
+                .Order => { summaries[i].sidebar_position = .Some(if slot_of(i) + 1u64 == folder_size(i) { 100_000i64 } else { -1i64 }) },
+            }
+            if change is .Title | .Address | .Order {
+                if corpus.prev[i] is .Some(page) { shown_on.push(page) }
+                if corpus.next[i] is .Some(page) { shown_on.push(page) }
+            }
+            let plan = bdocs.site.Plan.new(config, move summaries, images.view_of())
+            let changed = false
+            for page in shown_on {
+                build.plan.render_page(page, build.pages[page], mut out)
+                let before = out.to_str()
+                plan.render_page(page, build.pages[page], mut out)
+                if out.to_str() == before { continue }
+                changed = true
+                if plan.page_key(page) == build.keys[page] { wrong.push("page $page changed with ${change_name(change)} $i but kept its key") }
+            }
+            if !changed { wrong.push("no page shows ${change_name(change)} $i") }
+            summaries = std.mem.take(mut plan.summaries)
+            summaries[i] = kept
+        }
+        wrong
+    }
+    for wrong in parts {
+        for text in wrong { problems.push(text.clone()) }
+    }
+}
+
+priv fn change_name(change: Change) -> str {
+    match change {
+        .Title => "the title of page",
+        .Address => "the address of page",
+        .Order => "the place of page",
+        .Image => "image",
+        .EditLink => "the edit link of page",
+    }
+}
