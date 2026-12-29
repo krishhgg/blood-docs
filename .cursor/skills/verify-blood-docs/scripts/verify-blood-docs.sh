@@ -123,19 +123,19 @@ cmd_doctor() {
 
   local ver_out cli_help bench_help
   ver_out="$(cd -- "${SCRATCH_DIR}" && "${cli_bin}" --version)"
-  if ! printf '%s\n' "${ver_out}" | grep -Eq '^blood-docs [0-9]+\.[0-9]+\.[0-9]+'; then
+  if ! grep -Eq '^blood-docs [0-9]+\.[0-9]+\.[0-9]+' <<<"${ver_out}"; then
     echo "error: unexpected blood-docs --version output: ${ver_out}" >&2
     exit 1
   fi
 
   cli_help="$(cd -- "${SCRATCH_DIR}" && "${cli_bin}" --help)"
-  if ! printf '%s\n' "${cli_help}" | grep -Fq 'Usage: blood-docs'; then
+  if ! grep -Fq 'Usage: blood-docs' <<<"${cli_help}"; then
     echo "error: unexpected blood-docs --help output" >&2
     exit 1
   fi
 
   bench_help="$(cd -- "${SCRATCH_DIR}" && "${bench_bin}" --help)"
-  if ! printf '%s\n' "${bench_help}" | grep -Fq 'Usage: bdocs-bench'; then
+  if ! grep -Fq 'Usage: bdocs-bench' <<<"${bench_help}"; then
     echo "error: unexpected bdocs-bench --help output" >&2
     exit 1
   fi

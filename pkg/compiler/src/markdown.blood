@@ -8,7 +8,7 @@ priv const MAX_RAW_HTML_OPEN_DEPTH: u64 = 128u64
 priv enum CloseTag {
     Blockquote, Ul, Ol, Li, P,
     H1, H2, H3, H4, H5, H6,
-    PreCode, Table, Thead, Tbody, Tr, Th, Td,
+    PreCode, FigureCode, Table, Thead, Tbody, Tr, Th, Td,
     Em, Strong, Del, A, Code,
 }
 
@@ -26,6 +26,7 @@ priv fn CloseTag.closing_str(tag: CloseTag) -> str {
         .H5 => "</h5>\n",
         .H6 => "</h6>\n",
         .PreCode => "</code></pre>\n",
+        .FigureCode => "</code></pre></figure>\n",
         .Table => "</table>\n",
         .Thead => "</thead>\n",
         .Tbody => "</tbody>\n",
@@ -105,6 +106,7 @@ priv struct RenderScratch {
     priv tmp_buf: std.bytes.Bytes,
     priv dec_buf: std.bytes.Bytes,
     priv cell_spans: Vec<md.Span>,
+    priv code_spans: Vec<syntax.Span>,
     priv open_tags: Vec<CloseTag>,
     priv link_stack: Vec<bool>,
     priv pending_close_bytes: u64,
@@ -139,6 +141,7 @@ priv fn RenderScratch.new() -> RenderScratch {
         tmp_buf: std.bytes.Bytes.new(),
         dec_buf: std.bytes.Bytes.new(),
         cell_spans: [],
+        code_spans: [],
         open_tags: [],
         link_stack: [],
         pending_close_bytes: 0u64,
@@ -174,6 +177,7 @@ priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.tmp_buf.clear()
     s.dec_buf.clear()
     s.cell_spans.clear()
+    s.code_spans.clear()
     s.open_tags.clear()
     s.link_stack.clear()
     s.pending_close_bytes = 0u64
@@ -379,15 +383,9 @@ priv fn push_raw_to_html_buf(mut buf: html.Buffer, raw: [u8]) {
     }
 }
 
-priv fn extract_sanitized_code_lang(
-    info: [u8],
-    mut tmp: std.bytes.Bytes,
-    mut dec: std.bytes.Bytes,
-) -> str {
+// Resolve backslash escapes and entities from an info string into `dec`.
+priv fn decode_info_text(info: [u8], mut tmp: std.bytes.Bytes, mut dec: std.bytes.Bytes) {
     let len = info.len()
-    if len == 0u64 {
-        return ""
-    }
     dec.clear()
     if std.bytes.find_byte2(info, 0u64, len, '\\', '&') == len {
         dec.push_bytes(info)
@@ -412,7 +410,17 @@ priv fn extract_sanitized_code_lang(
             tmp.clear()
         }
     }
+}
 
+priv fn extract_sanitized_code_lang(
+    info: [u8],
+    mut tmp: std.bytes.Bytes,
+    mut dec: std.bytes.Bytes,
+) -> str {
+    if info.len() == 0u64 {
+        return ""
+    }
+    decode_info_text(info, mut tmp, mut dec)
     let decoded = dec.view_of()
     let dlen = decoded.len()
     let st: u64 = 0u64
@@ -1070,6 +1078,80 @@ priv fn write_autolink(mut s: RenderScratch, href_prefix: str, text: [u8], max_o
     true
 }
 
+// Open the figure, caption and code tags as one write so a limit never splits them.
+priv fn open_highlighted_code(mut s: RenderScratch, meta: FenceMeta, numbered: bool, max_out: u64) -> bool {
+    if s.output_truncated {
+        return false
+    }
+    let close: CloseTag = if meta.title.is_empty() { .PreCode } else { .FigureCode }
+    let close_len = close.closing_len()
+    if meta.title.len() + meta.language.len() + close_len > remaining_budget(s, max_out) {
+        trigger_output_limit(mut s)
+        return false
+    }
+    let mark = s.html_buf.mark()
+    if !meta.title.is_empty() {
+        s.html_buf.raw_trusted("<figure class=\"bdocs-figure\"><figcaption>")
+        push_escaped_to_html_buf(mut s.html_buf, meta.title)
+        s.html_buf.raw_trusted("</figcaption>")
+    }
+    s.html_buf.raw_trusted(if numbered { "<pre class=\"bdocs-code bdocs-numbered\"><code" } else { "<pre class=\"bdocs-code\"><code" })
+    if !meta.language.is_empty() {
+        s.html_buf.raw_trusted(" class=\"language-")
+        s.html_buf.text(meta.language)
+        s.html_buf.raw_trusted("\"")
+    }
+    s.html_buf.raw_trusted(">")
+    if s.html_buf.len() + s.pending_close_bytes + close_len > max_out {
+        rollback_on_overflow(mut s, mark)
+        return false
+    }
+    s.open_tags.push(close)
+    s.pending_close_bytes += close_len
+    true
+}
+
+// Tokens and line wrappers are one write. Running out of space in the middle leaves an
+// empty block or the last clean boundary, exactly like a plain block, never half a span.
+priv fn write_highlighted(mut s: RenderScratch, raw: [u8], meta: FenceMeta, numbered: bool, max_out: u64) -> bool {
+    if s.output_truncated {
+        return false
+    }
+    if raw.len() > remaining_budget(s, max_out) {
+        trigger_output_limit(mut s)
+        return false
+    }
+    let code = if std.bytes.find_byte(raw, 0u64, raw.len(), 0u8) == raw.len() {
+        std.text.from_utf8_lossy(raw)
+    } else {
+        s.tmp_buf.clear()
+        append_bytes_no_nul(mut s.tmp_buf, raw)
+        std.text.from_utf8_lossy(s.tmp_buf.view_of())
+    }
+    let mark = s.html_buf.mark()
+    let max_len = max_out - s.pending_close_bytes
+    if !write_highlighted_code(mut s.html_buf, mut s.code_spans, code, meta, numbered, max_len) {
+        rollback_on_overflow(mut s, mark)
+        return false
+    }
+    true
+}
+
+priv fn render_highlighted_block(mut s: RenderScratch, raw: [u8], meta: FenceMeta, options: CompileOptions) {
+    let max_out = options.limits.max_output_bytes
+    let numbered = meta.line_numbers || options.line_numbers
+    if !open_highlighted_code(mut s, meta, numbered, max_out) {
+        return
+    }
+    s.pending_space = true
+    append_page_text(mut s, meta.title, max_out)
+    if write_highlighted(mut s, raw, meta, numbered, max_out) {
+        s.pending_space = true
+        append_page_text(mut s, raw, max_out)
+        close_tag(mut s)
+    }
+}
+
 priv fn has_active_link(link_stack: [bool]) -> bool {
     for active in link_stack {
         if active {
@@ -1622,19 +1704,28 @@ priv fn render_batch(
             },
             .Code { info, text } => {
                 s.cur_span = physical_event_span(batch, i, body_offset)
-                let lang = extract_sanitized_code_lang(info.slice(batch.text), mut s.tmp_buf, mut s.dec_buf)
-                let open_html = if lang.is_empty() { "<pre><code>" } else { "<pre><code class=\"language-$lang\">" }
-                if scan.mode == .Fences {
-                    observe_fence(mut scan, s.cur_span, batch, info, move lang,
-                        src, body_offset, options.limits.max_expanded_nodes)
-                }
-                if !open_tag(mut s, open_html, .PreCode, max_out) {
-                    return
-                }
-                if write_escaped(mut s, text.slice(batch.text), max_out) {
-                    s.pending_space = true
-                    append_page_text(mut s, text.slice(batch.text), max_out)
-                    close_tag(mut s)
+                if options.syntax_highlight {
+                    let meta = parse_fence_meta(info.slice(batch.text), mut s.tmp_buf, mut s.dec_buf)
+                    if scan.mode == .Fences {
+                        observe_fence(mut scan, s.cur_span, batch, info, move meta.language.clone(),
+                            src, body_offset, options.limits.max_expanded_nodes)
+                    }
+                    render_highlighted_block(mut s, text.slice(batch.text), meta, options)
+                } else {
+                    let lang = extract_sanitized_code_lang(info.slice(batch.text), mut s.tmp_buf, mut s.dec_buf)
+                    let open_html = if lang.is_empty() { "<pre><code>" } else { "<pre><code class=\"language-$lang\">" }
+                    if scan.mode == .Fences {
+                        observe_fence(mut scan, s.cur_span, batch, info, move lang,
+                            src, body_offset, options.limits.max_expanded_nodes)
+                    }
+                    if !open_tag(mut s, open_html, .PreCode, max_out) {
+                        return
+                    }
+                    if write_escaped(mut s, text.slice(batch.text), max_out) {
+                        s.pending_space = true
+                        append_page_text(mut s, text.slice(batch.text), max_out)
+                        close_tag(mut s)
+                    }
                 }
             },
             .Raw { text } => {

@@ -27,6 +27,19 @@ MARKDOWN_DELETIONS = {
         "html Doc.Deferred bytes=142 headings=2 links=0 diagnostics=0",
 }
 
+# A highlighted block is one write. Keep the first error but skip its local
+# rollback, then let the block use the bytes reserved for its closing tags. Last, stop
+# counting the end of a line wrapper.
+HIGHLIGHT_CHANGES = (
+    ("markdown.blood", "numbered, max_len) {\n        rollback_on_overflow(mut s, mark)",
+     "numbered, max_len) {\n        trigger_output_limit(mut s)",
+     "html Doc.Code bytes=210 headings=1 links=0 diagnostics=0"),
+    ("markdown.blood", "let max_len = max_out - s.pending_close_bytes", "let max_len = max_out",
+     "byte-budget Doc.Code bytes=193 headings=1 links=0 diagnostics=0"),
+    ("highlight.blood", "            if buf.len() > max_len { return false }\n", "",
+     "byte-budget Doc.Lines bytes=333 headings=1 links=0 diagnostics=0"),
+)
+
 # SourceSpan.merge has the same struct literal. Match the whole constructor.
 SPAN_NEW = """pub fn SourceSpan.new(start: u64, end: u64) -> SourceSpan {
     if end < start {
@@ -58,7 +71,7 @@ def run(work, expected=None):
                             stderr=subprocess.STDOUT)
     first = result.stdout.partition("\n")[0]
     if expected is None:
-        if result.returncode != 0 or first != "PASS 39360 cases":
+        if result.returncode != 0 or first != "PASS 111360 cases":
             raise SystemExit(f"Clean check failed ({result.returncode})\n{result.stdout}")
         print(first, flush=True)
     else:
@@ -91,6 +104,8 @@ def main():
         run(work)
         for statement, expected in MARKDOWN_DELETIONS.items():
             check_mutation(work, "markdown.blood", statement, "", expected)
+        for filename, before, after, expected in HIGHLIGHT_CHANGES:
+            check_mutation(work, filename, before, after, expected)
         check_mutation(work, "span.blood", SPAN_NEW, SHORT_SPAN,
                        "heading-span Doc.Paragraph bytes=18 headings=1 links=0 diagnostics=0")
         run(work)
