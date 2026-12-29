@@ -81,29 +81,29 @@ After any edits, an incremental build must leave exactly the outputs and digests
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_graph.py
 ```
 
-It needs the same tools as the check above. [The model](fixtures/graph_model.blood) uses Blood's `verify` package to visit every reachable state of a small site, and every step runs the real graph. Expect `PROVED 237510 states 897384 edges`, 11 caught variants, then the same clean result. The run takes about 40 seconds. Any other counterexample, a build failure or a changed state count stops it.
+It needs the same tools as the check above. [The model](fixtures/graph_model.blood) uses Blood's `verify` package to visit every reachable state of a small site, and every step runs the real graph. Expect `PROVED 881552 states 4926976 edges`, 15 caught variants, then the same clean result. The run takes one to three minutes and up to 2 GB of memory. Any other counterexample, a build failure or a changed state count stops it.
 
 ## What the graph bound means
 
 | Part | Values |
 | --- | --- |
-| Page A | absent, two texts, another heading, shown in navigation, truncated, another output, renamed, renamed with another output |
+| Page A | absent, two texts, another heading, shown in navigation, truncated, truncated but still reporting S, another output, renamed, renamed with another output |
 | Shared file S, imported by both pages | missing, good, or broken so that its users have errors |
 | Shared file T, imported by S | missing, good, or importing S back |
 | Compile options | two values |
 
-Page B never changes and links to a heading on page A. Up to three edits happen between finished builds. After the first edit, a build can also stop after zero, one or all file operations and restart from its snapshot.
+Page B never changes and links to a heading on page A. A separate file, like a sitemap, holds the navigation and is written only when the plan says it changed. Up to three edits happen between finished builds. After the first edit, a build can also stop after zero, one or all file operations and restart from its snapshot.
 
 - `clean_site` derives the expected files from the site alone. It never calls the graph. Each output contains its compiled text, navigation and link problems, so a page that was wrongly reused differs.
 - Digests are compared with a second graph built from nothing.
-- Pages that fail or are truncated report no dependencies, as an incomplete compile can. Reusing one hides a later change.
-- States merge when the snapshot, compiled text, disk and pending edits are equal. The other fields of `Graph` are indexes, and the model does not track how they were built up. The random sequences in `pkg/graph/src/sequence_tests.blood` cover longer histories on one graph.
+- Pages with errors report no dependencies, as an incomplete compile can. A truncated page does so in one of its two forms. Reusing one hides a later change.
+- States merge when the site, the pending edits, the compiled text, the files on disk and every graph field that a later build reads are equal. `push_graph` in the fixture lists the few fields it leaves out and why. A new field in `Graph` or `Node` must be added there, or the check can miss a bug that depends on it.
 
-This proves nothing about larger sites, files that change during a build, output collisions or drafts. The package's tests cover those by example and at random.
+This proves nothing outside that site. Not covered: pages that import pages, a path that switches between page and shared file, changes to titles, order or `nav_extra`, output collisions, drafts, pages with more than 32 headings, the other `BuildEnv` fields, files that change during a build, a crash before `plan_render`, and two interrupted builds in a row. The sequences in `pkg/graph/src/sequence_tests.blood` cover most of these at random. `graph_tests.blood` has an example with many headings. No test covers a crash before `plan_render`, where the next build starts again from the last saved snapshot.
 
 ## Read a graph failure
 
-The result names the first problem and the shortest steps to it. `wrong-output` is a missing or stale file, `old-output` one that a clean build lacks, `digest` a key that depends on history, `bad-page-reused` a page that was not compiled again, and `unplannable` a build that could not finish. `Interrupt(1)` stopped after one file operation.
+The result names the first problem and the shortest steps to it. `wrong-output` is a missing or stale file, `wrong-navigation` a stale sitemap, `old-output` one that a clean build lacks, `digest` a key that depends on history, `bad-page-reused` a page that was not compiled again, and `unplannable` a build that could not finish. `Interrupt(1)` stopped after one file operation.
 
 Every variant in [the runner](scripts/verify_graph.py) must produce its exact counterexample. If a source edit moves, update the text it replaces. If the model changes, explain the new state count in the pull request.
 

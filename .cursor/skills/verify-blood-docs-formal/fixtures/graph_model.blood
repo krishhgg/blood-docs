@@ -4,7 +4,8 @@ namespace bdocs.graph
 // each finished build, the disk must hold exactly what `clean_site` derives from the files alone.
 //
 // The site: page A, page B, and shared files S and T. Both pages import S, and S imports T.
-// B links to A by output and heading. Only B is in navigation, unless A is `Shown`.
+// B links to A by output and heading. Only B is in navigation, unless A is `Shown`. A separate
+// file, like a sitemap, holds the navigation and is written only when the plan says it changed.
 
 @derive(Copy, Eq, Show)
 pub enum PageA {
@@ -14,6 +15,8 @@ pub enum PageA {
     OtherHeading,
     Shown,
     Truncated,
+    /// Truncated, but it still reports S.
+    Partial,
     OtherOutput,
     /// The same page at another source path.
     Renamed,
@@ -67,14 +70,15 @@ pub struct State {
     /// What the caller kept from compiling the pages at `PATHS`.
     priv compiled: Vec<str>,
     priv disk: Vec<(str, str)>,
+    priv sitemap: str,
     /// First problem found by the last finished build.
     priv fault: str,
-    /// Digest of the snapshot, compiled text and disk.
+    /// Digest of the graph, compiled text and disk.
     priv stored: Digest,
 }
 
-// States merge when everything that is saved or visible is equal. The graph's other fields are
-// indexes derived from it, and the random sequences in `sequence_tests.blood` cover their history.
+// States merge when the world, the disk and every graph field that a later build can read are equal.
+// See `push_graph` for the few fields it leaves out.
 impl std.Eq for State {
     fn eq(a: Self, b: Self) -> bool {
         a.world == b.world && a.edits == b.edits && a.interrupted == b.interrupted
@@ -108,7 +112,7 @@ priv fn page_a(a: PageA) -> Option<Built> {
         output: if a == .OtherOutput || a == .RenamedOtherOutput { "moved.html" } else { "a.html" },
         heading: if a == .OtherHeading { "new" } else { "h" },
         shown: a == .Shown,
-        truncated: a == .Truncated,
+        truncated: a == .Truncated || a == .Partial,
     })
 }
 
@@ -128,10 +132,13 @@ priv fn compile_page(w: World, path: u64) -> str {
     "${PATHS[path]}: $source [$imports] options ${w.other_options}"
 }
 
+priv fn navigation_of(w: World) -> str {
+    if w.s == .Broken { "" } else if w.a == .Shown { "a b" } else { "b" }
+}
+
 /// Everything a page's output shows: its compiled text, navigation and the state of its links.
 priv fn render_page(w: World, compiled: str, broken: str) -> str {
-    let navigation = if w.a == .Shown && w.s != .Broken { "a b" } else { "b" }
-    "$compiled nav [$navigation] broken [$broken]"
+    "$compiled nav [${navigation_of(w)}] broken [$broken]"
 }
 
 /// The outputs of a clean build, sorted by path. This never calls the graph.
@@ -152,7 +159,7 @@ priv fn clean_site(w: World) -> Vec<(str, str)> {
     disk
 }
 
-/// A failed or truncated compile reports no dependencies, although it read S and T.
+/// A failed or `Truncated` compile reports no dependencies, although it read S and T.
 priv fn facts_of(w: World, path: u64) -> PageFacts {
     let has_errors = w.s == .Broken
     if path != 1u64 && page_a(w.a) is .Some(a) {
@@ -160,7 +167,7 @@ priv fn facts_of(w: World, path: u64) -> PageFacts {
             output: a.output.clone(),
             hidden: !a.shown,
             anchors: [a.heading.clone()],
-            deps: if has_errors || a.truncated { [] } else { ["s"] },
+            deps: if has_errors || w.a == .Truncated { [] } else { ["s"] },
             has_errors,
             is_cacheable: !has_errors && !a.truncated,
         }
@@ -235,6 +242,11 @@ priv fn drop_output(mut disk: Vec<(str, str)>, output: str) {
 
 priv fn apply_plan(mut s: State, plan: RenderPlan, limit: u64) {
     let left = limit
+    if plan.navigation_changed {
+        if left == 0u64 { return }
+        left -= 1u64
+        s.sitemap = navigation_of(s.world)
+    }
     for output in plan.delete {
         if left == 0u64 { return }
         left -= 1u64
@@ -257,6 +269,9 @@ priv fn apply_plan(mut s: State, plan: RenderPlan, limit: u64) {
 /// Names the first difference between the disk and a clean build.
 priv fn compare_disk(s: State) -> str {
     let clean = clean_site(s.world)
+    if s.sitemap != navigation_of(s.world) {
+        return "wrong-navigation"
+    }
     for file in s.disk {
         if !clean.any({ other => other.0 == file.0 }) {
             return "old-output ${file.0}"
@@ -284,24 +299,72 @@ priv fn clean_digests(w: World) -> Vec<OutputRecord> {
     g.snapshot().outputs
 }
 
-priv fn store(mut s: State) {
-    let buf = std.bytes.Bytes.with_capacity(1024u64)
-    let saved = s.graph.snapshot()
-    for file in saved.files {
-        push_text(mut buf, file.path)
-        buf.push_bytes(file.source.bytes)
-        if file.compiled is .Some(compiled) {
-            buf.push_bytes(compiled.key.bytes)
+priv fn push_option(mut buf: std.bytes.Bytes, digest: Option<Digest>) {
+    push_flag(mut buf, digest.is_some())
+    if digest is .Some(d) { buf.push_bytes(d.bytes) }
+}
+
+/// Everything in the graph that a later build can read, named by path instead of by index.
+///
+/// Left out: revisions, which only say whether a file changed after a compile in the same build;
+/// `group_of`, which repeats `ends` and `members`; and the render key and broken links of a page
+/// marked `relink`, because `refresh_links` computes both again before anything reads them.
+priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
+    let names = g.paths.keys_view()
+    let outputs = g.outputs.keys_view()
+    buf.push_bytes(g.env_digest.bytes)
+    buf.push_bytes(g.navigation.bytes)
+    push_option(mut buf, g.built_navigation)
+    for flag in [g.edges_changed, g.keys_stale, g.nav_stale] { push_flag(mut buf, flag) }
+    buf.push_u64_le(g.by_path.len())
+    for at in g.by_path {
+        let node = g.nodes[at]
+        push_text(mut buf, names[at])
+        buf.push_bytes(node.source.bytes)
+        buf.push_bytes(node.key.bytes)
+        push_option(mut buf, node.compiled)
+        for flag in [node.present, node.page, node.tainted, node.unsure, node.stale, node.relink, node.recorded.is_some()] {
+            push_flag(mut buf, flag)
         }
-        buf.push_byte(0u8)
+        buf.push_u64_le(node.deps.len())
+        for dep in node.deps { push_text(mut buf, names[dep]) }
+        if !node.relink {
+            buf.push_bytes(node.render_key.bytes)
+            buf.push_u64_le(node.broken.len())
+            for entry in node.broken {
+                buf.push_u64_le(entry.link)
+                push_flag(mut buf, entry.problem == .MissingAnchor)
+            }
+        }
+        push_flag(mut buf, node.facts.is_some())
+        if node.facts is .Some(facts) {
+            // The other facts never change on this site.
+            push_text(mut buf, outputs[facts.target])
+            for flag in [facts.hidden, facts.has_errors, facts.is_cacheable] { push_flag(mut buf, flag) }
+            for anchor in facts.anchors { push_text(mut buf, anchor) }
+        }
     }
-    for record in saved.outputs {
-        push_text(mut buf, record.output)
-        buf.push_bytes(record.key.bytes)
+    buf.push_u64_le(g.groups.ends.len())
+    for end in g.groups.ends { buf.push_u64_le(end) }
+    for at in g.groups.members { push_text(mut buf, names[at]) }
+    let order = Vec.from_fn<u64>(outputs.len()) { i => i }
+    order.sort_by { a, b => outputs[a].cmp(outputs[b]) }
+    for target in order {
+        push_text(mut buf, outputs[target])
+        push_text(mut buf, if g.owners[target] == UNSEEN { "" } else { names[g.owners[target]].clone() })
+        push_flag(mut buf, g.moved[target])
+        push_option(mut buf, g.built[target])
     }
+}
+
+priv fn store(mut s: State) {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    push_graph(mut buf, s.graph)
     for text in s.compiled {
         push_text(mut buf, text)
     }
+    push_text(mut buf, s.sitemap)
+    buf.push_u64_le(s.disk.len())
     for file in s.disk {
         push_text(mut buf, file.0)
         push_text(mut buf, file.1)
@@ -349,6 +412,7 @@ impl verify.Model<State, Action> for SiteModel {
             graph: Graph.new(env_of(world)),
             compiled: ["", "", ""],
             disk: [],
+            sitemap: "",
             fault: "",
             stored: Digest.none(),
         }
@@ -369,7 +433,7 @@ impl verify.Model<State, Action> for SiteModel {
             return
         }
         let pages: Vec<PageA> = [
-            .Absent, .Text, .OtherText, .OtherHeading, .Shown, .Truncated, .OtherOutput, .Renamed, .RenamedOtherOutput,
+            .Absent, .Text, .OtherText, .OtherHeading, .Shown, .Truncated, .Partial, .OtherOutput, .Renamed, .RenamedOtherOutput,
         ]
         for a in pages {
             if a != s.world.a { out.push(.SetA(a)) }
@@ -421,7 +485,7 @@ test "formal: every build of the small site equals a clean build" {
         _ => "INCONCLUSIVE",
     }
     // The exact size shows that no part of the site or its actions went missing.
-    if result != "PROVED 237510 states 897384 edges" {
+    if result != "PROVED 881552 states 4926976 edges" {
         std.test.fail_msg(result)
     }
     assert result.starts_with("PROVED")

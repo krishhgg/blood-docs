@@ -12,7 +12,8 @@ import time
 SKILL = Path(__file__).resolve().parents[1]
 STAGER = SKILL.parent / "verify-blood-docs/scripts/verify-blood-docs.sh"
 BLOOD = os.environ.get("BLOOD_BIN", "blood")
-PROVED = "PROVED 237510 states 897384 edges"
+PROVED = "PROVED 881552 states 4926976 edges"
+TEST = "bdocs.graph.formal: every build of the small site equals a clean build"
 
 CACHEABLE = "is_cacheable: facts.is_cacheable && !facts.has_errors,"
 NEW_SHARED_FILE = """    touch(mut g, at)
@@ -54,8 +55,20 @@ VARIANTS = [
       (OLD_OUTPUT, OLD_OUTPUT + " && !renamed")],
      "old-output a.html after SetA(OtherOutput), Build"),
     ("reuse other pages when navigation changes",
-     [("    if navigation != g.navigation {", "    if false {")],
+     [("        for node in mut g.nodes {\n            node.relink = true\n        }\n", "")],
      "wrong-output b.html after SetA(Shown), Build"),
+    ("miss a navigation change",
+     [("    if navigation != g.navigation {", "    if false {")],
+     "wrong-navigation after SetA(Shown), Build"),
+    ("trust navigation that an interrupted build was writing",
+     [("        g.built_navigation = .None\n", "")],
+     "wrong-navigation after SetA(Shown), Interrupt(1), SetA(Absent), Build"),
+    ("trust facts that may be incomplete",
+     [("node.unsure = node.unsure || (node.tainted && node.compiled.is_some())", "node.unsure = false")],
+     "bad-page-reused after SetA(Truncated), Interrupt(0), Build"),
+    ("miss that a page's facts became complete",
+     [("was_cacheable != next.is_cacheable || g.nodes[at].stale", "g.nodes[at].stale")],
+     "digest after SetA(Partial), Build"),
     ("trust outputs that an interrupted build was writing", [(MARK_WRITTEN, "")],
      "wrong-output b.html after SetA(Absent), Interrupt(9), SetA(Text), Build"),
     ("trust outputs that an interrupted build was deleting",
@@ -66,7 +79,7 @@ VARIANTS = [
 
 def check(work):
     """Return the model's one-line result."""
-    run = subprocess.run([BLOOD, "test", "pkg/graph", "-k", "formal:", "--release"],
+    run = subprocess.run([BLOOD, "test", "pkg/graph", "-k", "formal:", "--release", f"--timeout={TEST}=600"],
                          cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if run.returncode == 0 and "executed=1 passed=1" in run.stdout:
         return PROVED
