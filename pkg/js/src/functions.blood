@@ -36,6 +36,7 @@ priv fn method_flags(is_async: bool, generator: bool) -> u16 {
 
 /// Reads parameters and a body after an optional name. `method` allows `super.x`.
 priv fn parse_function(mut p: Parser, start: u64, name: u64, flags: u16, method: bool) -> u64 fails { SyntaxError } {
+    enter(mut p)?
     let outer = p.ctx
     let is_async = flags & FLAG_ASYNC != 0u16
     p.ctx = Context {
@@ -52,6 +53,7 @@ priv fn parse_function(mut p: Parser, start: u64, name: u64, flags: u16, method:
     add(mut p, mut list, parse_function_body(mut p, params, name, method)?)
     p.ctx = outer
     p.pending = before
+    p.depth -= 1u64
     finish(mut p, .Function, start, list, flags)
 }
 
