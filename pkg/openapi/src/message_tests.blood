@@ -74,6 +74,28 @@ test "no message shows all of a very long name" {
     }
 }
 
+test "a repeated key is quoted whole up to the limit and closed after it" {
+    for n in [184u64, 185, MAX_NAME, MAX_NAME + 1] {
+        let key = repeat("k", n)
+        let shown = if n > MAX_NAME { "${repeat("k", MAX_NAME)}…" } else { key.clone() }
+        for (text, format) in [("{\"$key\":1,\"$key\":2}", Format.Json), ("$key: 1\n$key: 2\n", Format.Yaml)] {
+            let r = load("a", text, format, { _ => .None })
+            assert [d.message.clone() for d in r.diagnostics] == ["duplicate key \"$shown\""]
+        }
+    }
+}
+
+test "a mistake behind a YAML anchor counts once, however long its name is" {
+    for n in [MAX_NAME, MAX_NAME + 1] {
+        let name = repeat("k", n)
+        let uses = ""
+        for i in 0..50 { uses.push("    C$i: *b\n") }
+        // Two fields and two types that differ only in the last byte stay two mistakes each.
+        let r = load_rest("3.1.0", "components:\n  schemas:\n    Base: &b {${name}1: 1, ${name}2: 1, type: [${name}1, ${name}2]}\n$uses")
+        assert r.warning_count == 2 && r.error_count == 2
+    }
+}
+
 /// The text after `from` up to its closing quote, or `.None` when no text starts there.
 priv fn literal_at(source: str, from: u64) -> Option<str> {
     let b: [u8] = source
@@ -86,13 +108,45 @@ priv fn literal_at(source: str, from: u64) -> Option<str> {
     .Some(source[start..i].clone())
 }
 
+/// What the source may write into a string: limits, a folder, and a word that was compared with a list.
+priv const WRITTEN_IN: [str; 8] = [
+    "$$most ", "$${limits.max_file_bytes}", "$${limits.max_nodes}", "$${b.max_nodes}", "$$MAX_DEPTH",
+    "$$MAX_RADIX_DIGITS", "$$dir/", "`$$kind`",
+]
+
+/// Every use of `.Word`. All are words of this program except the name in a parser's error.
+priv const WORDS: [str; 7] = [
+    "[.Subject(n), .Word(want.clone()), .Kind(n)]", "[.Word(what.clone()), .Word(key.clone())]",
+    "[.Key(c), .Word(first.clone())]", "[.Text(at), .Word(why.clone())]", "[.Word(e.name.clone())]",
+    "[.Text(at), .Word(op.method.label()), .Key(path), .Word(first.0.label()), .Key(first.1)]", ".Word(text) =>",
+]
+
+priv fn without(line: str, known: [str]) -> str {
+    let rest = line.clone()
+    for piece in known { rest = rest.replace(piece, "") }
+    rest
+}
+
+// The types cannot do this: a fixed text and one with a name written into it are both a `str`.
+// Not caught: a text put together with `push` or `join` before it is reported, and document text
+// handed to a function such as `require` or `wrong_type` that expects a word of this program.
 test "every message in the source leaves names to the one place that shortens them" {
     provide { std.sys.SystemFs } {
         let checked: u64 = 0
+        let built: u64 = 0
         for entry in std.sys.Fs.list("pkg/openapi/src")? {
             let file = entry.name.clone()
             if !file.ends_with(".blood") || file.ends_with("_tests.blood") { continue }
             let source = std.sys.Fs.read_text("pkg/openapi/src/$file")?
+            for line in source.lines() {
+                if line.trim().starts_with("//") { continue }
+                assert !without(line.replace("$$$$", ""), WRITTEN_IN).contains("$$")
+                assert !without(line, WORDS).contains(".Word(")
+                // Only `record` makes a diagnostic, and only `finish_diagnostics` writes one out.
+                for piece in ["Pending {", "pending.push(", "Diagnostic {"] {
+                    if line.contains(piece) && !line.contains("struct Pending {") { built += 1 }
+                }
+            }
             let at: u64 = 0
             loop {
                 at += (try source[at..].find("\"BD_OAS_")).ok() ?? break
@@ -100,15 +154,14 @@ test "every message in the source leaves names to the one place that shortens th
                 at += code.len() + 2
                 let .Some(message) = literal_at(source, at) else { continue }
                 checked += 1
-                // Only a limit, which is a number, is written straight into a message.
-                assert !message.replace("$$$$", "").replace("$$most ", "").contains("$$")
                 // Messages with only names of this program need no long-name test.
                 if message.contains("{}") && !one_of(code, ["BD_OAS_CONFLICT", "BD_OAS_MISSING"]) {
                     assert one_of(code, NAMING)
                 }
             }
         }
-        assert checked > 50
+        // `record` has two of them on one line.
+        assert checked > 50 && built == 3
     }
 }
 
@@ -158,8 +211,9 @@ test "names are cut between characters and told apart by what is not shown" {
 
 test "a diagnostic pays for its text once and costs almost nothing when it is only counted" {
     let folder = repeat("f", 5_000)
+    let word = repeat("w", 100)
     let st = state_new(Limits { max_diagnostics: 1 })
-    let _ = add_file(mut st, "$folder/a.json", .Some("{\"a\":[${repeat("0,", 9_999)}0]}"), .Some(.Json))
+    let _ = add_file(mut st, "$folder/a.json", .Some("{\"a\":[${repeat("\"$word\",", 9_999)}\"$word\"]}"), .Some(.Json))
     let before = st.output_left
     report_error(mut st, ROOT, "X", "kept", [])
     // The path of the file is part of every diagnostic.
@@ -171,7 +225,8 @@ test "a diagnostic pays for its text once and costs almost nothing when it is on
     for n in items { report_error(mut st, n, "X", "`{}` is only counted", [.Text(n)]) }
     assert st.errors == 10_001 && st.pending.len() == 1
     assert (std.perf.heap_bytes() - start) / 10_000 < 200
-    assert (after_items - st.output_left) / 10_000 >= 32
+    // Its names are not kept, so they cost nothing.
+    assert after_items - st.output_left == 10_000 * 32
     // So are the fixed text and the part of each name that is shown.
     let short = state_new(Limits {})
     let _ = add_file(mut short, "a.json", .Some("{\"${repeat("k", 10_000)}\":1}"), .Some(.Json))

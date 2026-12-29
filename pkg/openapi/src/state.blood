@@ -148,7 +148,8 @@ priv fn state_new(wanted: Limits) -> State {
 // Diagnostics
 
 /// Records a diagnostic once, however often its place is read. This is the only way to make one, and
-/// it pays for all the text the diagnostic will have. One that is only counted never gets any.
+/// it pays for all the text the diagnostic will have. One that is only counted never gets any, and
+/// pays for its entry in `reported`.
 ///
 /// A limit ends the load: its error is always kept, and later ones, which would only describe the
 /// unfinished model, are dropped.
@@ -179,8 +180,10 @@ priv fn record(
             kept = st.others < st.limits.max_diagnostics
         }
         let cost: u64 = 32
-        for name in names { cost += name_len(st, name) }
-        if kept { cost += 96 + message.len() + st.files[place.file.to_u64()].path.len() }
+        if kept {
+            cost += 96 + message.len() + st.files[place.file.to_u64()].path.len()
+            for name in names { cost += name_len(st, name) }
+        }
         if cost > st.output_left {
             stop_for_output(mut st, place)
             return
@@ -200,19 +203,21 @@ priv fn record(
 
 /// Tells the names in a message apart. One YAML alias can stand for many values at one place, and
 /// those with equal names are one mistake to the reader, so short names count by what they say. A
-/// long name counts by its place, which reads nothing and keeps names with the same start apart.
+/// long name counts by where it is written, which reads nothing and keeps names with the same start
+/// apart. Every value an alias copies has the place of the original.
 priv fn name_id(st: State, name: Name) -> u64 {
     match name {
-        .Key(n) | .Subject(n) => text_id(tree_key(st.files[n.file.to_u64()].tree, n.node), n),
-        .Text(n) => text_id(tree_text(st.files[n.file.to_u64()].tree, n.node), n),
+        .Key(n) | .Subject(n) => text_id(st, tree_key(st.files[n.file.to_u64()].tree, n.node), n),
+        .Text(n) => text_id(st, tree_text(st.files[n.file.to_u64()].tree, n.node), n),
         .Kind(n) => std.hash.xxh64(kind_name(kind_of(st, n)), 0),
         .File(file) => file.to_u64(),
         .Word(text) => std.hash.xxh64(text, 0),
     }
 }
 
-priv fn text_id(text: [u8], n: NodeRef) -> u64 {
-    if text.len() <= MAX_NAME { std.hash.xxh64(text, 0) } else { (n.file.to_u64() << 32) | n.node.to_u64() }
+priv fn text_id(st: State, text: [u8], n: NodeRef) -> u64 {
+    if text.len() <= MAX_NAME { return std.hash.xxh64(text, 0) }
+    (n.file.to_u64() << 32) | node_of(st, n).origin.to_u64()
 }
 
 /// The most bytes [[push_name]] can add for `name`.
