@@ -1,5 +1,5 @@
 """Drives the release binary through the cases of features/build-site.md. Runs in an empty folder."""
-import fcntl, os, random, shutil, signal, stat, subprocess, sys, time
+import fcntl, os, random, resource, shutil, signal, stat, subprocess, sys, time
 from pathlib import Path
 
 assert __debug__ and os.geteuid() != 0
@@ -247,6 +247,22 @@ for case in ["old", "missing", "no pack", "no state", "damaged pack", "damaged s
         assert tree(cache)[names[0]] == b"my own file, longer than any mark"
         shutil.rmtree("a/.blood-docs")
         build(0, "a")
+# A huge state is not read into memory.
+size = 512 << 20
+os.truncate(f"{cache}/state", size)
+limit = lambda: resource.setrlimit(resource.RLIMIT_AS, (size, size))
+result = subprocess.run([EXE, "build", "a"], capture_output=True, preexec_fn=limit, timeout=60)
+print("huge state", result, flush=True)
+assert result.returncode == 0 and not result.stderr and os.path.getsize(f"{cache}/state") < size
+assert tree("a/dist") == clean("a")
+
+# A cache folder that is a link to nowhere is not made.
+put("l/docs/index.md", "# Home\n")
+os.mkdir("l/.blood-docs")
+os.symlink(os.path.abspath("nowhere"), "l/.blood-docs/cache")
+assert "l/.blood-docs/cache:1:1: warning: BD_BUILD_CACHE this is a symbolic link to nowhere" in build(0, "l", warns=True)
+assert not os.path.exists("nowhere") and tree("l/dist") == clean("l")
+
 # An edit of the output is found right after the build that wrote the file and after one that read it,
 # also when the edit keeps the size and puts the time back. Without the cache it is still found.
 shutil.rmtree("a/.blood-docs", ignore_errors=True)
