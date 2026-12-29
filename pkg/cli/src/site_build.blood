@@ -566,20 +566,19 @@ priv fn copy_asset(from: str, to: str, mut buf: std.bytes.Bytes) -> (Seen, Stamp
 }
 
 /// Puts one document in the stage, unless the file in the output folder already has these bytes.
-priv fn stage_text(stage: str, old: OldSite, path: str, text: [u8], mut folder: str) -> SiteFile
+priv fn stage_text(stage: str, old: OldSite, path: str, text: [u8], n: u64, mut folder: str) -> SiteFile
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let digest = bdocs.graph.Digest.from_bytes(text)
     if old.files.get_cloned(path) is .Some(was) && was.digest == digest {
-        return SiteFile { path: path.clone(), digest, stamp: was.stamp, staged: false }
+        return SiteFile { path: path.clone(), digest, stamp: was.stamp, place: .Kept }
     }
-    let target = std.path.join(stage, path)
-    ensure_folder(target, mut folder)?
+    let (target, place) = stage_place(stage, old, path, n, mut folder)?
     let stamp = write_file(target, text)?
-    SiteFile { path: path.clone(), digest, stamp, staged: true }
+    SiteFile { path: path.clone(), digest, stamp, place }
 }
 
 /// The same for an asset, which is only read when `seen` does not know its digest.
-priv fn stage_asset(stage: str, old: OldSite, path: str, real: str, mut seen: Seen, mut folder: str, mut buf: std.bytes.Bytes) -> SiteFile
+priv fn stage_asset(stage: str, old: OldSite, path: str, real: str, n: u64, mut seen: Seen, mut folder: str, mut buf: std.bytes.Bytes) -> SiteFile
     needs { std.sys.Fs, std.sys.Clock } fails { PageError, std.sys.IoError } {
     if old.files.get_cloned(path) is .Some(was) {
         if !seen.stamp.is_telling() {
@@ -589,13 +588,12 @@ priv fn stage_asset(stage: str, old: OldSite, path: str, real: str, mut seen: Se
             std.sys.Fs.close_quiet(move fd)
             seen = Seen { stamp: Stamp.of_source(st), at, digest: digest? }
         }
-        if was.digest == seen.digest { return SiteFile { path: path.clone(), digest: was.digest, stamp: was.stamp, staged: false } }
+        if was.digest == seen.digest { return SiteFile { path: path.clone(), digest: was.digest, stamp: was.stamp, place: .Kept } }
     }
-    let target = std.path.join(stage, path)
-    ensure_folder(target, mut folder)?
+    let (target, place) = stage_place(stage, old, path, n, mut folder)?
     let (copied, stamp) = copy_asset(real, target, mut buf)?
     seen = copied
-    SiteFile { path: path.clone(), digest: copied.digest, stamp, staged: true }
+    SiteFile { path: path.clone(), digest: copied.digest, stamp, place }
 }
 
 /// Renders the pages in `todo` and copies the assets, both into the stage.
@@ -627,17 +625,17 @@ priv fn write_part(project: Project, site: Site, todo: Vec<u64>, cache: Option<C
                     }
                     t1 = std.sys.Clock.now()
                     if document.len() > limit { fail PageError { message: "the finished page is ${document.len()} bytes. The limit is $limit." } }
-                    part.files.push(stage_text(stage, old, at.output_path, document.as_bytes(), mut folder)?)
+                    part.files.push(stage_text(stage, old, at.output_path, document.as_bytes(), k, mut folder)?)
                 } else if k < todo.len() + plan.site.assets.len() {
                     let i = k - todo.len()
                     let asset = plan.site.assets[i]
                     shown = "${project.content.shown}/${asset.source_path}"
                     let seen = site.assets[i]
-                    part.files.push(stage_asset(stage, old, asset.address.output_path, site.content.assets[i].real, mut seen, mut folder, mut buf)?)
+                    part.files.push(stage_asset(stage, old, asset.address.output_path, site.content.assets[i].real, k, mut seen, mut folder, mut buf)?)
                     part.seen.push((i, seen))
                 } else {
                     shown = project.out.shown.clone()
-                    part.files.push(stage_text(stage, old, plan.stylesheet.path, plan.stylesheet.contents, mut folder)?)
+                    part.files.push(stage_text(stage, old, plan.stylesheet.path, plan.stylesheet.contents, k, mut folder)?)
                 }
             } catch {
                 PageError { message } => part.problems.push(problem("BD_BUILD_PAGE", shown, message)),
@@ -663,7 +661,7 @@ priv fn write_site(project: Project, mut site: Site, cache: Option<Cache>, stage
         let .Some(at) = site.plan.site.pages[i].address else { continue }
         // The graph knows what the last build wrote. This is what is there now.
         if !has_job.contains(site.content.pages[i].path) && old.files.get_cloned(at.output_path) is .Some(was) && was.is_saved {
-            files.push(SiteFile { path: at.output_path.clone(), digest: was.digest, stamp: was.stamp, staged: false })
+            files.push(SiteFile { path: at.output_path.clone(), digest: was.digest, stamp: was.stamp, place: .Kept })
         } else {
             todo.push(i)
         }
@@ -671,7 +669,7 @@ priv fn write_site(project: Project, mut site: Site, cache: Option<Cache>, stage
     create_stage(project.out, stage)?
     let next = Atomic.new(0u64)
     let before = std.sys.Clock.now()
-    let parts = std.tasks.run_workers<WritePart>(batches(todo.len() + site.assets.len() + 1u64, workers)) { _ => write_part(project, site, todo, cache, "$stage/new", old, next) }
+    let parts = std.tasks.run_workers<WritePart>(batches(todo.len() + site.assets.len() + 1u64, workers)) { _ => write_part(project, site, todo, cache, stage, old, next) }
     let pass = std.sys.Clock.now() - before
     let problems: Vec<bdocs.core.Diagnostic> = []
     let is_bad = false

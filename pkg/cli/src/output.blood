@@ -22,8 +22,19 @@ priv struct SiteFile {
     path: str,
     digest: bdocs.graph.Digest,
     stamp: Stamp,
-    /// In the stage. Otherwise the file in the output folder is already right.
-    staged: bool,
+    place: Place,
+}
+
+/// Where the contents of a file are before the switch.
+@derive(Copy, std.Eq)
+priv enum Place {
+    /// In the output folder, which is already right.
+    Kept,
+    /// In the stage's folder `new`, at the path it will have.
+    New,
+    /// In the stage's folder `swap`, under this number. It replaces a file of the old site. Without
+    /// folders of their own, such files cost far fewer changes to the disk.
+    Swap(u64),
 }
 
 @derive(Copy)
@@ -190,6 +201,15 @@ priv fn inspect_output(out: Folder, workers: u64, saved: Vec<SavedOutput>) -> Ol
     old
 }
 
+/// Where to write a new file for `path`, and what the switch must know. `n` is different for every
+/// file of a build.
+priv fn stage_place(stage: str, old: OldSite, path: str, n: u64, mut folder: str) -> (str, Place) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if old.files.contains(path) { return ("$stage/swap/$n", .Swap(n)) }
+    let target = "$stage/new/$path"
+    ensure_folder(target, mut folder)?
+    (target, .New)
+}
+
 /// Creates the folder of `path` unless `last` says this worker already did.
 priv fn ensure_folder(path: str, mut last: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let folder = (try std.path.parent(path)).ok() ?? ""
@@ -233,7 +253,8 @@ priv fn move_path(from: str, to: str, mut steps: Vec<Step>) needs { std.sys.Fs }
     steps.push(.Moved { from: from.clone(), to: to.clone() })
 }
 
-/// Moves everything below `from` into `to`. A folder that is new there moves in one step.
+/// Moves everything below `from` into `to`. A folder that is new there moves in one step. A file
+/// that is already there appeared after the output folder was read, so it is not ours to replace.
 priv fn merge_folder(from: str, to: str, mut steps: Vec<Step>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(from)? {
         let source = std.path.join(from, entry.name)
@@ -247,8 +268,6 @@ priv fn merge_folder(from: str, to: str, mut steps: Vec<Step>) needs { std.sys.F
             .Ok(st) => {
                 if entry.kind is .Dir && st.kind is .Dir {
                     merge_folder(source, target, mut steps)?
-                } else if entry.kind is .File && st.kind is .File {
-                    swap(source, target, mut steps)?
                 } else {
                     fail std.sys.io(.Exists, target)
                 }
@@ -314,6 +333,14 @@ priv fn switch_site(root: str, stage: str, old: OldSite, files: Vec<SiteFile>, r
     }
     for path in old.empty { remove_empty_folders(root, path, mut steps) }
     merge_folder(std.path.join(stage, "new"), root, mut steps)?
+    for file in files {
+        let .Swap(n) = file.place else { continue }
+        let target = std.path.join(root, file.path)
+        // Swapping would also work with a folder, or with a link that someone put there.
+        let st = std.sys.Fs.lstat(target)?
+        if st.kind != .File { fail std.sys.io(.Exists, target) }
+        swap("$stage/swap/$n", target, mut steps)?
+    }
     let _ = write_file(std.path.join(stage, "list"), final_list)?
     std.sys.Fs.rename(std.path.join(stage, "list"), list)?
 }
@@ -358,7 +385,7 @@ priv fn with_output<T>(out: Folder, run: str -> Result<T, BuildStopped>) -> T ne
 
 priv fn create_stage(out: Folder, stage: str) needs { std.sys.Fs } fails { BuildStopped } {
     try {
-        for folder in [stage.clone(), "$stage/new", "$stage/old"] { std.sys.Fs.create_dir(folder)? }
+        for folder in [stage.clone(), "$stage/new", "$stage/swap", "$stage/old"] { std.sys.Fs.create_dir(folder)? }
     } catch {
         err => fail stage_error(out, err),
     }
@@ -392,7 +419,7 @@ priv fn replace_site(out: Folder, stage: str, old: OldSite, files: Vec<SiteFile>
     let done = Published { written: 0u64, unchanged: 0u64, removed: 0u64 }
     let current = Set.new<str>()
     for file in files {
-        if file.staged { done.written += 1u64 } else { done.unchanged += 1u64 }
+        if file.place == .Kept { done.unchanged += 1u64 } else { done.written += 1u64 }
         current.insert(file.path.clone())
     }
     let removed = [path.clone() for path in old.files.keys_view() if !current.contains(path)]
