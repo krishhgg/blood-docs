@@ -1,8 +1,27 @@
-title = "Kestrel"
+title = "Kestrel Documentation Platform"
 base_path = "/kestrel"
 
 [nav]
 repo_url = "https://git.example.test/kestrel"
+
+[[nav.header_links]]
+label = "Guides"
+href = "/guides/producers.md"
+
+[[nav.header_links]]
+label = "Changelog"
+href = "https://git.example.test/kestrel/releases"
+external = true
+
+[[nav.header_links]]
+label = "Community"
+href = "https://git.example.test/kestrel/discussions"
+external = true
+
+[[nav.header_links]]
+label = "Support"
+href = "https://git.example.test/kestrel/issues"
+external = true
 
 [versions]
 enabled = true
@@ -29,3 +48,7 @@ label = "English"
 code = "ar"
 label = "العربية"
 dir = "rtl"
+
+[[i18n.locales]]
+code = "pt-BR"
+label = "Português (Brasil)"

@@ -50,6 +50,8 @@ test "switchers are in the header and the menu, and only when there is a choice"
     let header = part(page, "<header", "</header>")
     let opening = "<nav class=\"bdocs-switch\" aria-label=\"Language\"><details name=\"bdocs-switch\"><summary>Language <bdi lang=\"en\">English</bdi></summary>"
     assert header.contains(opening) && part(page, "<nav class=\"bdocs-sidebar\"", "</main>").contains(opening) && page.split(opening).len() == 3u64
+    // One group, which stays together where the header wraps.
+    assert header.split("<div class=\"bdocs-switches\">").len() == 2u64
     let plain = render(bdocs.core.SiteConfig.default(), [("index.md", "# A"), ("b.md", "# B")], [])
     for config in [versioned(), bdocs.core.SiteConfig.default()] {
         // One scope with pages, whatever is configured.
@@ -75,18 +77,52 @@ test "a version's banner is on each of its pages, escaped, with a link to the cu
     config.versions.versions[2u64].deprecated = true
     config.versions.versions[0u64].banner = .Some("  ")
     let site = scoped_site(config)
-    let text = "<main id=\"bdocs:content\" tabindex=\"-1\"><p class=\"bdocs-banner\">Use &lt;b&gt; &amp; &quot;2&quot;"
-    assert site.documents[6u64].contains("$text <a href=\"/setup/\">Read this page in <bdi>2.0</bdi></a></p>\n")
-    // No page to go to.
-    assert site.documents[5u64].contains("$text</p>\n")
+    // The author's text and the English link each keep their own direction on any page.
+    let text = "<main id=\"bdocs:content\" tabindex=\"-1\"><p class=\"bdocs-banner\"><bdi>Use &lt;b&gt; &amp; &quot;2&quot;</bdi>"
+    assert site.documents[6u64].contains("$text <a href=\"/setup/\" lang=\"en\" dir=\"ltr\">Read this page in <bdi>2.0</bdi></a></p>\n")
+    // The page is not in 2.0.
+    assert site.documents[5u64].contains("$text <a href=\"/\" lang=\"en\" dir=\"ltr\">Go to the start page of <bdi>2.0</bdi></a></p>\n")
     for i in [0u64, 1u64, 10u64] { assert !site.documents[i].contains("bdocs-banner") }
+
+    // 2.0 has no French pages, so the link says that it leads to English ones.
+    let french = render(config, [("setup.md", "# Setup"), ("fr/v1/setup.md", "# Installation")], []).documents[1u64]
+    assert french.contains("<a href=\"/setup/\" hreflang=\"en\" lang=\"en\" dir=\"ltr\">Read this page in <bdi>2.0</bdi> in <bdi lang=\"en\">English</bdi></a></p>")
 
     // One version is enough for a banner, and the default version does not lead to itself.
     config.i18n.locales = []
     config.versions.versions = [bdocs.core.VersionEntry { id: "v2", label: "2.0", deprecated: true }]
     let old = render(config, [("index.md", "# A")], [])
-    assert old.documents[0u64].contains("<p class=\"bdocs-banner\">This is the documentation for 2.0, which is deprecated.</p>")
+    assert old.documents[0u64].contains("<p class=\"bdocs-banner\"><span lang=\"en\" dir=\"ltr\">This is the documentation for <bdi>2.0</bdi>, which is deprecated.</span></p>")
     assert old.plan.stylesheet.contents.contains(".bdocs-banner") && !old.documents[0u64].contains("bdocs-switch")
+}
+
+test "a blank label shows the id or code instead" {
+    for blank in ["", "   "] {
+        let config = versioned()
+        for i in 0u64..2u64 {
+            config.versions.versions[i].label = blank.clone()
+            config.i18n.locales[i].label = blank.clone()
+        }
+        config.versions.versions[1u64].deprecated = true
+        let site = scoped_site(config)
+        assert entries(site.documents[1u64], "Version") == ["/setup/ * v2", "/legacy/1/install/ v1"]
+        assert entries(site.documents[1u64], "Language") == ["/setup/ en * en", "/fr/setup/ fr fr"]
+        let old = site.documents[6u64]
+        assert old.contains("for <bdi>v1</bdi>, which is deprecated.") && old.contains("Read this page in <bdi>v2</bdi>")
+        for page in site.documents { assert !page.contains(">$blank</bdi>") }
+    }
+}
+
+test "readers never enter a version through a hidden page" {
+    let hidden = "---\nhidden: true\n---\n# H"
+    let files = [("index.md", "# A"), ("b.md", "# B"), ("v1/index.md", hidden.clone()), ("v1/b.md", hidden.clone()), ("v1/z.md", "# Z")]
+    let config = versioned()
+    config.i18n.locales = []
+    for i in [0u64, 1u64] {
+        assert entries(render(config, files, []).documents[i], "Version")[1u64] == "/legacy/1/z/ 1.0 / Start page"
+        // Without its last page that anyone may see, the version has no entry at all.
+        assert !render(config, files[0u64..4u64], []).documents[i].contains("legacy")
+    }
 }
 
 test "names of versions and languages cannot add markup" {

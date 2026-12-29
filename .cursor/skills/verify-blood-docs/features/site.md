@@ -39,7 +39,7 @@ A sidebar of up to 150 entries is fully open. A larger one opens only the sectio
 
 With more than one version or language, the header has a list for each, and on small screens the menu does. Two pages are the same page when their paths below the scope's folders give the same route, whatever their slugs are. An entry without the same page goes to that scope's home page, or else to its first page, and adds `Start page`. When a version has no pages in the reader's language, its entry goes to the default language and names it. A language without the reader's version goes to the default version in the same way. A scope that has no visible pages either way has no entry. A page never links to a hidden counterpart, unless it is hidden itself. Drafts never count. A site without versions and languages gets no extra markup or styles.
 
-A version's `banner` is on each of its pages, as text. Without one, `deprecated = true` shows a standard sentence. It links to the same page in the default version, if there is one in the same language.
+A version's `banner` is on each of its pages, as text. Without one, `deprecated = true` shows a standard sentence. It links to the same page in the default version, or else to the start page there, and names the language when that is another one. A blank `label` of a version or language counts as missing, and its `id` or `code` is shown.
 
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
@@ -86,7 +86,7 @@ test -z "$(grep -rl bdocs-switch "$EV/site-out")"
 "$SCRIPT" drive site-scopes -- site-driver build "$SKILL/fixtures/scoped-site" "$EV/scoped-out"
 grep -q '<li><a href="/kestrel/v1/guides/writers/"><bdi>1.0 (long-term support)</bdi></a>' "$EV/scoped-out/guides/producers/index.html"
 grep -q '<li><a href="/kestrel/v1/guides/writers/"><bdi>1.0 (long-term support)</bdi> <small>Start page</small></a>' "$EV/scoped-out/guides/streams/index.html"
-grep -q 'not even for &lt;security&gt;. <a href="/kestrel/quickstart/">Read this page in' "$EV/scoped-out/v1/quickstart/index.html"
+grep -q 'not even for &lt;security&gt;.</bdi> <a href="/kestrel/quickstart/" lang="en" dir="ltr">Read this page in' "$EV/scoped-out/v1/quickstart/index.html"
 test "$(cd "$EV/scoped-out" && grep -rl v1/internal/roadmap -- * | LC_ALL=C sort | tr '\n' ' ')" = 'internal/roadmap/index.html v1/internal/roadmap/index.html '
 )
 ```
@@ -102,7 +102,7 @@ PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
   "/tmp/blood-docs-verify-evidence-${RUN_ID}/scoped-out" /kestrel "/tmp/blood-docs-verify-evidence-${RUN_ID}/scoped-shots"
 ```
 
-It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, a footer that is not below the text, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. In a site with versions it also opens each list on a page of the default version, of the old one and of the right-to-left language, checks it as above and follows an entry. It must report 48 switches. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
+It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, a footer that is not below the text, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. In a site with versions it also opens each list on a page of the default version, of the old one and of the right-to-left language, checks it as above and follows an entry. It must report 80 switches. Then it opens each list at every 20 pixels from 320 to 1600, with and without the menu, and fails when one leaves the window. It also fails when a link is torn into pieces, which text in two directions can do. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
 Measure speed and memory when the planner, the shell or the compiler changes. Use a quiet machine and note its load before and after.
 

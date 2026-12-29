@@ -279,7 +279,7 @@ pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, m
         let both = html.Buffer.new()
         put_switcher(mut both, plan, i, true)
         put_switcher(mut both, plan, i, false)
-        switchers = both.to_str()
+        if !both.is_empty() { switchers = "<div class=\"bdocs-switches\">${both.to_str()}</div>" }
     }
     out.raw_trusted(switchers)
     out.raw_trusted(shell.menu)
