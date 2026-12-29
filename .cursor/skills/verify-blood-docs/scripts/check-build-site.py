@@ -182,12 +182,12 @@ assert "another build" in build(1, "a")
 os.close(fd)
 build(0, "a")
 
-# Only what changed is written, and broken links are reported again although no page is compiled.
+# Only what changed is written, which includes the three files of the search index, and broken links are reported again although no page is compiled.
 cache = "a/.blood-docs/cache"
 site = tree("a/dist")
-assert " 0 files written, 4 unchanged, 0 removed" in build(0, "a")
+assert " 0 files written, 7 unchanged, 0 removed" in build(0, "a")
 put("a/docs/next.md", "# Changed\n\nMore.\n")
-assert " 1 file written, 3 unchanged, 0 removed" in build(0, "a")
+assert " 4 files written, 3 unchanged, 2 removed" in build(0, "a")
 assert tree("a/dist") == clean("a")
 put("a/docs/next.md", "# Changed\n\n## Gone\n")
 put("a/docs/index.md", "# Home\n\n[Next](next.md#gone) ![x](x.svg)\n")
