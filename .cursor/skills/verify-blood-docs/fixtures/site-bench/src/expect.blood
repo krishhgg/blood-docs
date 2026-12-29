@@ -1,0 +1,332 @@
+/// What a finished page must show, worked out from the corpus and never from `bdocs.site`.
+namespace bdocs.site_bench
+
+/// Where two texts first differ, or nothing.
+priv fn difference(found: str, wanted: str) -> Option<str> {
+    if found == wanted { return .None }
+    let same = 0u64
+    while same < found.len() && same < wanted.len() && found.byte(same) == wanted.byte(same) { same += 1u64 }
+    .Some("byte $same: found '${around(found, same)}', expected '${around(wanted, same)}'")
+}
+
+/// Some text on both sides of a difference.
+priv fn around(text: str, at: u64) -> str {
+    let from = text.floor_char_boundary(if at > 40u64 { at - 40u64 } else { 0u64 })
+    let to = text.floor_char_boundary(std.num.min<u64>(at + 60u64, text.len()))
+    text[from..to].clone().replace("\n", "\\n")
+}
+
+priv fn escaped(text: str) -> str {
+    let out = html.Buffer.new()
+    out.text(text)
+    out.to_str()
+}
+
+priv fn title_html(corpus: Corpus, i: u64) -> str { escaped(corpus.titles[i]) }
+
+/// What is wrong with a finished page, or nothing. Every byte must match.
+priv fn page_problem(corpus: Corpus, document: str, i: u64) -> Option<str> {
+    let title = title_html(corpus, i)
+    let out = std.text.Builder.new()
+    out.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    out.push_str("<title>$title · $SITE_TITLE</title><meta name=\"description\" content=\"What page $i covers.\">")
+    out.push_str("<link rel=\"stylesheet\" href=\"$BASE/$STYLESHEET\"><link rel=\"icon\" href=\"data:,\"></head>\n")
+    out.push_str("<body><a class=\"bdocs-skip\" href=\"#bdocs:content\">Skip to content</a>\n")
+    out.push_str("<header class=\"bdocs-top\"><a class=\"bdocs-brand\" href=\"$BASE/\">$SITE_TITLE</a>")
+    out.push_str("<button class=\"bdocs-menu\" type=\"button\" popovertarget=\"bdocs:pages\">Menu</button></header>\n")
+    out.push_str("<div class=\"bdocs-frame\"><nav class=\"bdocs-sidebar\" id=\"bdocs:pages\" popover aria-label=\"Pages\">")
+    out.push_str("<button class=\"bdocs-close\" type=\"button\" popovertarget=\"bdocs:pages\" popovertargetaction=\"hide\">Close</button>")
+    out.push_str("${sidebar_html(corpus, i)}</nav>\n")
+    if corpus.outlines[i] {
+        out.push_str("<nav class=\"bdocs-outline\" aria-label=\"On this page\"><details><summary>On this page</summary><p class=\"bdocs-outline-title\">On this page</p><ol>")
+        for n in 1u64..corpus.sections[i] + 1u64 { out.push_str(outline_entry(i, n)) }
+        out.push_str("</ol></details></nav>\n")
+    }
+    out.push_str("<main id=\"bdocs:content\" tabindex=\"-1\">${trail_html(corpus, i)}<article>")
+    out.push_str("<h1>$title</h1>\n<p class=\"bdocs-lead\">What page $i covers.</p>\n")
+    out.push_str(article_html(corpus, i, true))
+    out.push_str(page_end(corpus, i))
+    let problem = difference(document, out.finish())
+    if problem.is_none() && !bdocs.compiler.is_strict_zero_js_html(document) { return .Some("it breaks the NoScripts policy") }
+    problem
+}
+
+/// Everything after the article.
+priv fn page_end(corpus: Corpus, i: u64) -> str {
+    let pager = "<nav class=\"bdocs-pager\" aria-label=\"Previous and next\">${neighbour(corpus, corpus.prev[i], "prev", "Previous")}${neighbour(corpus, corpus.next[i], "next", "Next")}</nav>\n"
+    let footer = "<footer class=\"bdocs-foot\"><a href=\"$EDIT_BASE/${encoded(page_path(i))}\">Edit this page</a></footer>\n"
+    "</article>\n$pager</main>\n$footer</div></body></html>\n"
+}
+
+priv fn neighbour(corpus: Corpus, page: Option<u64>, rel: str, label: str) -> str {
+    let .Some(i) = page else { return "" }
+    "<a rel=\"$rel\" href=\"${page_href(i)}\"><span>$label</span>${title_html(corpus, i)}</a>"
+}
+
+priv fn entry(corpus: Corpus, i: u64, current: bool) -> str {
+    "<a href=\"${page_href(i)}\"${if current { " aria-current=\"page\"" } else { "" }}>${title_html(corpus, i)}</a>"
+}
+
+/// The sidebar opens the area and topic that contain the page. Any other section is one link to
+/// its landing page, or else to the first page inside it.
+priv fn sidebar_html(corpus: Corpus, i: u64) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<ul><li>${entry(corpus, 0u64, i == 0u64)}</li>")
+    for area in 0u64..corpus.titles.len() / AREA_PAGES {
+        let top = area * AREA_PAGES
+        let named = area != 0u64
+        if i == 0u64 || area != area_of(i) {
+            out.push_str(closed(corpus, top, TOPIC_PAGES, named, "Area 0"))
+            continue
+        }
+        out.push_str("<li class=\"bdocs-open\">${if named { entry(corpus, top, i == top) } else { "<span class=\"bdocs-group\">Area 0</span>" }}<ul>")
+        if area == LONG_AREA {
+            push_folder(mut out, corpus, i, top, AREA_PAGES)
+        } else {
+            for topic in 0u64..TOPICS {
+                let first = top + topic * TOPIC_PAGES
+                if i == top || topic != topic_of(i) {
+                    out.push_str(closed(corpus, first, TOPIC_PAGES, topic != 0u64, "Topic 0"))
+                    continue
+                }
+                out.push_str("<li class=\"bdocs-open\">${if topic != 0u64 { entry(corpus, first, i == first) } else { "<span class=\"bdocs-group\">Topic 0</span>" }}<ul>")
+                push_folder(mut out, corpus, i, first, TOPIC_PAGES)
+                out.push_str("</ul></li>")
+            }
+        }
+        out.push_str("</ul></li>")
+    }
+    out.push_str("</ul>")
+    out.finish()
+}
+
+/// A closed section. Without a landing page it leads to its first entry, which is its last file.
+priv fn closed(corpus: Corpus, first: u64, size: u64, named: bool, label: str) -> str {
+    if named { return "<li class=\"bdocs-more\">${entry(corpus, first, false)}</li>" }
+    "<li class=\"bdocs-more\"><a href=\"${page_href(first + size - 1u64)}\">$label</a></li>"
+}
+
+/// The pages of one folder without its landing page, last file first. A folder of more than 80
+/// shows 40, with the current page in the middle where there is room.
+priv fn push_folder(mut out: std.text.Builder, corpus: Corpus, i: u64, first: u64, size: u64) {
+    let entries = size - 1u64
+    let from = 0u64
+    let to = entries
+    if entries > 80u64 {
+        let place = if i == first { 0u64 } else { first + entries - i }
+        from = std.num.min<u64>(if place > 20u64 { place - 20u64 } else { 0u64 }, entries - 40u64)
+        to = from + 40u64
+    }
+    if from > 0u64 { out.push_str("<li class=\"bdocs-more\"><a href=\"${page_href(first + entries - from + 1u64)}\">$from earlier</a></li>") }
+    for k in from..to { out.push_str("<li>${entry(corpus, first + entries - k, i == first + entries - k)}</li>") }
+    if to < entries { out.push_str("<li class=\"bdocs-more\"><a href=\"${page_href(first + entries - to)}\">${entries - to} later</a></li>") }
+}
+
+/// The breadcrumbs. The home page and the landing page of an area have none.
+priv fn trail_html(corpus: Corpus, i: u64) -> str {
+    if i % AREA_PAGES == 0u64 { return "" }
+    let out = std.text.Builder.new()
+    out.push_str("<nav class=\"bdocs-trail\" aria-label=\"Breadcrumb\"><ol><li>${if area_of(i) == 0u64 { "Area 0" } else { entry(corpus, area_top(i), false) }}</li>")
+    if !in_long_area(i) && slot_of(i) != 0u64 {
+        out.push_str("<li>${if topic_of(i) == 0u64 { "Topic 0" } else { entry(corpus, i - slot_of(i), false) }}</li>")
+    }
+    out.push_str("<li><span aria-current=\"page\">${title_html(corpus, i)}</span></li></ol></nav>\n")
+    out.finish()
+}
+
+priv fn outline_entry(i: u64, n: u64) -> str {
+    let below = if block_of(i, n) == .List { "<ol><li><a href=\"#details-of-step-$n\">Details of step $n</a></li></ol>" } else { "" }
+    "<li><a href=\"#${heading_id(n)}\">${heading_text(n)}</a>$below</li>"
+}
+
+/// The page's own HTML. Links lead to the finished pages, or else stay as the author wrote them,
+/// which is how the compiler hands them on.
+priv fn article_html(corpus: Corpus, i: u64, published: bool) -> str {
+    let total = corpus.titles.len()
+    let out = std.text.Builder.new()
+    let near = if published { "${page_href(nearby(i))}#step-1" } else { "${relative_nearby(i)}#step-1" }
+    out.push_str("<p>Read <a href=\"$near\">a page nearby</a>, <a href=\"#step-1\">the first step</a> or <a href=\"https://example.com/format\">the format</a>.</p>\n")
+    if has_image(i) { out.push_str("<p><img src=\"${if published { BASE } else { "" }}/img/flow-${i % IMAGES}.svg\" alt=\"Flow of records\"></p>\n") }
+    let codes = snippets()
+    for n in 1u64..corpus.sections[i] + 1u64 {
+        let to = distant(i, n, total)
+        let far = if published { "${page_href(to)}${if n % 3u64 == 1u64 { "#step-1" } else { "" }}" } else { section_target(i, n, total) }
+        let heading = heading_text(n).replace("limit-$n", "<code>limit-$n</code>")
+        let text = prose(i, n).replace("`limit`", "<code>limit</code>").replace("*zero*", "<em>zero</em>").replace("**restart**", "<strong>restart</strong>")
+        out.push_str("<h2 id=\"${heading_id(n)}\">$heading</h2>\n<p>Note $i.$n, revision ${corpus.revisions[i]}. ")
+        out.push_str("See <a href=\"$far\">page $to</a>. $text</p>\n")
+        out.push_str(match block_of(i, n) {
+            .Code { index } => fill(codes[index].html, i, n),
+            .Table => fill(TABLE_HTML, i, n),
+            .List => fill(LIST_HTML, i, n).replace("@far", if published { page_href(distant(i, n + 1u64, total)) } else { list_target(i, n, total) }),
+            .Quote => QUOTE_HTML.clone(),
+        })
+    }
+    out.finish()
+}
+
+/// The words a reader sees, with one space between them.
+priv fn visible_text(markup: str) -> str {
+    let out = std.text.Builder.new()
+    let first = true
+    for piece in markup.replace("</figcaption>", " ").split("<") {
+        if piece.starts_with("img ") { out.push_str("Flow of records") }
+        out.push_str(if first { piece } else { piece[(piece.find(">") ?? 0u64) + 1u64..piece.len()] })
+        first = false
+    }
+    let words = [word.clone() for word in out.finish().replace("\n", " ").split(" ") if !word.is_empty()]
+    std.text.join(words, " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// The headings of a page: level, id and text.
+priv fn wanted_headings(corpus: Corpus, i: u64) -> Vec<(u64, str, str)> {
+    let out: Vec<(u64, str, str)> = []
+    for n in 1u64..corpus.sections[i] + 1u64 {
+        out.push((2u64, heading_id(n), heading_text(n)))
+        if block_of(i, n) == .List { out.push((3u64, "details-of-step-$n", "Details of step $n")) }
+    }
+    out
+}
+
+/// A link as the author wrote it.
+priv struct WantedLink {
+    priv text: str,
+    priv target: str,
+    priv kind: bdocs.compiler.LinkKind,
+    /// The path it stands for, from the root and without `.md`. A link on the same page or to
+    /// another site has none.
+    priv route: Option<str> = .None,
+    /// The name of its reference, or nothing when the target stands beside the text.
+    priv reference: Option<str> = .None,
+}
+
+/// The route of a page's file, which a slug does not change.
+priv fn file_route(i: u64) -> str {
+    let folder = "/${page_folder(i)}"
+    encoded(if slot_of(i) != 0u64 { "$folder${page_stem(i)}" } else if i == 0u64 { "/" } else { folder[0u64..folder.len() - 1u64].clone() })
+}
+
+/// Every link and image of a page, in order.
+priv fn wanted_links(corpus: Corpus, i: u64) -> Vec<WantedLink> {
+    let total = corpus.titles.len()
+    let out = [
+        WantedLink { text: "a page nearby", target: "${relative_nearby(i)}#step-1", kind: .InternalPage, route: .Some(file_route(nearby(i))) },
+        WantedLink { text: "the first step", target: "#step-1", kind: .Anchor },
+        WantedLink { text: "the format", target: "https://example.com/format", kind: .External },
+    ]
+    if has_image(i) {
+        let image = "/img/flow-${i % IMAGES}.svg"
+        out.push(WantedLink { text: "Flow of records", target: image.clone(), kind: .Asset, route: .Some(image) })
+    }
+    for n in 1u64..corpus.sections[i] + 1u64 {
+        let to = distant(i, n, total)
+        let address = encoded(published_folder(to))
+        let bare = if to == 0u64 { "/" } else { address[0u64..address.len() - 1u64].clone() }
+        out.push(WantedLink {
+            text: "page $to", target: section_target(i, n, total), kind: .InternalPage,
+            route: .Some(if n % 3u64 == 2u64 { bare } else { file_route(to) }),
+            reference: if n % 3u64 == 2u64 { .Some("far-$n") } else { .None },
+        })
+        if block_of(i, n) == .List { out.push(WantedLink { text: "compare", target: list_target(i, n, total), kind: .InternalPage, route: .Some(file_route(distant(i, n + 1u64, total))) }) }
+    }
+    out
+}
+
+/// The table of contents: sections, with the heading of a list below its own.
+priv fn wanted_toc(headings: [(u64, str, str)]) -> Vec<bdocs.compiler.TocEntry> {
+    let out: Vec<bdocs.compiler.TocEntry> = []
+    for heading in headings {
+        let (level, id, text) = heading
+        let entry = bdocs.compiler.TocEntry { level, id: id.clone(), text: text.clone() }
+        if level == 2u64 { out.push(entry) } else { out[out.len() - 1u64].children.push(entry) }
+    }
+    out
+}
+
+/// The hash of the options that [[compile_options]] gives. A saved page is reused only while it
+/// stays the same. After a change to the options or the compiler's version, write the new one here.
+priv const OPTIONS_HASH: str = "ac66ba5d9c2d06a3"
+
+/// What is wrong with what the compiler and the summary say about a page, or nothing. This looks
+/// at every field of both. Hashes come from the standard library and not from `bdocs.core`.
+priv fn compiled_problem(corpus: Corpus, i: u64, page: bdocs.compiler.CompiledPage, summary: bdocs.site.PageSummary) -> Option<str> {
+    let source = corpus.sources[i]
+    let matter = bdocs.core.Frontmatter {
+        title: .Some(corpus.titles[i].clone()), description: .Some("What page $i covers."), toc: corpus.outlines[i],
+        slug: if has_slug(i) { .Some("/short/$i") } else { .None },
+        sidebar_position: if slot_of(i) != 0u64 { .Some((folder_size(i) - slot_of(i)).to_i64()) } else { .None },
+    }
+    if page.source_path != page_path(i) || page.dialect != .Markdown || page.frontmatter != matter { return .Some("wrong path or frontmatter") }
+    if !source[page.body_offset..source.len()].starts_with("Read [a page nearby]") { return .Some("the text starts at the wrong place") }
+    if !page.diagnostics.is_empty() || page.links_truncated || page.requires_js || page.script_policy != .NoScripts { return .Some("the compiler complains") }
+    let article = article_html(corpus, i, false)
+    if difference(page.html, article) is .Some(text) { return .Some("compiled HTML, $text") }
+    if difference(page.plain_text, visible_text(article)) is .Some(text) { return .Some("plain text, $text") }
+    let source_hash = std.hash.fnv1a(source)
+    let output_hash = std.hash.fnv1a(article)
+    if page.source_hash.value != source_hash { return .Some("wrong hash of the source") }
+    if page.output_hash.value != output_hash { return .Some("wrong hash of the compiled HTML") }
+    if std.text.fmt_hex_u64(page.options_hash.value, 16u64) != OPTIONS_HASH { return .Some("the options have the hash ${std.text.fmt_hex_u64(page.options_hash.value, 16u64)}, expected $OPTIONS_HASH") }
+
+    let headings = wanted_headings(corpus, i)
+    if page.headings.len() != headings.len() { return .Some("wrong number of headings") }
+    if page.toc != wanted_toc(headings.view_of()) { return .Some("wrong table of contents") }
+    for k in 0u64..headings.len() {
+        let (level, id, text) = headings[k]
+        let found = page.headings[k]
+        let written = (found.span.slice_of(source) ?? "").replace("`", "")
+        if found.level != level || found.id != id || found.text != text || written != text || !summary.has_heading(id) { return .Some("wrong heading '${found.text}'") }
+    }
+
+    let links = wanted_links(corpus, i)
+    if page.links.len() != links.len() { return .Some("wrong number of links") }
+    let internal: Vec<bdocs.site.PageLink> = []
+    for k in 0u64..links.len() {
+        let wanted = links[k]
+        let link = page.links[k]
+        let in_html = page.html[link.html_start..page.html.len()].starts_with("${wanted.target}\"")
+        let anchor: Option<str> = if wanted.target.ends_with("#step-1") { .Some("step-1") } else { .None }
+        let route: Option<str> = if link.resolved_route is .Some(r) { .Some(r.path.clone()) } else { .None }
+        if link.target != wanted.target || link.text != wanted.text || link.kind != wanted.kind || link.is_image != (wanted.kind == .Asset) || !in_html
+            || link.anchor != anchor || route != wanted.route || !in_block(source, link.span, "[${wanted.text}]") {
+            return .Some("wrong link '${link.target}'")
+        }
+        if wanted.kind != .External {
+            internal.push(bdocs.site.PageLink { target: wanted.target.clone(), kind: wanted.kind, is_image: link.is_image, route, anchor, span: link.span })
+        }
+    }
+    if page.dependencies.len() != (if has_image(i) { 1u64 } else { 0u64 }) { return .Some("wrong number of dependencies") }
+    for file in page.dependencies {
+        if file.path != "img/flow-${i % IMAGES}.svg" || file.kind != .Asset || !in_block(source, file.span, "![") { return .Some("wrong dependency") }
+    }
+
+    let ids = [id.clone() for (_, id, _) in headings]
+    ids.sort()
+    let both = std.bytes.Bytes.new()
+    both.push_u64_le(source_hash)
+    both.push_u64_le(output_hash)
+    let wanted = bdocs.site.PageSummary {
+        source_path: page_path(i), title: corpus.titles[i].clone(), slug: matter.slug.clone(), sidebar_position: matter.sidebar_position,
+        heading_ids: ids, links: internal, fingerprint: bdocs.core.ContentHash { value: std.hash.fnv1a(both.view_of()) },
+        sidebar_label: .None, badge: .None, draft: false, hidden: false, blocker: .None,
+    }
+    if summary != wanted { return .Some("wrong summary") }
+    .None
+}
+
+/// Whether a span is one paragraph of the source and has this text in it.
+priv fn in_block(source: str, span: bdocs.compiler.SourceSpan, text: str) -> bool {
+    let block = span.slice_of(source) ?? ""
+    block.contains(text) && !block.trim().contains("\n\n")
+}
+
+/// The name of the default theme's stylesheet, which holds the hash of its contents. After a change
+/// to the theme, run its tests and the browser check, and then write the new name here.
+priv const STYLESHEET: str = "assets/bdocs-a058a9d1de0dbbdc.css"
+
+/// What is wrong with the stylesheet, or nothing.
+priv fn stylesheet_problem(sheet: bdocs.site.OutputFile) -> Option<str> {
+    let name = "assets/bdocs-${bdocs.core.format_hash_hex(bdocs.core.hash_str(sheet.contents))}.css"
+    if sheet.path == STYLESHEET && name == STYLESHEET { return .None }
+    .Some("the stylesheet is called '${sheet.path}' and its contents ask for '$name', expected '$STYLESHEET'")
+}
