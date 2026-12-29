@@ -1,5 +1,4 @@
 title = "Kestrel"
-description = "A small, durable message queue."
 base_path = "/kestrel"
 
 [nav]

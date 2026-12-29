@@ -5,8 +5,10 @@ namespace bdocs.site
 priv struct ScopeShell {
     /// Everything before the page title.
     priv opening: str,
-    /// From the end of the page's own metadata to the start of the sidebar's entries.
+    /// From the end of the page's own metadata to the switchers in the header.
     priv masthead: str,
+    /// From there to the start of the sidebar's entries.
+    priv menu: str,
     priv footer: str,
     priv has_sidebar: bool,
     priv sidebar: Sidebar,
@@ -24,6 +26,7 @@ pub struct Plan {
     /// Every problem except those from [[Plan.link_issues]].
     pub issues: Vec<Issue>,
     priv shells: Vec<ScopeShell>,
+    priv twins: Twins,
     /// Digest of everything that pages show besides their own content. While it and a page's source
     /// stay the same, so does the finished page.
     pub shared: [u8; 32],
@@ -38,14 +41,15 @@ pub fn Plan.new(
     let issues: Vec<Issue> = []
     for issue in site.issues { issues.push(issue.clone()) }
     for issue in nav.issues { issues.push(issue.clone()) }
-    let stylesheet = build_stylesheet(config.theme, mut issues)
+    let stylesheet = build_stylesheet(config.theme, switcher_css(config, site), mut issues)
     check_stylesheet(site, stylesheet.path, mut issues)
     let shells: Vec<ScopeShell> = []
     for s in 0u64..site.scopes.len() {
         shells.push(scope_shell(config, site, lookup, nav, s, stylesheet, mut issues))
     }
+    let twins = find_twins(site, nav)
     let shared = shared_digest(config, summaries.view_of(), site, nav, shells.view_of())
-    Plan { config: config.clone(), summaries, site, lookup, nav, stylesheet, issues, shells, shared }
+    Plan { config: config.clone(), summaries, site, lookup, nav, stylesheet, issues, shells, twins, shared }
 }
 
 /// Broken links on page `i`. See [[check_page_links]].
@@ -70,18 +74,20 @@ pub fn Plan.linked_pages(plan: Plan, i: u64) -> Vec<u64> {
 }
 
 /// Covers every input of [[Plan.render_page]] except the page itself. Links resolve through source
-/// paths and scopes, so those count even where no page shows them. Every value is packed with its
-/// length, so two different sites cannot run together into the same bytes.
+/// paths and scopes, so those count even where no page shows them. The switchers show pages of other
+/// versions and languages, also hidden ones, so every page counts for every scope. Every value is
+/// packed with its length, so two different sites cannot run together into the same bytes.
 priv fn shared_digest(
     config: bdocs.core.SiteConfig, pages: [PageSummary], site: Site, nav: Navigation, shells: [ScopeShell],
 ) -> [u8; 32] {
     let out: buf<u8> = std.buf.new<u8>()
     // Bump the version when the markup in shell.blood changes.
-    "bdocs.site.shell.v3".pack(mut out)
+    "bdocs.site.shell.v4".pack(mut out)
     config.pack(mut out)
     for shell in shells {
         shell.opening.pack(mut out)
         shell.masthead.pack(mut out)
+        shell.menu.pack(mut out)
         shell.footer.pack(mut out)
     }
     site.pages.len().pack(mut out)
@@ -135,6 +141,7 @@ priv struct PlanView {
     priv stylesheet: OutputFile,
     priv issues: Vec<Issue>,
     priv shells: Vec<ScopeShell>,
+    priv twins: Twins,
     priv shared: Vec<u8>,
 }
 
@@ -146,7 +153,7 @@ pub fn Plan.pack_part(plan: Plan, k: u64) -> buf<u8> {
         1u64 => plan.lookup.all.pack(mut out),
         2u64 => PlanView {
             nav: plan.nav.clone(), stylesheet: plan.stylesheet.clone(), issues: plan.issues.clone(),
-            shells: plan.shells.clone(), shared: [b for b in plan.shared],
+            shells: plan.shells.clone(), twins: plan.twins.clone(), shared: [b for b in plan.shared],
         }.pack(mut out),
         _ => [page.outline() for page in plan.summaries].pack(mut out),
     }
@@ -187,11 +194,18 @@ pub fn Plan.from_parts(config: bdocs.core.SiteConfig, move parts: Vec<PlanPart>)
     let site = (move site)?
     let all = (move names)?
     let summaries = (move pages)?
-    let PlanView { nav, stylesheet, issues, shells, shared: saved } = (move view_of)?
+    let PlanView { nav, stylesheet, issues, shells, twins, shared: saved } = (move view_of)?
     if saved.len() != 32u64 || summaries.len() != site.pages.len() { return .None }
     let shared: [u8; 32] = [0u8; 32]
     for i in 0u64..32u64 { shared[i] = saved[i] }
-    .Some(Plan { config: config.clone(), summaries, site, lookup: Lookup { all, scoped: [] }, nav, stylesheet, issues, shells, shared })
+    .Some(Plan { config: config.clone(), summaries, site, lookup: Lookup { all, scoped: [] }, nav, stylesheet, issues, shells, twins, shared })
+}
+
+/// Gives page `i` the headings and links that were saved for it.
+pub fn Plan.put_links(mut plan: Plan, i: u64, move found: PageLinks) {
+    let PageLinks { heading_ids, links } = move found
+    plan.summaries[i].heading_ids = heading_ids
+    plan.summaries[i].links = links
 }
 
 /// Replaces page `i` with a newer version of itself, if the rest of the plan stays right. That is

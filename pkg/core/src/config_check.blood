@@ -1,0 +1,429 @@
+namespace bdocs.core
+
+// Finds what a configuration says without effect. The decoders skip keys they do not know, so this
+// looks at the keys as they were written, with their places.
+
+/// The keys of one table, or of the tables in one list. A key can end in
+/// `!`  read, but nothing uses it yet
+/// `?`  known from docs.json, but not supported
+/// `%`  only read from JSON
+/// `~`  part of docs.json itself, so it may stand there and says nothing
+/// and in `:shape`, the table it holds. An `item` is a group, a link or a page. [[Keys.shape_at]]
+/// finds out which.
+priv fn keys_of(shape: str) -> str {
+    match shape {
+        "root" => "title description! base_url! base_path src_dir out_dir cache_dir clean_urls theme:theme nav:nav search:search versions:versions i18n:i18n openapi!:openapi seo!:seo rss!:rss llms!:llms mcp!:mcp markdown:markdown plugins!:plugin $$schema~ version~ name% favicon%:pair logo%:pair colors%:colors appearance%:appearance fonts%:fonts navbar%:navbar footer%:footer navigation%:navigation api!%:api background? banner? contextual? errors? icons? integrations? interaction? metadata? redirects? styling? thumbnails? variables?",
+        "theme" => "preset accent_light accent_dark dark_mode custom_css logo_light logo_dark favicon font_sans font_mono zero_js_reading!",
+        "nav" => "auto_sidebar sidebar:group header_links:link footer_links:link repo_url edit_link_base",
+        "group" => "title group collapsed icon! pages:item items:item",
+        "item_link" => "label title href url external",
+        "item_page" => "path page label title badge",
+        "link" => "label title href url external name% icon? type?",
+        "search" => "enabled mode! modal! max_results! typo_tolerance! max_edit_distance! prompt?",
+        "versions" => "enabled current_label! default_version versions:version",
+        "version" => "id label path banner deprecated sidebar:group header_links:link",
+        "i18n" => "default_locale locales:locale",
+        "locale" => "code label dir fallback! sidebar:group header_links:link",
+        "openapi" => "specs route_prefix playground proxy_url code_languages",
+        "seo" => "sitemap robots og_image auto_og_cards twitter_handle json_ld indexing? metatags?",
+        "rss" => "enabled changelog_dir feed_path limit",
+        "llms" => "enabled full_text raw_markdown",
+        "mcp" => "enabled transport host port",
+        "markdown" => "gfm! math! mermaid! syntax_highlight line_numbers strict_links toc_min_depth toc_max_depth",
+        "plugin" => "name command enabled options_json options",
+        "pair" => "light dark href?",
+        "colors" => "primary light dark",
+        "appearance" => "default strict?",
+        "fonts" => "family body:font format? heading? source? weight?",
+        "font" => "family format? source? weight?",
+        "navbar" => "links:link primary?",
+        "footer" => "links:footer_link socials?",
+        "footer_link" => "items:link label title name href url external header?",
+        "navigation" => "groups:docs_group tabs:docs_tab pages:docs_item anchors:docs_anchor versions:docs_version languages:docs_language openapi!",
+        "docs_group" => "title group collapsed icon! openapi! pages:docs_item items:docs_item groups? asyncapi? directory? expanded? hidden? public? root? tag?",
+        "docs_tab" => "tab title name icon! href url openapi! groups:docs_group pages:docs_item items:docs_item asyncapi? color? directory? hidden? public? tag?",
+        "docs_anchor" => "anchor title name icon! href url openapi! groups:docs_group tabs:docs_tab pages:docs_item items:docs_item asyncapi? color? directory? hidden? public? tag?",
+        "docs_version" => "version label basePath base_path path banner deprecated default groups:docs_group tabs:docs_tab pages:docs_item anchors:docs_anchor openapi! hidden? href? tag?",
+        "docs_language" => "language label dir fallback! default groups:docs_group tabs:docs_tab pages:docs_item anchors:docs_anchor openapi! banner? footer? hidden? href? navbar?",
+        "api" => "openapi playground:playground asyncapi? examples? mdx? params? proxy? spec? url?",
+        "playground" => "mode credentials? display? proxy?",
+        _ => "",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum KeyState { Works, NoEffect, Unsupported, Silent }
+
+@derive(Eq)
+priv struct KnownKey {
+    name: str,
+    state: KeyState = .Works,
+    json_only: bool = false,
+    shape: str = "",
+}
+
+priv fn known_keys(shape: str) -> Vec<KnownKey> {
+    let found: Vec<KnownKey> = []
+    for word in keys_of(shape).split(" ") {
+        if word.is_empty() { continue }
+        let key = KnownKey { name: "" }
+        let colon = std.bytes.find_byte(word, 0u64, word.len(), ':')
+        if colon < word.len() { key.shape = word[colon + 1u64..word.len()].clone() }
+        let end = colon
+        while end > 0u64 {
+            let mark = word[end - 1u64..end]
+            if mark == "!" { key.state = .NoEffect } else if mark == "?" { key.state = .Unsupported } else if mark == "~" { key.state = .Silent } else if mark != "%" { break }
+            key.json_only = key.json_only || mark != "!"
+            end -= 1u64
+        }
+        key.name = word[0u64..end].clone()
+        found.push(key)
+    }
+    found
+}
+
+/// A key as somebody wrote it, or an entry of a list.
+priv struct Written {
+    /// With the places in lists, like the paths in a [[ConfigError]].
+    path: str,
+    /// Without them.
+    names: Vec<str>,
+    /// The path of the table it stands in.
+    table: str,
+    at: u64,
+    is_header: bool = false,
+    is_entry: bool = false,
+}
+
+priv struct Keys {
+    list: Vec<Written>,
+    /// Where in `list` a path is.
+    at: Map<str, u64>,
+}
+
+/// TOML names a table again in the header of each table below it, and the first place counts. JSON
+/// can only repeat a key, and the last one counts, as for the decoder.
+priv fn Keys.add(mut keys: Keys, move key: Written, last_counts: bool = false) {
+    if keys.at.lookup(key.path) is .Some(i) {
+        if last_counts { keys.list[i].at = key.at }
+    } else {
+        keys.at.insert(key.path.clone(), keys.list.len())
+        keys.list.push(key)
+    }
+}
+
+priv fn Keys.has(keys: Keys, table: str, name: str) -> bool {
+    keys.at.contains("$table.$name")
+}
+
+/// The shape of `table`, where its own keys or its place decide it, as they do for the decoders.
+/// `inside` says that a table below it is asked for, which only a group has.
+priv fn Keys.shape_at(keys: Keys, shape: str, table: str, inside: bool) -> str {
+    if shape == "navigation" && table.starts_with("navigation[") { return "docs_group" }
+    if shape != "item" && shape != "docs_item" { return shape.clone() }
+    if inside || keys.has(table, "items") || keys.has(table, "pages") || keys.has(table, "group") { return if shape == "item" { "group" } else { "docs_group" } }
+    if keys.has(table, "href") || keys.has(table, "url") { "item_link" } else { "item_page" }
+}
+
+/// Quotes a name with a dot, so that `"search.mode"` is not taken for `mode` in `[search]`.
+priv fn key_path(table: str, name: str) -> str {
+    let quoted = name.contains(".") || name.contains("[")
+    join_path(table, if quoted { "\"$name\"" } else { name.clone() })
+}
+
+priv fn add_name(names: Vec<str>, name: str) -> Vec<str> {
+    let longer = names.clone()
+    longer.push(name.clone())
+    longer
+}
+
+priv fn add_toml_key(mut keys: Keys, parent: str, above: Vec<str>, segments: Vec<toml.KeySegment>, value: toml.CstValue) {
+    let path = parent.clone()
+    let names = above.clone()
+    for segment in segments {
+        let table = path.clone()
+        path = key_path(table, segment.name)
+        names.push(segment.name.clone())
+        keys.add(Written { path: path.clone(), names: names.clone(), table, at: segment.span.start })
+    }
+    add_toml_value(mut keys, path, names, value)
+}
+
+priv fn add_toml_value(mut keys: Keys, path: str, names: Vec<str>, value: toml.CstValue) {
+    match value {
+        .Scalar { .. } => {},
+        .InlineTable { table } => {
+            for entry in table.entries { add_toml_key(mut keys, path, names, entry.keys, entry.value) }
+        },
+        .Array { arr } => {
+            for i in 0u64..arr.items.len() {
+                let item = arr.items[i]
+                let at = join_index(path, i)
+                keys.add(Written { path: at.clone(), names: names.clone(), table: path.clone(), at: item.value_span.start, is_entry: true })
+                add_toml_value(mut keys, at, names, item.value)
+            }
+        },
+    }
+}
+
+priv fn toml_keys(src: str) -> Keys {
+    let keys = Keys { list: [], at: Map.new<str, u64>() }
+    let .Ok(doc) = (try toml.parse_cst_bytes_with(src, .V1_1)) else { return keys }
+    for section in doc.sections {
+        let path = ""
+        let names: Vec<str> = []
+        for i in 0u64..section.addr.len() {
+            let part = section.addr[i]
+            let at = section.header_keys[i].span.start
+            let table = path.clone()
+            path = key_path(table, part.key)
+            names.push(part.key.clone())
+            keys.add(Written { path: path.clone(), names: names.clone(), table, at, is_header: true })
+            if part.aot_index is .Some(k) {
+                let list = path.clone()
+                path = join_index(list, k)
+                keys.add(Written { path: path.clone(), names: names.clone(), table: list, at, is_entry: true })
+            }
+        }
+        for item in section.items {
+            if item is .Entry { entry } { add_toml_key(mut keys, path, names, entry.keys, entry.value) }
+        }
+    }
+    keys
+}
+
+/// `text` is the value itself and starts at `start` in the file. Places in it count from there.
+priv fn add_json_value(mut keys: Keys, text: [u8], start: u64, path: str, names: Vec<str>, value: std.json.Cursor) fails { std.json.Bad } {
+    let c = value
+    match c.kind()? {
+        .Object => loop {
+            let before = c.offset()
+            // The value ends where the cursor stops, which only a copy can say while `field` is in use.
+            let ahead = c
+            let _ = ahead.next_field()?
+            let .Some(field) = c.next_field()? else { break }
+            let name = field.key_str()?
+            let at = key_path(path, name)
+            let longer = add_name(names, name)
+            keys.add(Written { path: at.clone(), names: longer.clone(), table: path.clone(), at: start + std.bytes.find_byte(text, before, text.len(), '"') }, true)
+            let inner = field.value.raw()?
+            add_json_value(mut keys, inner, start + ahead.offset() - inner.len(), at, longer, field.value)?
+        },
+        .Array => loop (i: u64 = 0u64) {
+            let ahead = c
+            let _ = ahead.next_elem()?
+            let .Some(entry) = c.next_elem()? else { break }
+            let at = join_index(path, i)
+            let inner = entry.raw()?
+            let from = start + ahead.offset() - inner.len()
+            keys.add(Written { path: at.clone(), names: names.clone(), table: path.clone(), at: from, is_entry: true }, true)
+            add_json_value(mut keys, inner, from, at, names, entry)?
+            continue(i + 1u64)
+        },
+        _ => {},
+    }
+}
+
+priv fn json_keys(src: str) -> Keys {
+    let keys = Keys { list: [], at: Map.new<str, u64>() }
+    if (try add_json_value(mut keys, src, 0u64, "", [], std.json.Cursor.new(src))).is_err() { return Keys { list: [], at: Map.new<str, u64>() } }
+    keys
+}
+
+/// Line and column of a byte, both from 1.
+priv fn line_and_column(src: str, at: u64) -> (u64, u64) {
+    let line = 1u64
+    let column = 1u64
+    for c: u32 in src[0u64..at].chars() {
+        column = if c == 10u32 { 1u64 } else { column + 1u64 }
+        if c == 10u32 { line += 1u64 }
+    }
+    (line, column)
+}
+
+/// The place of `path`, or of the closest table around it that was written.
+priv fn place_of(src: str, keys: Keys, path: str) -> Option<(u64, u64)> {
+    let best: Option<u64> = .None
+    let len = 0u64
+    for key in keys.list {
+        let is_around = path == key.path || path.starts_with("${key.path}.") || path.starts_with("${key.path}[")
+        if is_around && key.path.len() > len {
+            len = key.path.len()
+            best = .Some(key.at)
+        }
+    }
+    if best is .Some(at) { .Some(line_and_column(src, at)) } else { .None }
+}
+
+/// The keys a check of [[validate_config]] is about, unless its message starts with the key. The first
+/// one that was written is the place.
+priv fn paths_of(code: str) -> str {
+    match code {
+        "BD_CFG_SAME_SRC_OUT" => "out_dir src_dir",
+        "BD_CFG_SAME_SRC_CACHE" => "cache_dir src_dir",
+        "BD_CFG_SAME_OUT_CACHE" => "cache_dir out_dir",
+        "BD_CFG_INVALID_BASE_PATH" | "BD_CFG_BASE_PATH_SLASH" => "base_path",
+        "BD_CFG_INVALID_BASE_URL" => "base_url",
+        "BD_CFG_THEME_PRESET" => "theme.preset theme",
+        "BD_CFG_THEME_DARK_MODE" => "theme.dark_mode appearance.default",
+        "BD_CFG_TOC_RANGE" => "markdown.toc_min_depth markdown.toc_max_depth",
+        "BD_CFG_EMPTY_VERSION_ID" | "BD_CFG_INVALID_VERSION_ID" | "BD_CFG_DUP_VERSION" | "BD_CFG_INVALID_VERSION_PATH" => "versions.versions navigation.versions",
+        "BD_CFG_UNKNOWN_DEFAULT_LOCALE" => "i18n.default_locale i18n.locales",
+        "BD_CFG_EMPTY_LOCALE_CODE" | "BD_CFG_INVALID_LOCALE_CODE" | "BD_CFG_DUP_LOCALE" | "BD_CFG_UNKNOWN_LOCALE_FALLBACK" => "i18n.locales navigation.languages",
+        "BD_CFG_OPENAPI_PREFIX" => "openapi.route_prefix",
+        "BD_CFG_RSS_FEED_PATH" => "rss.feed_path",
+        "BD_CFG_MCP_TRANSPORT" => "mcp.transport",
+        "BD_CFG_EMPTY_PLUGIN_NAME" | "BD_CFG_DUP_PLUGIN" | "BD_CFG_PLUGIN_OPTIONS_JSON" => "plugins",
+        _ => "",
+    }
+}
+
+priv fn place_of_problem(src: str, keys: Keys, diag: Diagnostic) -> Option<(u64, u64)> {
+    let paths = paths_of(diag.code)
+    if paths.is_empty() { paths = diag.message[0u64..std.bytes.find_byte(diag.message, 0u64, diag.message.len(), ' ')].clone() }
+    for path in paths.split(" ") {
+        if keys.at.lookup(path) is .Some(i) { return .Some(line_and_column(src, keys.list[i].at)) }
+    }
+    .None
+}
+
+priv fn sorted_letters(name: [u8]) -> Vec<u8> {
+    let letters = std.slice.to_vec(name)
+    letters.sort()
+    letters
+}
+
+/// The key that `name` was probably meant to be.
+priv fn closest(known: Vec<KnownKey>, name: str, is_json: bool) -> Option<str> {
+    let best: Option<str> = .None
+    let limit = std.num.clamp<u64>(name.len() / 3u64, 1u64, 2u64)
+    for key in known {
+        if (key.state is .Unsupported | .Silent) || (key.json_only && !is_json) { continue }
+        // Almost every short name is close to another one, as `css` is to `rss`.
+        if name.len() <= 3u64 && sorted_letters(name) != sorted_letters(key.name) { continue }
+        if std.text.damerau_levenshtein(name, key.name, limit) is .Some(distance) {
+            if best.is_some() && distance == limit { continue }
+            best = .Some(key.name.clone())
+            if distance == 0u64 { break }
+            limit = distance
+        }
+    }
+    best
+}
+
+priv fn find_key(known: Vec<KnownKey>, name: str, is_json: bool) -> Option<KnownKey> {
+    for key in known { if key.name == name && (is_json || !key.json_only) { return .Some(key.clone()) } }
+    .None
+}
+
+/// A key at or below `path` that would work at the top of the file.
+priv fn root_key_in(root: Vec<KnownKey>, keys: Keys, path: str, is_json: bool) -> Option<str> {
+    for written in keys.list {
+        if written.path != path && !written.path.starts_with("$path.") && !written.path.starts_with("$path[") { continue }
+        let name = written.names[written.names.len() - 1u64]
+        if find_key(root, name, is_json) is .Some(key) && !(key.state is .Unsupported | .Silent) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// Whether some kind of sidebar entry has the key, though not the one at hand.
+priv fn is_of_other_form(name: str) -> bool {
+    for shape in ["group", "item_link", "item_page"] { if find_key(known_keys(shape), name, false).is_some() { return true } }
+    false
+}
+
+/// Warnings for keys that change nothing, one per section for those that will have an effect later.
+priv fn check_keys(keys: Keys, is_json: bool) -> Vec<(Diagnostic, u64)> {
+    let found: Vec<(Diagnostic, u64)> = []
+    let root = known_keys("root")
+    // Per section: its name, the keys without effect, and the place of the first one.
+    let unused: Vec<(str, Vec<str>, u64)> = []
+    for written in keys.list {
+        if written.is_entry { continue }
+        let shown = if written.is_header { "[${written.path}]" } else { "'${written.path}'" }
+        let known = root.clone()
+        let shape = "root"
+        let is_unused = false
+        for depth in 0u64..written.names.len() {
+            let name = written.names[depth]
+            let is_last = depth + 1u64 == written.names.len()
+            let .Some(key) = find_key(known, name, is_json) else {
+                // A key below an unknown one was reported with it.
+                if is_last && !known.is_empty() {
+                    let form = match shape { "group" | "docs_group" => "group", "item_link" => "link", "item_page" => "page", _ => "" }
+                    if !form.is_empty() && is_of_other_form(name) {
+                        found.push((Diagnostic.warning("BD_CFG_UNKNOWN_KEY", "$shown changes nothing, because this entry of the sidebar is a $form"), written.at))
+                        break
+                    }
+                    let warning = Diagnostic.warning("BD_CFG_UNKNOWN_KEY", "unknown key $shown, so it changes nothing")
+                    if closest(known, name, is_json) is .Some(near) {
+                        warning = warning.with_hint("did you mean '$near'?")
+                    } else if root_key_in(root, keys, written.path, is_json) is .Some(key) {
+                        let place = if is_json { "at the top level" } else { "above the first [section]" }
+                        warning = warning.with_hint("'$key' belongs $place of the file")
+                    }
+                    found.push((warning, written.at))
+                }
+                break
+            }
+            if is_last {
+                match key.state {
+                    .Works | .Silent => {},
+                    .Unsupported => if !is_unused {
+                        found.push((Diagnostic.warning("BD_CFG_UNSUPPORTED_KEY", "Blood Docs does not support $shown from docs.json, so it changes nothing"), written.at))
+                    },
+                    .NoEffect => {
+                        let section = if depth == 0u64 && !key.shape.is_empty() { name.clone() } else if depth == 0u64 { "" } else { written.names[0u64].clone() }
+                        let full = std.text.join(written.names, ".")
+                        let is_new = true
+                        for other in mut unused { if other.0 == section {
+                            is_new = false
+                            if !other.1.contains(full) { other.1.push(full.clone()) }
+                        } }
+                        if is_new { unused.push((section, [full], written.at)) }
+                    },
+                }
+                break
+            }
+            is_unused = is_unused || key.state is .NoEffect
+            shape = keys.shape_at(key.shape, written.table, depth + 2u64 < written.names.len())
+            known = known_keys(shape)
+        }
+    }
+    for (_, names, at) in unused {
+        let verb = if names.len() == 1u64 { "has" } else { "have" }
+        found.push((Diagnostic.warning("BD_CFG_NO_EFFECT", "${std.text.join(names, ", ")} $verb no effect yet"), at))
+    }
+    found
+}
+
+pub struct LoadedConfig {
+    pub config: SiteConfig,
+    /// Errors and warnings, with their places in the file where they have one.
+    pub problems: Vec<Diagnostic>,
+}
+
+/// Reads and checks a configuration. The warnings are the same whenever the text is the same.
+pub fn load_config(filename: str, src: str) -> LoadedConfig fails { ConfigError } {
+    let is_json = std.text.ascii_lower_str(filename).ends_with(".json")
+    let parsed = try parse_config_auto(filename, src)
+    let keys = if is_json { json_keys(src) } else { toml_keys(src) }
+    match move parsed {
+        .Err(err) => {
+            if err.line == 0u64 && place_of(src, keys, err.path) is .Some((line, col)) { fail ConfigError { line, col, ..err } }
+            fail err
+        },
+        .Ok(config) => {
+            let problems: Vec<Diagnostic> = []
+            for diag in validate_config(config) {
+                let (line, col) = place_of_problem(src, keys, diag) ?? (0u64, 0u64)
+                problems.push(diag.clone().with_location(filename, line, col))
+            }
+            for (diag, at) in check_keys(keys, is_json) {
+                let (line, col) = line_and_column(src, at)
+                problems.push(diag.clone().with_location(filename, line, col))
+            }
+            LoadedConfig { config, problems }
+        },
+    }
+}

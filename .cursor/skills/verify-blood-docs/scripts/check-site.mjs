@@ -22,7 +22,9 @@ const sample = await readFile(new URL("../fixtures/highlighted.html", import.met
 const samplePath = `${base}/highlighted/`;
 const sampleHtml = (await readFile(path.join(site, "quickstart/index.html"), "utf8"))
   .replace(/<article>[^]*<\/article>/, () => `<article>${sample}</article>`)
-  .replace(/<nav class="bdocs-outline"[^]*?<\/nav>\n/, "");
+  .replace(/<nav class="bdocs-outline"[^]*?<\/nav>\n/, "")
+  // The switchers' own entry is this page, not the Quickstart that it was made from.
+  .replace(/href="[^"]*"(?=[^>]* aria-current="true")/g, `href="${samplePath}"`);
 
 const types = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".svg": "image/svg+xml" };
 const server = createServer(async (request, response) => {
@@ -100,6 +102,25 @@ function inspect() {
     lowest = Math.min(lowest, contrast);
     if (contrast < 4.5) problems.push(`contrast ${contrast.toFixed(2)} on ${element.className || element.tagName}`);
   }
+  // Each switcher marks the page it is on, and no closed or open list reaches outside the window.
+  for (const nav of document.querySelectorAll(".bdocs-switch")) {
+    const name = nav.getAttribute("aria-label");
+    const current = nav.querySelectorAll("[aria-current]");
+    if (current.length !== 1 || current[0].pathname !== location.pathname) problems.push(`${name}: this page is not the current entry`);
+    const entries = [...nav.querySelectorAll("a")];
+    if (entries.length < 2 || entries.some((a) => !a.textContent.trim())) problems.push(`${name}: too few entries, or one without a name`);
+    if (name === "Language" && entries.some((a) => !a.hreflang || a.querySelector("bdi").lang !== a.hreflang)) problems.push("a language without lang or hreflang");
+    const list = nav.querySelector("ul");
+    const box = list.getBoundingClientRect();
+    if (list.checkVisibility() && (box.left < 0 || box.right > innerWidth)) problems.push(`${name}: the list is cut off`);
+  }
+  // Text in two directions can tear a link into pieces with other words between them.
+  for (const a of document.querySelectorAll("a")) {
+    const pieces = a.checkVisibility() ? [...a.getClientRects()].filter((r) => r.width > 0) : [];
+    const torn = pieces.some((p, i) => pieces.slice(i + 1).some((q) =>
+      Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top) > p.height / 2 && Math.max(p.left, q.left) - Math.min(p.right, q.right) > 1));
+    if (torn) problems.push(`the link '${a.textContent}' is in pieces`);
+  }
   const links = [...document.querySelectorAll("a[href], img[src], link[href]")].map((e) => e.href || e.src);
   return { problems, lowest, links, ids };
 }
@@ -108,6 +129,10 @@ const idsByPath = new Map();
 const linked = new Map();
 let lowest = 21;
 let views = 0;
+let switches = 0;
+// A page of the default scope, of an old version and of another language, when the site has them.
+const isSwitched = (await readFile(path.join(site, "quickstart/index.html"), "utf8")).includes("bdocs-switch");
+const switched = isSwitched ? ["quickstart/", "v1/quickstart/", "ar/quickstart/", "ar/v1/quickstart/"] : [];
 
 async function view(width, scheme) {
   const context = await browser.newContext({ javaScriptEnabled: false, viewport: { width, height: 800 }, colorScheme: scheme });
@@ -128,7 +153,7 @@ async function view(width, scheme) {
     views += 1;
     if (target !== samplePath) idsByPath.set(target, found.ids);
     for (const link of found.links) if (link.startsWith(origin)) linked.set(link, label());
-    if (/^\/[^/]+\/($|quickstart|highlighted|guides\/producers|errors|concepts\/%E9)/.test(target)) {
+    if (/^\/[^/]+\/($|(ar\/)?v1\/quickstart|ar\/quickstart|quickstart|highlighted|guides\/producers|errors|concepts\/%E9)/.test(target)) {
       const name = decodeURIComponent(target).slice(base.length).replaceAll("/", "-").replace(/^-|-$/g, "") || "home";
       await page.screenshot({ path: path.join(shots, `${name}-${width}-${scheme}.png`), fullPage: true });
     }
@@ -171,11 +196,84 @@ async function view(width, scheme) {
     await page.keyboard.press("Enter");
     await page.waitForURL(`${origin}${base}/quickstart/`);
   }
+  for (const from of switched) await switchScopes(page, `${origin}${base}/${from}`, width, () => `${label()} (switchers)`, scheme);
   await context.close();
 }
 
-for (const scheme of ["light", "dark"]) await Promise.all([320, 768, 1024, 1280].map((width) =>
+// Opens every list at many widths, also as on a site without a menu, and looks for one that leaves the window.
+async function sweep(scheme) {
+  const context = await browser.newContext({ javaScriptEnabled: false, colorScheme: scheme });
+  const page = await context.newPage();
+  for (const from of switched) for (const hasMenu of [true, false]) {
+    await page.goto(`${origin}${base}/${from}`);
+    if (!hasMenu) await page.evaluate(() => document.querySelectorAll(".bdocs-menu, .bdocs-sidebar").forEach((e) => e.remove()));
+    for (let width = 320; width <= 1600; width += 20) {
+      await page.setViewportSize({ width, height: 800 });
+      const found = await page.evaluate(() => {
+        const menu = document.querySelector(".bdocs-sidebar");
+        if (menu && innerWidth < 960 && !menu.matches(":popover-open")) menu.showPopover();
+        const out = [];
+        let seen = 0;
+        for (const details of document.querySelectorAll(".bdocs-switch details")) {
+          if (!details.checkVisibility()) continue;
+          details.open = true;
+          seen += 1;
+          const box = details.querySelector("ul").getBoundingClientRect();
+          if (box.left < 0 || box.right > innerWidth || document.documentElement.scrollWidth > innerWidth) out.push(`${details.parentElement.ariaLabel} from ${Math.round(box.left)} to ${Math.round(box.right)}`);
+          details.open = false;
+        }
+        return seen === 2 ? out : [`${seen} lists instead of 2`];
+      });
+      found.forEach((f) => fail(`/${from} ${width}px ${hasMenu ? "" : "without a menu"}`, f));
+    }
+  }
+  await context.close();
+}
+
+// Opens both switchers and follows a link in each with the keyboard alone.
+async function switchScopes(page, from, width, label, scheme) {
+  for (const name of ["Version", "Language"]) {
+    await page.goto(from);
+    if (width < 960) {
+      if (await page.locator(".bdocs-top .bdocs-switch").first().isVisible()) fail(label(), "the switchers are not in the menu");
+      await page.locator(".bdocs-menu").focus();
+      await page.keyboard.press("Enter");
+    }
+    // Tab from the top until the switcher has the focus, as a reader would.
+    const focused = () => page.evaluate(() => document.activeElement.matches(".bdocs-switch summary") ? document.activeElement.closest("nav").ariaLabel : "");
+    for (let i = 0; i < 12 && (await focused()) !== name; i++) await page.keyboard.press("Tab");
+    if ((await focused()) !== name) return fail(label(), `Tab does not reach the ${name} switcher`);
+    await page.keyboard.press("Enter");
+    const open = page.locator(".bdocs-switch details[open]");
+    if ((await open.count()) !== 1 || !(await open.locator("ul").isVisible())) return fail(label(), `${name} does not open from the keyboard`);
+    const found = await page.evaluate(inspect);
+    found.problems.forEach((p) => fail(`${label()} with ${name} open`, p));
+    lowest = Math.min(lowest, found.lowest);
+    const shot = new URL(from).pathname.slice(base.length + 1).replaceAll("/", "-");
+    await page.screenshot({ path: path.join(shots, `switch-${shot}${name}-${width}-${scheme}.png`) });
+    if (width < 960) {
+      const [entry, plain] = await page.evaluate(() => ["details[open] li:first-child a", ":scope > ul a"].map((s) => document.querySelector(".bdocs-sidebar").querySelector(s).offsetHeight));
+      if (entry < plain) fail(label(), `an entry of ${name} is ${entry}px high and one of the menu ${plain}px`);
+    }
+    const other = open.locator("a:not([aria-current])").first();
+    const target = await other.evaluate((a) => a.href);
+    const there = () => other.evaluate((a) => a === document.activeElement);
+    for (let i = 0; i < 4 && !(await there()); i++) await page.keyboard.press("Tab");
+    if (!(await there())) return fail(label(), `Tab does not reach an entry of ${name}`);
+    await page.keyboard.press("Enter");
+    await page.waitForURL(target);
+    switches += 1;
+  }
+  await page.goto(from);
+  if (width < 960) return;
+  for (const name of ["Version", "Language"]) await page.locator(`.bdocs-top nav[aria-label=${name}] summary`).click();
+  if ((await page.locator(".bdocs-top .bdocs-switch details[open]").count()) !== 1) fail(label(), "both lists stay open");
+}
+
+for (const scheme of ["light", "dark"]) await Promise.all([320, 768, 960, 1024, 1280].map((width) =>
   view(width, scheme).catch((e) => fail(`${width}px ${scheme}`, `stopped early: ${e.message.split("\n")[0]}`))));
+
+await sweep("light").catch((e) => fail("sweep", `stopped early: ${e.message.split("\n")[0]}`));
 
 for (const [link, from] of linked) {
   const url = new URL(link);
@@ -188,5 +286,5 @@ const version = browser.version();
 await browser.close();
 server.close();
 failures.forEach((f) => console.log(`FAIL ${f}`));
-console.log(`${failures.length ? "FAIL" : "PASS"} Chromium ${version}, ${pages.length} pages, ${views} views, ${linked.size} links, lowest contrast ${lowest.toFixed(2)}`);
+console.log(`${failures.length ? "FAIL" : "PASS"} Chromium ${version}, ${pages.length} pages, ${views} views, ${linked.size} links, ${switches} switches, lowest contrast ${lowest.toFixed(2)}`);
 process.exit(failures.length ? 1 : 0);
