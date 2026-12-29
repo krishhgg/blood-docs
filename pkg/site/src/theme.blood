@@ -63,8 +63,8 @@ priv fn css_value(name: str, value: str, fallback: str, mut issues: Vec<Issue>) 
 }
 
 /// The stylesheet every page links to. Its name contains a hash of its contents, so it can be
-/// cached forever and still change with the theme.
-pub fn build_stylesheet(theme: bdocs.core.ThemeConfig, mut issues: Vec<Issue>) -> OutputFile {
+/// cached forever and still change with the theme. `extra` goes at the end of it.
+pub fn build_stylesheet(theme: bdocs.core.ThemeConfig, extra: str, mut issues: Vec<Issue>) -> OutputFile {
     if theme.preset != "default" {
         issues.push(theme_issue(.Warning, "theme.preset '${theme.preset}' is not available yet, so the default is used"))
     }
@@ -104,6 +104,7 @@ pub fn build_stylesheet(theme: bdocs.core.ThemeConfig, mut issues: Vec<Issue>) -
         css.push_str("}\n}\n")
     }
     css.push_str(layout_css())
+    css.push_str(extra)
     let contents = css.finish()
     OutputFile { path: "assets/bdocs-${bdocs.core.format_hash_hex(bdocs.core.hash_str(contents))}.css", contents }
 }
