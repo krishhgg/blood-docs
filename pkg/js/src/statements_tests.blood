@@ -76,6 +76,7 @@ test "statement, class and module errors have a position" {
         ("with (a) b", "1:1 Strict code does not allow `with`"),
         ("break", "1:1 There is no matching loop, switch or label to jump to"),
         ("a: { continue a }", "1:6 There is no matching loop, switch or label to jump to"),
+        ("a: { b: for (;;) continue a }", "1:18 There is no matching loop, switch or label to jump to"),
         ("a: a: b", "1:4 This label is already in use"),
         ("if (a) class B {}", "1:8 Unexpected `class`"),
         ("if (a) let b", "1:8 `let` cannot be used as a name here"),

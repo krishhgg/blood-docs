@@ -306,6 +306,10 @@ test "a guess that ends at a limit proves nothing" {
         // A type begins at the colon too, though none ends there.
         assert show_both("a ? (b) : (${before}c<d>())", options).contains("(Instantiation c (TypeArgs (TypeRef d)))")
     }
+    // No list goes on after its statement.
+    assert !show_both("${"a < b, ".repeat(600u64)}c; ${"d > e, ".repeat(600u64)}f", options).contains(" Code is ")
+    // The advice is final. Read as a comparison, the code would fail earlier, after `keyof`.
+    assert show_both("f<keyof { [x ? (y): z => w : v]: T }>()", options) == "1:28 Put parentheses around the arrow function in this condition"
     // These lists do close, so they are too deep in any reading.
     assert show_both("f(${"a<".repeat(600u64)}b${">".repeat(600u64)}(c))", options).ends_with(" Code is nested too deeply")
     // The search for each `>` has to read what can hide a bracket. Where it cannot be sure, it stops.
@@ -378,6 +382,11 @@ test "a condition inside a type leaves the one around it alone" {
         ("a ? (b) : (c = 1) => d => (e) : f => g", "1:31 Put parentheses around the arrow function in this condition"),
         ("a ? b ? c : (d) : e => (f) : g", "1:28 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : c\n=> d", "2:1 Unexpected `=>`"),
+        ("(): a\n=> b", "2:1 Expected `=>`"),
+        ("a ? (b) : A<T> => c : d", "1:9 Put parentheses around the arrow function in this condition"),
+        ("a ? async<T, U>(b) : c => d : e", "1:29 Put parentheses around the arrow function in this condition"),
+        ("a ? (b) : <T>() => (c: d) => e => <T>() : f => g", "1:41 Put parentheses around the arrow function in this condition"),
+        ("a ? (b) : ({ c: d.e }) => f", "1:17 Invalid assignment or binding target"),
     ] {
         assert show_ts(src) == expected
     }
@@ -385,8 +394,11 @@ test "a condition inside a type leaves the one around it alone" {
         assert show_ts("a ? async<T>$list : d => e").contains("(Call (Instantiation async (TypeArgs (TypeRef T)))")
         assert show_ts("a ? async<T>$list : d => e : f").ends_with(NEEDS_PARENS)
     }
+    let tsx = ParseOptions { typescript: true, jsx: true }
+    assert show_both("a ? b ? async<T>(c) : d => e : f", tsx).ends_with(" (Arrow _ (Params d) e)) f)))")
+    assert show_both("a ? <T,>() => (b) : c => d", tsx) == "1:27 Expected `:`"
     // A cast with a type that is no name, and a call with one, are not type parameters.
-    for first in ["<T[]>(b)", "<T.U>(b)", "<T><U>(b)", "async<T[]>(b)", "async (b)(c)", "async.b(c)", "async<T[]>(...b)", "c.async(b)"] {
+    for first in ["<T[]>(b)", "<T.U>(b)", "<T><U>(b)", "async<T[]>(b)", "async (b)(c)", "async.b(c)", "async<T[]>(...b)", "c.async(b)", "b(c)", "(1)", "<T>(b).c", "async\n(b)"] {
         assert show_ts("q ? a ? $first : c => (d, e) : f").contains("(Arrow _ (Params c) (Paren (Sequence d e)))) f)")
     }
 }
