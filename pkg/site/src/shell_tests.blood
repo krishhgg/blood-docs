@@ -390,6 +390,9 @@ test "whatever else changes a page's HTML changes the shared digest" {
         // A hidden folder page changes its label, which only breadcrumbs show.
         ([("h/p.md", "---\nhidden: true\n---\n"), ("h/index.md", "---\nhidden: true\nsidebar_label: One\n---\n")], [],
             [("h/p.md", "---\nhidden: true\n---\n"), ("h/index.md", "---\nhidden: true\nsidebar_label: Two\n---\n")], []),
+        // A hidden page that only a link leads to moves.
+        ([("p.md", "[a](a.md)"), ("a.md", "---\nhidden: true\nslug: /x\n---\n")], [],
+            [("p.md", "[a](a.md)"), ("a.md", "---\nhidden: true\nslug: /y\n---\n")], []),
         ([("p.md", "![x](a.png)")], ["a.png"], [("p.md", "![x](a.png)")], ["b.png"]),
     ]
     for (before, assets, after, new_assets) in cases {
