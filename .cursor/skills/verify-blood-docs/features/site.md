@@ -12,6 +12,7 @@ Turn a folder of compiled Markdown pages into one linked site. `bdocs.site` read
 - A sidebar per locale and version, generated from folders or taken from the configuration.
 - Breadcrumbs, previous and next pages, and an outline that follows `toc` and `toc_depth`.
 - Broken pages, `#anchors` and assets, each with file, line and column. They are errors when `strict_links` is on.
+- Lists of versions and languages that lead to the same page, or else to a start page, and a banner on the pages of a version.
 - Links and image sources in compiled HTML rewritten to their final URLs.
 - Finished pages that need no JavaScript: skip link, sidebar, breadcrumbs, outline, previous and next, footer, light and dark.
 - One shared stylesheet with light and dark colors, named after its contents.
@@ -35,6 +36,10 @@ Call `check_links(config, site, lookup, summaries)` for every link problem, or `
 To skip work on a rebuild, call `plan.replace_page(i, summary)` for a changed page. It returns `false` when the change reaches other pages, and then the site needs a new plan. `plan.shared` is a digest of everything that pages show besides their own content. Pass it to `Graph.set_site`, which decides what to render. `plan.linked_pages(i)` names the pages whose headings `plan.link_issues(i)` looks at. `plan.pack_part` and `Plan.from_parts` save a plan and read it back.
 
 A sidebar of up to 150 entries is fully open. A larger one opens only the sections around the current page, and a section of more than 80 pages shows 40 with links to the rest. A closed section links to its first page. A section with only outside links has no page to open it, so it stays open. On small screens the sidebar opens from the Menu button through the Popover API. Browsers without it list the pages after the text.
+
+With more than one version or language, the header has a list for each, and on small screens the menu does. Two pages are the same page when their paths below the scope's folders give the same route, whatever their slugs are. An entry without the same page goes to that scope's home page, or else to its first page, and adds `Start page`. When a version has no pages in the reader's language, its entry goes to the default language and names it. A language without the reader's version goes to the default version in the same way. A scope that has no visible pages either way has no entry. A page never links to a hidden counterpart, unless it is hidden itself. Drafts never count. A site without versions and languages gets no extra markup or styles.
+
+A version's `banner` is on each of its pages, as text. Without one, `deprecated = true` shows a standard sentence. It links to the same page in the default version, or else to the start page there, and names the language when that is another one. A blank `label` of a version or language counts as missing, and its `id` or `code` is shown.
 
 Serve the output folder at the base path. The base path appears in links but not in file names.
 
@@ -75,6 +80,14 @@ diff "$SKILL/fixtures/site/expected/html.txt" "$EV/site-html.stdout"
 "$SCRIPT" drive site-build -- site-driver build "$SKILL/fixtures/site" "$EV/site-out"
 (cd "$EV/site-out" && find . -name '*.html' | sed 's|^\./||' | LC_ALL=C sort) > "$EV/site-html.txt"
 sed -n 's|.* -> \(.*\.html\)$|\1|p' "$SKILL/fixtures/site/expected/routes.txt" | LC_ALL=C sort | diff - "$EV/site-html.txt"
+test -z "$(grep -rl bdocs-switch "$EV/site-out")"
+
+# Two versions and two languages. The same page has another name in 1.0, and the draft and the hidden page there are not linked.
+"$SCRIPT" drive site-scopes -- site-driver build "$SKILL/fixtures/scoped-site" "$EV/scoped-out"
+grep -q '<li><a href="/kestrel/v1/guides/writers/"><bdi>1.0 (long-term support)</bdi></a>' "$EV/scoped-out/guides/producers/index.html"
+grep -q '<li><a href="/kestrel/v1/guides/writers/"><bdi>1.0 (long-term support)</bdi> <small>Start page</small></a>' "$EV/scoped-out/guides/streams/index.html"
+grep -q 'not even for &lt;security&gt;.</bdi> <a href="/kestrel/quickstart/" lang="en" dir="ltr">Read this page in' "$EV/scoped-out/v1/quickstart/index.html"
+test "$(cd "$EV/scoped-out" && grep -rl v1/internal/roadmap -- * | LC_ALL=C sort | tr '\n' ' ')" = 'internal/roadmap/index.html v1/internal/roadmap/index.html '
 )
 ```
 
@@ -84,9 +97,12 @@ Then open the pages in Chromium. This needs Node and `playwright-core`. Without 
 PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
   node .cursor/skills/verify-blood-docs/scripts/check-site.mjs \
   "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-out" /kestrel "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-shots"
+PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
+  node .cursor/skills/verify-blood-docs/scripts/check-site.mjs \
+  "/tmp/blood-docs-verify-evidence-${RUN_ID}/scoped-out" /kestrel "/tmp/blood-docs-verify-evidence-${RUN_ID}/scoped-shots"
 ```
 
-It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, a footer that is not below the text, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
+It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, a footer that is not below the text, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. In a site with versions it also opens each list on a page of the default version, of the old one and of the right-to-left language, checks it as above and follows an entry. It must report 80 switches. Then it opens each list at every 20 pixels from 320 to 1600, with and without the menu, and fails when one leaves the window. It also fails when a link is torn into pieces, which text in two directions can do. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
 Measure speed and memory when the planner, the shell or the compiler changes. Use a quiet machine and note its load before and after.
 
@@ -162,6 +178,8 @@ When the markup of the shell changes, update `page_problem` and, for everything 
 
 ## Gotchas
 
+- The lists of versions and languages stay open until they are closed or the other one opens. Closing them with Escape or a click elsewhere would need JavaScript.
+- `versions.current_label` is read and not shown. The lists use each version's `label`.
 - The benchmark's times leave out finding, reading and writing files. It keeps all compiled pages in memory.
 - `Plan.new` builds the `Site`, `Lookup` and navigation itself. The benchmark times those three again right after a build, so do not add them to the total. The rest of `Plan.new` is the stylesheet, the shells and the hash of what pages share.
 - After an edit, the old plan's summaries move into the new plan, which only a program that keeps running can do. Freeing the old plan and page is on its own line outside the total. A program that starts again for each edit must also load what it saved.

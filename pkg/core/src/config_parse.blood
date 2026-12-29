@@ -3503,7 +3503,7 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
 
     // versions
     if config.versions.enabled && config.versions.versions.is_empty() {
-        diags.push(Diagnostic.warning("BD_CFG_NO_VERSIONS", "versions.enabled changes nothing without a [[versions.versions]] entry"))
+        diags.push(Diagnostic.warning("BD_CFG_NO_VERSIONS", "versions.enabled changes nothing without an entry in versions.versions"))
     }
     let seen_versions = Set.new<str>()
     for entry in config.versions.versions {
