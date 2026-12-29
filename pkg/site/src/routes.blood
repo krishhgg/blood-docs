@@ -52,6 +52,9 @@ pub struct Site {
     pub scopes: Vec<Scope>,
     /// Each scope's route prefix, such as `/fr`, or nothing. Parallel to `scopes`.
     pub prefixes: Vec<str>,
+    /// The folders whose pages belong to each scope, written as routes: `/en/v2`, `/en`, `/v2` and
+    /// nothing for the default locale and version. Parallel to `scopes`.
+    pub folders: Vec<Vec<str>>,
     pub issues: Vec<Issue>,
 }
 
@@ -146,6 +149,18 @@ priv fn strip_folder(path: str, folder: str) -> Option<str> {
         return .Some(path[at + 1u64..path.len()].clone())
     }
     .None
+}
+
+/// See [[Site.folders]] and [[scope_path]].
+priv fn scope_folders(config: bdocs.core.SiteConfig, scope: Scope) -> Vec<str> {
+    let outer: Vec<str> = if scope.locale is .Some(l) { [file_route(config.i18n.locales[l].code)] } else { [] }
+    if scope.locale == default_locale(config) { outer.push("") }
+    let found: Vec<str> = []
+    for folder in outer {
+        if scope.version is .Some(v) { found.push("$folder${file_route(config.versions.versions[v].id)}") }
+        if scope.version == default_version(config) { found.push(folder.clone()) }
+    }
+    found
 }
 
 /// Content is laid out as `[locale/][version/]page.md`. A path outside those folders belongs to
@@ -249,6 +264,7 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
     let scopes = build_scopes(config)
     let site = Site {
         prefixes: [route_prefix(scope_options(config, scope)) for scope in scopes],
+        folders: [scope_folders(config, scope) for scope in scopes],
         pages: Vec.with_capacity<Page>(pages.len()),
         assets: Vec.with_capacity<Asset>(assets.len()),
         scopes,

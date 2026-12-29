@@ -338,6 +338,34 @@ test "a relative link that ends in a slash stays in its version and language whe
     assert link_report(versioned(), drafts, []) == ["fr/guide/intro.md:1:5 BD_SITE_BROKEN_LINK error"]
 }
 
+test "a link from a page's address finds drafts and moved pages where folders and addresses differ" {
+    // The page, its link, the page it means, and one that is only right when that is missing.
+    let cases: Vec<(str, str, str, str)> = [
+        ("v1/intro.md", "../basics/", "v1/basics.md", "basics.md"), ("fr/v1/intro.md", "../basics/", "fr/v1/basics.md", "basics.md"),
+        ("v1/guide/intro.md", "../../basics/", "v1/basics.md", "basics.md"), ("en/guide/intro.md", "../basics/", "en/guide/basics.md", "v1/guide/x.md"),
+        ("en/v2/guide/intro.md", "../basics/", "en/v2/guide/basics.md", "x.md"), ("en/v1/intro.md", "../basics/", "v1/basics.md", "basics.md"),
+        ("v1/intro.md", "../more/", "v1/more/README.md", "more.md"),
+        // The address belongs to another version or language.
+        ("fr/intro.md", "../../guide/basics/", "en/guide/basics.md", "x.md"), ("a.md", "../legacy/1/basics/", "v1/basics.md", "x.md"),
+        ("v1/intro.md", "../../../fr/legacy/1/basics/", "fr/v1/basics.md", "x.md"),
+    ]
+    for (from, target, meant, other) in cases {
+        let link = (from.clone(), "[x]($target)")
+        let config = versioned()
+        let files = [link, (meant.clone(), "---\ndraft: true\n---\n"), (other.clone(), "")]
+        let pages = [page_at(f.0, f.1) for f in files]
+        let site = plan_site(config, pages, [])
+        let issues = check_links(config, site, Lookup.new(site), pages)
+        assert issues.len() == 1u64 && issues[0u64].diagnostic.message == "'$target' links to '$meant', which is a draft"
+        files[1u64].1 = "---\nslug: /new/place\n---\n"
+        let place = plan_site(config, [page_at(meant, files[1u64].1)], []).pages[0u64].address
+        assert place is .Some(address) && link_hrefs(config, files, [target.clone()]) == [address.href]
+    }
+    // The folder still comes before the address.
+    let both = [("a.md", "[x](../legacy/1/basics/)"), ("legacy/1/basics.md", "---\ndraft: true\n---\n"), ("v1/basics.md", "---\nslug: /new\n---\n")]
+    assert link_report(versioned(), both, []) == ["a.md:1:5 BD_SITE_BROKEN_LINK error"]
+}
+
 test "an image that names a page says that it needs an image file" {
     let pages = [page_at("guide/a.md", "![x](install.md) ![x](install) ![x](draft.md) ![x](none.md)"), page_at("guide/install.md", ""), page_at("guide/draft.md", "---\ndraft: true\n---\n")]
     let config = bdocs.core.SiteConfig.default()
@@ -357,7 +385,9 @@ test "a broken anchor names the heading that differs only in case, underscores a
     let cases: Vec<(str, str, Option<str>)> = [
         ("# `idempotency_window`", "idempotency-window", .Some("idempotency_window")), ("# Max size", "Max_Size", .Some("max-size")),
         ("# KST_E_LOCKED now", "kst-e-locked-now", .Some("kst_e_locked-now")), ("# `__init__`", "init", .Some("__init__")),
-        ("# a_b\n\n# a_b", "a-b-1", .Some("a_b-1")), ("# a_b\n\n# a b", "A_-B", .Some("a-b")), ("# a_b", "ab", .None), ("# a_b", "a-b-1", .None),
+        ("# a_b\n\n# a_b", "a-b-1", .Some("a_b-1")), ("# a_b\n\n# a b", "A_-B", .Some("a-b")), ("# Section_\n\n# _", "SECTION", .Some("section_")),
+        ("# _", "Section", .None), ("# _", "-", .None), ("# a_b\n\n# a-b", "A_B", .Some("a_b")), ("# a_b\n\n# a-b", "A-B", .Some("a-b")), ("# Ü_b", "Ü_B", .Some("ü_b")),
+        ("# a_b", "ab", .None), ("# a_b", "a-b-1", .None),
     ]
     let config = bdocs.core.SiteConfig.default()
     for (headings, anchor, near) in cases {

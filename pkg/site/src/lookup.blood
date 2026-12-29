@@ -270,11 +270,46 @@ priv fn find_wanted(lookup: Lookup, site: Site, want: Wanted) -> Option<Target> 
     lookup.all.resolve(site, want)
 }
 
-/// [[find_wanted]] for the pages of one scope only.
-priv fn find_in_scope(lookup: Lookup, site: Site, scope: u64, want: Wanted) -> Option<Target> {
+/// The page of one scope whose file gives a public route. Only a draft or a page that a slug moved
+/// has to be found this way. The folder of a version can have another name than its address.
+priv fn find_file_at(lookup: Lookup, site: Site, scope: u64, want: Wanted) -> Option<u64> {
+    let prefix = site.prefixes[scope]
+    if want.route != prefix && !want.route.starts_with("$prefix/") { return .None }
+    let rest = below_prefix(want.route, prefix)
+    let draft: Option<u64> = .None
+    for folder in site.folders[scope] {
+        let route = if rest == "/" && !folder.is_empty() { folder.clone() } else { "$folder$rest" }
+        let found = lookup.all.find_source(site, Wanted { route, landing: want.landing })
+        if found is .Some(i) && site.pages[i].scope == scope {
+            if site.pages[i].address.is_some() { return found }
+            if draft.is_none() { draft = found }
+        }
+    }
+    draft
+}
+
+/// [[find_file_at]] for every scope. The longest prefix that fits is the address of its scope.
+priv fn find_any_file_at(lookup: Lookup, site: Site, want: Wanted) -> Option<Target> {
+    let best: Option<u64> = .None
+    let longest = 0u64
+    for scope in 0u64..site.scopes.len() {
+        let len = site.prefixes[scope].len()
+        if best.is_some() && len <= longest { continue }
+        if find_file_at(lookup, site, scope, want) is .Some(i) {
+            best = .Some(i)
+            longest = len
+        }
+    }
+    let .Some(i) = best else { return .None }
+    .Some(if site.pages[i].address.is_some() { .Page { index: i } } else { .Draft { index: i } })
+}
+
+/// [[find_wanted]] for the pages of one scope only. A route is either a path of folders and files,
+/// or with `is_address` what a reader's browser shows.
+priv fn find_in_scope(lookup: Lookup, site: Site, scope: u64, want: Wanted, is_address: bool) -> Option<Target> {
     let own = find_public(lookup.all.routes, site, want)
     let inside = find_public(lookup.all.folders, site, want)
-    let source = lookup.all.find_source(site, want)
+    let source = if is_address { find_file_at(lookup, site, scope, want) } else { lookup.all.find_source(site, want) }
     let moved: Option<(u64, bool)> = if source is .Some(i) && site.pages[i].address.is_some() { .Some((i, true)) } else { .None }
     for (found, any) in [(own, false), (inside, false), (moved, false), (own, true), (inside, true)] {
         if found is .Some((i, opens)) && (opens || any) && site.pages[i].scope == scope { return .Some(.Page { index: i }) }
