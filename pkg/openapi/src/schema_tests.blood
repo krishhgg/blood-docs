@@ -206,7 +206,7 @@ test "a repeated diagnostic is counted once and leaves room for others" {
     // Information is kept like a warning, but is not counted as one.
     let st = state_new(Limits { max_diagnostics: 2 })
     let _ = add_file(mut st, "a.json", .Some("{}"), .Some(.Json))
-    for message in ["a", "a", "b", "c"] { report(mut st, .Info, ROOT, "X", message.clone(), .None) }
+    for message in ["a", "a", "b", "c"] { report(mut st, .Info, ROOT, "X", message, [], .None) }
     assert st.warnings == 0 && st.errors == 0 && finish_diagnostics(mut st).len() == 2
 }
 

@@ -223,6 +223,7 @@ done
 - A discriminator `mapping` value is a schema name in the first file. It is a file reference only if it contains `/` or `#`, or ends in `.json`, `.yaml` or `.yml`. Write `./name` for any other file.
 - File names that differ only in letter case are separate files, even on a disk that ignores case. `Pet.json` and `pet.json` are two dependencies there, and their schemas get different IDs.
 - One message at one place is reported and counted once, however many references lead to it.
+- A message shows at most 200 bytes of each name, and `…` where it was cut. The position is always exact.
 - `BD_OAS_CONFLICT` marks two fields that OpenAPI does not allow together. The model keeps both. Only `schema` with `content` is an error. The others can both be shown, so they are warnings.
 - A server variable whose `enum` is empty or lacks the `default` is an error in 3.1 and a warning in 3.0, where the specification says SHOULD.
 - A `security` value that cannot be read becomes a requirement for one scheme with an empty name. It never becomes an empty list, which would mean that no authentication is needed.

@@ -307,10 +307,10 @@ test "copying a path's servers into its operations is paid for" {
 test "what a load remembers is paid for" {
     // Each reference in the chain keeps what it leads to.
     let chain = wrap("3.1.0", ",\"components\":{\"headers\":{${ref_chain("headers", 2_000, "{\"schema\":true}")}}}")
-    // Every operation with an ID keeps its path.
-    let path = repeat("p", 50_000)
-    let paths = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/$path\":{\"get\":{\"operationId\":\"a\"},\"put\":{\"operationId\":\"b\"},\"post\":{\"operationId\":\"c\"}}}}"
-    for (text, enough, short) in [(chain, 300_000u64, 200_000u64), (paths, 260_000, 200_000)] {
+    // Every operation ID is kept twice.
+    let id = repeat("i", 50_000)
+    let paths = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/p\":{\"get\":{\"operationId\":\"a$id\"},\"put\":{\"operationId\":\"b$id\"},\"post\":{\"operationId\":\"c$id\"}}}}"
+    for (text, enough, short) in [(chain, 300_000u64, 200_000u64), (paths, 310_000, 290_000)] {
         assert !load_with("a.json", text, .Json, Limits { max_output_bytes: enough }, { _ => .None }).has_errors()
         assert codes(load_with("a.json", text, .Json, Limits { max_output_bytes: short }, { _ => .None })) == ["BD_OAS_LIMIT"]
     }

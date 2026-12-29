@@ -35,10 +35,10 @@ priv fn check_server_enum(mut st: State, variable: NodeRef, allowed: Vec<str>, d
     if kind_of(st, list) != .Array { return }
     let severity: bdocs.core.Severity = if st.v31 { .Error } else { .Warning }
     if node_of(st, list).count == 0 {
-        report(mut st, severity, list, "BD_OAS_VALUE", "`enum` cannot be empty", .None)
+        report(mut st, severity, list, "BD_OAS_VALUE", "`enum` cannot be empty", [], .None)
     } else if child_of(st, variable, "default") is .Some(c) {
         if !allowed.contains(default_value) {
-            report(mut st, severity, c, "BD_OAS_VALUE", "default `$default_value` is not in `enum`", .None)
+            report(mut st, severity, c, "BD_OAS_VALUE", "default `{}` is not in `enum`", [.Text(c)], .None)
         }
     }
 }
@@ -80,7 +80,7 @@ priv fn lower_security(mut st: State, n: NodeRef) -> Vec<SecurityRequirement> {
                 .Some(d) => child_of(st, d, name).is_some(),
                 .None => false,
             }
-            if !known { report_error(mut st, s, "BD_OAS_REF_MISSING", "security scheme `$name` is not defined") }
+            if !known { report_error(mut st, s, "BD_OAS_REF_MISSING", "security scheme `{}` is not defined", [.Key(s)]) }
             let scopes: Vec<str> = []
             if expect_kind(mut st, s, .Array) { scopes = text_list(mut st, children_of(mut st, s)) }
             requirement.schemes.push(SecurityUse { name, scopes })
@@ -105,7 +105,7 @@ priv fn lower_security_schemes(mut st: State, components: NodeRef, load: str -> 
                 if required_name(mut st, t, "in", "an API key scheme") is .Some(place) {
                     match parameter_location(place) {
                         .Some(location) if location != .Path => kind = .Some(.ApiKey { name, location }),
-                        _ => report_error(mut st, child_of(st, t, "in") ?? t, "BD_OAS_VALUE", "an API key must be in `query`, `header` or `cookie`"),
+                        _ => report_error(mut st, child_of(st, t, "in") ?? t, "BD_OAS_VALUE", "an API key must be in `query`, `header` or `cookie`", []),
                     }
                 }
             },
@@ -126,7 +126,10 @@ priv fn lower_security_schemes(mut st: State, components: NodeRef, load: str -> 
                 kind = .Some(SecurityKind.OpenIdConnect(required_name(mut st, t, "openIdConnectUrl", "an OpenID Connect scheme") ?? ""))
             },
             "mutualTLS" if st.v31 => kind = .Some(.MutualTls),
-            _ => report_error(mut st, child_of(st, t, "type") ?? t, "BD_OAS_VALUE", "`$type_name` is not a security scheme type"),
+            _ => {
+                let type_at = child_of(st, t, "type") ?? t
+                report_error(mut st, type_at, "BD_OAS_VALUE", "`{}` is not a security scheme type", [.Text(type_at)])
+            },
         }
         let .Some(found) = kind else { continue }
         out.push(SecurityScheme {
@@ -201,9 +204,10 @@ priv fn lower_paths(mut st: State, items: Vec<NodeRef>, load: str -> Option<str>
                 } else if key == "summary" || key == "description" {
                     let _ = as_text(mut st, field)
                 } else {
-                    warn_at(mut st, field, "BD_OAS_REF_SIBLING", "`$key` is replaced by the path item that references this one")
+                    warn_at(mut st, field, "BD_OAS_REF_SIBLING", "`{}` is replaced by the path item that references this one", [.Key(field)])
                 }
             }
+            if st.stopped { break }
             layer = after ?? break
             after = link_at(mut st, layer, load).next
         }
@@ -228,7 +232,7 @@ priv fn lower_paths(mut st: State, items: Vec<NodeRef>, load: str -> Option<str>
                     op.parameters = merge_parameters(st, shared, op.parameters)
                     // Read again, which charges for each copy.
                     if op.servers.is_empty() { op.servers = lower_servers(mut st, shared_servers) }
-                    if child_of(st, field, "operationId") is .Some(id) { claim_operation_id(mut st, id, op, item.path) }
+                    if child_of(st, field, "operationId") is .Some(id) { claim_operation_id(mut st, id, op, c) }
                     item.operations.push(op)
                 },
             }
@@ -248,10 +252,8 @@ priv fn parameter_list(mut st: State, n: NodeRef, load: str -> Option<str>) -> V
         let .Some(id) = parameter_at(mut st, c, load) else { continue }
         out.push(id)
         if seen.insert(parameter_key(st, id)) { continue }
-        // A long name can be listed again many times.
-        if !charge(mut st, c, st.parameters[id.index.to_u64()].name.len()) { break }
-        let name = st.parameters[id.index.to_u64()].name.clone()
-        report_error(mut st, c, "BD_OAS_DUPLICATE_PARAMETER", "parameter `$name` is listed twice for the same location")
+        let source = st.parameter_names[id.index.to_u64()]
+        report_error(mut st, c, "BD_OAS_DUPLICATE_PARAMETER", "parameter `{}` is listed twice for the same location", [.Text(source)])
     }
     out
 }
@@ -284,12 +286,12 @@ priv fn lower_operation(mut st: State, n: NodeRef, method: HttpMethod, load: str
         }
         listed = true
         if !is_status(status) {
-            report_error(mut st, c, "BD_OAS_VALUE", "`$status` is not a status code, a range such as `4XX`, or `default`")
+            report_error(mut st, c, "BD_OAS_VALUE", "`{}` is not a status code, a range such as `4XX`, or `default`", [.Key(c)])
         }
         if response_at(mut st, c, load) is .Some(response) { op.responses.push(ResponseEntry { status, response }) }
     }
     if child_of(st, n, "responses") is .Some(c) {
-        if !listed && kind_of(st, c) == .Object { report_error(mut st, c, "BD_OAS_MISSING", "`responses` needs at least one response") }
+        if !listed && kind_of(st, c) == .Object { report_error(mut st, c, "BD_OAS_MISSING", "`responses` needs at least one response", []) }
     } else if !st.v31 {
         require(mut st, n, "responses", "an operation")
     }
@@ -313,14 +315,14 @@ priv fn is_status(text: str) -> bool {
 
 /// `operationId` names pages and links, so two operations cannot share one. This runs on finished
 /// operations: one path item can serve several paths, and one path can replace another's operation.
-priv fn claim_operation_id(mut st: State, at: NodeRef, op: Operation, path: str) {
+priv fn claim_operation_id(mut st: State, at: NodeRef, op: Operation, path: NodeRef) {
     let .Some(id) = op.operation_id else { return }
-    if !charge(mut st, at, path.len() + id.len()) { return }
-    let user = "${op.method.label()} $path"
+    if !charge(mut st, at, id.len() + 32) { return }
     if st.operation_ids.lookup(id) is .Some(first) {
-        report_error(mut st, at, "BD_OAS_DUPLICATE_OPERATION", "operationId `$id` of `$user` is already used by `$first`")
+        let names: Vec<Name> = [.Text(at), .Word(op.method.label()), .Key(path), .Word(first.0.label()), .Key(first.1)]
+        report_error(mut st, at, "BD_OAS_DUPLICATE_OPERATION", "operationId `{}` of `{} {}` is already used by `{} {}`", names)
     } else {
-        st.operation_ids.insert(id.clone(), user)
+        st.operation_ids.insert(id.clone(), (op.method, path))
     }
 }
 

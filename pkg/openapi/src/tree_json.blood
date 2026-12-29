@@ -116,9 +116,11 @@ priv fn json_values(src: [u8], limits: Limits) -> Tree fails { std.json.Bad, Tre
 }
 
 priv fn duplicate_key(t: Tree, node: u32, at: u64) -> TreeError {
+    let key = ""
+    push_short(tree_key(t, node), mut key)
     TreeError {
         code: "BD_OAS_DUPLICATE_KEY",
         at,
-        message: "duplicate key \"${owned(tree_key(t, node))}\"",
+        message: "duplicate key \"$key\"",
     }
 }

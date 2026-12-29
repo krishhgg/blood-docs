@@ -213,11 +213,6 @@ test "comparing parameters does not read their names again" {
     assert [p.operations[0].parameters.len() for p in spec.paths if p.path != "/"] == Vec.filled<u64>(100, 20)
     // Each of the 200 lists holds 400 KB of names.
     assert allocated(text) < 20_000_000
-    // Naming a duplicate in a message does read it, and is paid for.
-    let again = "{\"$$ref\":\"#/components/parameters/P0\"}"
-    for _ in 0..100 { again.push(",{\"$$ref\":\"#/components/parameters/P0\"}") }
-    let repeated = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/\":{\"parameters\":[$again]}},\"components\":{\"parameters\":{$named\"Z\":{\"name\":\"z\",\"in\":\"query\",\"schema\":true}}}}"
-    assert codes(load_with("a.json", repeated, .Json, Limits { max_output_bytes: 1_500_000 }, { _ => .None })).contains("BD_OAS_LIMIT")
 }
 
 test "a response takes its description from beside the reference" {

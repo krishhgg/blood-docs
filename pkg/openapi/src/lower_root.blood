@@ -8,9 +8,9 @@ priv fn read_version(mut st: State) -> bool {
     if !expect_kind(mut st, ROOT, .Object) { return false }
     let .Some(c) = child_of(st, ROOT, "openapi") else {
         if child_of(st, ROOT, "swagger") is .Some(old) {
-            report(mut st, .Error, old, "BD_OAS_VERSION", "OpenAPI 2.0 (Swagger) is not supported", .Some("convert it to OpenAPI 3"))
+            report(mut st, .Error, old, "BD_OAS_VERSION", "OpenAPI 2.0 (Swagger) is not supported", [], .Some("convert it to OpenAPI 3"))
         } else {
-            report_error(mut st, ROOT, "BD_OAS_VERSION", "missing `openapi` version field")
+            report_error(mut st, ROOT, "BD_OAS_VERSION", "missing `openapi` version field", [])
         }
         return false
     }
@@ -24,7 +24,8 @@ priv fn read_version(mut st: State) -> bool {
         .Error,
         c,
         "BD_OAS_VERSION",
-        "OpenAPI version `$text` is not supported",
+        "OpenAPI version `{}` is not supported",
+        [.Text(c)],
         .Some("use a string such as \"3.0.3\" or \"3.1.0\""),
     )
     false
@@ -44,7 +45,7 @@ priv fn is_version(text: str) -> bool {
 
 priv fn lower_info(mut st: State) -> Info {
     let .Some(n) = child_of(st, ROOT, "info") else {
-        report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `info`")
+        report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `info`", [])
         return Info {}
     }
     if !expect_kind(mut st, n, .Object) { return Info {} }
@@ -115,7 +116,7 @@ priv fn lower_components(mut st: State, n: NodeRef, load: str -> Option<str>) ->
     }
     if child_of(st, n, "pathItems") is .Some(c) {
         if st.v31 {
-            report(mut st, .Info, c, "BD_OAS_UNSUPPORTED", "`pathItems` components are read only where a path references them", .None)
+            report(mut st, .Info, c, "BD_OAS_UNSUPPORTED", "`pathItems` components are read only where a path references them", [], .None)
             out.extras.push(Extra { name: "pathItems", json: json_at(mut st, c) })
         } else {
             keep_extra(mut st, c, mut out.extras)
@@ -141,7 +142,7 @@ priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
         }
     }
     let paths: Vec<NodeRef> = []
-    let shapes: Map<str, str> = Map.new()
+    let shapes: Map<str, NodeRef> = Map.new()
     for c in members(mut st, ROOT, "paths") {
         let key = key_of(mut st, c)
         if key.starts_with("/") {
@@ -149,12 +150,12 @@ priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
             let shape = path_shape(key)
             if shapes.lookup(shape) is .Some(first) {
                 // The specification forbids this, but GitHub's own description does it and both pages can be drawn.
-                warn_at(mut st, c, "BD_OAS_DUPLICATE_PATH", "path `$key` differs from `$first` only in parameter names")
+                warn_at(mut st, c, "BD_OAS_DUPLICATE_PATH", "path `{}` differs from `{}` only in parameter names", [.Key(c), .Key(first)])
             } else {
-                shapes.insert(shape, key)
+                shapes.insert(shape, c)
             }
         } else {
-            if !key.starts_with("x-") { report_error(mut st, c, "BD_OAS_VALUE", "path `$key` must start with `/`") }
+            if !key.starts_with("x-") { report_error(mut st, c, "BD_OAS_VALUE", "path `{}` must start with `/`", [.Key(c)]) }
             spec.extras.push(Extra { name: key, json: json_at(mut st, c) })
         }
     }
@@ -165,7 +166,7 @@ priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
         let hooks = members(mut st, ROOT, "webhooks")
         spec.webhooks = lower_paths(mut st, hooks, load)
         if child_of(st, ROOT, "paths").is_none() && child_of(st, ROOT, "webhooks").is_none() && child_of(st, ROOT, "components").is_none() {
-            report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `paths`, `webhooks` or `components`")
+            report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `paths`, `webhooks` or `components`", [])
         }
     } else {
         require(mut st, ROOT, "paths", "an API description")

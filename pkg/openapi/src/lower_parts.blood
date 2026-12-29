@@ -18,7 +18,7 @@ priv fn style_field(mut st: State, n: NodeRef) -> Option<ParameterStyle> {
     let .Some(c) = child_of(st, n, "style") else { return .None }
     let .Some(name) = as_text(mut st, c) else { return .None }
     let style = style_named(name)
-    if style.is_none() { report_error(mut st, c, "BD_OAS_VALUE", "`$name` is not a parameter style") }
+    if style.is_none() { report_error(mut st, c, "BD_OAS_VALUE", "`{}` is not a parameter style", [.Text(c)]) }
     style
 }
 
@@ -31,12 +31,12 @@ priv fn lower_shape(mut st: State, n: NodeRef, style: ParameterStyle, load: str 
     shape.content = lower_content(mut st, n, load)
     shape.examples = lower_examples(mut st, n, load)
     if shape.schema.is_none() && shape.content.is_empty() {
-        report_error(mut st, n, "BD_OAS_MISSING", "a parameter or header needs `schema` or `content`")
+        report_error(mut st, n, "BD_OAS_MISSING", "a parameter or header needs `schema` or `content`", [])
     }
     check_exclusive(mut st, .Error, n, "schema", "content")
     let types = members(mut st, n, "content")
     if types.len() > 1 {
-        report_error(mut st, types[1], "BD_OAS_VALUE", "a parameter or header can have only one media type in `content`")
+        report_error(mut st, types[1], "BD_OAS_VALUE", "a parameter or header can have only one media type in `content`", [])
     }
     shape
 }
@@ -63,6 +63,7 @@ priv fn parameter_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Opt
     let key = st.parameter_key_ids.lookup(named) ?? next
     if key == next { st.parameter_key_ids.insert(named, key) }
     st.parameter_keys.push(key)
+    st.parameter_names.push(child_of(st, r.target, "name") ?? r.target)
     st.parameters.push(parameter)
     memo_set(mut st, r.owner, MEMO_PARAMETER, id)
     .Some(ParameterId { index: id })
@@ -76,12 +77,13 @@ priv fn lower_parameter(mut st: State, r: Resolved, load: str -> Option<str>) ->
     let .Some(name) = named else { return .None }
     let .Some(place) = placed else { return .None }
     let .Some(location) = parameter_location(place) else {
-        report_error(mut st, child_of(st, n, "in") ?? n, "BD_OAS_VALUE", "`$place` is not a parameter location")
+        let c = child_of(st, n, "in") ?? n
+        report_error(mut st, c, "BD_OAS_VALUE", "`{}` is not a parameter location", [.Text(c)])
         return .None
     }
     let required = bool_field(mut st, n, "required") ?? false
     if location == .Path && !required {
-        report_error(mut st, child_of(st, n, "required") ?? n, "BD_OAS_VALUE", "path parameter `$name` must set `required: true`")
+        report_error(mut st, child_of(st, n, "required") ?? n, "BD_OAS_VALUE", "path parameter `{}` must set `required: true`", [.Text(child_of(st, n, "name") ?? n)])
         required = true
     }
     let by_form = location == .Query || location == .Cookie

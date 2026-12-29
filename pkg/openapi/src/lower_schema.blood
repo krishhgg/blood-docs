@@ -39,8 +39,7 @@ priv fn named_schema_at(mut st: State, n: NodeRef, move name: Option<str>, load:
         if siblings {
             for c in children_of(mut st, cur) {
                 if c == at { continue }
-                let key = key_of(mut st, c)
-                warn_at(mut st, c, "BD_OAS_REF_SIBLING", "OpenAPI 3.0 ignores `$key` beside `$$ref`")
+                warn_at(mut st, c, "BD_OAS_REF_SIBLING", "OpenAPI 3.0 ignores `{}` beside `$$ref`", [.Key(c)])
             }
         }
         cur = hop.target
@@ -95,7 +94,7 @@ priv fn cut_reference_loops(mut st: State) {
             st.schemas[i].reference = .None
             st.schemas[i].unresolved = .Some(REFERENCE_LOOP)
             if st.schema_nodes[i] is .Some(n) {
-                report_error(mut st, n, "BD_OAS_REF_CYCLE", "this schema's references only lead back to itself")
+                report_error(mut st, n, "BD_OAS_REF_CYCLE", "this schema's references only lead back to itself", [])
             }
             i = next.index.to_u64()
         }
@@ -123,14 +122,13 @@ priv fn add_type(mut st: State, n: NodeRef, mut types: Vec<SchemaType>) {
         return
     }
     let hint: Option<str> = if name == "null" { .Some("OpenAPI 3.0 uses `nullable: true`") } else { .None }
-    report(mut st, .Error, n, "BD_OAS_VALUE", "`$name` is not a schema type", hint)
+    report(mut st, .Error, n, "BD_OAS_VALUE", "`{}` is not a schema type", [.Text(n)], hint)
 }
 
 priv fn as_positive(mut st: State, n: NodeRef) -> Option<str> {
     let .Some(text) = as_number(mut st, n) else { return .None }
     if !is_zero(text) && !text.starts_with("-") { return .Some(text) }
-    let key = key_of(mut st, n)
-    report_error(mut st, n, "BD_OAS_VALUE", "`$key` must be greater than zero")
+    report_error(mut st, n, "BD_OAS_VALUE", "`{}` must be greater than zero", [.Key(n)])
     .None
 }
 
@@ -152,7 +150,7 @@ priv fn lower_schema(mut st: State, n: NodeRef, load: str -> Option<str>) -> Sch
         match key {
             "type" => {
                 if kind_of(st, c) == .Array && st.v31 {
-                    if node_of(st, c).count == 0 { report_error(mut st, c, "BD_OAS_VALUE", "`type` cannot be an empty list") }
+                    if node_of(st, c).count == 0 { report_error(mut st, c, "BD_OAS_VALUE", "`type` cannot be an empty list", []) }
                     for t in children_of(mut st, c) { add_type(mut st, t, mut s.types) }
                 } else {
                     add_type(mut st, c, mut s.types)
@@ -243,18 +241,18 @@ priv fn lower_schema(mut st: State, n: NodeRef, load: str -> Option<str>) -> Sch
     }
     if nullable is .Some(c) {
         if s.types.is_empty() {
-            warn_at(mut st, c, "BD_OAS_VALUE", "`nullable` has no effect without `type` in the same schema")
+            warn_at(mut st, c, "BD_OAS_VALUE", "`nullable` has no effect without `type` in the same schema", [])
             s.extras.push(Extra { name: "nullable", json: "true" })
         } else {
             s.types.push(.Null)
         }
     }
     if exclusive_min is .Some(c) {
-        if s.bounds.minimum.is_none() { warn_at(mut st, c, "BD_OAS_VALUE", "`exclusiveMinimum` has no effect without `minimum`") }
+        if s.bounds.minimum.is_none() { warn_at(mut st, c, "BD_OAS_VALUE", "`exclusiveMinimum` has no effect without `minimum`", []) }
         s.bounds.exclusive_minimum = std.mem.take(mut s.bounds.minimum)
     }
     if exclusive_max is .Some(c) {
-        if s.bounds.maximum.is_none() { warn_at(mut st, c, "BD_OAS_VALUE", "`exclusiveMaximum` has no effect without `maximum`") }
+        if s.bounds.maximum.is_none() { warn_at(mut st, c, "BD_OAS_VALUE", "`exclusiveMaximum` has no effect without `maximum`", []) }
         s.bounds.exclusive_maximum = std.mem.take(mut s.bounds.maximum)
     }
     mark_required(mut s)
@@ -295,7 +293,7 @@ priv fn lower_discriminator(mut st: State, n: NodeRef, load: str -> Option<str>)
         } else if is_file_reference(text) {
             hop = follow_text(mut st, m, text, load)
         } else {
-            report_error(mut st, m, "BD_OAS_REF_MISSING", "`$text` is not a schema in `components/schemas`")
+            report_error(mut st, m, "BD_OAS_REF_MISSING", "`{}` is not a schema in `components/schemas`", [.Text(m)])
         }
         if hop is .Some(h) {
             let value = key_of(mut st, m)
