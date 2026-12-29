@@ -105,3 +105,34 @@ priv fn check_decoder(shape: str, before: str, after: str, path: str, depth: u64
 test "the decoder reads every key that is known" {
     check_decoder("root", "", "", "", 0u64)
 }
+
+/// Full names of the settings of `shape` that work in TOML, each kind of table once.
+priv fn working_settings(shape: str, prefix: str, mut seen: Set<str>, mut names: Vec<str>) {
+    if !seen.insert(shape.clone()) { return }
+    let lists: Vec<str> = ["group", "item", "link", "version", "locale"]
+    for key in known_keys(shape) {
+        if key.json_only || key.state != .Works { continue }
+        let name = "$prefix${key.name}"
+        let is_list = lists.contains(key.shape)
+        if key.shape.is_empty() || is_list { names.push(name.clone()) }
+        if !key.shape.is_empty() { working_settings(key.shape, "$name${if is_list { "[]" } else { "" }}.", mut seen, mut names) }
+    }
+}
+
+test "the reference names every setting that works, and its examples give no warning" {
+    provide { std.sys.SystemFs } {
+        let page = std.sys.Fs.read_text("docs/reference.md")?
+        let names: Vec<str> = []
+        let seen = Set.new<str>()
+        working_settings("root", "", mut seen, mut names)
+        assert names.contains("nav.sidebar[].items[].badge")
+        let missing = [n.clone() for n in names if !page.contains("`$n`")]
+        if !missing.is_empty() { std.test.fail_msg("docs/reference.md does not name $missing") }
+        let blocks = page.split("```toml\n")
+        assert blocks.len() == 8u64
+        for block in blocks[1u64..blocks.len()] {
+            let end = std.bytes.find(block, 0u64, block.len(), "```")
+            assert problems("blood-docs.toml", block[0u64..end])? == []
+        }
+    }
+}

@@ -29,7 +29,7 @@ Color fenced code at build time, with titles, highlighted lines and line numbers
 
 ## How to get to it (user POV)
 
-Set `syntax_highlight: true` in `bdocs.compiler.CompileOptions`, and optionally `line_numbers: true`. Both default to false. `CompileOptions.from_markdown_config(config, dialect)` takes them from a site's `[markdown]` settings. `blood-docs build` does not turn it on yet, so this is a compiler API. `bdocs-bench --compiler --highlight` measures it.
+`blood-docs build` colours code by default. `syntax_highlight` and `line_numbers` under `[markdown]` change that for a site. In the compiler API, set `syntax_highlight: true` in `bdocs.compiler.CompileOptions`, and optionally `line_numbers: true`. Both default to false. `CompileOptions.from_markdown_config(config, dialect)` takes them from a site's `[markdown]` settings. `bdocs-bench --compiler --highlight` measures it.
 
 ## Driving it with verify-blood-docs.sh
 
