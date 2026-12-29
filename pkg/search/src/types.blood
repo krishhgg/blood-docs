@@ -28,3 +28,9 @@ pub struct SearchDocument {
     pub hidden: bool = false,
     pub sections: Vec<SearchSection> = [],
 }
+
+/// An index holds at most 4,194,303 sections, the range a posting can address.
+@derive(Copy, Eq, Show)
+pub struct TooManySections {
+    pub sections: u64,
+}
