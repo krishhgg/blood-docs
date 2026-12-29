@@ -1,0 +1,215 @@
+namespace bdocs.js
+
+/// Prints a tree as nested lists: leaves as their text, absent children as `_`, and other nodes
+/// as `(Kind children)` with the operator and flags after the kind.
+priv fn show_node(tree: Tree, id: u64, src: [u8], mut out: std.bytes.Bytes) {
+    let node = tree.node(id)
+    if node.kind == .Absent { out.push_str("_"); return }
+    let child = tree.first_child(id)
+    if child == 0u64 && !(node.kind is .Program | .Block | .Params | .Array | .Object | .ArrayPattern | .ObjectPattern) {
+        out.push_str(std.text.from_utf8_lossy(tree.text(id, src)))
+        return
+    }
+    out.push_str("(${node.kind}".replace("NodeKind.", ""))
+    if node.op != .None { out.push_str(":${node.op}".replace("TokenKind.", "")) }
+    let flags = node.flags & (0xFFFFu16 ^ FLAG_NO_SEMICOLON)
+    if flags != 0u16 { out.push_str("!$flags") }
+    while child != 0u64 {
+        out.push_str(" ")
+        show_node(tree, child, src, mut out)
+        child = tree.next_sibling(child)
+    }
+    out.push_str(")")
+}
+
+priv fn show_with(src: str, module: bool) -> str {
+    let result = parse("a.js", src, ParseOptions { module })
+    for d in result.diagnostics { return "${d.line}:${d.col} ${d.message}" }
+    let out = std.bytes.Bytes.new()
+    show_node(result.tree, result.tree.root, src, mut out)
+    out.into_str_lossy()
+}
+
+/// The tree of a module, or its diagnostic.
+priv fn show(src: str) -> str { show_with(src, true) }
+
+/// The tree of one expression.
+priv fn show_expression(src: str) -> str {
+    let text = show("($src)")
+    let head = "(Program (ExpressionStatement (Paren "
+    if !text.starts_with(head) { return text }
+    text[head.len()..text.len() - 3u64].clone()
+}
+
+test "expressions become trees" {
+    for (src, expected) in [
+        ("a + b * c ** d ** e - f",
+            "(Binary:Minus (Binary:Plus a (Binary:Star b (Binary:StarStar c (Binary:StarStar d e)))) f)"),
+        ("a || (b ?? c) && d", "(Logical:PipePipe a (Logical:AmpAmp (Paren (Logical:QuestionQuestion b c)) d))"),
+        ("a = b ? c : d, e >>>= f", "(Sequence (Assign:Eq a (Conditional b c d)) (Assign:UShrEq e f))"),
+        ("!a in b instanceof c", "(Binary:Instanceof (Binary:In (Unary:Bang a) b) c)"),
+        ("-(a ** b)", "(Unary:Minus (Paren (Binary:StarStar a b)))"),
+        ("typeof await a++", "(Unary:Typeof (Await (Update:PlusPlus a)))"),
+        ("a?.b.c[d]?.(e).f", "(Member!64 (Call!96 (Index!64 (Member!64 (Member!96 a b) c) d) e) f)"),
+        ("(a?.b).c", "(Member (Paren (Member!96 a b)) c)"),
+        ("new a.b(c)(d)", "(Call (New (Member a b) c) d)"),
+        ("new new a(b)(c)", "(New (New a b) c)"),
+        ("a`b$${c}d`", "(TaggedTemplate a (Template b c d))"),
+        ("`a$${`b`}`", "(Template a (Template b) )"),
+        ("[, a, ...b, , ]", "(Array _ a (Spread!4096 b) _)"),
+        ("/a/g.b / c", "(Binary:Slash (Member /a/g b) c)"),
+        ("{ a, b: c, 'd': 1, [e]: 2, ...f, get g() {}, set h(i) {}, async *j() {}, get: 3, async() {} }",
+            "(Object (Property!128 a) (Property b c) (Property 'd' 1) (Property (Computed e) 2) (Spread!4096 f) (Method!8 g (Function _ (Params) (Block))) (Method!16 h (Function _ (Params i) (Block))) (Method!3 j (Function!3 _ (Params) (Block))) (Property get 3) (Method async (Function _ (Params) (Block))))"),
+        ("a => b => c", "(Arrow _ (Params a) (Arrow _ (Params b) c))"),
+        ("async (a, { b = 1, ...c } = {}, [d, , e] = f, ...g) => {}",
+            "(Arrow!1 _ (Params a (AssignPattern (ObjectPattern (Property!128 (AssignPattern b 1)) (Rest c)) (Object)) (AssignPattern (ArrayPattern d _ e) f) (Rest g)) (Block))"),
+        ("async a => await a", "(Arrow!1 _ (Params a) (Await a))"),
+        ("[a, { b: c.d, e = 1 }, ...f[0]] = g",
+            "(Assign:Eq (ArrayPattern a (ObjectPattern (Property b (Member c d)) (Property!128 (AssignPattern e 1))) (Rest (Index f 0))) g)"),
+        ("function* a(b, c = 1) { yield; yield* b }",
+            "(Function!2 a (Params b (AssignPattern c 1)) (Block (ExpressionStatement (Yield _)) (ExpressionStatement (Yield!512 b))))"),
+        ("async (a, b)", "(Call async a b)"),
+        ("true, false, null, this, 1n, 'x', 0b1", "(Sequence true false null this 1n 'x' 0b1)"),
+    ] {
+        assert show_expression(src) == expected
+    }
+}
+
+test "programs of expressions and functions become trees" {
+    for (src, expected) in [
+        ("'use strict'; 'a'\nb", "(Program (Directive 'use strict') (Directive 'a') (ExpressionStatement b))"),
+        ("a\n++b\nc",
+            "(Program (ExpressionStatement a) (ExpressionStatement (Update:PlusPlus!256 b)) (ExpressionStatement c))"),
+        ("async\n(a)", "(Program (ExpressionStatement (Call async a)))"),
+    ] {
+        assert show(src) == expected
+    }
+}
+
+test "expression and function errors have a position" {
+    for (src, expected) in [
+        ("a +", "1:4 Unexpected end of input"),
+        ("(a", "1:3 Expected `,` or `)`"),
+        ("()", "1:3 Expected `=>`"),
+        ("(a, )", "1:3 Only arrow function parameters allow this"),
+        ("(...a)", "1:2 Only arrow function parameters allow this"),
+        ("(a, b) \n=> c", "2:1 Unexpected `=>`"),
+        ("({ a = 1 })", "1:6 Only a destructuring pattern allows this in an object literal"),
+        ("({ __proto__: a, '__proto__': b })", "1:18 Only a destructuring pattern allows this in an object literal"),
+        ("a ?? b || c", "1:1 Wrap `??` in parentheses to mix it with `||` or `&&`"),
+        ("-a ** b", "1:1 Wrap the left side of `**` in parentheses"),
+        ("(await a) ** b; await a ** b", "1:17 Wrap the left side of `**` in parentheses"),
+        ("a?.b = 1", "1:1 Invalid assignment or binding target"),
+        ("a?.`b`", "1:4 An optional chain cannot tag a template"),
+        ("new a?.b()", "1:6 `new` cannot call through an optional chain"),
+        ("1 = a", "1:1 Invalid assignment or binding target"),
+        ("a + b = c", "1:1 Invalid assignment or binding target"),
+        ("[a + b] = c", "1:2 Invalid assignment or binding target"),
+        ("({ a: 1 } = b)", "1:7 Invalid assignment or binding target"),
+        ("[...a, ] = b", "1:6 A rest element must come last, with no comma after it"),
+        ("(a, (b)) => c", "1:5 Invalid assignment or binding target"),
+        ("(a, a) => b", "1:5 This parameter name is already used"),
+        ("(a = await b) => c", "1:6 Parameters cannot use `yield` or `await`"),
+        ("async (await) => a", "1:13 Unexpected `)`"),
+        ("function* a(b = yield) {}", "1:17 Parameters cannot use `yield` or `await`"),
+        ("function a() { 'use strict'; 010 }", "1:30 Strict code does not allow octal escapes or numbers"),
+        ("function a(b = 1) { 'use strict' }", "1:21 `use strict` needs plain parameter names"),
+        ("a = { get b(c) {} }", "1:12 A getter takes no parameters"),
+        ("a = { set b() {} }", "1:12 A setter takes exactly one parameter"),
+        ("eval = 1", "1:1 This name cannot be bound or assigned here"),
+        ("arguments++", "1:1 This name cannot be bound or assigned here"),
+        ("delete a", "1:8 Strict code cannot delete a variable"),
+        ("`\\u`", "1:2 Invalid escape sequence"),
+        ("`a", "1:1 Unterminated template"),
+        ("/a", "1:1 Unterminated regular expression"),
+        ("new.target", "1:1 `new.target` is only valid in a function"),
+        ("super.a", "1:1 `super` is only valid in a method"),
+        ("async a\n=> b", "2:1 Expected `=>`"),
+        ("a => {}()", "1:8 Unexpected `(`"),
+        ("a => b ? c : d => ", "1:19 Unexpected end of input"),
+        ("x = {a b}", "1:8 Expected `,` or `}`"),
+        ("function eval() {}", "1:10 This name cannot be bound or assigned here"),
+        ("(package) => 1", "1:2 `package` cannot be used as a name here"),
+        ("({ if })", "1:4 `if` is a reserved word"),
+        ("({ a: b += 1 } = c)", "1:7 Invalid assignment or binding target"),
+        ("typeof () => 1", "1:11 Expected `=>`"),
+        ("return", "1:1 `return` is only valid in a function"),
+        ("a b", "1:3 Unexpected `b`"),
+        ("{", "1:2 Unexpected end of input"),
+        ("}", "1:1 Unexpected `}`"),
+        ("a😀", "1:2 Unexpected character"),
+        ("é = 1; é é", "1:10 Unexpected `é`"),
+        ("'a\n'", "1:1 Unterminated string"),
+        ("/* a", "1:1 Unterminated comment"),
+    ] {
+        assert show(src) == expected
+    }
+}
+
+test "scripts keep the older rules" {
+    for (src, expected) in [
+        ("<!-- a\nb\n--> c", "(Program (ExpressionStatement b))"),
+        ("'\\07'; 'use strict'", "1:1 Strict code does not allow octal escapes or numbers"),
+        ("function a() { 'use strict'; b = 010 }", "1:34 Strict code does not allow octal escapes or numbers"),
+        ("function a(b, b) { 'use strict' }", "1:15 This parameter name is already used"),
+        ("function eval() { 'use strict' }", "1:10 This name cannot be bound or assigned here"),
+        ("(a, a) => 1", "1:5 This parameter name is already used"),
+        ("yield\n1; function* a() { yield\n1 }",
+            "(Program (ExpressionStatement yield) (ExpressionStatement 1) (Function!2 a (Params) (Block (ExpressionStatement (Yield _)) (ExpressionStatement 1))))"),
+        ("\u{FEFF}a b", "1:3 Unexpected `b`"),
+        ("a\r\n\r\nb c", "3:3 Unexpected `c`"),
+        ("a\u{2028}b c", "1:5 Unexpected `c`"),
+    ] {
+        assert show_with(src, false) == expected
+    }
+}
+
+test "every node covers its exact source" {
+    let src = " /* π */ f ( a , [ b ] ) ; x => { } "
+    let tree = parse("a.js", src, ParseOptions {}).tree
+    let found: Vec<str> = []
+    for id in 1u64..tree.nodes.len() {
+        if tree.node(id).kind != .Absent { found.push(std.text.from_utf8_lossy(tree.text(id, src))) }
+    }
+    assert found == [
+        "f", "a", "b", "[ b ]", "f ( a , [ b ] )", "f ( a , [ b ] ) ;", "x", "x", "{ }", "x => { }", "x => { }", src.clone(),
+    ]
+    let call = tree.first_child(tree.first_child(tree.root))
+    assert tree.child(call, 2u64) == tree.next_sibling(tree.child(call, 1u64))
+    assert tree.node(tree.child(call, 2u64)).kind == .Array && tree.child(call, 3u64) == 0u64
+    assert tree.node(tree.child(tree.root, 1u64)).has(FLAG_NO_SEMICOLON)
+}
+
+test "input over a limit gives one diagnostic and no tree" {
+    let small = ParseLimits { max_input_bytes: 5u64, max_depth: 8u64 }
+    assert parse("a.js", "a + b", ParseOptions { limits: small }).diagnostics.is_empty()
+    let result = parse("a.js", "a + bc", ParseOptions { limits: small })
+    assert result.tree.nodes.is_empty() && result.diagnostics.len() == 1u64
+    assert result.diagnostics[0u64] == bdocs.core.Diagnostic.error("BD_JS_LIMIT", "Input exceeds the byte limit").with_location("a.js", 1u64, 1u64)
+    for (open, close) in [("(", ")"), ("[", "]"), ("- ", ""), ("a => ", ""), ("a ** ", ""), ("f(", ")"), ("a ? ", " : b"), ("`$${", "}`"), ("new ", "")] {
+        let nested = parse("a.js", "${open.repeat(50000u64)}a${close.repeat(50000u64)}", ParseOptions {})
+        assert nested.tree.nodes.is_empty() && nested.diagnostics.len() == 1u64
+        assert nested.diagnostics[0u64].code == "BD_JS_LIMIT"
+        assert parse("a.js", "${open.repeat(100u64)}a${close.repeat(100u64)}", ParseOptions {}).diagnostics.is_empty()
+    }
+}
+
+test "long chains are not nesting" {
+    for link in [" + a", ".a", "(a)", ", a", "?.a", ";a", " || a"] {
+        assert parse("a.js", "a${link.repeat(20000u64)}", ParseOptions {}).diagnostics.is_empty()
+    }
+}
+
+test "syntax the parser does not know yet is refused where it starts" {
+    for src in [
+        "var a", "const a = 1", "let a", "let\na", "let [a] = b", "if (a) b", "for (;;) {}", "while (a) b", "with (a) b",
+        "do a; while (b)", "throw a", "a: b", "switch (a) {}", "try {} finally {}", "debugger", "import 'a'",
+        "import a from 'b'", "export {}", "class A {}",
+    ] {
+        assert show_with("a;\n$src", false) == "2:1 This statement is not supported yet"
+    }
+    assert show("a = class {}") == "1:5 Classes are not supported yet"
+    for src in ["using a = b", "await using a = b", "a.#b", "enum A {}", "@a class B {}", "let (a)"] {
+        assert parse("a.js", src, ParseOptions {}).diagnostics.len() == 1u64
+    }
+}
