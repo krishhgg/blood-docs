@@ -200,7 +200,7 @@ test "inflections share a stem without inventing words" {
     for (a, b, same) in [
         ("cookies", "cookie", true), ("cookie", "cookies", true), ("caches", "cache", true), ("cores", "core", true),
         ("queries", "query", true), ("running", "runs", true), ("cors", "core", false), ("core", "cors", false),
-        ("cors", "cores", false), ("acces", "access", false), ("cookies", "cook", false), ("registeries", "register", false), ("applied", "apply", true), ("deployed", "deploys", true),
+        ("cors", "cores", false), ("acces", "access", false), ("cookies", "cook", false), ("registeries", "register", false), ("studied", "study", true), ("deployed", "deploys", true),
     ] {
         assert is_inflection(a, b) == same
     }

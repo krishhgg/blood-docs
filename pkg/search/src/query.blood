@@ -118,27 +118,43 @@ priv const MAX_COUNT_STEP: u8 = 22u8
 
 priv fn rough_count(core: Core, term: u64) -> u32 { count_floor(count_step(core.counts[term])) }
 
-/// In how many sections of the query's scope a term occurs: the sum of its rough counts in each
+/// The counts in one version and locale that a plan tells apart: whether a word is rare there, and
+/// whether a neighbor is common enough to be what a rare one meant. Fewer steps than for the whole
+/// index, because a root file holds one for every scope of a word.
+priv const SCOPE_FLOORS: [u32; 5] = [1u32, 2u32, 4u32, 32u32, 128u32]
+
+/// The largest of `SCOPE_FLOORS` that is at most `count`, as its position.
+priv fn scope_step(count: u32) -> u64 {
+    let step = SCOPE_FLOORS.len() - 1u64
+    while step > 0u64 && SCOPE_FLOORS[step] > count { step -= 1u64 }
+    step
+}
+
+/// In how many sections of the query's scope a term occurs: the sum of its rounded counts in each
 /// version and locale, or `enough` if that is less. A plan depends on nothing else about a scope.
 /// A root file holds these counts, so its reader plans exactly like the index in memory.
 priv fn scoped_count(core: Core, v: View, term: u64, enough: u32) -> u32 {
+    let sum: u32 = 0u32
     if core.by_page_id {
-        let sum: u32 = 0u32
         for (scope, count) in core.scope_sets[core.term_scopes[term].to_u64()] {
             if v.allowed[scope.to_u64()] { sum += count }
         }
         return std.num.min<u32>(sum, enough)
     }
-    if core.scopes.len() == 1u64 { return std.num.min<u32>(rough_count(core, term), enough) }
+    if core.scopes.len() == 1u64 {
+        let count = core.counts[term]
+        return if count == 0u32 { 0u32 } else { std.num.min<u32>(SCOPE_FLOORS[scope_step(count)], enough) }
+    }
     let counts = Vec.filled<u32>(core.scopes.len(), 0u32)
-    let sum: u32 = 0u32
     for posting in core_postings(core, term) {
         let scope = core.section_scope[(posting >> SECTION_SHIFT).to_u64()].to_u64()
         if !v.allowed[scope] { continue }
         counts[scope] += 1u32
-        // A rough count grows only when the count reaches a power of two.
-        if counts[scope].popcount() == 1u32 { sum += std.num.max<u32>(counts[scope] / 2u32, 1u32) }
-        if sum >= enough { return enough }
+        let step = scope_step(counts[scope])
+        if SCOPE_FLOORS[step] == counts[scope] {
+            sum += counts[scope] - (if step == 0u64 { 0u32 } else { SCOPE_FLOORS[step - 1u64] })
+            if sum >= enough { return enough }
+        }
     }
     sum
 }
@@ -356,6 +372,9 @@ priv fn split_word(core: Core, v: View, word: [u8]) -> Option<(u64, u64)> {
     best
 }
 
+/// A known word in fewer sections than this may be a typo in the page.
+priv const RARE: u32 = 4u32
+
 /// Terms for one word. Correction starts only when the word isn't known in scope. `names` stand for
 /// the compound it belongs to, `glued` for the word joined with a neighbor.
 priv fn word_group(
@@ -386,9 +405,9 @@ priv fn word_group(
     if known && !optional {
         // Pages contain typos too. One must not hide the common word next to it.
         let sections: u32 = 0u32
-        for c in best { sections += scoped_count(core, v, c.term.to_u64(), 5u32) }
-        for c in names { sections += scoped_count(core, v, c.term.to_u64(), 5u32) }
-        if sections <= 4u32 && corrected < MAX_CORRECTED {
+        for c in best { sections += scoped_count(core, v, c.term.to_u64(), RARE) }
+        for c in names { sections += scoped_count(core, v, c.term.to_u64(), RARE) }
+        if sections < RARE && corrected < MAX_CORRECTED {
             corrected += 1u64
             offer_typos(mut best, core, v, word, last, alone, 0.8, sections * 30u32)
         }
@@ -575,7 +594,8 @@ priv fn limit_cost(core: Core, mut groups: Vec<Group>, budget: u64) {
     groups.retain { g => !g.parts.is_empty() }
 }
 
-priv fn guess_cost(core: Core, c: Candidate) -> u64 { FILE_COST + rough_count(core, c.term.to_u64()).to_u64() }
+/// About a byte per posting. The real count is up to twice the rough one, so take the middle.
+priv fn guess_cost(core: Core, c: Candidate) -> u64 { FILE_COST + rough_count(core, c.term.to_u64()).to_u64() * 3u64 / 2u64 }
 
 /// Two neighboring words written as one, in any inflection but not as a mere prefix.
 priv fn offer_glued(mut out: Vec<Candidate>, core: Core, v: View, word: [u8]) {
