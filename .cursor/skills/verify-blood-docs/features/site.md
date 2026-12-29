@@ -127,7 +127,8 @@ Each line shows the first run by itself, then the median, fastest and slowest of
 | Share of code | 25% | 6% | 18% | 44% |
 | Internal links per page | 15.6 | 5.3 | 13.0 | 11.6 |
 | Headings per page | 13.6 | 7.3 | 7.3 | 12.2 |
-| Repeated headings | about 1 in 4 | 1 in 4 | 1 in 50 | none |
+| Headings that repeat an earlier one | 17% | 26% | 2% | none |
+| Headings with inline code | 9% | 12% | 1% | 11% |
 | Largest folder | 500 pages | 527 pages | one page per folder | 49 pages |
 
 The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The run fails when the finished Markdown leaves this shape.
