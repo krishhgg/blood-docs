@@ -15,12 +15,9 @@ priv fn read_version(mut st: State) -> bool {
         return false
     }
     let text = text_of(mut st, c)
-    if kind_of(st, c) == .Str {
-        if text.starts_with("3.0.") {
-            st.v31 = false
-            return true
-        }
-        if text.starts_with("3.1.") { return true }
+    if kind_of(st, c) == .Str && is_version(text) {
+        st.v31 = text.starts_with("3.1.")
+        return true
     }
     report(
         mut st,
@@ -33,19 +30,34 @@ priv fn read_version(mut st: State) -> bool {
     false
 }
 
+/// Whether `text` is `3.0.` or `3.1.` and a patch number, with an optional suffix such as `-rc1`.
+priv fn is_version(text: str) -> bool {
+    if !text.starts_with("3.0.") && !text.starts_with("3.1.") { return false }
+    let patch: [u8] = text[4..]
+    let end = text[4..].find("-") ?? patch.len()
+    if end == 0 || end + 1 == patch.len() { return false }
+    for c in patch[0..end] {
+        if !is_digit(c) { return false }
+    }
+    true
+}
+
 priv fn lower_info(mut st: State) -> Info {
     let .Some(n) = child_of(st, ROOT, "info") else {
         report_error(mut st, ROOT, "BD_OAS_MISSING", "an API description needs `info`")
         return Info {}
     }
     if !expect_kind(mut st, n, .Object) { return Info {} }
+    // Fields 3.1 added are unknown fields in 3.0.
+    let known: Vec<str> = ["title", "version", "description", "termsOfService", "contact", "license"]
+    if st.v31 { known.push("summary") }
     let info = Info {
         title: required_text(mut st, n, "title", "`info`"),
         version: required_text(mut st, n, "version", "`info`"),
-        summary: text_field(mut st, n, "summary"),
+        summary: if st.v31 { text_field(mut st, n, "summary") } else { .None },
         description: text_field(mut st, n, "description"),
         terms_of_service: text_field(mut st, n, "termsOfService"),
-        extras: extras_of(mut st, n, ["title", "version", "summary", "description", "termsOfService", "contact", "license"]),
+        extras: extras_of(mut st, n, known),
     }
     if child_of(st, n, "contact") is .Some(c) {
         if expect_kind(mut st, c, .Object) {
@@ -59,11 +71,16 @@ priv fn lower_info(mut st: State) -> Info {
     }
     if child_of(st, n, "license") is .Some(c) {
         if expect_kind(mut st, c, .Object) {
+            let license_known: Vec<str> = ["name", "url"]
+            if st.v31 {
+                license_known.push("identifier")
+                check_exclusive(mut st, .Warning, c, "identifier", "url")
+            }
             info.license = .Some(License {
                 name: required_text(mut st, c, "name", "a license"),
-                identifier: text_field(mut st, c, "identifier"),
+                identifier: if st.v31 { text_field(mut st, c, "identifier") } else { .None },
                 url: text_field(mut st, c, "url"),
-                extras: extras_of(mut st, c, ["name", "identifier", "url"]),
+                extras: extras_of(mut st, c, license_known),
             })
         }
     }
@@ -73,13 +90,9 @@ priv fn lower_info(mut st: State) -> Info {
 priv fn lower_components(mut st: State, n: NodeRef, load: str -> Option<str>) -> Components {
     let out = Components {}
     for c in members(mut st, n, "schemas") {
-        let schema = schema_at(mut st, c, load)
-        if ref_of(st, c).is_none() || node_of(st, c).count > 1 {
-            // An alias keeps the name of the schema it points to.
-            let index = schema.index.to_u64()
-            if st.schemas[index].name.is_none() { st.schemas[index].name = .Some(key_of(mut st, c)) }
-        }
-        out.schemas.push(NamedSchema { name: key_of(mut st, c), schema })
+        let name = key_of(mut st, c)
+        let schema = named_schema_at(mut st, c, .Some(name.clone()), load)
+        out.schemas.push(NamedSchema { name, schema })
     }
     out.extras = extras_of(mut st, n, ["schemas"])
     out

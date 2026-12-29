@@ -7,6 +7,7 @@ priv const MAX_REF_HOPS: u64 = 100
 /// Parses a file into the state. A failed parse leaves an unusable file and a diagnostic.
 priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Option<Format>) -> u32 {
     let id = st.files.len().to_u32()
+    st.file_ids.insert(path.clone(), id)
     let found = text.is_some()
     let body = text ?? ""
     let file = SourceFile {
@@ -25,7 +26,9 @@ priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Optio
     let limits = Limits { max_nodes: st.nodes_left, ..st.limits }
     let failure: Option<TreeError> = .None
     let tagged: Vec<u32> = []
-    if (format ?? format_of(path, file.text)) == .Json {
+    if st.limits.max_files == 0 {
+        failure = .Some(TreeError { code: "BD_OAS_LIMIT", at: 0, message: "no files may be read" })
+    } else if (format ?? format_of(path, file.text)) == .Json {
         match move (try json_tree(file.text, limits)) {
             .Ok(tree) => file.tree = tree,
             .Err(e) => failure = .Some(e),
@@ -71,9 +74,8 @@ priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Optio
 
 /// Finds an open file by path or asks the caller for it. Each path is requested once.
 priv fn open_file(mut st: State, from: NodeRef, path: str, load: str -> Option<str>) -> Option<u32> {
-    for i in 0..st.files.len() {
-        if st.files[i].path.eq(path) { return .Some(i.to_u32()) }
-    }
+    let known = st.file_ids.lookup(path)
+    if known.is_some() { return known }
     if st.files.len() >= st.limits.max_files {
         stop_at(mut st, from, "more than ${st.limits.max_files} files are referenced")
         return .None
@@ -81,11 +83,8 @@ priv fn open_file(mut st: State, from: NodeRef, path: str, load: str -> Option<s
     .Some(add_file(mut st, path, load(path), .None))
 }
 
-/// The `$ref` member of an object, when it is a reference.
-priv fn ref_of(st: State, n: NodeRef) -> Option<NodeRef> {
-    let .Some(c) = child_of(st, n, "$$ref") else { return .None }
-    if kind_of(st, c) == .Str { .Some(c) } else { .None }
-}
+/// The `$ref` member of an object. [[follow]] reports one that is not a string.
+priv fn ref_of(st: State, n: NodeRef) -> Option<NodeRef> { child_of(st, n, "$$ref") }
 
 priv struct Hop {
     target: NodeRef,
@@ -95,6 +94,7 @@ priv struct Hop {
 
 /// Follows one reference. Every failure is reported at the `$ref` itself.
 priv fn follow(mut st: State, at: NodeRef, load: str -> Option<str>) -> Option<Hop> {
+    if !expect_kind(mut st, at, .Str) { return .None }
     let text = text_of(mut st, at)
     follow_text(mut st, at, text, load)
 }
@@ -144,47 +144,16 @@ priv fn follow_text(mut st: State, at: NodeRef, text: str, load: str -> Option<s
     })
 }
 
-/// Where a chain of references ends, with the 3.1 `summary` and `description` written beside it.
-priv struct Resolved {
-    target: NodeRef,
-    summary: Option<str>,
-    description: Option<str>,
-}
-
-/// Follows a reference to anything except a schema or path item, which merge differently.
-priv fn resolve(mut st: State, n: NodeRef, load: str -> Option<str>) -> Option<Resolved> {
-    let out = Resolved { target: n, summary: .None, description: .None }
-    let seen: Vec<NodeRef> = []
-    while ref_of(st, out.target) is .Some(at) {
-        if !step_allowed(mut st, at, mut seen) { return .None }
-        for c in children_of(mut st, out.target) {
-            if c == at { continue }
-            let key = key_of(mut st, c)
-            if st.v31 && key == "summary" {
-                if out.summary.is_none() { out.summary = as_text(mut st, c) }
-            } else if st.v31 && key == "description" {
-                if out.description.is_none() { out.description = as_text(mut st, c) }
-            } else {
-                warn_at(mut st, c, "BD_OAS_REF_SIBLING", "`$key` beside `$$ref` is ignored here")
-            }
-        }
-        let .Some(hop) = follow(mut st, at, load) else { return .None }
-        out.target = hop.target
-    }
-    if !expect_kind(mut st, out.target, .Object) { return .None }
-    .Some(out)
-}
-
-/// Records one step of a chain and reports a loop or an unreasonably long chain.
-priv fn step_allowed(mut st: State, at: NodeRef, mut seen: Vec<NodeRef>) -> bool {
-    if seen.contains(at) {
+/// Whether the reference `at` in `cur` can be followed after the objects in `passed`. Reports a loop
+/// or an unreasonably long chain.
+priv fn step_allowed(mut st: State, cur: NodeRef, at: NodeRef, passed: Vec<NodeRef>) -> bool {
+    if passed.contains(cur) {
         report_error(mut st, at, "BD_OAS_REF_CYCLE", "this reference only leads back to itself")
         return false
     }
-    if seen.len() >= MAX_REF_HOPS {
+    if passed.len() >= MAX_REF_HOPS {
         report_error(mut st, at, "BD_OAS_REF_CYCLE", "more than $MAX_REF_HOPS references in a row")
         return false
     }
-    seen.push(at)
     true
 }
