@@ -1,0 +1,157 @@
+namespace bdocs.search
+
+priv fn sample(id: str, title: str, heading: str, body: str) -> SearchDocument {
+    SearchDocument {
+        page_id: id.clone(), route: "/$id", title: title.clone(),
+        sections: [SearchSection {
+            heading_id: std.text.ascii_lower_str(heading).replace(" ", "-"), heading: heading.clone(), level: 2u64, body: body.clone(),
+        }],
+    }
+}
+
+priv fn found(index: Index, text: str) -> str {
+    let out: Vec<str> = []
+    for r in index.search(SearchQuery { text: text.clone() }) { out.push("${r.page_id}#${r.heading_id}") }
+    std.text.join(out, " ")
+}
+
+test "exact, inflected, prefix and misspelled words find their section" {
+    let index = Index.build([
+        sample("config", "Settings", "Configuration file", "Every option lives in one file."),
+        sample("deploy", "Shipping", "Deploy a site", "Upload the output to any static host."),
+        sample("cache", "Speed", "Build cache", "Unchanged pages are reused."),
+    ])?
+    for text in ["configuration", "Configuration", "confgiuration", "configuraton", "cnofigurtaion", "config", "configured"] {
+        assert found(index, text) == "config#configuration-file"
+    }
+    for text in ["deploy", "deploying", "depoly", "deploy site"] { assert found(index, text) == "deploy#deploy-a-site" }
+    assert found(index, "cached") == "cache#build-cache"
+    for text in ["", "  ", "!?", "zeppelin", "giraffe site", "the"] { assert found(index, text) == "" }
+}
+
+test "a heading outranks a mention, and equal scores order by page id" {
+    let index = Index.build([
+        sample("b", "Two", "Redirects", "Send readers to a new address."),
+        sample("a", "One", "Routing", "Redirects are covered elsewhere."),
+        sample("d", "Same", "Webhooks", "Receive events."),
+        sample("c", "Same", "Webhooks", "Receive events."),
+    ])?
+    assert found(index, "redirects") == "b#redirects a#routing"
+    assert found(index, "webhooks") == "c#webhooks d#webhooks"
+}
+
+test "compounds, accents and unspaced scripts" {
+    let index = Index.build([
+        sample("rate", "Limits", "Rate limits", "Set `max_connections` or call getUserById()."),
+        sample("fr", "Déploiement", "Clé d'accès", "Créez une clé pour l'hébergeur."),
+        sample("ja", "設定", "環境変数の設定方法", "データベースに接続する前に設定します。"),
+        sample("ko", "배포", "사이트 배포하기", "정적 파일을 업로드합니다."),
+        sample("zh", "部署", "自动部署网站", "推送代码后会自动构建。"),
+    ])?
+    for text in ["max_connections", "maxConnections", "max connections", "maxconnections", "getuserbyid", "userById"] {
+        assert found(index, text) == "rate#rate-limits"
+    }
+    for text in ["cle d'acces", "CLÉ", "hebergeur", "cle\u{301} acce\u{300}s"] { assert found(index, text) == "fr#clé-d'accès" }
+    assert found(index, "環境変数") == "ja#環境変数の設定方法"
+    assert found(index, "データベース 接続") == "ja#環境変数の設定方法"
+    assert found(index, "배포").starts_with("ko#")
+    assert found(index, "自动构建") == "zh#自动部署网站"
+    assert found(index, "量子力学") == ""
+}
+
+priv fn scoped(id: str, version: str, locale: str, body: str) -> SearchDocument {
+    SearchDocument { version: version.clone(), locale: locale.clone(), ..sample(id, "Page", "Heading", body) }
+}
+
+priv fn pages_in(index: Index, text: str, version: Option<str>, locale: Option<str>) -> str {
+    let ids: Vec<str> = []
+    for r in index.search(SearchQuery { text: text.clone(), version: version.clone(), locale: locale.clone() }) {
+        ids.push(r.page_id.clone())
+    }
+    ids.sort()
+    std.text.join(ids, " ")
+}
+
+test "a scope behaves as if other versions and locales didn't exist" {
+    let index = Index.build([
+        scoped("one", "1", "en", "legacy handler"),
+        scoped("two", "2", "en", "modern handler"),
+        scoped("zwei", "2", "de", "moderner handle"),
+        scoped("free", "", "", "handler everywhere"),
+    ])?
+    assert pages_in(index, "handler", .None, .None) == "free one two"
+    assert pages_in(index, "handler", .Some("1"), .None) == "one"
+    assert pages_in(index, "handler", .Some("2"), .Some("en")) == "two"
+    assert pages_in(index, "handler", .Some(""), .Some("")) == "free"
+    assert pages_in(index, "handler", .Some("3"), .None) == ""
+    assert pages_in(index, "legacy", .Some("2"), .None) == ""
+    // `handle` exists only in German, so an English reader still gets the nearest English word.
+    assert pages_in(index, "handel", .Some("2"), .Some("en")) == "two"
+}
+
+test "a long pasted run and a long question stay bounded" {
+    let index = Index.build([sample("ja", "設定", "設定", "設定方法")])?
+    let run = ""
+    let question = ""
+    for _ in 0u64..400u64 {
+        run.push("設定")
+        question.push("設定 word ")
+    }
+    assert index.search(SearchQuery { text: run }).len() <= 2u64
+    assert index.search(SearchQuery { text: question }).len() <= 2u64
+}
+
+test "a compound with many parts stays within the plan" {
+    let index = Index.build([sample("a", "Cache", "Cache", "cache")])?
+    let compound = "cache"
+    for _ in 0u64..40u64 { compound.push("_cache") }
+    assert index.search(SearchQuery { text: compound }).len() == 2u64
+}
+
+test "another locale's pages don't switch off a correction" {
+    let docs: Vec<SearchDocument> = [scoped("rare", "", "en", "handlr")]
+    for i in 0u64..64u64 { docs.push(scoped("en-$i", "", "en", "handler")) }
+    let en = Index.build(docs.view_of())?
+    for i in 0u64..8u64 { docs.push(scoped("de-$i", "", "de", "handlr")) }
+    let both = Index.build(docs.view_of())?
+    let query = SearchQuery { text: "handlr", locale: .Some("en") }
+    assert en.search(query).len() == 10u64
+    assert show(both.search(query).view_of()) == show(en.search(query).view_of())
+}
+
+test "a page that covers a topic outranks a short entry with the same title" {
+    let entry = SearchDocument { page_id: "a-glossary", route: "/a", title: "Quota", description: "A quota limits use." }
+    let guide = SearchDocument {
+        page_id: "b-guide", route: "/b", title: "Quota",
+        description: "Administrators set limits so that teams sharing one cluster each get a fair part of its memory, storage and processors, and can see what remains.",
+    }
+    for (id, body) in [("set", "Create a quota for each team."), ("view", "List every quota in use."),
+        ("scope", "A quota may cover some jobs only."), ("change", "Raise a quota at any time.")]
+    {
+        guide.sections.push(SearchSection { heading_id: id.clone(), heading: id.clone(), level: 2u64, body: body.clone() })
+    }
+    let index = Index.build([entry, guide])?
+    assert index.search(SearchQuery { text: "quota" })[0].page_id == "b-guide"
+}
+
+test "the guesses of a query fit their budget and every word keeps its best term" {
+    let docs: Vec<SearchDocument> = []
+    for word in ["alpha", "bravo", "carbon"] {
+        for i in 0u64..40u64 { docs.push(sample("$word-$i", "Page", "Heading", "$word${std.text.repeat("x", i % 20u64)}y$i")) }
+    }
+    let index = Index.build(docs.view_of())?
+    let c = index.core
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "alpha bravo carbon")
+    let spent: u64 = 0u64
+    let kept: u64 = 0u64
+    assert groups.len() == 3u64
+    for group in groups {
+        assert group.parts[0].len() > 1u64 && group.parts[0][0].weight == 1.0
+        for guess in group.parts[0] {
+            spent += guess_cost(c, guess)
+            kept += 1u64
+        }
+    }
+    // Unlimited, the three words would take 24 terms each.
+    assert spent <= GUESS_BUDGET && kept < 40u64 && spent + 2u64 * FILE_COST > GUESS_BUDGET
+}
