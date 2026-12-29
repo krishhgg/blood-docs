@@ -56,7 +56,7 @@ priv fn random_page(mut r: std.rand.Rng) -> str {
 
 priv fn random_config(mut r: std.rand.Rng) -> str {
     let flag = if r.below(2u64) == 0u64 { "true" } else { "false" }
-    let start = "[site]\ntitle = \"Site ${r.below(2u64)}\"\n\n[markdown]\nstrict_links = ${if r.below(6u64) == 0u64 { "true" } else { "false" }}\n"
+    let start = "title = \"Site ${r.below(2u64)}\"\n\n[markdown]\nstrict_links = ${if r.below(6u64) == 0u64 { "true" } else { "false" }}\n"
     "$start${["", "line_numbers = $flag\n", "syntax_highlight = $flag\n", "math = $flag\n", "toc_max_depth = 2\n"][r.below(5u64)]}"
 }
 
@@ -439,6 +439,48 @@ test "restored times, other files, backups, touched files and moved folders are 
         for _ in 0u64..2u64 { assert build_counts(root, "test") == "ok 0 2 0" }
         let _ = edit_home(root)?
         assert build_counts(root, "test").contains(EDITED_HOME)
+    }
+}
+
+@tag("native")
+test "a page that is damaged in the cache is compiled again" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home\n\nless\n")?
+        assert build_counts("", "test") == "ok 2 0 0"
+        let pack = "/p/.blood-docs/cache/pages-1"
+        let bytes = std.sys.Fs.read(pack)?
+        let damaged = 0u64
+        for i in 0u64..bytes.len() - 4u64 {
+            if bytes[i] == 'l' && bytes[i + 1u64] == 'e' && bytes[i + 2u64] == 's' && bytes[i + 3u64] == 's' {
+                bytes[i] = 'm'
+                damaged += 1u64
+            }
+        }
+        assert damaged > 0u64
+        put_same_file(pack, bytes.view_of())?
+        // The page did not change, but it must be shown again.
+        put("/p/blood-docs.toml", "title = \"Other\"\n")?
+        assert build_counts("", "test") == "ok 1 1 0"
+        assert tree("/dist")? == clean_build("")?.2
+    }
+}
+
+@tag("native")
+test "a page can take the address of one that is gone, and nothing else is compiled" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home\n")?
+        put("/p/docs/a.md", "---\nslug: /same\n---\n# A\n")?
+        for k in 0u64..6u64 { put("/p/docs/more/$k.md", "# More $k\n\n${std.text.repeat("text ", 200u64)}\n")? }
+        assert build_counts("", "test").starts_with("ok")
+        let full = packed_bytes("")
+        let _ = build_counts("", "test")
+        let before = packed_bytes("")
+        std.sys.Fs.remove("/p/docs/a.md")?
+        put("/p/docs/b.md", "---\nslug: /same\n---\n# B\n")?
+        assert build_counts("", "test").starts_with("ok")
+        // A new plan is saved as well, which is smaller than the pages.
+        assert packed_bytes("") - before < full
+        assert tree("/dist")? == clean_build("")?.2
     }
 }
 
