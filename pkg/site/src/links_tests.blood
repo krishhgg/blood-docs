@@ -206,7 +206,7 @@ test "a link that names a folder never points at a file with the folder's name" 
     let pages = [page_at(files[0u64].0, files[0u64].1)]
     let site = plan_site(config, pages, ["kit.zip"])
     for issue in check_links(config, site, Lookup.new(site), pages) {
-        assert issue.diagnostic.hint == .Some("'/kit.zip' is a file, so link to it without a '/' at the end")
+        assert issue.diagnostic.hint == .Some("'/kit.zip' is a file and not a folder, so end the link with its name")
     }
 }
 
@@ -216,4 +216,40 @@ test "an escaped dot names a folder like a plain one" {
     assert article(config, files, ["pic"], bdocs.compiler.CompileOptions.default())
         == "<p><a href=\"/guide/index.html\">x</a> <a href=\"/guide/index.html\">y</a> <a href=\"/guide.html\">z</a> <img src=\"/pic/%2e\" alt=\"i\"></p>\n"
     assert link_report(config, files, ["pic"]) == ["a.md:1:52 BD_SITE_MISSING_ASSET error"]
+}
+
+test "folders are recognized however the separator is written" {
+    let config = bdocs.core.SiteConfig { clean_urls: false, ..bdocs.core.SiteConfig.default() }
+    for end in ["/\t", "/\t.", "/.\t", "%2f", "%2F.", "%5c", "/x%2f..", "/%20", "/%09", "//", "/./"] {
+        let files = [("a.md", "[p](</kit.zip$end?v=1>) [g](</guide$end?v=1>)"), ("guide.md", ""), ("guide/index.md", "")]
+        assert link_report(config, files, ["kit.zip"]) == ["a.md:1:6 BD_SITE_MISSING_ASSET error"]
+        assert article(config, files, [], bdocs.compiler.CompileOptions.default()).contains("<a href=\"/guide/index.html?v=1\">g</a>")
+    }
+    // Markdown escapes the backslash, so the target is not in the source as written.
+    let escaped = [("a.md", "[p](/kit.zip\\\\?v=1) [g](/guide\\\\?v=1)"), ("guide.md", ""), ("guide/index.md", "")]
+    assert link_report(config, escaped, ["kit.zip"]) == ["a.md:1:1 BD_SITE_MISSING_ASSET error"]
+    assert article(config, escaped, [], bdocs.compiler.CompileOptions.default()).contains("<a href=\"/guide/index.html?v=1\">g</a>")
+    // A separator after the path does not make it a folder.
+    assert link_report(config, [("a.md", "[p](/kit.zip?a=/b/) [q](/kit.zip#a/)")], ["kit.zip"]).is_empty()
+}
+
+test "a file without a known extension gets the same hint as an asset" {
+    let config = bdocs.core.SiteConfig.default()
+    let files = [("a.md", "[l](/LICENSE/) [t](/app.toml/%2e) [ok](/LICENSE)")]
+    assert link_report(config, files, ["LICENSE", "app.toml"]) == ["a.md:1:5 BD_SITE_BROKEN_LINK error", "a.md:1:20 BD_SITE_BROKEN_LINK error"]
+    let pages = [page_at(files[0u64].0, files[0u64].1)]
+    let site = plan_site(config, pages, ["LICENSE", "app.toml"])
+    let hints = [issue.diagnostic.hint.clone() ?? "" for issue in check_links(config, site, Lookup.new(site), pages)]
+    assert hints == [
+        "'/LICENSE' is a file and not a folder, so end the link with its name",
+        "'/app.toml' is a file and not a folder, so end the link with its name",
+    ]
+}
+
+test "a version or locale folder never hides a page's own address" {
+    let options = bdocs.compiler.CompileOptions.default()
+    let version = [("a.md", "[a](/v1) [b](/v1/)"), ("top.md", "---\nslug: /v1\n---\n"), ("v1/index.md", "")]
+    assert article(versioned(), version, [], options) == "<p><a href=\"/v1/\">a</a> <a href=\"/v1/\">b</a></p>\n"
+    let locale = [("a.md", "[a](/en) [b](/en/)"), ("en.md", ""), ("en/index.md", "")]
+    assert article(versioned(), locale, [], options) == "<p><a href=\"/en/\">a</a> <a href=\"/en/\">b</a></p>\n"
 }
