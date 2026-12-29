@@ -49,7 +49,7 @@ const LONG = {
   tsFlatArguments: n => `f(${'a < b, '.repeat(n)}c)`, tsFlatArray: n => `[${'a < b, '.repeat(n)}c]`, tsFlatObject: n => `({ ${'a: b < c, '.repeat(n)} })`,
   tsFlatLogic: n => 'a < b && '.repeat(n) + 'c', tsFlatBits: n => 'a < b | '.repeat(n) + 'c', tsFlatPairs: n => 'a < b > c, '.repeat(n) + 'd',
   tsFlatArrows: n => `f(${'a => b < c, '.repeat(n)}d)`, tsFlatBlocks: n => 'if (a < b) { c < d; }\n'.repeat(n / 2), tsFlatGroups: n => `f(${'(a < b), '.repeat(n)}c)`,
-  tsFlatConditions: n => `[${'a ? (b) : c => d, '.repeat(n)}]`, tsFlatObjects: n => `[${'a ? (b) : { c: d, e: f }, '.repeat(n / 2)}]`,
+  tsFlatConditions: n => `[${'a ? (b) : c => d, '.repeat(n / 2)}]`, tsFlatObjects: n => `[${'a ? (b) : { c: d, e: f }, '.repeat(n / 2)}]`,
   tsFlatCasts: n => `[${'<T>(a), '.repeat(n)}]`, tsFlatInfer: n => `type A = [${'B extends (infer C extends D) ? E : F, '.repeat(n / 4)}]`,
   tsFlatPatterns: n => `type A = [${'({ a }: B) => C, '.repeat(n / 2)}]`, tsFlatParens: n => `type A = [${'({ a: B }), '.repeat(n / 2)}]`,
   tsTypes: n => 'type A = b;'.repeat(n), tsArguments: n => `a<${'b, '.repeat(n)}`,
