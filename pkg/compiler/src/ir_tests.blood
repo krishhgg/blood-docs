@@ -39,6 +39,19 @@ test "CompileLimits and CompileOptions defaults match specification" {
     assert options.compiler_version == "0.1.0"
 }
 
+/// Fails for a field of the printed struct `base` that has the same value in all of `variants`, so a
+/// new field needs a variant. Fields of a struct inside it count too.
+priv fn assert_each_field_changes(base: str, variants: Vec<str>) needs { std.test.Asserts } {
+    let fields = base.split(", ")
+    let changed: Vec<bool> = [false for _ in fields]
+    for variant in variants {
+        let values = variant.split(", ")
+        assert values.len() == fields.len()
+        for i in 0u64..fields.len() { if values[i] != fields[i] { changed[i] = true } }
+    }
+    for i in 0u64..fields.len() { if !changed[i] { std.test.fail_msg("no variant changes '${fields[i]}'") } }
+}
+
 test "CompileOptions.fingerprint is deterministic and sensitive to every option and limit" {
     let base = CompileOptions.default()
     let base_hash = base.fingerprint()
@@ -102,6 +115,7 @@ test "CompileOptions.fingerprint is deterministic and sensitive to every option 
         assert seen.insert(h)
     }
     assert seen.len() == 19u64
+    assert_each_field_changes("$base", ["$v" for v in variants])
 }
 
 test "CompileOptions.from_markdown_config carries each matching setting and the dialect" {
@@ -115,6 +129,22 @@ test "CompileOptions.from_markdown_config carries each matching setting and the 
         math: true, mermaid: true, syntax_highlight: false, line_numbers: true, toc_min_depth: 1u64, toc_max_depth: 6u64,
     }, .Markdown)
     assert off == CompileOptions { line_numbers: true, toc_min_depth: 1u64, toc_max_depth: 6u64 }
+
+    // One setting each. The compiler does not need the first two.
+    let variants: Vec<bdocs.core.MarkdownConfig> = [
+        bdocs.core.MarkdownConfig { gfm: !base.gfm, ..base.clone() },
+        bdocs.core.MarkdownConfig { strict_links: !base.strict_links, ..base.clone() },
+        bdocs.core.MarkdownConfig { math: !base.math, ..base.clone() },
+        bdocs.core.MarkdownConfig { mermaid: !base.mermaid, ..base.clone() },
+        bdocs.core.MarkdownConfig { syntax_highlight: !base.syntax_highlight, ..base.clone() },
+        bdocs.core.MarkdownConfig { line_numbers: !base.line_numbers, ..base.clone() },
+        bdocs.core.MarkdownConfig { toc_min_depth: base.toc_min_depth + 1u64, ..base.clone() },
+        bdocs.core.MarkdownConfig { toc_max_depth: base.toc_max_depth + 1u64, ..base.clone() },
+    ]
+    assert_each_field_changes("$base", ["$v" for v in variants])
+    for i in 0u64..variants.len() {
+        assert (CompileOptions.from_markdown_config(variants[i], .Mdx) == on) == (i < 2u64)
+    }
 }
 
 test "CompiledPage owns structured IR with separate requires_js and ScriptPolicy" {

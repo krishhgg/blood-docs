@@ -74,7 +74,7 @@ pub fn CompileOptions.default() -> CompileOptions {
 /// Options for a site's `[markdown]` settings. `gfm` and `strict_links` have no compiler
 /// option: this compiler always reads GFM, and links are checked across pages later.
 pub fn CompileOptions.from_markdown_config(config: bdocs.core.MarkdownConfig, dialect: DocDialect) -> CompileOptions {
-    // List every field so that a new setting cannot be dropped silently.
+    // This also compiles when a field is missing here. The test tries every setting.
     let bdocs.core.MarkdownConfig {
         gfm: _, math, mermaid, syntax_highlight, line_numbers, strict_links: _, toc_min_depth, toc_max_depth,
     } = config
@@ -94,7 +94,7 @@ priv fn push_bool_byte(mut buf: std.bytes.Bytes, v: bool) {
 }
 
 /// Computes a deterministic content hash covering every field of `CompileOptions`, every field of
-/// `CompileLimits`, and `compiler_version`.
+/// `CompileLimits`, and `compiler_version`. The test fails for a field that is missing here.
 pub fn CompileOptions.fingerprint(options: CompileOptions) -> bdocs.core.ContentHash {
     let buf = std.bytes.Bytes.with_capacity(144u64 + options.compiler_version.len())
     buf.push_bytes(b"bdocs.compiler.options.v2\0")
