@@ -162,10 +162,11 @@ components:
         Next: {content: {a/b: {encoding: {x: {headers: {Next: {$ref: "#/components/responses/Pet/headers/Next", description: Again}}}}}}}
 YAML
 "$SCRIPT" drive --expect-exit 1 openapi-operations -- openapi-driver report api/operations.yaml --all
-for at in DUPLICATE_PATH:5:3 TYPE:6:35 REF_CYCLE:6:8 DUPLICATE_OPERATION:11:13; do
+grep -Fq "warning[BD_OAS_DUPLICATE_PATH] api/operations.yaml:5:3:" "$EV/openapi-operations.stdout"
+for at in TYPE:6:35 REF_CYCLE:6:8 DUPLICATE_OPERATION:11:13; do
   grep -Fq "error[BD_OAS_${at%%:*}] api/operations.yaml:${at#*:}:" "$EV/openapi-operations.stdout"
 done
-has openapi-operations 'errors 4 warnings 0'
+has openapi-operations 'errors 3 warnings 1'
 
 # Public descriptions.
 GH=https://raw.githubusercontent.com/github/rest-api-description/969698b2f8d0d511d3ed208a3868d0772d4f5df6
@@ -187,10 +188,11 @@ bfe6d7574571cfab0a737f0484da857c80b487b2ca2d8a4ed0c463fea7bbe18a  github-3.1.yam
 SUMS
 )
 "$SCRIPT" drive openapi-github30 -- openapi-driver report public/github-3.0.json
-has openapi-github30 'errors 0 warnings 149'
+has openapi-github30 'errors 0 warnings 151'
 has openapi-github30 'paths 858 operations 1307 webhooks 0 servers 1 tags 48'
 has openapi-github30 'schemas 44339 named 1027 properties 41970 schema-extras 154'
 "$SCRIPT" drive openapi-github31 -- openapi-driver report public/github-3.1.json
+has openapi-github31 'errors 0 warnings 4'
 has openapi-github31 'finding 2 warning BD_OAS_UNSUPPORTED nullable'
 has openapi-github31 'paths 858 operations 1307 webhooks 278 servers 1 tags 48'
 has openapi-github31 'schemas 46003 named 1006 properties 41248 schema-extras 7'
@@ -225,9 +227,10 @@ done
 - A server variable whose `enum` is empty or lacks the `default` is an error in 3.1 and a warning in 3.0, where the specification says SHOULD.
 - A `security` value that cannot be read becomes a requirement for one scheme with an empty name. It never becomes an empty list, which would mean that no authentication is needed.
 - Operations are compared after references and replacements, so two paths that share a path item with an `operationId` are a `BD_OAS_DUPLICATE_OPERATION`.
+- Two paths that differ only in parameter names are a `BD_OAS_DUPLICATE_PATH` warning. OpenAPI forbids them, but public descriptions such as GitHub's have them.
 - Path items that only refer to each other are an error, and each keeps only its own fields.
 - A description beside a reference makes a separate copy with its own ID. Every use of that reference shares the copy.
-- In 3.0, `nullable` without `type` has no effect. It is kept in `extras` with a `BD_OAS_VALUE` warning, which accounts for every GitHub 3.0 and Stripe warning.
+- In 3.0, `nullable` without `type` has no effect. It is kept in `extras` with a `BD_OAS_VALUE` warning, which accounts for every Stripe warning and all but two of GitHub 3.0's.
 - `callbacks`, `links`, `if`, `patternProperties`, `unevaluatedProperties` and similar are kept as JSON. References inside them are not followed, so files used only there are not dependencies.
 - Numbers keep their spelling. `1.50` and `1.5` are different text in the model, and different keys in an object.
 - A dependency with `found: false` still matters to a build cache, because creating that file changes the result.

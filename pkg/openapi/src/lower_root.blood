@@ -148,7 +148,8 @@ priv fn lower_spec(mut st: State, load: str -> Option<str>) -> ApiSpec {
             paths.push(c)
             let shape = path_shape(key)
             if shapes.lookup(shape) is .Some(first) {
-                report_error(mut st, c, "BD_OAS_DUPLICATE_PATH", "path `$key` differs from `$first` only in parameter names")
+                // The specification forbids this, but GitHub's own description does it and both pages can be drawn.
+                warn_at(mut st, c, "BD_OAS_DUPLICATE_PATH", "path `$key` differs from `$first` only in parameter names")
             } else {
                 shapes.insert(shape, key)
             }
