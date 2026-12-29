@@ -110,7 +110,8 @@ priv fn unexpected(p: Parser) -> SyntaxError {
     let t = p.token
     if t.kind == .Eof { return syntax_error(t.start, "Unexpected end of input") }
     if t.kind == .At { return syntax_error(t.start, "Decorators are not supported") }
-    let text = std.text.from_utf8_lossy(p.src[t.start..std.num.min(t.end, t.start + 40u64)])
+    let end = std.num.min(t.end, t.start + 40u64)
+    let text = std.text.from_utf8_lossy(p.src[t.start..std.num.min(end, line_end(p.src, t.start))])
     syntax_error(t.start, "Unexpected `$text`")
 }
 
@@ -219,7 +220,7 @@ priv fn key_name(p: Parser, key: u64) -> str {
     let raw = node_text(p, key)
     match p.nodes[key].kind {
         .Ident | .PrivateName => decode_name(raw),
-        .String => decode_name(raw[1u64..raw.len() - 1u64]),
+        .String => string_value(raw[1u64..raw.len() - 1u64]),
         _ => "",
     }
 }

@@ -16,8 +16,9 @@ export function random(seed) {
 const NAMES = ['a', 'b', 'x', 'async', 'of', 'let', 'get', 'set', 'static', 'await', 'yield', 'as', 'from', 'using', 'type',
   'arguments', 'eval', '\\u0061b', 'π', 'constructor', 'undefined'];
 const PLAIN = ['a', 'b', 'c', 'x', 'y', 'f'];
-// Tame class members leave out the last two.
-const KEYS = ['a', 'b', 'get', 'set', 'async', 'static', 'if', 'new', 'class', '__proto__', '"s"', '1', '.5', '2n', 'constructor', '"constructor"'];
+// Tame class members leave out the last seven, which spell `constructor`, `prototype` or an octal.
+const KEYS = ['a', 'b', 'get', 'set', 'async', 'static', 'if', 'new', 'class', '__proto__', '"s"', '1', '.5', '2n', '"\\x5f_proto__"', "'__\\prot\\\no\\u{5f}_'",
+  'constructor', '"constructor"', '"\\x63onstructor"', "'constr\\165ctor'", '"\\constructo\\x72"', '"prototyp\\x65"', '"\\01"'];
 const LITERALS = ['0', '1', '1.5', '.5', '1e3', '0x1F', '0b1', '0o7', '1_000', '5n', '"s"', "'q\\n'", '"\\u{61}"', 'true', 'null', 'this',
   '/x!/g', '/[/]/', '/=a/', '/a\\/b/u', '``', '`t`', '017', '"\\1"', '`\\u`'];
 const BINARY = ['+', '-', '*', '/', '%', '**', '<', '>', '<=', '>=', '==', '!=', '===', '!==', '<<', '>>', '>>>', '&', '|', '^', '&&', '||', '??', ' in ', ' instanceof ', ','];
@@ -51,9 +52,19 @@ export function program(seed, module, jsx = false) {
   const target = () => (wild ? expr() : pick([name, () => `${name()}.a`, () => `${name()}[${expr()}]`])());
   const callable = (async, generator, make) => within({ function: true, loop: false, async, generator }, make);
   const block = () => `{${gap()}${many(3, statement, '')}}`;
+  // Defaults that mix words parameters refuse with functions that allow them for their own code.
+  function tricky() {
+    const word = () => pick(['yield', 'yield a', 'await', 'await a', 'arguments']);
+    const own = () => pick([
+      () => functionText(false), () => arrow().trimStart(), () => `function ${word().slice(0, 5)}() {}`, () => `async function () { ${word()} }`,
+      () => `function* () { ${word()} }`, () => `class { ${key()}() { ${word()} } }`, () => `{ ${key()}() {}, ${key()}: ${word()} }`, () => `\`\${${word()}}\``, () => `(${word()})`, () => `async (${word()})`,
+    ])();
+    return `[${[chance(0.6) ? word() : own(), own(), chance(0.3) ? word() : own()].join(', ')}]`;
+  }
+
   // A list of bindings, where only a wild one puts the rest element or its default out of place.
   const bindings = holes => {
-    const item = () => (holes && chance(0.15) ? '' : binding() + (chance(0.2) ? ` = ${expr()}` : ''));
+    const item = () => (holes && chance(0.15) ? '' : binding() + (chance(0.2) ? ` = ${wild && chance(0.4) ? tricky() : expr()}` : ''));
     const rest = chance(0.15) ? `...${binding()}` : '';
     if (wild && chance(0.1)) return `${rest} = ${expr()}, ${item()}`;
     return [...Array.from({ length: count(3) }, item), rest].filter(Boolean).join(', ') + (!rest && chance(0.05) ? ',' : '');
@@ -61,7 +72,7 @@ export function program(seed, module, jsx = false) {
   const params = () => `(${bindings(false)})`;
 
   function key() {
-    return chance(0.8) ? pick(wild ? KEYS : KEYS.slice(0, -2)) : `[${expr()}]`;
+    return chance(0.8) ? pick(wild ? KEYS : KEYS.slice(0, -7)) : `[${expr()}]`;
   }
 
   function binding() {
@@ -158,11 +169,14 @@ export function program(seed, module, jsx = false) {
   const loopBody = () => within({ loop: true }, statement);
 
   function moduleItem() {
-    const from = () => `from "m"${chance(0.2) ? ' with { type: "json" }' : ''}`;
-    const names = () => `{${many(3, () => pick([name(), `${name()} as ${name()}`, `default as ${name()}`, `${name()} as default`, `"s" as ${name()}`]), ', ')}}`;
+    const text = () => (chance(0.7) ? '"m"' : pick(['"\\x6d"', "'\\\nm'", '"\\0"', ...(wild ? ['"\\01"', "'\\8'", '"\\ud800"'] : [])]));
+    const attribute = () => `${pick(['type', '"type"', '"\\x74ype"', 'a', text()])}: ${text()}`;
+    const source = () => `${text()}${chance(0.2) ? ` with {${wild ? many(3, attribute, ', ') : ' "\\x74ype": "json" '}}` : ''}`;
+    const from = () => `from ${source()}`;
+    const names = () => `{${many(3, () => pick([name(), `${name()} as ${name()}`, `default as ${name()}`, `${name()} as default`, `${text()} as ${name()}`, `${name()} as ${text()}`]), ', ')}}`;
     return pick([
       () => `import ${bound()} ${from()}`, () => `import {${many(2, () => `default as ${bound()}`, ', ')}} ${from()}`, () => `import * as ${bound()} ${from()}`,
-      () => `import ${bound()}, {${many(2, () => `if as ${bound()}`, ', ')}} ${from()}`, () => 'import "m"', () => `export * ${from()}`,
+      () => `import ${bound()}, {${many(2, () => `if as ${bound()}`, ', ')}} ${from()}`, () => `import ${source()}`, () => `export * ${from()}`,
       () => `export * as ${bound()} ${from()}`, () => `export {${many(2, () => `if as ${bound()}`, ', ')}} ${from()}`, ...(wild ? [() => `export ${names()}`] : []),
       () => `export default ${expr()}`, () => `export ${declaration()}`, () => `export default ${chance(0.3) ? 'async ' : ''}function ${params()} ${block()}`,
     ])() + end();
@@ -187,6 +201,24 @@ export function program(seed, module, jsx = false) {
     ])();
   }
 
+  // One awkward construct in a short program, so that nothing else hides how it is judged.
+  function focused() {
+    const list = () => `(${chance(0.3) ? 'a, ' : ''}${pick(['b', '{ b }', '[b]'])} = ${tricky()})`;
+    const body = () => pick(['{}', '{ super() }', '{ super.a }', '{ "use strict" }']);
+    const member = () => `${pick(['', '', 'static ', 'get ', 'set ', 'async ', '*', 'static async '])}${key()}${pick(['()', '()', '(a)', ''])}`;
+    return pick([
+      () => `${pick(['', 'async '])}function${pick(['', '*'])} f${list()} {}`, () => `(${pick(['', 'async '])}${list()} => 1)`,
+      () => `${pick(['', 'async '])}${list()}`, () => `({ ${pick(['', 'async ', '*', 'async *'])}a${list()} {} })`,
+      () => `class A${pick(['', ' extends B'])} { ${many(2, () => { const m = member(); return m.endsWith(')') ? `${m} ${body()}` : `${m}${pick([' = 1', ''])};`; }, ' ')} }`,
+      () => `({ ${many(3, () => `${key()}${pick([': a', ': a', '() {}'])}`, ', ')} }${pick(['', ' = b'])})`,
+      ...(module ? [moduleItem, moduleItem] : []),
+    ])();
+  }
+
+  if (seed % 4 === 3) {
+    budget = 12;
+    return focused();
+  }
   return Array.from({ length: 1 + count(2) }, () => statement(true)).join('');
 }
 

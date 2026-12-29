@@ -442,8 +442,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
     let t = p.token
     match t.kind {
         .Number | .BigInt | .String => {
-            if t.octal && p.ctx.strict { fail syntax_error(t.start, "Strict code does not allow octal escapes or numbers") }
-            leaf(mut p, match t.kind { .Number => .Number, .BigInt => .BigInt, _ => .String })?
+            parse_literal(mut p, match t.kind { .Number => .Number, .BigInt => .BigInt, _ => .String })?
         },
         .LParen => parse_paren(mut p)?,
         .LBracket => parse_array(mut p)?,
@@ -476,6 +475,12 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
     }
 }
 
+/// Reads a string or number. Every place that takes one comes through here.
+priv fn parse_literal(mut p: Parser, kind: NodeKind) -> u64 fails { SyntaxError } {
+    if p.token.octal && p.ctx.strict { fail syntax_error(p.token.start, "Strict code does not allow octal escapes or numbers") }
+    leaf(mut p, kind)?
+}
+
 /// A name, `async function`, or an arrow function whose single parameter has no parentheses.
 priv fn parse_name_atom(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
@@ -485,7 +490,10 @@ priv fn parse_name_atom(mut p: Parser) -> u64 fails { SyntaxError } {
     p.pending = Pending {}
     let id = parse_name(mut p)?
     if is_async && !p.token.newline {
-        if at_word(p, .Function) { return parse_function_expression(mut p, start, true)? }
+        if at_word(p, .Function) {
+            p.pending = before
+            return parse_function_expression(mut p, start, true)?
+        }
         if can_arrow && p.token.kind == .Ident {
             id = parse_name(mut p)?
             if p.token.kind != .Arrow || p.token.newline { fail expected(p, "`=>`") }
