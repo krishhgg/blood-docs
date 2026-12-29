@@ -363,10 +363,18 @@ test "anything unknown in a stage stays, and the build works" {
             assert said.result == "ok" && said.warnings.is_empty()
             assert tree("$root/p/dist")? == all
         }
+        // An empty file has nothing to lose, also when its source is gone.
+        put("$root/p/docs/gone.txt", "gone")?
+        assert build(["$root/p"]) == "ok"
+        std.sys.Fs.remove("$root/p/docs/gone.txt")?
+        put("$stage/new/gone.txt", "")?
+        let said = build_all(["$root/p"])
+        assert said.result == "ok" && said.warnings.is_empty()
+        assert tree("$root/p/dist")? == all
     }
 }
 
-/// Kills the build at every step, also in the middle of a write, changes every source and builds again.
+/// Kills the build at every step, also in the middle of a write, changes or deletes every source and builds again.
 priv fn try_kill_and_edit(is_first: bool, from: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let half = 0u64
     let at = from
@@ -377,9 +385,10 @@ priv fn try_kill_and_edit(is_first: bool, from: u64) needs { std.sys.Fs, std.sys
         write_docs("", true)?
         let killed = provide { Actor(Trouble { root: "", acts: [], fails_at: at, is_killed: true }) } { build(["/p"]) }
         let is_done = killed == "ok" && !tree("/p/dist")?.any({ l => l.starts_with(STAGE_NAME) })
-        for (path, text) in [("index.md", "# Home, edited"), ("a.txt", "a, edited"), ("b.txt", "b, edited"), ("sub/kept.md", "# Kept, edited"), ("sub/new.txt", "n, edited"), ("fresh/x.txt", "x, edited"), ("fresh/deep/é.txt", "d, edited")] {
+        for (path, text) in [("index.md", "# Home, edited"), ("a.txt", "a, edited"), ("sub/kept.md", "# Kept, edited"), ("fresh/x.txt", "x, edited"), ("fresh/deep/é.txt", "d, edited")] {
             put("/p/docs/$path", text)?
         }
+        for path in ["b.txt", "sub/new.txt"] { std.sys.Fs.remove("/p/docs/$path")? }
         let said = build_all(["/p"])
         assert said.result == "ok"
         assert build(["/p", "--out", "/clean"]) == "ok"
