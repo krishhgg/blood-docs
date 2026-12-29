@@ -19,8 +19,8 @@ priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
         '"' | '\'' => .String,
         _ => if start >= p.src.len() { .Eof } else { .None },
     }
-    let (_, after) = scalar_at(p.src, start)
-    p.token = Token { kind, start, end: std.num.min(std.num.max(after, start + 1u64), p.src.len()), newline }
+    let after = if byte_at(p.src, start) < 128u8 { start + 1u64 } else { scalar_at(p.src, start).1 }
+    p.token = Token { kind, start, end: std.num.min(after, p.src.len()), newline }
     if kind == .String {
         let end = std.bytes.find_byte(p.src, start + 1u64, p.src.len(), byte_at(p.src, start))
         if end >= p.src.len() { fail syntax_error(start, "Unterminated string") }

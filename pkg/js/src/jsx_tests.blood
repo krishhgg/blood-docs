@@ -79,6 +79,12 @@ test "JSX errors have a position" {
         ("<a b--\\u{300}/>", "1:8 A JSX name cannot use escapes"),
         ("<a \u{300}/>", "1:8 Expected an attribute, `/>` or `>`"),
         ("<-a/>", "1:6 Expected a name"),
+        ("<", "1:6 Expected a name"),
+        ("<a", "1:7 Expected an attribute, `/>` or `>`"),
+        ("<a \u{1F600}/>", "1:8 Expected an attribute, `/>` or `>`"),
+        ("<a b=", "1:10 Expected a string, `{` or an element"),
+        ("<a/", "1:8 Expected `>`"),
+        ("<a></a", "1:11 Expected `>`"),
         ("<a/><b/>", "1:9 Wrap neighboring JSX elements in a parent or `<>`"),
         ("<a/ b>", "1:9 Expected `>`"),
     ] {
