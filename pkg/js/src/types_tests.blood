@@ -198,6 +198,8 @@ test "only a definite arrow function lets its body have a return type in a condi
         ("a ? <T>() : d => e : f", "1:11 Put parentheses around the arrow function in this condition"),
         ("a ? <T>() : d", "1:11 Expected `=>`"),
         ("a ? async <T>(b?) : d => e : f", "1:19 Put parentheses around the arrow function in this condition"),
+        ("a ? async <T>(b: c = 1) : d => e : f", "1:25 Put parentheses around the arrow function in this condition"),
+        ("a ? (this) : b => c : d", "1:21 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : (1) => c : d", "1:9 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : {} => c : d", "1:9 Put parentheses around the arrow function in this condition"),
         ("a ? (b) : T[] => c : d", "1:9 Put parentheses around the arrow function in this condition"),
@@ -258,22 +260,26 @@ test "flat code is read about once" {
     // Without remembered guesses, the first one takes quadratic time and meets the limit.
     let forgetful = ParseOptions { typescript: true, remember_guesses: false }
     assert show_options("f(${"a < b, ".repeat(3000u64)}c)", forgetful).ends_with(TOO_AMBIGUOUS)
+    // The guess that goes too far ends the parse, and gives the position.
+    assert show_options("x = ${"a < {[".repeat(40u64)}b${"]: c}".repeat(40u64)}", forgetful) == "1:241 Code is too ambiguous to parse"
 }
 
 test "a failed guess leaves nothing behind" {
-    // `new.target` is an error while `{ b(…) }` is read as a type, and fine in a method.
-    for (src, expected) in [
-        ("function a() { b < { c([d = new.target]) {} }; return new.target }", "(Program (Function a "),
-        ("function a() { b < { c([d = () => { e: new.target }]) {} }; e: f }", "(Program (Function a "),
-        ("async function a() { async (b = await 1, c = d < { e([f = new.target]) {} }) => g }", "1:33 Parameters cannot use `yield` or `await`"),
-        ("function a() { b < { c([d = class { [new.target] = 1 }]) {} } } class A { b() { this.#c } }", "1:86 No class around this private name declares it"),
+    // Before `c<`, each list of type arguments nests one deeper, so the guess meets the depth limit
+    // somewhere in what follows. As comparisons, nothing is nested and the code is fine.
+    let options = ParseOptions { typescript: true }
+    for tail in [
+        "c<{ [() => { e: [[1]] }]: d }>(1)", "c<{ [({ a = 1, b: [[c]] } = d)]: d }>(1)", "c<{ [a ? [1] : 2]: d }>(1), (x): y => z",
+        "c<{ [x as (C extends [[D]] ? 1 : 2)]: d }>(1); type E = F extends G ? H : I", "c<{ [class { #a; b = [[#a in c]] }]: d }>(1)",
     ] {
-        assert show_ts(src).starts_with(expected)
+        for n in 480u64..515u64 { assert show_options("${"a < b, ".repeat(n)}$tail", options).starts_with("(Program ") }
     }
+    let after_class = "${"a < b, ".repeat(500u64)}c<{ [class { [[[[[[[[[[[[1]]]]]]]]]]]] = 1 }]: d }>(1); class A { b() { this.#c } }"
+    assert show_options(after_class, options).ends_with("No class around this private name declares it")
     // `await` is a name in the arguments of `async`, and an operator in the parameters of an arrow function.
     let script = ParseOptions { typescript: true, module: false }
     assert show_options("async <T>(a = f<{ [await]: d }>(e))", script).contains("(TypeArgs ")
-    let options = ParseOptions { typescript: true }
+    assert parse("a.ts", "a ? (b) : c", options).tree.nodes.len() == parse("a.js", "a ? (b) : c", ParseOptions {}).tree.nodes.len()
     assert parse("a.ts", "a < b, c > d", options).tree.nodes.len() == parse("a.ts", "a > b, c < d", options).tree.nodes.len()
     let src = "type A = B extends (infer C extends D ? E : F) ? G : H"
     let tree = parse("a.ts", src, options).tree

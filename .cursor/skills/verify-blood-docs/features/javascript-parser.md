@@ -9,7 +9,7 @@ Read a JavaScript module or script into a syntax tree with exact source ranges, 
 - TypeScript types when the `typescript` option is on: annotations on parameters, return values and variables, `as`, `satisfies`, `!`, `<T>value`, type arguments, generic functions, interfaces and type aliases. One parser reads every type.
 - Early errors, such as a bad assignment target, `await` in the wrong place, an unknown label or an undeclared private name.
 - One flat list of nodes with integer IDs and byte ranges. Operators, modifiers and missing semicolons are recorded on the node.
-- `BD_JS_SYNTAX` for errors and `BD_JS_LIMIT` for input over 4 MiB or nested more than 512 deep. Both limits are options. A third limit is fixed: where TypeScript can be read in two ways, the parser goes back at most 16 times the input plus 1 MiB in total. Only dozens of such places inside each other, around much other code, reach it.
+- `BD_JS_SYNTAX` for errors and `BD_JS_LIMIT` for input over 4 MiB or nested more than 512 deep. Both limits are options. A third limit is fixed: where TypeScript can be read in two ways, the parser goes back at most 16 times the input plus 1 MiB in total. It remembers what it tried, so flat code takes linear time at any length. Only dozens of such places inside each other, around much other code, reach the limit.
 
 | Accepted without a check | Refused |
 | --- | --- |
@@ -18,6 +18,8 @@ Read a JavaScript module or script into a syntax tree with exact source ranges, 
 | Exports that repeat a name or name nothing | JSX elements followed by `(`, `[`, `.`, `?.`, `!` or a template in TypeScript, which JavaScript reads differently |
 | | `declare`, `enum`, `namespace`, `import type`, `export type`, functions without a body, and in classes field types, `?`, `!`, modifiers, index signatures, `implements`, type parameters of the class and type arguments of its base |
 | Type errors, and rules about where a type modifier or a reserved word can stand in a type | `<//` in TSX, where JavaScript begins a comment and TypeScript closes a tag |
+| | An arrow function with a return type at the end of the first branch of a condition, as in `a ? (b): c => d : e`, because its `:` could also belong to the condition. Parentheses around it help. So does a list that can only be parameters: an empty one, or one that begins with `...`, `b: T` or `b?` |
+| | `as const` before `\|`, `&`, `.` or `[`, and `await as T` or `await satisfies T` in scripts and the same after `yield` where an expression begins, which JavaScript and TypeScript read differently |
 | | JSX spread children, `{...items}` between tags |
 
 ## How to get to it (user POV)
@@ -89,12 +91,14 @@ export NODE_MODULES="$SCRATCH/npm/node_modules"
 
 The driver reads frames of a mode, a byte length and the source, and answers each with one line: the nodes as `kind,operator,flags,start,end,first child,next sibling`, or `!` and the error.
 
+The letter `g` in a mode, as in `tmg`, makes the parser forget its guesses. The answer must stay the same.
+
 - `js-parse` checks eleven answers word for word. The first line is the tree of `π = b * c`, whose ranges count UTF-8 bytes. The next two show that the token after `)` decides between parameters and a group. `await` is a name in a script but not in a module, and the error is on line 2. The next three use TypeScript: type arguments of a call, a colon that belongs to the condition rather than to a return type, and a union type that looks like an operator, which is refused. The last three exceed the nesting and size limits. One of them nests methods inside parameters.
 - `js-test262` compares each verdict with what the test expects and each tree with Acorn's: node kinds, operators, flags, ranges and order. Children must also lie inside their parents, one after another. `wronglyRejected`, `wronglyAccepted` and `differentTree` must be 0. `outOfScope` counts the rows of the table above.
 - `js-fuzz` parses random programs and broken versions of them. One program in four is short and holds one awkward construct, such as an escaped key or a function inside a parameter default, so that no other error hides it. A failure prints its seed. `node fuzz.mjs <driver> <seed> 1` repeats it. A third of the programs use JSX. V8 decides when only Acorn disagrees, or Babel for JSX and `using`, which this V8 does not know, and `acornAlone` counts those programs. Every tree is also damaged once to prove that the comparison notices, so `damageMissed` must be 0.
 - `js-recursion` reads the parser's source and lists every way in which its functions call each other in a circle without counting a level of nesting. There must be none, because such a circle lets input overflow the stack. A mention of a function counts as a call, and code the script cannot follow, such as a function value, is an error. It first proves itself on 18 short samples.
 - `js-nesting` and its three variants for JSX, TypeScript and TSX nest every construct inside every place that can hold it, and random mixes of them, 3,000 deep on the main thread and on worker tasks. Every input must give `BD_JS_LIMIT`, except chains such as `a = a = a =`, which only miss their end.
-- `js-hostile` nests 64 constructs up to 100,000 deep, on the main thread and on worker tasks, and doubles 50 long inputs. A crash, or a doubling that takes over three times the time or memory, fails. It needs GNU time at `/usr/bin/time`.
+- `js-hostile` nests 64 constructs up to 100,000 deep, on the main thread and on worker tasks, and doubles 67 long inputs. 17 of those are flat lists in which every `<` or `:` could begin a type. A crash, or a doubling that takes over three times the time or memory, fails. It needs GNU time at `/usr/bin/time`.
 
 ## Gotchas
 

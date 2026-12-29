@@ -104,5 +104,21 @@ test "TypeScript ends an expression at a JSX element" {
     for src in ["<T,>(a) => b", "<T = c>(a) => b", "async <T extends c>(a) => b", "async <const T,>(a) => b"] {
         assert show_options(src, options).contains("(TypeParams (TypeParam")
     }
+    // TypeScript does not go back from these to a tag or to a group, so a return type is sure too.
+    assert show_options("<T extends a>(b)</T>", options) == "1:17 Expected `=>`"
+    assert show_options("a ? <T,>(b): c => d : e", options).contains("(TypeAnnotation (TypeRef c))")
+    assert show_options("a ? <T,>(b) : c => d", options) == "1:21 Expected `:`"
     assert show_options("(<a/>).b < <c/>", options) == show_options("(<a/>).b < <c/>", ParseOptions { jsx: true })
+}
+
+test "a guess that failed leaves nothing for the JSX element read instead" {
+    // Each `<T>(…` is first read as the type of a function, up to the error in it.
+    let options = ParseOptions { typescript: true, jsx: true }
+    for src in [
+        "class C { m() { return a < <T>(x = this.#d)</T>; } }", "(a < <T>(x = { y = 1 }.)</T>)",
+        "function f() { a < <T>(x = function () { {b: 1, get c() {}} })</T>; b: c }",
+        "type U = { [a < <T>(x: C extends +)</T>]: D } extends E ? F : G",
+    ] {
+        assert show_options(src, options).contains("(JsxElement ")
+    }
 }
