@@ -16,7 +16,7 @@ pub struct Limits {
     pub max_files: u64 = 256,
     /// Values across all files, after YAML aliases are expanded.
     pub max_nodes: u64 = 4_000_000,
-    /// Values one file may add by expanding YAML aliases. Long strings count as several.
+    /// Values that expanding YAML aliases may add across all files. Long strings count as several.
     pub max_alias_nodes: u64 = 100_000,
     /// Approximate bytes of model output, which bounds references that repeat a large target.
     pub max_output_bytes: u64 = 268_435_456,

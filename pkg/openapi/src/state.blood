@@ -63,6 +63,7 @@ priv struct State {
     limits: Limits,
     v31: bool,
     nodes_left: u64,
+    alias_nodes_left: u64,
     output_left: u64,
     /// Set by a fatal error. Lowering then finishes early and no spec is returned.
     stopped: bool,
@@ -119,6 +120,7 @@ priv fn state_new(wanted: Limits) -> State {
         limits,
         v31: true,
         nodes_left: limits.max_nodes,
+        alias_nodes_left: limits.max_alias_nodes,
         output_left: limits.max_output_bytes,
         stopped: false,
         pending: [],

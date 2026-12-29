@@ -222,6 +222,7 @@ done
 - `reference` is set only in 3.1, for a `$ref` with other keywords beside it. Show both. In 3.0 those keywords are ignored, with a warning.
 - A discriminator `mapping` value is a schema name in the first file. It is a file reference only if it contains `/` or `#`, or ends in `.json`, `.yaml` or `.yml`. Write `./name` for any other file.
 - File names that differ only in letter case are separate files, even on a disk that ignores case. `Pet.json` and `pet.json` are two dependencies there, and their schemas get different IDs.
+- Only the 32 MB file size is a limit for each file. Files, values, YAML aliases, output and diagnostics are counted over the whole load.
 - One message at one place is reported and counted once, however many references lead to it.
 - A message shows at most 200 bytes of each name, and `…` where it was cut. The position is always exact.
 - `BD_OAS_CONFLICT` marks two fields that OpenAPI does not allow together. The model keeps both. Only `schema` with `content` is an error. The others can both be shown, so they are warnings.

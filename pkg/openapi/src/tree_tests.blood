@@ -12,6 +12,11 @@ priv fn repeat(piece: str, times: u64) -> str {
     out.to_str() ?? ""
 }
 
+priv fn yaml_tree(text: str, limits: Limits) -> YamlTree fails { TreeError } {
+    let alias_left = limits.max_alias_nodes
+    yaml_file(text, limits, mut alias_left)?
+}
+
 /// The error code for `text`, or `ok`. Every error must point inside the source.
 priv fn tree_code(text: str, format: Format, limits: Limits) -> str {
     let error: Option<TreeError> = .None
@@ -111,8 +116,8 @@ test "blank space inside a list costs nothing to look past" {
 
 test "asking for many positions costs no more than the budget" {
     // Each of these is decoded or empty, so none has a span, and the tag prefix makes every parse
-    // of this 58 KB file decode 1.2 MB.
-    let tags = "%TAG !e! ${repeat("a", 200)}\n---\n[${repeat("!e!x a, ", 5_000)}${repeat("!e!x {}, ", 1_000)}{}]\n"
+    // of this 58 KB file decode 430 KB.
+    let tags = "%TAG !e! ${repeat("a", 70)}\n---\n[${repeat("!e!x a, ", 5_000)}${repeat("!e!x {}, ", 1_000)}{}]\n"
     for text in [tags, "[${repeat("{},", 40_000)}{}]\n", "[${repeat("\"\\n\",", 40_000)}1]\n"] {
         let y = yaml_tree(text, Limits {})?
         let src: [u8] = text
@@ -150,8 +155,11 @@ test "dashes in comments and words are not list items" {
 }
 
 test "a small file cannot decode to far more than its size" {
-    let text = "%TAG !e! ${repeat("a", 10_000)}\n---\n[${repeat("!e!x a, ", 5_000)}{}]\n"
-    assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_LIMIT"
+    // A load can have 256 files like the second one, so what a file gets regardless of size is small.
+    for uses in [5_000u64, 50] {
+        let text = "%TAG !e! ${repeat("a", 10_000)}\n---\n[${repeat("!e!x a, ", uses)}{}]\n"
+        assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_LIMIT"
+    }
     // Standard tags and escapes stay far below the limit at any size.
     assert tree_code("[${repeat("!!int 1,!!str \"\\L\",", 200_000)}1]", .Yaml, Limits {}) == "ok"
 }
@@ -260,6 +268,19 @@ test "a YAML alias bomb stops at the alias limit" {
     let inside = "a: &m\n  ? $key\n  : 1\nb: [${repeat("*m, ", 20)}]\n"
     assert tree_code(inside, .Yaml, Limits { max_alias_nodes: 20 * 103 }) == "ok"
     assert tree_code(inside, .Yaml, Limits { max_alias_nodes: 20 * 103 - 1 }) == "BD_OAS_ALIAS_LIMIT"
+}
+
+test "all files of a load share one alias limit" {
+    // Each file spends 11: the list and ten values.
+    let bomb = "ok: true\na: &a [${repeat("x, ", 9)}x]\nb: *a\n"
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"1.yaml#/ok\"},\"B\":{\"$$ref\":\"2.yaml#/ok\"},\"C\":{\"$$ref\":\"3.yaml#/ok\"}}}")
+    // Aliases in a file that turns out to be broken were expanded too.
+    for (end, broken) in [("", "ok"), ("ok: 1\n", "BD_OAS_DUPLICATE_KEY")] {
+        let enough = load_with("a.json", text, .Json, Limits { max_alias_nodes: 33 }, { p => .Some(if p.starts_with("3") { bomb.clone() } else { "$bomb$end" }) })
+        assert enough.spec.is_some() && codes(enough).contains(broken) == !end.is_empty()
+        let short = load_with("a.json", text, .Json, Limits { max_alias_nodes: 32 }, { p => .Some(if p.starts_with("3") { bomb.clone() } else { "$bomb$end" }) })
+        assert short.spec.is_none() && codes(short).contains("BD_OAS_ALIAS_LIMIT")
+    }
 }
 
 @timeout(ms: 5000)

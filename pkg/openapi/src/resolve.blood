@@ -31,7 +31,7 @@ priv fn add_file(mut st: State, path: str, move text: Option<str>, format: Optio
             .Err(e) => failure = .Some(e),
         }
     } else {
-        match move (try yaml_tree(file.text, limits)) {
+        match move (try yaml_file(file.text, limits, mut st.alias_nodes_left)) {
             .Ok(parsed) => {
                 file.tree = parsed.tree
                 file.yaml_doc = .Some(parsed.doc)
