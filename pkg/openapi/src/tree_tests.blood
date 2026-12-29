@@ -145,6 +145,8 @@ test "dashes in comments and words are not list items" {
     assert at[2] == text.find("-\n")? && at[4] == text.find("- !x")?
     // At most three parses for each of the two empty items.
     assert REPARSE_BUDGET - left <= 6 * MIN_REPARSE_COST
+    // Cut at the dash of `-5`, the source would hold an empty item too.
+    assert yaml_marks("- -5\n-\n- 1\n", 3)?[2] == "-\n-"
 }
 
 test "a small file cannot decode to far more than its size" {
