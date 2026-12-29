@@ -1,0 +1,258 @@
+/// Times `bdocs.graph` on a synthetic 10,000-page site and checks the size of every plan.
+///
+/// Each page has 8 links to other pages, 6 headings and 2 of 500 layered shared files. Only graph
+/// calls are timed. Reading and hashing sources, compiling and writing belong to the caller.
+namespace bdocs.bench
+
+priv const PAGES: u64 = 10_000u64
+priv const SHARED: u64 = 500u64
+priv const USERS: u64 = 100u64
+
+priv struct Site {
+    priv pages: Vec<str>,
+    priv sources: Vec<bdocs.graph.Digest>,
+    priv facts: Vec<bdocs.graph.PageFacts>,
+    priv shared: Vec<str>,
+    priv shared_deps: Vec<Vec<str>>,
+}
+
+priv fn section(i: u64) -> str {
+    "guides/section-${i % 40u64}/page-$i"
+}
+
+priv fn page_facts(i: u64) -> bdocs.graph.PageFacts {
+    let anchors: Vec<str> = []
+    for h in 0u64..6u64 {
+        anchors.push("heading-$h-of-page")
+    }
+    let links: Vec<bdocs.graph.PageLink> = []
+    for l in 0u64..8u64 {
+        let to = (i * 31u64 + l * 1_237u64 + 1u64) % PAGES
+        links.push(bdocs.graph.PageLink {
+            output: "${section(to)}/index.html",
+            anchor: if l % 2u64 == 0u64 { "heading-${l % 6u64}-of-page" } else { "" },
+        })
+    }
+    // The first 100 pages are the only users of `hub`. The rest share the other files.
+    let deps: Vec<str> = if i < USERS {
+        ["shared/hub.mdx", "shared/part-${i % SHARED}.mdx"]
+    } else {
+        ["shared/part-${i % SHARED}.mdx", "shared/part-${(i * 7u64) % SHARED}.mdx"]
+    }
+    bdocs.graph.PageFacts {
+        output: "${section(i)}/index.html",
+        title: "Page $i of the guide",
+        order: .Some(i.to_i64()),
+        anchors,
+        links,
+        deps,
+    }
+}
+
+priv fn make_site() -> Site {
+    let site = Site { pages: [], sources: [], facts: [], shared: [], shared_deps: [] }
+    for i in 0u64..PAGES {
+        site.pages.push("docs/${section(i)}.mdx")
+        site.sources.push(bdocs.graph.Digest.from_str("page $i"))
+        site.facts.push(page_facts(i))
+    }
+    // Every shared file imports two from the next layer of 50, so imports are 10 levels deep.
+    for i in 0u64..SHARED {
+        let deps: Vec<str> = []
+        if i + 50u64 < SHARED {
+            deps.push("shared/part-${i + 50u64}.mdx")
+            deps.push("shared/part-${(i / 50u64 + 1u64) * 50u64 + (i * 3u64) % 50u64}.mdx")
+        }
+        site.shared.push("shared/part-$i.mdx")
+        site.shared_deps.push(deps)
+    }
+    site
+}
+
+priv fn env() -> bdocs.graph.BuildEnv {
+    bdocs.graph.BuildEnv {
+        options: bdocs.graph.Digest.from_str("options"),
+        config: bdocs.graph.Digest.from_str("config"),
+        compiler_version: bdocs.graph.Digest.from_str("0.1.0"),
+        plugins: bdocs.graph.Digest.none(),
+    }
+}
+
+/// Work found by one build: pages compiled, rendered and reused.
+@derive(Copy, Eq, Show)
+priv struct Work {
+    priv compiled: u64,
+    priv rendered: u64,
+    priv reused: u64,
+}
+
+/// When each step of the latest build ended.
+@derive(Copy)
+priv struct Laps {
+    priv plan_compile: u64 = 0u64,
+    priv record: u64 = 0u64,
+    priv plan_render: u64 = 0u64,
+}
+
+/// Runs the graph's part of one build. `numbers` finds a page's facts by path.
+priv fn plan_build(
+    mut g: bdocs.graph.Graph,
+    facts: Vec<bdocs.graph.PageFacts>,
+    numbers: Map<str, u64>,
+    mut laps: Laps,
+) -> Work {
+    let todo = g.plan_compile()
+    laps.plan_compile = std.perf.now_ns()
+    for path in todo.pages {
+        g.record(todo.revision, path, facts[numbers.get_cloned(path) ?? 0u64])
+    }
+    laps.record = std.perf.now_ns()
+    match try g.plan_render() {
+        .Ok(plan) => {
+            laps.plan_render = std.perf.now_ns()
+            g.commit(plan)
+            Work { compiled: todo.pages.len(), rendered: plan.render.len(), reused: plan.reuse.len() }
+        },
+        .Err(_) => Work { compiled: todo.pages.len(), rendered: 0u64, reused: 0u64 },
+    }
+}
+
+/// Times of the steps of a full build, in order.
+priv struct Steps {
+    priv total: Vec<u64> = [],
+    priv files: Vec<u64> = [],
+    priv plan_compile: Vec<u64> = [],
+    priv record: Vec<u64> = [],
+    priv plan_render: Vec<u64> = [],
+    priv commit: Vec<u64> = [],
+}
+
+priv fn full_build(site: Site, numbers: Map<str, u64>, mut steps: Steps) -> (bdocs.graph.Graph, Work) {
+    let start = std.perf.now_ns()
+    let g = bdocs.graph.Graph.new(env())
+    for i in 0u64..PAGES {
+        g.set_page(site.pages[i], site.sources[i])
+    }
+    for i in 0u64..SHARED {
+        g.set_shared(site.shared[i], site.sources[i], site.shared_deps[i])
+    }
+    g.set_shared("shared/hub.mdx", site.sources[0], [])
+    let files = std.perf.now_ns()
+    let laps = Laps {}
+    let work = plan_build(mut g, site.facts, numbers, mut laps)
+    steps.commit.push(std.perf.now_ns() - laps.plan_render)
+    steps.total.push(std.perf.now_ns() - start)
+    steps.files.push(files - start)
+    steps.plan_compile.push(laps.plan_compile - files)
+    steps.record.push(laps.record - laps.plan_compile)
+    steps.plan_render.push(laps.plan_render - laps.record)
+    (g, work)
+}
+
+priv fn ms(ns: u64) -> str {
+    std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 3u64)
+}
+
+priv fn mib(bytes: Option<u64>) -> str {
+    match bytes {
+        .Some(n) => "${std.text.fmt_f64_fixed(n.to_f64() / 1_048_576.0, 1u64)} MiB",
+        .None => "unavailable",
+    }
+}
+
+/// Nearest-rank median and p95, plus the slowest sample.
+priv fn stats(mut times: Vec<u64>) -> (u64, u64, u64) {
+    times.sort()
+    let n = times.len()
+    (times[n / 2u64], times[(95u64 * n + 99u64) / 100u64 - 1u64], times[n - 1u64])
+}
+
+priv fn report(name: str, mut times: Vec<u64>, work: Work) -> str {
+    let runs = times.len()
+    let (median, p95, max) = stats(mut times)
+    "$name: median_ms=${ms(median)} p95_ms=${ms(p95)} max_ms=${ms(max)} runs=$runs compiled=${work.compiled} rendered=${work.rendered} reused=${work.reused}\n"
+}
+
+/// A missed limit is reported, not hidden, and does not fail the run: the machine may be busy.
+priv fn limit(name: str, ns: u64, limit_ms: u64) -> str {
+    let verdict = if ns <= limit_ms * 1_000_000u64 { "met" } else { "MISSED" }
+    "limit: $name ${ms(ns)} of $limit_ms ms $verdict\n"
+}
+
+pub fn main() -> u8 {
+    let site = make_site()
+    let numbers: Map<str, u64> = Map.new()
+    for i in 0u64..PAGES {
+        numbers.insert(site.pages[i].clone(), i)
+    }
+    let ok = true
+    let steps = Steps {}
+    let laps = Laps {}
+    let before = std.perf.rss_bytes()
+    let (g, all) = full_build(site, numbers, mut steps)
+    let after = std.perf.rss_bytes()
+    ok = ok && all == Work { compiled: PAGES, rendered: PAGES, reused: 0u64 }
+
+    for _ in 0u64..31u64 {
+        let (fresh, work) = full_build(site, numbers, mut steps)
+        ok = ok && work == all && fresh.plan_compile().pages.is_empty()
+    }
+
+    let one = Work { compiled: 1u64, rendered: 1u64, reused: PAGES - 1u64 }
+    let hub = Work { compiled: USERS, rendered: USERS, reused: PAGES - USERS }
+    let prose: Vec<u64> = []
+    let shared: Vec<u64> = []
+    let title: Vec<u64> = []
+    for run in 0u64..300u64 {
+        let i = (run * 7_919u64) % PAGES
+        let digest = bdocs.graph.Digest.from_str("edit $run")
+        let start = std.perf.now_ns()
+        g.set_page(site.pages[i], digest)
+        let work = plan_build(mut g, site.facts, numbers, mut laps)
+        prose.push(std.perf.now_ns() - start)
+        ok = ok && work == one
+
+        start = std.perf.now_ns()
+        g.set_shared("shared/hub.mdx", digest, [])
+        work = plan_build(mut g, site.facts, numbers, mut laps)
+        shared.push(std.perf.now_ns() - start)
+        ok = ok && work == hub
+
+        if run % 10u64 == 0u64 {
+            site.facts[i].title = "Renamed in run $run"
+            digest = bdocs.graph.Digest.from_str("title $run")
+            start = std.perf.now_ns()
+            g.set_page(site.pages[i], digest)
+            work = plan_build(mut g, site.facts, numbers, mut laps)
+            title.push(std.perf.now_ns() - start)
+            ok = ok && work == Work { compiled: 1u64, rendered: PAGES, reused: 0u64 }
+        }
+    }
+    let nav = Work { compiled: 1u64, rendered: PAGES, reused: 0u64 }
+    let (full_median, _, _) = stats(mut steps.total)
+    let (_, prose_p95, _) = stats(mut prose)
+    let (_, shared_p95, _) = stats(mut shared)
+    let out = "graph: pages=$PAGES shared=${SHARED + 1u64} links=${PAGES * 8u64}\n"
+    out.push(report("full_build", mut steps.total, all))
+    let (files, _, _) = stats(mut steps.files)
+    let (compile, _, _) = stats(mut steps.plan_compile)
+    let (record, _, _) = stats(mut steps.record)
+    let (render, _, _) = stats(mut steps.plan_render)
+    let (commit, _, _) = stats(mut steps.commit)
+    out.push("full_build_steps: files_ms=${ms(files)} plan_compile_ms=${ms(compile)} record_ms=${ms(record)} plan_render_ms=${ms(render)} commit_ms=${ms(commit)}\n")
+    out.push(report("one_page_edit", mut prose, one))
+    out.push(report("shared_file_100_users", mut shared, hub))
+    out.push(report("title_edit", mut title, nav))
+    out.push("memory: before_graph=${mib(before)} after_graph=${mib(after)} peak=${mib(std.perf.peak_rss_bytes())}\n")
+    out.push(limit("full_build median", full_median, 30u64))
+    out.push(limit("one_page_edit p95", prose_p95, 5u64))
+    out.push(limit("shared_file_100_users p95", shared_p95, 10u64))
+    out.push("plans_correct: $ok\n")
+    provide { std.sys.SystemStdio } {
+        let wrote = try std.sys.Stdio.write_out(out)
+        if wrote is .Err(_) {
+            return 1u8
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

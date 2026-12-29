@@ -1,0 +1,463 @@
+namespace bdocs.graph
+
+priv fn test_env(options: str) -> BuildEnv {
+    BuildEnv {
+        options: Digest.from_str(options),
+        config: Digest.from_str("config"),
+        compiler_version: Digest.from_str("0.1.0"),
+        plugins: Digest.none(),
+    }
+}
+
+/// Compiles every listed page, commits, and returns both plans. Pages not in `facts` are plain.
+priv fn build(mut g: Graph, facts: Map<str, PageFacts>) -> (Vec<str>, RenderPlan) {
+    let todo = g.plan_compile()
+    for page in todo.pages {
+        g.record(todo.revision, page, facts.get_cloned(page) ?? plain(page))
+    }
+    match try g.plan_render() {
+        .Ok(plan) => {
+            g.commit(plan)
+            (todo.pages.clone(), plan)
+        },
+        .Err(_) => {
+            assert false
+            (todo.pages.clone(), RenderPlan {
+                render: [], reuse: [], delete: [], navigation: Digest.none(),
+                navigation_changed: false, cycles: [], collisions: [], broken: [],
+            })
+        },
+    }
+}
+
+priv fn rendered(plan: RenderPlan) -> Vec<str> {
+    let pages: Vec<str> = []
+    for job in plan.render {
+        pages.push(job.page.clone())
+    }
+    pages
+}
+
+priv fn plain(page: str) -> PageFacts {
+    PageFacts { output: "$page.html", title: page.clone() }
+}
+
+test "Digest: BLAKE3 vectors, order and hex" {
+    // Official BLAKE3 test vector for empty input.
+    assert Digest.from_str("").to_hex() == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert Digest.from_str("abc").to_hex() == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    let a = Digest.from_str("a")
+    let b = Digest.from_bytes(b"b")
+    assert a == Digest.from_bytes(b"a")
+    assert a.combine(b) != b.combine(a)
+    assert a.combine(b) == a.combine(b)
+    assert Digest.none() != Digest.from_str("")
+}
+
+test "every shared input recompiles the site, an equal one does not" {
+    let base = test_env("o")
+    let other = Digest.from_str("other")
+    let variants = [
+        BuildEnv { options: other, ..base.clone() },
+        BuildEnv { config: other, ..base.clone() },
+        BuildEnv { compiler_version: other, ..base.clone() },
+        BuildEnv { plugins: other, ..base.clone() },
+        BuildEnv { include_drafts: true, ..base.clone() },
+    ]
+    for env in variants {
+        let g = Graph.new(base)
+        g.set_page("a", Digest.from_str("1"))
+        let (_, _) = build(mut g, Map.new())
+        g.set_env(base)
+        g.set_page("a", Digest.from_str("1"))
+        assert g.plan_compile().pages.is_empty()
+        g.set_env(env)
+        let (compiled, plan) = build(mut g, Map.new())
+        assert compiled == ["a"]
+        assert rendered(plan) == ["a"]
+    }
+}
+
+test "a shared change reaches users through every level and nobody else" {
+    let g = Graph.new(test_env("o"))
+    let depth = 200u64
+    for i in 0u64..depth {
+        g.set_shared("s$i", Digest.from_str("1"), ["s${i + 1u64}"])
+    }
+    g.set_page("user", Digest.from_str("1"))
+    g.set_page("other", Digest.from_str("1"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("user", PageFacts { deps: ["s0"], ..plain("user") })
+    let (first, _) = build(mut g, facts)
+    assert first == ["other", "user"]
+    // The last import in the chain does not exist yet.
+    g.set_shared("s$depth", Digest.from_str("1"), [])
+    let (created, _) = build(mut g, facts)
+    assert created == ["user"]
+    g.set_shared("s$depth", Digest.from_str("2"), [])
+    let (changed, plan) = build(mut g, facts)
+    assert changed == ["user"]
+    assert rendered(plan) == ["user"]
+    assert plan.reuse == ["other.html"]
+}
+
+test "links follow targets and anchors that appear, change and vanish" {
+    let g = Graph.new(test_env("o"))
+    let facts: Map<str, PageFacts> = Map.new()
+    let link = PageLink { output: "to.html", anchor: "h" }
+    facts.insert("from", PageFacts { links: [link], ..plain("from") })
+    facts.insert("to", PageFacts { anchors: ["z", "h", "b"], hidden: true, ..plain("to") })
+    g.set_page("from", Digest.from_str("1"))
+    let (_, missing) = build(mut g, facts)
+    assert missing.render[0].broken_links == [BrokenLink { link: 0u64, problem: .MissingPage }]
+    // The target is hidden, so navigation stays the same and only the link explains the render.
+    g.set_page("to", Digest.from_str("1"))
+    let (compiled, found) = build(mut g, facts)
+    assert compiled == ["to"]
+    assert !found.navigation_changed
+    assert rendered(found) == ["from", "to"]
+    assert found.render[0].broken_links.is_empty()
+    facts.insert("to", PageFacts { anchors: ["z", "renamed", "b"], hidden: true, ..plain("to") })
+    g.set_page("to", Digest.from_str("2"))
+    let (_, broken) = build(mut g, facts)
+    assert rendered(broken) == ["from", "to"]
+    assert broken.render[0].broken_links == [BrokenLink { link: 0u64, problem: .MissingAnchor }]
+    let (_, idle) = build(mut g, facts)
+    assert idle.render.is_empty()
+    assert idle.broken == [BrokenPage { page: "from", links: broken.render[0].broken_links.clone() }]
+    g.remove("to")
+    let (_, gone) = build(mut g, facts)
+    assert rendered(gone) == ["from"]
+    assert gone.delete == ["to.html"]
+}
+
+test "anchors are found on pages with few and many headings" {
+    for count in [1u64, SCANNED_ANCHORS, SCANNED_ANCHORS + 1u64, 200u64] {
+        let anchors: Vec<str> = []
+        let links: Vec<PageLink> = []
+        // Neither list is sorted.
+        for i in 0u64..count {
+            anchors.push("h${(i * 7u64) % count}-${i % 3u64}")
+            links.push(PageLink { output: "to.html", anchor: anchors[i].clone() })
+        }
+        links.push(PageLink { output: "to.html", anchor: "h" })
+        let facts: Map<str, PageFacts> = Map.new()
+        facts.insert("to", PageFacts { anchors, ..plain("to") })
+        facts.insert("from", PageFacts { links, ..plain("from") })
+        let g = Graph.new(test_env("o"))
+        g.set_page("from", Digest.from_str("1"))
+        g.set_page("to", Digest.from_str("1"))
+        let (_, plan) = build(mut g, facts)
+        assert plan.render[0].broken_links == [BrokenLink { link: count, problem: .MissingAnchor }]
+    }
+}
+
+test "a restored graph can commit a plan made before the snapshot" {
+    let g = Graph.new(test_env("o"))
+    for page in ["gone", "z", "a"] {
+        g.set_page(page, Digest.from_str("1"))
+    }
+    let todo = g.plan_compile()
+    for page in todo.pages {
+        g.record(todo.revision, page, PageFacts { links: [PageLink { output: "none.html" }], ..plain(page) })
+    }
+    let plan = g.plan_render()?
+    let next = Graph.restore(g.snapshot())?
+    next.commit(plan)
+    g.commit(plan)
+    assert next.snapshot() == g.snapshot()
+    assert next.plan_render()?.reuse == ["a.html", "gone.html", "z.html"]
+}
+
+test "prose edits render one page, navigation edits render every page" {
+    let base = PageFacts { output: "b.html", title: "b", order: .Some(1i64), anchors: ["h"] }
+    let edits: Vec<(PageFacts, bool)> = [
+        (PageFacts { anchors: ["other"], ..base.clone() }, false),
+        (PageFacts { title: "new", ..base.clone() }, true),
+        (PageFacts { order: .Some(2i64), ..base.clone() }, true),
+        (PageFacts { order: .None, ..base.clone() }, true),
+        (PageFacts { output: "moved.html", ..base.clone() }, true),
+        (PageFacts { draft: true, ..base.clone() }, true),
+        (PageFacts { hidden: true, ..base.clone() }, true),
+        (PageFacts { nav_extra: Digest.from_str("badge"), ..base.clone() }, true),
+    ]
+    for (after, all) in edits {
+        let g = Graph.new(test_env("o"))
+        let facts: Map<str, PageFacts> = Map.new()
+        facts.insert("b", base.clone())
+        for page in ["a", "b", "c"] {
+            g.set_page(page, Digest.from_str("1"))
+        }
+        let (_, _) = build(mut g, facts)
+        g.set_page("b", Digest.from_str("2"))
+        facts.insert("b", after.clone())
+        let (compiled, plan) = build(mut g, facts)
+        assert compiled == ["b"]
+        assert plan.navigation_changed == all
+        if after.draft {
+            assert rendered(plan) == ["a", "c"]
+        } else if all {
+            assert rendered(plan) == ["a", "b", "c"]
+        } else {
+            assert rendered(plan) == ["b"]
+        }
+        assert plan.delete == (if after.draft || after.output != "b.html" { ["b.html"] } else { [] })
+    }
+}
+
+test "bad pages are compiled every time and pages with errors are not published" {
+    let g = Graph.new(test_env("o"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("error", PageFacts { has_errors: true, ..plain("error") })
+    facts.insert("partial", PageFacts { is_cacheable: false, ..plain("partial") })
+    // This page uses another one whose own dependencies may be incomplete.
+    facts.insert("user", PageFacts { deps: ["partial"], ..plain("user") })
+    for page in ["error", "partial", "user"] {
+        g.set_page(page, Digest.from_str("1"))
+    }
+    let (_, _) = build(mut g, facts)
+    for _ in 0u64..2u64 {
+        let (compiled, plan) = build(mut g, facts)
+        assert compiled == ["error", "partial", "user"]
+        assert rendered(plan) == ["partial", "user"]
+        assert plan.reuse.is_empty()
+    }
+    facts.insert("error", plain("error"))
+    facts.insert("partial", plain("partial"))
+    let (_, _) = build(mut g, facts)
+    let (compiled, plan) = build(mut g, facts)
+    assert compiled.is_empty()
+    assert plan.render.is_empty()
+    assert plan.reuse.len() == 3u64
+}
+
+test "a page whose first compile is bad is compiled again" {
+    for bad in [PageFacts { has_errors: true, ..plain("a") }, PageFacts { is_cacheable: false, ..plain("a") }] {
+        let g = Graph.new(test_env("o"))
+        let facts: Map<str, PageFacts> = Map.new()
+        facts.insert("a", bad.clone())
+        g.set_page("a", Digest.from_str("1"))
+        let (_, _) = build(mut g, facts)
+        let (compiled, _) = build(mut g, facts)
+        assert compiled == ["a"]
+    }
+}
+
+test "facts from a bad page do not outlive it" {
+    let bad = [PageFacts { is_cacheable: false, ..plain("x") }, PageFacts { has_errors: true, ..plain("x") }]
+    for facts in bad {
+        let g = Graph.new(test_env("o"))
+        g.set_page("x", Digest.from_str("1"))
+        g.set_page("p", Digest.from_str("1"))
+        let all: Map<str, PageFacts> = Map.new()
+        all.insert("x", facts.clone())
+        all.insert("p", PageFacts { deps: ["x"], ..plain("p") })
+        let (_, _) = build(mut g, all)
+        // The same file, now only imported.
+        g.set_shared("x", Digest.from_str("1"), [])
+        let (compiled, plan) = build(mut g, all)
+        assert compiled == ["p"]
+        assert rendered(plan) == ["p"]
+    }
+    // An unlisted file changes after a commit, or during a build.
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { is_cacheable: false, ..plain("a") })
+    let (_, plan) = build(mut g, facts)
+    assert plan.render[0].key == Digest.none()
+    assert (try g.plan_render()) is .Err(NeedsCompile { .. })
+    let todo = g.plan_compile()
+    g.record(todo.revision, "a", facts.get_cloned("a") ?? plain("a"))
+    g.set_shared("unlisted", Digest.from_str("1"), [])
+    assert (try g.plan_render()) is .Err(NeedsCompile { .. })
+}
+
+test "a page in a cycle is reused again once it is good" {
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { is_cacheable: false, deps: ["a"], ..plain("a") })
+    let (_, _) = build(mut g, facts)
+    facts.insert("a", PageFacts { deps: ["a"], ..plain("a") })
+    let (_, _) = build(mut g, facts)
+    let (compiled, plan) = build(mut g, facts)
+    assert compiled.is_empty() && plan.reuse == ["a.html"]
+}
+
+test "a file that appears is a change even without a digest" {
+    let g = Graph.new(test_env("o"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { deps: ["s"], ..plain("a") })
+    g.set_page("a", Digest.from_str("1"))
+    let (_, _) = build(mut g, facts)
+    g.set_shared("s", Digest.none(), [])
+    let (compiled, _) = build(mut g, facts)
+    assert compiled == ["a"]
+}
+
+test "plans do not depend on the order of calls" {
+    let plans: Vec<RenderPlan> = []
+    for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"]] {
+        let g = Graph.new(test_env("o"))
+        for page in order {
+            g.set_page(page, Digest.from_str("1"))
+        }
+        let todo = g.plan_compile()
+        for page in order {
+            g.record(todo.revision, page, PageFacts { links: [PageLink { output: "none.html" }], ..plain(page) })
+        }
+        plans.push(g.plan_render()?)
+    }
+    assert plans[0] == plans[1] && plans[1] == plans[2]
+}
+
+test "a navigation change that was not committed is planned again" {
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let (_, _) = build(mut g, Map.new())
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { title: "new", ..plain("a") })
+    g.set_page("a", Digest.from_str("2"))
+    let todo = g.plan_compile()
+    g.record(todo.revision, "a", facts.get_cloned("a") ?? plain("a"))
+    assert g.plan_render()?.navigation_changed && g.plan_render()?.navigation_changed
+    // The process may have written the new navigation before it stopped.
+    let next = Graph.restore(g.snapshot())?
+    next.set_page("a", Digest.from_str("1"))
+    let (_, plan) = build(mut next, Map.new())
+    assert plan.navigation_changed
+    assert !build(mut next, Map.new()).1.navigation_changed
+}
+
+test "an edit during a build is not lost" {
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    g.set_page("b", Digest.from_str("1"))
+    g.set_shared("s", Digest.from_str("1"), [])
+    let todo = g.plan_compile()
+    let uses = PageFacts { deps: ["s"], ..plain("a") }
+    g.record(todo.revision, "a", uses)
+    g.set_shared("s", Digest.from_str("2"), [])
+    g.record(todo.revision, "b", plain("b"))
+    assert (try g.plan_render()) is .Err(NeedsCompile { .. })
+    let again = g.plan_compile()
+    assert again.pages == ["a"]
+    g.record(again.revision, "a", uses)
+    let first = g.plan_render()?
+    // Without a commit the work is still to do.
+    assert g.plan_render()? == first
+    assert rendered(first) == ["a", "b"]
+    g.commit(first)
+    assert g.plan_render()?.render.is_empty()
+}
+
+test "cycles finish, are reported, and pass changes to every user" {
+    let g = Graph.new(test_env("o"))
+    g.set_shared("x", Digest.from_str("1"), ["y"])
+    g.set_shared("y", Digest.from_str("1"), ["z", "leaf"])
+    g.set_shared("z", Digest.from_str("1"), ["x"])
+    g.set_shared("self", Digest.from_str("1"), ["self"])
+    g.set_page("p", Digest.from_str("1"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("p", PageFacts { deps: ["z", "self"], ..plain("p") })
+    let (_, plan) = build(mut g, facts)
+    assert plan.cycles == [["self"], ["x", "y", "z"]]
+    for file in ["leaf", "x", "y", "z", "self"] {
+        let deps: Vec<str> = match file {
+            "x" => ["y"],
+            "y" => ["z", "leaf"],
+            "z" => ["x"],
+            "self" => ["self"],
+            _ => [],
+        }
+        g.set_shared(file, Digest.from_str("2"), deps)
+        let (compiled, _) = build(mut g, facts)
+        assert compiled == ["p"]
+    }
+    g.set_shared("z", Digest.from_str("2"), [])
+    let (compiled, broken) = build(mut g, facts)
+    assert compiled == ["p"]
+    assert broken.cycles == [["self"]]
+}
+
+test "one output has one owner, and it passes on when the owner leaves" {
+    let g = Graph.new(test_env("o"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { output: "same.html", ..plain("a") })
+    facts.insert("b", PageFacts { output: "same.html", ..plain("b") })
+    g.set_page("b", Digest.from_str("1"))
+    let (_, _) = build(mut g, facts)
+    g.set_page("a", Digest.from_str("1"))
+    let (_, both) = build(mut g, facts)
+    assert rendered(both) == ["a"]
+    assert both.delete.is_empty()
+    assert both.collisions == [Collision { output: "same.html", winner: "a", loser: "b" }]
+    g.remove("a")
+    let (_, back) = build(mut g, facts)
+    assert rendered(back) == ["b"]
+    assert back.delete.is_empty()
+}
+
+test "a page that gets its output back checks links that changed meanwhile" {
+    let g = Graph.new(test_env("o"))
+    let facts: Map<str, PageFacts> = Map.new()
+    let same = PageFacts { output: "same.html", hidden: true, ..plain("a") }
+    facts.insert("a", same.clone())
+    facts.insert("b", PageFacts { links: [PageLink { output: "to.html" }], ..same })
+    facts.insert("to", PageFacts { hidden: true, ..plain("to") })
+    for page in ["b", "to"] {
+        g.set_page(page, Digest.from_str("1"))
+    }
+    let (_, _) = build(mut g, facts)
+    g.set_page("a", Digest.from_str("1"))
+    let (_, _) = build(mut g, facts)
+    g.remove("to")
+    let (_, _) = build(mut g, facts)
+    g.remove("a")
+    let (compiled, plan) = build(mut g, facts)
+    assert compiled.is_empty()
+    assert plan.render[0].broken_links == [BrokenLink { link: 0u64, problem: .MissingPage }]
+}
+
+test "an interrupted build trusts none of the outputs it was changing" {
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let (_, _) = build(mut g, Map.new())
+    // Both plans may have reached the disk, but neither was committed.
+    g.remove("a")
+    g.set_page("b", Digest.from_str("1"))
+    let todo = g.plan_compile()
+    g.record(todo.revision, "b", plain("b"))
+    assert g.plan_render()?.delete == ["a.html"]
+    let next = Graph.restore(g.snapshot())?
+    next.set_page("a", Digest.from_str("1"))
+    next.remove("b")
+    let (_, plan) = build(mut next, Map.new())
+    assert rendered(plan) == ["a"]
+    assert plan.delete == ["b.html"]
+}
+
+test "a snapshot continues the build and refuses another layout" {
+    let g = Graph.new(test_env("o"))
+    g.set_shared("s", Digest.from_str("1"), ["gone"])
+    g.set_page("a", Digest.from_str("1"))
+    g.set_page("b", Digest.from_str("1"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { deps: ["s"], ..plain("a") })
+    let (_, _) = build(mut g, facts)
+    let saved = g.snapshot()
+    let next = Graph.restore(saved)?
+    assert next.snapshot() == saved
+    let (idle, same) = build(mut next, facts)
+    assert idle.is_empty()
+    assert same.reuse == ["a.html", "b.html"]
+    assert !same.navigation_changed
+    next.set_shared("gone", Digest.from_str("1"), [])
+    next.remove("b")
+    let (compiled, plan) = build(mut next, facts)
+    assert compiled == ["a"]
+    assert plan.delete == ["b.html"]
+    let old = Snapshot { version: 0u32, ..saved.clone() }
+    assert (try Graph.restore(old)) is .Err(SnapshotVersion { .. })
+}
