@@ -4,7 +4,7 @@ Go from an empty folder to a configured site with several pages, and look up eve
 
 ## Sub-features
 
-- `docs/site-guide.md`: pages, order and badges, links and images, link checks, configuration, a sidebar of your own, drafts, versions, languages, publishing under a path, and what does not work yet.
+- `docs/site-guide.md`: pages, order and badges, links and images (also from an old version and to a page with a slug), link checks, configuration, a sidebar of your own, drafts, versions, languages, publishing under a path, and what does not work yet.
 - `docs/reference.md`: every setting of `blood-docs.toml` and every frontmatter field, with type, default and effect, and an example for all that work.
 - Both pages build as a site together with the Quickstart, so their links are checked.
 

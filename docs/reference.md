@@ -286,7 +286,7 @@ These sections are read and checked, but nothing uses them. So are the rows abov
 
 ## Links, headings and HTML
 
-A relative link starts in the folder of its file, also in `index.md`. From `guides/send.md`, the links `install.md`, `install` and `/guides/install` all name `guides/install.md`. Unless `clean_urls` is `false`, a link that ends in `/` can also start at the page's own address, as in text written for tools that make every page a folder: `../install/` works there too. A page of the reader's version and language wins over one of another. An image must name an image file.
+A relative link starts in the folder of its file, also in `index.md`. From `guides/send.md`, the links `install.md`, `install` and `/guides/install` all name `guides/install.md`. Unless `clean_urls` is `false`, a link that ends in `/` can also start at the page's own address, as in text written for tools that make every page a folder: `../install/` works there too, and a page of the same version and language wins over one of another. A link that starts with `/` is an address in the whole site: `/guides/install` in a page of version 1 leads to the default version, and `/old/guides/install` to version 1 when its `path` is `old`. A page with a `slug` can be linked by its file and by its new name. An image must name an image file.
 
 The id of a heading is its text in lower case, with one `-` for everything between letters, digits and `_`. `## Check it!` is `#check-it`. A second heading with the same text gets `-1`.
 

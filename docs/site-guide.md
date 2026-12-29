@@ -112,7 +112,7 @@ Built 4 pages and 1 asset in dist: 7 files written, 2 unchanged, 2 removed.
 ## Links and images
 
 - Link to the file of a page, as in `[install](install.md)`. The link starts in the folder of the file it stands in. Add `#` and the id of a heading for a section.
-- `[install](/guides/install)` starts at the top of the site, or of the version and language that the page belongs to.
+- `[install](/guides/install)` starts at the top of the whole site. In a page of an old version or a translation it leads out of there, so link to the file instead.
 - An image is written `![What it shows](queue.svg)`. It must name an image file.
 
 Links from pages that were written for other tools often end in `/`. The [reference](reference.md#links-headings-and-html) says how those are read, and how a heading gets its id.

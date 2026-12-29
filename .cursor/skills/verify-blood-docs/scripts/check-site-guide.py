@@ -41,8 +41,9 @@ assert links > 50, "the published site was not checked"
 examples = re.findall(r"^```toml\n(.*?)^```$", reference, re.M | re.S)
 frontmatter = re.search(r"^```yaml\n(.*?)^```$", reference, re.M | re.S)[1]
 fence = re.search(r"```` (```js .*?) ````", reference)[1]
-send = f"# Send\n\n[a](install.md) [b](install) [c](/guides/install) [d](../install/)\n\n{fence}\n" + "let a = 1;\n" * 6 + "```\n"
+send = f"# Send\n\n[a](install.md) [b](install) [c](/guides/install) [d](../install/) [m](../all-fields.md) [m](send-a-message)\n\n{fence}\n" + "let a = 1;\n" * 6 + "```\n"
 files = {name: "# Page\n" for name in ("index.md", "faq.md", "changes.md", "guides/install.md", "guides/limits.md", "v1/index.md", "v1/guides/install.md", "ar/index.md", "ar/guides/install.md")}
+files["v1/index.md"] += "\n[f](guides/install.md) [r](/guides/install)\n"
 files |= {"guides/send.md": send, "all-fields.md": f"---\n{frontmatter}---\n# Page\n", "styles/extra.css": "", "images/logo.svg": "<svg/>", "images/logo-dark.svg": "<svg/>", "images/icon.svg": "<svg/>"}
 for i, example in enumerate(examples):
     project = folder / f"example-{i}"
@@ -58,6 +59,10 @@ for i, example in enumerate(examples):
     out = project / settings.get("out_dir", "dist")
     page = next(p for p in out.rglob("*.html") if p.parts[-3:-1] == ("guides", "send") or p.name == "send.html").read_text(encoding="utf-8")
     assert len(set(re.findall(r'<a href="([^"]*)">[abcd]</a>', page))) == 1, "the four links differ"
+    assert len(set(re.findall(r'<a href="([^"]*)">m</a>', page))) == 1, "a page with a slug has two addresses"
+    if 'path = "old"' in example:
+        old = (out / "old/index.html").read_text(encoding="utf-8")
+        assert '<a href="/old/guides/install/">f</a> <a href="/guides/install/">r</a>' in old
     if "syntax_highlight" in example:
         assert "<figcaption>send.js</figcaption>" in page and page.count("bdocs-line-hl") == 4 and "bdocs-numbered" in page
 assert len(examples) == 7
