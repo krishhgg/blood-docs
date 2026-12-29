@@ -297,3 +297,35 @@ test "one page shows at most three sections" {
     let shown = index.search(SearchQuery { text: "walrus", limit: 10u64 })
     assert shown.len() == 4u64
 }
+
+test "a wrong letter is no typo in a word too short to tell" {
+    let index = Index.build([sample("a", "Cat", "Cat", "cat"), sample("b", "Book", "Book", "book"), sample("c", "Water", "Water", "water")])?
+    // Three letters: only two swapped ones count.
+    assert found(index, "cap").is_empty() && found(index, "cut").is_empty() && found(index, "cta").starts_with("a#")
+    // A lone word of four letters: the same. A neighbor that fits makes the guess likelier.
+    assert found(index, "bork").is_empty() && found(index, "boko").starts_with("b#")
+    let pair = Index.build([sample("b", "Book", "Shelf", "book shelf")])?
+    assert found(pair, "bork shelf").starts_with("b#")
+    // Five letters are enough.
+    assert found(index, "waxer").starts_with("c#")
+}
+
+test "only Korean runs need just half of their pairs" {
+    // Four characters give three pairs: Korean, half-width kana, compatibility and rare ideographs.
+    let runs: Vec<str> = ["배포하기", "ｱｲｳｴ", "\u{F900}\u{F901}\u{F902}\u{F903}", "\u{20000}\u{20001}\u{20002}\u{20003}"]
+    let index = Index.build([sample("a", "Page", "Runs", std.text.join(runs, " "))])?
+    let v = scoped_view(index.core, SearchQuery { text: "" })
+    for i in 0u64..runs.len() {
+        let groups = plan(index.core, v, runs[i], QUERY_BUDGET)
+        assert groups.len() == 1u64 && groups[0].parts.len() == 3u64
+        assert groups[0].need == (if i == 0u64 { 1u64 } else { 2u64 })
+    }
+}
+
+test "the only scope counts nothing for a query that excludes it" {
+    let index = Index.build([sample("a", "Walrus", "Walrus", "walrus")])?
+    let term = terms_find(index.core.terms, "walrus", hash_term("walrus")) ?? 0u64
+    let query = SearchQuery { text: "walrus", version: .Some("2") }
+    assert scoped_count(index.core, scoped_view(index.core, query), term, 9u32) == 0u32
+    assert scoped_count(index.core, scoped_view(index.core, SearchQuery { text: "walrus" }), term, 9u32) == 1u32
+}

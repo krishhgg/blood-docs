@@ -84,4 +84,5 @@ TEXT
 ## Gotchas
 
 - `page_id` must be unique across versions and locales. When a build holds two pages with one id, the last wins.
+- A single letter counts as a minor word, so `C API` finds the pages about `API` first and `C` only adds to their score. This keeps the `d` of `d'accès` harmless.
 - The driver checks behavior, not ranking quality or speed.
