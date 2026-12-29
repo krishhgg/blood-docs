@@ -50,17 +50,23 @@ priv fn find_content(project: Project, workers: u64) -> Content needs { std.sys.
 priv struct Page {
     source: Seen,
     packed: PackedAt,
+    /// Its headings and links in the pack.
+    links: PackedAt,
     /// Digest of the headings that links can name.
     anchors: bdocs.graph.Digest,
     /// Digest of what search shows of its text, or none when it is not known yet.
     searched: bdocs.graph.Digest,
-    /// What to print about its text and links, under its path in the content folder. How the command
-    /// names that folder can change with every build.
+    /// What to print about its text, under its path in the content folder. How the command names that
+    /// folder can change with every build.
     problems: Vec<bdocs.core.Diagnostic>,
+    /// What to print about its links, in the same way.
+    broken: Vec<bdocs.core.Diagnostic>,
     /// This build compiled it.
     is_new: bool,
-    /// Its place in [[Site.compiled]], for a new page and for one that was read back.
+    /// Its place in [[Site.compiled]], for a new page.
     compiled: Option<u64>,
+    /// The plan has its headings and links.
+    has_links: bool,
 }
 
 priv struct Compiled {
@@ -98,10 +104,19 @@ priv struct Outbox {
     first: u64,
 }
 
+/// Digests what was added since `start`. The place counts from the start of the box until it is sent.
+priv fn Outbox.packed_from(box: Outbox, start: u64) -> PackedAt {
+    let bytes = box.bytes.view_of()[start..box.bytes.len()]
+    PackedAt { start, len: bytes.len(), digest: bdocs.graph.Digest.from_bytes(bytes) }
+}
+
 priv fn Outbox.send(mut box: Outbox, cache: Option<Cache>, mut done: Vec<Compiled>) needs { std.sys.Fs } {
     let start = 0u64
     if cache is .Some(c) { start = c.append(box.bytes.view_of()) }
-    for k in box.first..done.len() { done[k].page.packed.start += start }
+    for k in box.first..done.len() {
+        done[k].page.packed.start += start
+        done[k].page.links.start += start
+    }
     box.first = done.len()
     box.bytes = std.buf.new<u8>()
 }
@@ -139,14 +154,21 @@ priv fn compile_part(
             let page = compiler.compile_page(file.path, text, options)
             let summary = bdocs.site.PageSummary.from_page(page)
             let packed = PackedAt {}
+            let links = PackedAt {}
             if cache.is_some() {
                 let start = box.bytes.len()
                 page.pack(mut box.bytes)
-                let bytes = box.bytes.view_of()[start..box.bytes.len()]
-                packed = PackedAt { start, len: bytes.len(), digest: bdocs.graph.Digest.from_bytes(bytes) }
+                packed = box.packed_from(start)
+                let end = box.bytes.len()
+                summary.pack_links(mut box.bytes)
+                links = box.packed_from(end)
             }
             let anchors = pack_digest(summary.heading_ids)
-            part.done.push(Compiled { at: i, page: Page { source, packed, anchors, searched: bdocs.graph.Digest.none(), problems: [], is_new: true, compiled: .None }, compiled: page, summary })
+            let problems = [in_file(diag, file.path) for diag in page.diagnostics]
+            part.done.push(Compiled {
+                at: i, compiled: page, summary,
+                page: Page { source, packed, links, anchors, searched: bdocs.graph.Digest.none(), problems, broken: [], is_new: true, compiled: .None, has_links: true },
+            })
             if box.bytes.len() >= COPY_BYTES { box.send(cache, mut part.done) }
             part.compile_ns += std.sys.Clock.now() - t1
         }
@@ -366,7 +388,8 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
         } else if old_at[i] is .Some(k) {
             let was = last.pages[k]
             pages.push(Page {
-                source: seen[i] ?? was.source, packed: was.packed, anchors: was.anchors, searched: was.searched, problems: was.problems.clone(), is_new: false, compiled: .None,
+                source: seen[i] ?? was.source, packed: was.packed, links: was.links, anchors: was.anchors, searched: was.searched,
+                problems: was.problems.clone(), broken: was.broken.clone(), is_new: false, compiled: .None, has_links: false,
             })
         }
     }
@@ -448,36 +471,26 @@ priv fn read_compiled(cache: Option<Cache>, at: PackedAt, mut buf: std.bytes.Byt
     if read_saved(cache, at, mut buf) { unpack_all<bdocs.compiler.CompiledPage>(buf.view_of()) } else { .None }
 }
 
-priv struct Loaded {
-    at: u64,
-    page: bdocs.compiler.CompiledPage,
-    summary: bdocs.site.PageSummary,
-}
-
-/// Reads pages back from the cache, with their links and headings.
-priv fn load_pages(mut site: Site, wanted: Vec<u64>, cache: Option<Cache>, workers: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
-    let missing = [i for i in wanted if site.pages[i].compiled.is_none()]
-    let packed = [site.pages[i].packed for i in missing]
+/// Reads the headings and links of pages that this build did not compile.
+priv fn load_links(mut site: Site, wanted: Vec<u64>, cache: Option<Cache>, workers: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
+    let missing = [i for i in wanted if !site.pages[i].has_links]
+    let packed = [site.pages[i].links for i in missing]
     let next = Atomic.new(0u64)
-    let parts = std.tasks.run_workers<Vec<Loaded>>(batches(missing.len(), workers)) { _ =>
-        let part: Vec<Loaded> = []
+    let parts = std.tasks.run_workers<Vec<(u64, bdocs.site.PageLinks)>>(batches(missing.len(), workers)) { _ =>
+        let part: Vec<(u64, bdocs.site.PageLinks)> = []
         let buf = std.bytes.Bytes.new()
         while claim(next, missing.len()) is .Some((from, to)) {
             for k in from..to {
-                if read_compiled(cache, packed[k], mut buf) is .Some(page) {
-                    let summary = bdocs.site.PageSummary.from_page(page)
-                    part.push(Loaded { at: missing[k], page, summary })
-                }
+                if read_saved(cache, packed[k], mut buf) && unpack_all<bdocs.site.PageLinks>(buf.view_of()) is .Some(found) { part.push((missing[k], found)) }
             }
         }
         part
     }
     let loaded = 0u64
     for part in move parts {
-        for Loaded { at, page, summary } in move part {
-            if !site.plan.replace_page(at, summary) { fail bad_cache() }
-            site.pages[at].compiled = .Some(site.compiled.len())
-            site.compiled.push(page)
+        for (at, found) in move part {
+            site.plan.put_links(at, found)
+            site.pages[at].has_links = true
             loaded += 1u64
         }
     }
@@ -503,13 +516,13 @@ priv fn locate_issues(file: FoundFile, page: Page, issues: Vec<bdocs.site.Issue>
 priv fn check_site(project: Project, mut site: Site, cache: Option<Cache>, workers: u64) -> Vec<bdocs.core.Diagnostic>
     needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
     let todo = site.unchecked.clone()
-    load_pages(mut site, todo, cache, workers)?
+    load_links(mut site, todo, cache, workers)?
     if todo.len() < site.pages.len() {
         let linked: Vec<u64> = []
         for i in todo { linked.append_move(site.plan.linked_pages(i)) }
         linked.sort_u64()
         linked.dedup()
-        load_pages(mut site, linked, cache, workers)?
+        load_links(mut site, linked, cache, workers)?
     }
     let next = Atomic.new(0u64)
     let parts = std.tasks.run_workers<Vec<(u64, Vec<bdocs.core.Diagnostic>)>>(batches(todo.len(), workers)) { _ =>
@@ -519,19 +532,14 @@ priv fn check_site(project: Project, mut site: Site, cache: Option<Cache>, worke
                 let i = todo[k]
                 let page = site.pages[i]
                 let file = site.content.pages[i]
-                let found: Vec<bdocs.core.Diagnostic> = []
-                if page.compiled is .Some(at) {
-                    for diag in site.compiled[at].diagnostics { found.push(in_file(diag, file.path)) }
-                }
                 let issues = site.plan.link_issues(i)
-                if !issues.is_empty() { found.append_move(locate_issues(file, page, issues)) }
-                part.push((i, found))
+                part.push((i, if issues.is_empty() { [] } else { locate_issues(file, page, issues) }))
             }
         }
         part
     }
     for part in move parts {
-        for (i, found) in move part { site.pages[i].problems = found }
+        for (i, found) in move part { site.pages[i].broken = found }
     }
 
     let problems: Vec<bdocs.core.Diagnostic> = []
@@ -554,6 +562,7 @@ priv fn check_site(project: Project, mut site: Site, cache: Option<Cache>, worke
         let page = site.pages[i]
         let file = site.content.pages[i]
         let found = page.problems.clone()
+        for diag in page.broken { found.push(diag.clone()) }
         if by_page.get_cloned(i) is .Some(issues) { found.append_move(locate_issues(file, page, issues)) }
         for diag in found { problems.push(in_file(diag, "${project.content.shown}/${file.path}")) }
     }
@@ -603,6 +612,8 @@ priv fn check_names(files: Vec<(str, str)>, mut problems: Vec<bdocs.core.Diagnos
 
 priv struct RenderPart {
     files: Vec<NewFile>,
+    /// What search shows of pages that were read from the cache, if it needs them.
+    texts: Vec<(u64, bdocs.search.SearchDocument)>,
     /// What was learned about assets that had to be read.
     seen: Vec<(u64, Seen)>,
     is_bad_cache: bool,
@@ -634,10 +645,11 @@ priv fn see_asset(path: str, mut buf: std.bytes.Bytes) -> Seen needs { std.sys.F
     }
 }
 
-/// Renders the pages in `todo` and hashes the assets whose digest is not known.
-priv fn render_part(project: Project, output: Output, site: Site, todo: Vec<u64>, cache: Option<Cache>, old: OldSite, next: Atomic<u64>) -> RenderPart
+/// Renders the pages in `todo` and hashes the assets whose digest is not known. For a new search index
+/// it also takes the text of the pages in `search`, which would have to be read again.
+priv fn render_part(project: Project, output: Output, site: Site, todo: Vec<u64>, search: Set<u64>, cache: Option<Cache>, old: OldSite, next: Atomic<u64>) -> RenderPart
     needs { std.sys.Fs, std.sys.Clock } {
-    let part = RenderPart { files: [], seen: [], is_bad_cache: false, problems: [] }
+    let part = RenderPart { files: [], texts: [], seen: [], is_bad_cache: false, problems: [] }
     let plan = site.plan
     let document = html.Buffer.new()
     let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
@@ -652,6 +664,7 @@ priv fn render_part(project: Project, output: Output, site: Site, todo: Vec<u64>
                     plan.render_page(i, site.compiled[n], mut document)
                 } else if read_compiled(cache, site.pages[i].packed, mut buf) is .Some(page) {
                     plan.render_page(i, page, mut document)
+                    if search.contains(i) { part.texts.push((i, text_of(page))) }
                 } else {
                     part.is_bad_cache = true
                     continue
@@ -687,6 +700,12 @@ priv fn render_part(project: Project, output: Output, site: Site, todo: Vec<u64>
 /// contents are known before the folder changes, so its file list can name them first.
 priv fn write_site(project: Project, output: Output, mut site: Site, cache: Option<Cache>, move old: OldSite, saved: Vec<SavedOutput>, workers: u64, mut problems: Vec<bdocs.core.Diagnostic>, mut times: Timings) -> (Vec<SavedOutput>, Published)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
+    let start = std.sys.Clock.now()
+    let search = plan_search(project, mut site, cache, old, workers)?
+    let for_search = Set.new<u64>()
+    if search is .Some(wanted) && !wanted.is_kept {
+        for i in wanted.shown { if wanted.texts[i].is_none() { for_search.insert(i) } }
+    }
     let begin = std.sys.Clock.now()
     let work = try { site.graph.plan_render()? } catch { _ => fail bad_cache() }
     let has_job = Set.new<str>()
@@ -704,11 +723,13 @@ priv fn write_site(project: Project, output: Output, mut site: Site, cache: Opti
         }
     }
     let next = Atomic.new(0u64)
-    let parts = std.tasks.run_workers<RenderPart>(batches(todo.len() + site.assets.len(), workers)) { _ => render_part(project, output, site, todo, cache, old, next) }
+    let parts = std.tasks.run_workers<RenderPart>(batches(todo.len() + site.assets.len(), workers)) { _ => render_part(project, output, site, todo, for_search, cache, old, next) }
+    let texts: Vec<(u64, bdocs.search.SearchDocument)> = []
     let wrong: Vec<bdocs.core.Diagnostic> = []
     let is_bad = false
     for part in move parts {
         files.append_move(move part.files)
+        texts.append_move(move part.texts)
         wrong.append_move(move part.problems)
         for (i, seen) in part.seen { site.assets[i] = seen }
         is_bad = is_bad || part.is_bad_cache
@@ -718,9 +739,12 @@ priv fn write_site(project: Project, output: Output, mut site: Site, cache: Opti
     if is_bad { fail bad_cache() }
     if !wrong.is_empty() { fail BuildStopped { problems: wrong } }
     // Every page is rendered and nothing is written yet. Files made from the whole site join `files` here.
-    add_search(project, output, mut site, cache, old, workers, mut files, mut problems)?
+    if move search is .Some(wanted) {
+        for (i, text) in move texts { wanted.texts[i] = .Some(text) }
+        add_search(project, output, mut site, cache, old, move wanted, workers, mut files, mut problems)?
+    }
     let t1 = std.sys.Clock.now()
-    times.search = t1 - t0
+    times.search = t1 - t0 + begin - start
     let result = publish_site(output, move old, saved, move files, workers, mut problems)?
     site.graph.commit(work)
     times.write = std.sys.Clock.now() - t1
@@ -740,10 +764,10 @@ priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec
     let pages = Vec.with_capacity<SavedPage>(site.pages.len())
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
-        used = std.u64.saturating_add(used, page.packed.len)
+        used = std.u64.saturating_add(used, std.u64.saturating_add(page.packed.len, page.links.len))
         pages.push(SavedPage {
-            path: site.content.pages[i].path.clone(), source: page.source, packed: page.packed, anchors: page.anchors, searched: page.searched,
-            problems: page.problems.clone(),
+            path: site.content.pages[i].path.clone(), source: page.source, packed: page.packed, links: page.links, anchors: page.anchors, searched: page.searched,
+            problems: page.problems.clone(), broken: page.broken.clone(),
         })
     }
     let assets = [SavedAsset { path: site.content.assets[i].path.clone(), source: site.assets[i] } for i in 0u64..site.assets.len()]

@@ -439,6 +439,16 @@ test "a plan accepts a new version of a page only when it would plan the same si
             assert reused.summaries == fresh.summaries && reused.issues == fresh.issues
             for i in 0u64..2u64 { assert reused.link_issues(i) == fresh.link_issues(i) }
             assert reused.link_issues(0u64) != plan.link_issues(0u64)
+
+            // The headings and links alone, as they are saved.
+            let packed: buf<u8> = std.buf.new<u8>()
+            page_at("one.md", text).pack_links(mut packed)
+            let r = bind.reader_with_limit(packed.view_of(), packed.len())?
+            let found = PageLinks.unpack(packed.view_of(), mut r)?
+            bind.finished(packed.view_of(), r)?
+            let filled = Plan.new(config, two_pages(old), [])
+            filled.put_links(1u64, found)
+            assert filled.summaries == fresh.summaries
         } else {
             assert reused.summaries == plan.summaries
         }
