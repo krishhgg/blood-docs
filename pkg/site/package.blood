@@ -6,5 +6,6 @@ Package {
     deps: [
         Dep { name: "bdocs.core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "bdocs.compiler", source: .Path { path: "../compiler" }, caps: [] }
+        Dep { name: "html", source: .Blood, caps: [] }
     ]
 }

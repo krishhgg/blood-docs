@@ -60,7 +60,7 @@ Feature journeys currently mapped:
 - [features/build-page.md](features/build-page.md) — publish the Quickstart, inspect the standalone page and recover from failed builds.
 - [features/search.md](features/search.md) — search compiled pages with a release driver.
 - [features/syntax-highlighting.md](features/syntax-highlighting.md) — release fixture for highlighted code blocks across languages, fence styles and HTML payloads.
-- [features/site.md](features/site.md) — release driver that plans a fixture site and checks its routes and collisions.
+- [features/site.md](features/site.md) — release driver that builds a fixture site and checks its routes, collisions, navigation and links, then a browser check with JavaScript off.
 
 ## Evidence
 

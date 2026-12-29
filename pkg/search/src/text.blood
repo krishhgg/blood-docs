@@ -111,7 +111,7 @@ priv enum Glyph {
 priv fn is_unspaced(c: u32) -> bool {
     (c >= 0x3041u32 && c <= 0x30FFu32 && c != 0x30A0u32 && c != 0x30FBu32)
         || (c >= 0x3400u32 && c <= 0x4DBFu32) || (c >= 0x4E00u32 && c <= 0x9FFFu32)
-        || (c >= 0xAC00u32 && c <= 0xD7A3u32) || (c >= 0x3005u32 && c <= 0x3007u32)
+        || (c >= 0xAC00u32 && c <= 0xD7A3u32) || (c >= 0x1100u32 && c <= 0x11FFu32) || (c >= 0x3005u32 && c <= 0x3007u32)
         || (c >= 0x3105u32 && c <= 0x318Eu32) || (c >= 0x31A0u32 && c <= 0x31FFu32)
         || (c >= 0xF900u32 && c <= 0xFAFFu32) || (c >= 0xFF66u32 && c <= 0xFF9Fu32)
         || (c >= 0x2E80u32 && c <= 0x2FDFu32) || (c >= 0x20000u32 && c <= 0x3FFFFu32)
@@ -135,11 +135,27 @@ priv fn classify(raw: u32) -> Glyph {
         return folded_glyph(FOLD_HIGH[(c - 0x1E00u32).to_u64()].to_u32())
     }
     if c == 0x2019u32 { return .Apostrophe }
+    // Maqaf, paseq, sof pasuq and nun hafukha are punctuation amid the Hebrew points.
+    if c == 0x05BEu32 || c == 0x05C0u32 || c == 0x05C3u32 || c == 0x05C6u32 { return .Separator }
     if c == 0xADu32 || (c >= 0x200Bu32 && c <= 0x200Du32) || c == 0x2060u32 || c == 0xFEFFu32
         || (c >= 0xFE00u32 && c <= 0xFE0Fu32) || (c >= 0x0591u32 && c <= 0x05C7u32)
-        || (c >= 0x064Bu32 && c <= 0x0652u32) || (c >= 0x3099u32 && c <= 0x309Cu32)
+        || (c >= 0x064Bu32 && c <= 0x0655u32) || c == 0x0670u32 || (c >= 0x3099u32 && c <= 0x309Cu32)
     {
         return .Mark
+    }
+    // Letters that Unicode also spells as a base and a mark, outside the folding tables.
+    match c {
+        0x0622u32 | 0x0623u32 | 0x0625u32 => return .Letter { c: 0x0627u32 },
+        0x0624u32 => return .Letter { c: 0x0648u32 },
+        0x0626u32 => return .Letter { c: 0x064Au32 },
+        0x06C0u32 => return .Letter { c: 0x06D5u32 },
+        0x06C2u32 => return .Letter { c: 0x06C1u32 },
+        0x06D3u32 => return .Letter { c: 0x06D2u32 },
+        // The ohm, kelvin and angstrom signs are the letters themselves.
+        0x2126u32 => return .Letter { c: 0x03C9u32 },
+        0x212Au32 => return .Letter { c: 0x6Bu32 },
+        0x212Bu32 => return .Letter { c: 0x61u32 },
+        _ => {},
     }
     if is_unspaced(c) { return .Unspaced { c } }
     if c < 0xC0u32 && c != 0xAAu32 && c != 0xB5u32 && c != 0xBAu32 { return .Separator }
@@ -221,12 +237,39 @@ priv fn push_token(mut t: Tokens, start: u64, end: u64, kind: TokenKind) {
     }
 }
 
+/// Whether a letter or digit of a spaced script follows, past any marks. Unspaced text ends a word,
+/// so it doesn't continue a compound.
 priv fn starts_word(s: [u8], at: u64) -> bool {
-    at < s.len() && (s[at] >= 128u8 || ASCII_WORD[s[at].to_u64()] != 0u8)
+    let i = at
+    while i < s.len() {
+        if s[i] < 128u8 { return ASCII_WORD[s[i].to_u64()] != 0u8 }
+        match classify(next_scalar(s, mut i)) {
+            .Letter { .. } => return true,
+            .Mark => {},
+            .Separator | .Apostrophe | .Unspaced { .. } => return false,
+        }
+    }
+    false
+}
+
+/// Whether the letter before `at` carries an accent of its own. `e` with one is the same letter as
+/// `é`, which has no ASCII case, so neither marks a compound boundary.
+priv fn is_accented(s: [u8], at: u64) -> bool {
+    at + 1u64 < s.len() && (s[at] == 0xCCu8 || (s[at] == 0xCDu8 && s[at + 1u64] < 0xB0u8))
 }
 
 priv fn is_lower(s: [u8], at: u64) -> bool {
-    at < s.len() && s[at] >= 'a' && s[at] <= 'z'
+    at < s.len() && s[at] >= 'a' && s[at] <= 'z' && !is_accented(s, at + 1u64)
+}
+
+/// Whether an apostrophe stays inside a word: `don't` is one word, but French `l'image` is two.
+/// `word` is the text before it, `s[at..]` what follows.
+priv fn joins(word: [u8], s: [u8], at: u64) -> bool {
+    if at < s.len() && s[at] >= '0' && s[at] <= '9' { return false }
+    let letters: u64 = 0u64
+    // Bytes from 128 to 191 continue a character.
+    for b in word { if b < 128u8 || b >= 192u8 { letters += 1u64 } }
+    letters > 2u64 && starts_word(s, at)
 }
 
 /// Append the terms of `s`. Compounds split at `_`, `-`, `.` and case changes, and also
@@ -318,14 +361,16 @@ priv fn add_word(mut t: Tokens, s: [u8], mut i: u64) {
             let len = t.text.len()
             t.text.push_u64_le(x)
             t.text.truncate(len + n)
-            prev = 1u64
             i += n
+            prev = if is_accented(s, i) { 0u64 } else { 1u64 }
             continue
         }
         if b < 128u8 {
             let folded = ASCII_WORD[b.to_u64()]
             if folded != 0u8 {
-                if b >= 'A' && b <= 'Z' {
+                if is_accented(s, i + 1u64) {
+                    prev = 0u64
+                } else if b >= 'A' && b <= 'Z' {
                     // `HTTPServer` splits before `Server`, but the plural `APIs` stays whole.
                     let acronym_end = prev == 2u64 && is_lower(s, i + 1u64)
                         && !(s[i + 1u64] == 's' && !starts_word(s, i + 2u64))
@@ -350,8 +395,8 @@ priv fn add_word(mut t: Tokens, s: [u8], mut i: u64) {
                 i += 1u64
                 continue
             }
-            // `don't` is one word, but French `l'image` is two.
-            if b == '\'' && t.text.len() - part > 2u64 && is_lower(s, i + 1u64) {
+            if b == '\'' && joins(t.text.view_range(part, t.text.len()), s, i + 1u64) {
+                prev = 0u64
                 i += 1u64
                 continue
             }
@@ -365,7 +410,8 @@ priv fn add_word(mut t: Tokens, s: [u8], mut i: u64) {
             },
             .Mark => {},
             .Apostrophe => {
-                if t.text.len() - part <= 2u64 || !is_lower(s, next) { break }
+                if !joins(t.text.view_range(part, t.text.len()), s, next) { break }
+                prev = 0u64
             },
             .Separator | .Unspaced { .. } => break,
         }
@@ -379,13 +425,53 @@ priv fn add_word(mut t: Tokens, s: [u8], mut i: u64) {
     t.chunks += 1u32
 }
 
+/// One character for `a` followed by `b`, where Unicode has one: a kana and its voicing mark, or
+/// the parts of a Korean syllable. Zero when they stay apart.
+priv fn compose(a: u32, b: u32) -> u32 {
+    if b == 0x3099u32 || b == 0x309Au32 {
+        // Katakana repeats hiragana 0x60 further on.
+        let shift: u32 = if a >= 0x30A1u32 { 0x60u32 } else { 0u32 }
+        let kana = a - shift
+        // The `h` row steps by three: plain, voiced, half voiced.
+        if kana >= 0x306Fu32 && kana <= 0x307Bu32 && (kana - 0x306Fu32) % 3u32 == 0u32 { return a + (b - 0x3098u32) }
+        if b == 0x309Au32 { return 0u32 }
+        if kana == 0x3046u32 { return 0x3094u32 + shift }
+        if a >= 0x30EFu32 && a <= 0x30F2u32 { return a + 8u32 }
+        let voiced = kana >= 0x304Bu32 && kana <= 0x3061u32 && kana % 2u32 == 1u32
+            || kana >= 0x3064u32 && kana <= 0x3068u32 && kana % 2u32 == 0u32 || kana == 0x309Du32
+        return if voiced { a + 1u32 } else { 0u32 }
+    }
+    if a >= 0x1100u32 && a <= 0x1112u32 && b >= 0x1161u32 && b <= 0x1175u32 {
+        return 0xAC00u32 + ((a - 0x1100u32) * 21u32 + (b - 0x1161u32)) * 28u32
+    }
+    let open = a >= 0xAC00u32 && a <= 0xD7A3u32 && (a - 0xAC00u32) % 28u32 == 0u32
+    if open && b >= 0x11A8u32 && b <= 0x11C2u32 { return a + (b - 0x11A7u32) }
+    0u32
+}
+
 priv fn add_unspaced(mut t: Tokens, s: [u8], mut i: u64) {
     t.ends.clear()
     let first = t.text.len()
+    // Where the last character starts, and what it is.
+    let from = first
+    let last: u32 = 0u32
     while i < s.len() && s[i] >= 128u8 {
         let next = i
-        match classify(next_scalar(s, mut next)) {
+        let raw = next_scalar(s, mut next)
+        let whole = if last == 0u32 { 0u32 } else { compose(last, raw) }
+        if whole != 0u32 {
+            t.text.truncate(from)
+            let _ = t.text.push_scalar(whole)
+            let at = t.ends.len() - 1u64
+            t.ends[at] = t.text.len().to_u32()
+            last = whole
+            i = next
+            continue
+        }
+        match classify(raw) {
             .Unspaced { c } => {
+                from = t.text.len()
+                last = c
                 let _ = t.text.push_scalar(c)
                 t.ends.push(t.text.len().to_u32())
             },

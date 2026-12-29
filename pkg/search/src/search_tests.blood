@@ -4,7 +4,7 @@ priv fn sample(id: str, title: str, heading: str, body: str) -> SearchDocument {
     SearchDocument {
         page_id: id.clone(), route: "/$id", title: title.clone(),
         sections: [SearchSection {
-            heading_id: std.text.ascii_lower_str(heading).replace(" ", "-"), heading: heading.clone(), level: 2u64, body: body.clone(),
+            heading_id: std.text.ascii_lower_str(heading).replace(" ", "-"), heading: heading.clone(), level: 2u32, body: body.clone(),
         }],
     }
 }
@@ -128,7 +128,7 @@ test "a page that covers a topic outranks a short entry with the same title" {
     for (id, body) in [("set", "Create a quota for each team."), ("view", "List every quota in use."),
         ("scope", "A quota may cover some jobs only."), ("change", "Raise a quota at any time.")]
     {
-        guide.sections.push(SearchSection { heading_id: id.clone(), heading: id.clone(), level: 2u64, body: body.clone() })
+        guide.sections.push(SearchSection { heading_id: id.clone(), heading: id.clone(), level: 2u32, body: body.clone() })
     }
     let index = Index.build([entry, guide])?
     assert index.search(SearchQuery { text: "quota" })[0].page_id == "b-guide"
@@ -146,12 +146,94 @@ test "the guesses of a query fit their budget and every word keeps its best term
     let kept: u64 = 0u64
     assert groups.len() == 3u64
     for group in groups {
-        assert group.parts[0].len() > 1u64 && group.parts[0][0].weight == 1.0
-        for guess in group.parts[0] {
+        assert group.parts[0].words.len() > 1u64 && group.parts[0].words[0].weight == group.parts[0].top
+        for guess in group.parts[0].words {
             spent += guess_cost(c, guess)
             kept += 1u64
         }
     }
     // Unlimited, the three words would take 24 terms each.
-    assert spent <= GUESS_BUDGET && kept < 40u64 && spent + 2u64 * FILE_COST > GUESS_BUDGET
+    assert spent <= QUERY_BUDGET && kept < 40u64 && spent + 2u64 * FILE_COST > QUERY_BUDGET
+}
+
+test "a long query fits the budget and leaves out its most common words" {
+    let docs: Vec<SearchDocument> = []
+    let body = ""
+    for w in 0u64..40u64 { body.push("common${std.text.repeat("q", w)}z ") }
+    for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "$body rare unusual" } else { body.clone() })) }
+    let index = Index.build(docs.view_of())?
+    let c = index.core
+    let v = scoped_view(c, SearchQuery { text: "" })
+    for text in ["$body rare unusual", "rare $body", std.text.repeat("$body rare ", 3u64)] {
+        let groups = plan(c, v, text)
+        let spent: u64 = 0u64
+        let terms: Vec<u32> = []
+        for group in groups {
+            for part in group.parts {
+                for set in [part.words.view_of(), part.names.view_of()] {
+                    for guess in set {
+                        if terms.contains(guess.term) { continue }
+                        terms.push(guess.term)
+                        spent += guess_cost(c, guess)
+                    }
+                }
+            }
+        }
+        assert spent <= QUERY_BUDGET && terms.len() > 10u64
+        if text.starts_with("rare") {
+            // The rare word is worth more than any of the common ones it competes with.
+            let rare = terms_find(c.terms, "rare", hash_term("rare")) ?? 0u64
+            assert terms.contains(rare.to_u32())
+        }
+    }
+    assert index.search(SearchQuery { text: "rare $body" })[0].page_id == "p7"
+}
+
+test "stopwords don't push out the words that matter" {
+    let index = Index.build([sample("p1", "Coverage", "Reports", "x"), sample("p3", "Alpha", "Beta", "y")])?
+    let filler = "a an and are as at be but by can do does for from has have how i if in into is it its"
+    assert found(index, "$filler coverage").starts_with("p1#")
+    assert !found(index, "$filler coverage").contains("p3")
+}
+
+test "inflections share a stem without inventing words" {
+    for (a, b, same) in [
+        ("cookies", "cookie", true), ("cookie", "cookies", true), ("caches", "cache", true), ("cores", "core", true),
+        ("queries", "query", true), ("running", "runs", true), ("cors", "core", false), ("core", "cors", false),
+        ("cors", "cores", false), ("acces", "access", false), ("deployed", "deploys", true),
+    ] {
+        assert is_inflection(a, b) == same
+    }
+    // Two equal bytes in the middle of a character aren't a doubled letter.
+    assert stem_len("a\u{924}s") == 4u64
+}
+
+test "a weak guess stays weak beside a certain word" {
+    let index = Index.build([sample("a", "Alpha", "Configuration", "x"), sample("b", "Beta", "Reports", "report")])?
+    let c = index.core
+    // Two edits away from the only candidate, so its weight is 0.35, not 1.
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "confgurtion reports")
+    assert groups[0].parts[0].words[0].weight < 0.4 && groups[0].parts[0].top < 0.4
+    assert groups[1].parts[0].words[0].weight == 1.0 && groups[1].parts[0].words[1].weight == 0.95
+}
+
+test "a page's title beats the same words in a short heading elsewhere" {
+    let index = Index.build([
+        sample("guide", "Locators and queries", "Overview", "Find elements on a page."),
+        sample("plugin", "Framework plugin", "Locators", "This plugin adds locators."),
+        sample("empty", "Mocking modules", "Define one", "Replace a file."),
+        sample("lesson", "Learn mocks", "Mocking modules", "Mocking modules is easy, as this lesson on mocking modules shows."),
+    ])?
+    for text in ["locators", "locater", "locat"] { assert found(index, text).starts_with("guide#") }
+    assert found(index, "mocking modules").starts_with("empty#")
+}
+
+test "a name keeps its own rarity" {
+    let docs: Vec<SearchDocument> = [
+        sample("hooks", "Hooks", "onTestFailed", "Runs after onTestFailed fires."),
+        sample("api", "Test", "test.fails", "A test that fails. The test failed, so test fails passes."),
+    ]
+    for i in 0u64..20u64 { docs.push(sample("t$i", "Page $i", "Section $i", "The test failed when this test ran.")) }
+    let index = Index.build(docs.view_of())?
+    for text in ["onTestFailed", "ontestfailed", "on_test_failed", "onTestFai"] { assert found(index, text).starts_with("hooks#ontestfailed") }
 }
