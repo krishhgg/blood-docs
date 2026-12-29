@@ -1,6 +1,6 @@
 // Nests every construct of the grammar inside every construct that can hold it, thousands deep, on
 // the main thread and on worker tasks. Each input must give `BD_JS_LIMIT`, never a crash. Chains
-// such as `a=a=a=` do not nest, so for those only the end is missing.
+// such as `a=a=a=` or `A|A|A|` do not nest, so for those only the end is missing.
 // Usage: node nesting.mjs <driver> [mode]        mode `mx` adds JSX, `tm` TypeScript, `tmx` both
 import { spawnSync } from 'node:child_process';
 
@@ -26,9 +26,9 @@ const simple = `
   switch(→assign switch(a){case →assign switch(a){default:→list try{→list try{}catch{→list try{}catch({a=→assign try{}catch([→binding
   try{}finally{→list throw →assign a@:→body var a=→assign var[→binding`;
 // A union takes no bare function type.
-const operand = `A|→operand A&→operand |A|→operand keyof →operand A<→type A.b<A,→type A[→type (→type [→tuple {→members typeof a<→type \`\${→type \`a\${A}\${→type
+const operand = `A|→operand A&→operand keyof →operand A<→type A.b<A,→type A[→type (→type [→tuple {→members typeof a<→type \`\${→type \`a\${A}\${→type
   import("a").b<→type A[][→type`;
-const type = `${operand} (a:→type (a?:→type (...a:→type ({a}:→type ()=>→type new(a:→type new()=>→type <A →bound <A=→type <A>()=>→type A extends →operand A extends A?→type
+const type = `${operand} |A|→operand &A&→operand (a:→type (a?:→type (...a:→type ({a}:→type ()=>→type new(a:→type new()=>→type <A →bound <A=→type <A>()=>→type A extends →operand A extends A?→type
   A extends A?A:→type A extends infer A extends →operand`;
 const PLACES = {
   made: atom, callee, unary,
@@ -79,8 +79,14 @@ function write(path) {
   return start + path.map(s => s.open.replaceAll('@', () => n++)).join('');
 }
 
-const CHAIN = new Set(['a=', 'a||=', '[a]=', '{a}=', 'a?b:', 'if(a);else ']);
-const answerTo = path => (path.every(s => CHAIN.has(s.open)) ? '!BD_JS_SYNTAX' : '!BD_JS_LIMIT');
+const CHAIN = new Set(['a=', 'a||=', '[a]=', '{a}=', 'a?b:', 'if(a);else ', 'A|', 'A&', ',A ', 'A,']);
+// What the parser reads as types first, and as something else when no `>`, `=>` or `?` follows. The
+// end is missing here, so any answer will do. The same goes for type arguments after `extends`.
+const GUESS = new Set(['a<', 'a<A,', 'new a<', '<A,B ', '<A,>(a:', 'async<A,B=', '(a):a is ', 'A extends infer A extends ']);
+const isGuess = path => path.some(s => GUESS.has(s.open)) || (path.some(s => /^class.* extends $/.test(s.open)) && path.some(s => s.open.includes('a<A>')));
+// `A|keyof A|` is flat, but `keyof keyof` is not.
+const isChain = cycle => cycle.every((s, i) => CHAIN.has(s.open) || (s.open === 'keyof ' && cycle[(i + 1) % cycle.length].open !== 'keyof '));
+const answerTo = (path, cycle = path) => (isGuess(path) ? /^(!BD_JS_|\d+$)/ : isChain(cycle) ? /^!BD_JS_SYNTAX/ : /^!BD_JS_LIMIT/);
 
 const inputs = [];
 for (const a of steps) {
@@ -88,7 +94,7 @@ for (const a of steps) {
     const back = b.to === a.from ? [] : way(b.to, a.from);
     const cycle = back ? [a, b, ...back] : way(b.to, b.to);
     const path = Array(Math.ceil(DEEP / cycle.length)).fill(cycle).flat();
-    inputs.push({ name: `${a.open} ${b.open}`, expected: answerTo(cycle), src: write(back ? path : [a, b, ...path]) });
+    inputs.push({ name: `${a.open} ${b.open}`, expected: answerTo([a, b, ...cycle], cycle), src: write(back ? path : [a, b, ...path]) });
   }
 }
 const pairs = inputs.length;
@@ -101,6 +107,7 @@ for (let i = 0; i < 2000; i++) {
   while (path.length < DEEP) {
     const step = after[place][next(after[place].length)];
     if (path.length < types && !way(step.to, 'list')) continue;
+    if (i % 2 && GUESS.has(step.open)) continue;
     path.push(step);
     place = step.to;
   }
@@ -120,7 +127,7 @@ const wrong = {};
 for (let i = 0; i < inputs.length; i += 200) {
   const batch = inputs.slice(i, i + 200);
   answers(batch).forEach((answer, k) => {
-    if (!answer.startsWith(batch[k].expected)) (wrong[answer.replace(/\d+:\d+/, '')] ??= []).push(`${batch[k].name}: ${answer} ${batch[k].src.slice(0, 100)}`);
+    if (!batch[k].expected.test(answer)) (wrong[answer.replace(/\d+:\d+/, '')] ??= []).push(`${batch[k].name}: ${answer} ${batch[k].src.slice(0, 100)}`);
   });
 }
 for (const [kind, list] of Object.entries(wrong)) console.log(`FAIL ${list.length} times ${kind}\n  ${list.slice(0, 3).join('\n  ')}`);
