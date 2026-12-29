@@ -16,6 +16,8 @@ const NESTED = {
   if: ['if (a) ', ';', ''], elseIf: ['if (a) ; else ', ';', ''], for: ['for (;;) ', ';', ''], while: ['while (a) ', ';', ''],
   do: ['do ', ';', ' while (a)'], label: ['', '', ''], switch: ['switch (a) { default: ', '', '}'],
   try: ['try {', '', '} finally {}'], spread: ['[...', 'a', ']'], computed: ['({[', 'a', ']: 1})'], opens: ['([{a:', '', ''],
+  jsx: ['<a>', '', '</a>'], jsxFragment: ['<>', '', '</>'], jsxAttribute: ['<a b={', '1', '}/>'], jsxChild: ['<a>{', '1', '}</a>'],
+  jsxValue: ['<a b=', '<c/>', '/>'], jsxOpens: ['<a b={(', '', ''],
 };
 const LONG = {
   statements: n => 'a = b + 1;\n'.repeat(n), binary: n => 'a + '.repeat(n) + '1', members: n => 'a' + '.b'.repeat(n * 2),
@@ -30,8 +32,13 @@ const LONG = {
   privateUses: n => `class Z { #a; x = ${'class { x = '.repeat(100)}[${'this.#a,'.repeat(n)}]${'}'.repeat(100)} }`,
   attributes: n => `import "a" with { ${Array.from({ length: n }, (_, i) => `a${i}: "b"`)} }`,
   slashes: n => 'a\n' + '/a'.repeat(n), parens: n => '() '.repeat(n), async: n => 'async '.repeat(n), lets: n => 'let\n'.repeat(n),
+  jsxSiblings: n => `<>${'<a/>b'.repeat(n)}</>`, jsxText: n => `<a>${'b\n'.repeat(n * 2)}</a>`, jsxAttributes: n => `<a ${'b="c" '.repeat(n)}/>`,
+  jsxMember: n => `<a${'.b'.repeat(n)}></a${'.b'.repeat(n)}>`, jsxUnclosed: n => `<a>${'<b/>{}'.repeat(n)}`,
   exports: n => `export { ${'a as b, '.repeat(n)} } from "a"`, classMembers: n => `class A { ${'a(){}b;'.repeat(n)} }`,
 };
+
+// JSX cases need the JSX grammar. Everything else runs without it.
+const modeOf = name => (name.startsWith('jsx') ? 'mx' : 'm');
 
 function parse(mode, src, extra = []) {
   const input = Buffer.from(`${mode} ${Buffer.byteLength(src)}\n${src}\n`);
@@ -49,7 +56,7 @@ for (const [name, [open, middle, close]] of Object.entries(NESTED)) {
   const accepted = [];
   for (const depth of [10, 100, 250, 1000, 100_000]) {
     const parts = name === 'label' ? [Array.from({ length: depth }, (_, i) => `a${i}: `).join(''), ';', ''] : [open.repeat(depth), middle, close.repeat(depth)];
-    const { answer } = parse('m', parts.join(''), ['pool']);
+    const { answer } = parse(modeOf(name), parts.join(''), ['pool']);
     if (!answer.startsWith('!')) accepted.push(depth);
     if (depth === 100_000 && !answer.startsWith('!')) fail(`${name}: accepted ${depth} levels`);
     if (depth === 100_000 && !answer.startsWith('!BD_JS_LIMIT')) fail(`${name}: ${answer}`);
@@ -58,10 +65,10 @@ for (const [name, [open, middle, close]] of Object.entries(NESTED)) {
 }
 for (const [name, make] of Object.entries(LONG)) {
   const size = 160_000;
-  const best = n => Math.min(...[0, 1, 2].map(() => parse('m', make(n)).ms));
+  const best = n => Math.min(...[0, 1, 2].map(() => parse(modeOf(name), make(n)).ms));
   const [one, two] = [best(size), best(size * 2)];
-  const { answer } = parse('m', make(size));
-  if (/LIMIT.*bytes?/.test(parse('m', make(size * 2)).answer)) fail(`${name}: input is over the byte limit`);
+  const { answer } = parse(modeOf(name), make(size));
+  if (/LIMIT.*bytes?/.test(parse(modeOf(name), make(size * 2)).answer)) fail(`${name}: input is over the byte limit`);
   const ratio = two / one;
   console.log(`long ${name}: ${one.toFixed(0)} ms, ${two.toFixed(0)} ms, x${ratio.toFixed(2)} ${answer}`);
   if (ratio > 3 && two > 200) fail(`${name}: doubling the input took ${ratio.toFixed(2)} times as long`);

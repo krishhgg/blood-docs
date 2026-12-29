@@ -1,0 +1,53 @@
+namespace bdocs.js
+
+priv fn show_jsx(src: str) -> str {
+    let text = show_options("a = $src", ParseOptions { jsx: true })
+    let head = "(Program (ExpressionStatement (Assign:Eq a "
+    if !text.starts_with(head) { return text }
+    text[head.len()..text.len() - 3u64].clone()
+}
+
+test "elements, fragments and names become trees" {
+    for (src, expected) in [
+        ("<a/>", "(JsxElement a  _)"),
+        ("<a></a>", "(JsxElement a   a)"),
+        ("<></>", "(JsxFragment )"),
+        ("<a-b.c.d / >", "(JsxElement (JsxMember (JsxMember a-b c) d)  _)"),
+        ("<x:y-1 />", "(JsxElement (JsxNamespacedName x y-1)  _)"),
+        ("<a . b></a/**/.b >", "(JsxElement (JsxMember a b)   (JsxMember a b))"),
+        ("<a> b &lt; {c} </a>", "(JsxElement a  (JsxChildren  b &lt;  (JsxExpression c)  ) a)"),
+        ("<><b/>{/* c */}<if>\\n</if></>",
+            "(JsxFragment (JsxChildren (JsxElement b  _) (JsxExpression _) (JsxElement if  (JsxChildren \\n) if)))"),
+        ("<a b c-d='\\' e:f=\"\n\" g={h} {...i} j=<k/> />",
+            "(JsxElement a (JsxAttributes (JsxAttribute b _) (JsxAttribute c-d '\\') (JsxAttribute (JsxNamespacedName e f) \"\n\") (JsxAttribute g (JsxExpression h)) (JsxSpread i) (JsxAttribute j (JsxElement k  _))) _)"),
+        ("b < <c/>.d", "(Binary:Lt b (Member (JsxElement c  _) d))"),
+        ("<a>{b => <c>{d}</c>}</a>",
+            "(JsxElement a  (JsxChildren (JsxExpression (Arrow _ (Params b) (JsxElement c  (JsxChildren (JsxExpression d)) c)))) a)"),
+    ] {
+        assert show_jsx(src) == expected
+    }
+}
+
+test "JSX errors have a position" {
+    for (src, expected) in [
+        ("<a>", "1:5 This JSX element is never closed"),
+        ("<a></b>", "1:10 Expected the closing tag `</a>`"),
+        ("<></b>", "1:9 Expected the closing tag `</>`"),
+        ("<a.b></a:b>", "1:12 Expected the closing tag `</a.b>`"),
+        ("<a>}</a>", "1:8 Write this character as `{'}'}` in JSX text"),
+        ("<a> > </a>", "1:9 Write this character as `{'>'}` in JSX text"),
+        ("<a b={}/>", "1:11 Expected an expression"),
+        ("<a b=c/>", "1:10 Expected a string, `{` or an element"),
+        ("<a b='/>", "1:10 Unterminated string"),
+        ("<a {b}/>", "1:9 Expected `...`"),
+        ("<a>{...b}</a>", "1:9 Unexpected `...`"),
+        ("<a>{b, c}</a>", "1:10 Expected `}`"),
+        ("<a:b.c/>", "1:9 Expected an attribute, `/>` or `>`"),
+        ("<\\u0061/>", "1:6 A JSX name cannot use escapes"),
+        ("<a/><b/>", "1:9 Wrap neighboring JSX elements in a parent or `<>`"),
+        ("<a/ b>", "1:9 Expected `>`"),
+    ] {
+        assert show_jsx(src) == expected
+    }
+    assert show("a = <b/>") == "1:5 Unexpected `<`"
+}

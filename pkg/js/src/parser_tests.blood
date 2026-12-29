@@ -23,7 +23,11 @@ priv fn show_node(tree: Tree, id: u64, src: [u8], mut out: std.bytes.Bytes) {
 }
 
 priv fn show_with(src: str, module: bool) -> str {
-    let result = parse("a.js", src, ParseOptions { module })
+    show_options(src, ParseOptions { module })
+}
+
+priv fn show_options(src: str, options: ParseOptions) -> str {
+    let result = parse("a.js", src, options)
     for d in result.diagnostics { return "${d.line}:${d.col} ${d.message}" }
     let out = std.bytes.Bytes.new()
     show_node(result.tree, result.tree.root, src, mut out)

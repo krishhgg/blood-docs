@@ -12,6 +12,7 @@ pub struct ParseLimits {
 pub struct ParseOptions {
     /// Modules are strict and allow import, export and top-level await.
     pub module: bool = true,
+    pub jsx: bool = false,
     pub limits: ParseLimits = ParseLimits {},
 }
 
@@ -80,6 +81,7 @@ priv struct Parser {
     priv last_end: u64 = 0u64,
     priv nodes: Vec<Node>,
     priv module: bool,
+    priv jsx: bool,
     priv max_depth: u64,
     priv depth: u64 = 0u64,
     priv ctx: Context = Context {},
@@ -338,6 +340,7 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         src: b,
         nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
         module: options.module,
+        jsx: options.jsx,
         max_depth: options.limits.max_depth,
     }
     match try parse_program(mut p) {

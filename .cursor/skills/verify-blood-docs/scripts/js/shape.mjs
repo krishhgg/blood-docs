@@ -44,6 +44,27 @@ export function shape(program, src) {
     return [make(n, n.computed ? 'Index' : 'Member', [base, go(n.property)], flags), flags !== 0];
   }
 
+  function jsx(n) {
+    const plain = (kind, children) => [kind, 'None', 0, null, null, children];
+    switch (n.type) {
+      case 'JSXElement': {
+        const open = n.openingElement;
+        const attributes = plain('JsxAttributes', open.attributes.map(go));
+        if (open.selfClosing) return make(n, 'JsxElement', [go(open.name), attributes, absent]);
+        return make(n, 'JsxElement', [go(open.name), attributes, plain('JsxChildren', n.children.map(go)), go(n.closingElement.name)]);
+      }
+      case 'JSXFragment': return make(n, 'JsxFragment', [plain('JsxChildren', n.children.map(go))]);
+      case 'JSXAttribute': return make(n, 'JsxAttribute', [go(n.name), at(n.value)]);
+      case 'JSXSpreadAttribute': return make(n, 'JsxSpread', [go(n.argument)]);
+      case 'JSXExpressionContainer': return make(n, 'JsxExpression', [n.expression.type === 'JSXEmptyExpression' ? absent : go(n.expression)]);
+      case 'JSXText': return make(n, 'JsxText');
+      case 'JSXIdentifier': return make(n, 'JsxName');
+      case 'JSXNamespacedName': return make(n, 'JsxNamespacedName', [go(n.namespace), go(n.name)]);
+      case 'JSXMemberExpression': return make(n, 'JsxMember', [go(n.object), go(n.property)]);
+      default: throw new Error(`no shape for ${n.type}`);
+    }
+  }
+
   function literal(n) {
     if (n.regex) return make(n, 'Regex');
     if (n.bigint !== undefined) return make(n, 'BigInt');
@@ -54,6 +75,7 @@ export function shape(program, src) {
 
   function go(n) {
     if (!n) return absent;
+    if (n.type.startsWith('JSX')) return jsx(n);
     switch (n.type) {
       case 'Program': return make(n, 'Program', n.body.map(go));
       case 'BlockStatement': return make(n, 'Block', n.body.map(go));

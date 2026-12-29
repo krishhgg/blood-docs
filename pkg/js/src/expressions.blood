@@ -449,6 +449,12 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
         .LBracket => parse_array(mut p)?,
         .LBrace => parse_object(mut p)?,
         .Backtick => parse_template(mut p, false)?,
+        .Lt if p.jsx => {
+            let id = parse_jsx(mut p)?
+            advance(mut p)?
+            if p.token.kind == .Lt { fail syntax_error(p.token.start, "Wrap neighboring JSX elements in a parent or `<>`") }
+            id
+        },
         .Slash | .SlashEq => {
             p.token.end = regex_end(p.src, t.start)?
             leaf(mut p, .Regex)?

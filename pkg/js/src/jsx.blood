@@ -1,0 +1,204 @@
+namespace bdocs.js
+
+// Tags and text have their own token rules, so the scanner never looks past a `<`, `>` or `}` on
+// its own here. Each function says which token is current when it returns.
+
+/// Reads the next token inside a tag. Names can hold hyphens, strings take no escapes, and every
+/// punctuator is one byte.
+priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
+    p.last_end = p.token.end
+    let (start, newline) = skip_trivia(p.src, p.last_end, false)?
+    let end = jsx_name_end(p.src, start)
+    if end > start {
+        if is_escaped(p.src[start..end]) { fail syntax_error(start, "A JSX name cannot use escapes") }
+        p.token = Token { kind: .Ident, start, end, newline }
+        return
+    }
+    let kind: TokenKind = match byte_at(p.src, start) {
+        '<' => .Lt, '>' => .Gt, '/' => .Slash, '=' => .Eq, '{' => .LBrace, '.' => .Dot, ':' => .Colon,
+        '"' | '\'' => .String,
+        _ => if start >= p.src.len() { .Eof } else { .Invalid },
+    }
+    p.token = Token { kind, start, end: std.num.min(start + 1u64, p.src.len()), newline }
+    if kind == .String {
+        let end = std.bytes.find_byte(p.src, start + 1u64, p.src.len(), p.src[start])
+        if end >= p.src.len() { fail syntax_error(start, "Unterminated string") }
+        p.token.end = end + 1u64
+    }
+}
+
+priv fn jsx_name_end(b: [u8], start: u64) -> u64 {
+    let end = name_end(b, start)
+    while end > start && byte_at(b, end) == '-' {
+        end += 1u64
+        // Later parts may begin with a digit.
+        while std.text.is_ascii_digit(byte_at(b, end)) { end += 1u64 }
+        end = name_end(b, end)
+    }
+    end
+}
+
+/// Reads an element or fragment from its `<`. The closing `>` stays current.
+priv fn parse_jsx(mut p: Parser) -> u64 fails { SyntaxError } {
+    enter(mut p)?
+    let start = p.token.start
+    advance_tag(mut p)?
+    let list = Children {}
+    let fragment = p.token.kind == .Gt
+    let name = ""
+    if !fragment {
+        let from = p.nodes.len()
+        let id = parse_jsx_name(mut p)?
+        name = jsx_name_text(p, from, id)
+        add(mut p, mut list, id)
+        add(mut p, mut list, parse_jsx_attributes(mut p)?)
+        if p.token.kind == .Slash {
+            advance_tag(mut p)?
+            if p.token.kind != .Gt { fail expected(p, "`>`") }
+            add(mut p, mut list, absent(mut p))
+            p.last_end = p.token.end
+            p.depth -= 1u64
+            return finish(mut p, .JsxElement, start, list, 0u16)
+        }
+        if p.token.kind != .Gt { fail expected(p, "an attribute, `/>` or `>`") }
+    }
+    add(mut p, mut list, parse_jsx_children(mut p, start)?)
+    let at = p.token.start
+    let closing = ""
+    if p.token.kind != .Gt {
+        let from = p.nodes.len()
+        let id = parse_jsx_name(mut p)?
+        closing = jsx_name_text(p, from, id)
+        add(mut p, mut list, id)
+    }
+    if closing != name { fail syntax_error(at, "Expected the closing tag `</$name>`") }
+    if p.token.kind != .Gt { fail expected(p, "`>`") }
+    p.last_end = p.token.end
+    p.depth -= 1u64
+    finish(mut p, if fragment { .JsxFragment } else { .JsxElement }, start, list, 0u16)
+}
+
+/// Reads children from the current `>` or a child's last byte up to `</`, and steps past it.
+priv fn parse_jsx_children(mut p: Parser, open: u64) -> u64 fails { SyntaxError } {
+    let from = p.token.end
+    let list = Children {}
+    loop {
+        let start = p.token.end
+        let i = start
+        while i < p.src.len() && !(p.src[i] is '<' | '{' | '>' | '}') { i += 1u64 }
+        if i >= p.src.len() { fail syntax_error(open, "This JSX element is never closed") }
+        p.last_end = i
+        if i > start { add(mut p, mut list, finish(mut p, .JsxText, start, Children {}, 0u16)) }
+        let c = p.src[i]
+        if c == '>' || c == '}' { fail syntax_error(i, "Write this character as `{'${std.text.from_utf8_lossy(p.src[i..i + 1u64])}'}` in JSX text") }
+        p.token = Token { kind: if c == '<' { .Lt } else { .LBrace }, start: i, end: i + 1u64 }
+        if c == '{' {
+            add(mut p, mut list, parse_jsx_expression(mut p, true)?)
+            continue
+        }
+        let (next, _) = skip_trivia(p.src, i + 1u64, false)?
+        if byte_at(p.src, next) == '/' {
+            let body = finish(mut p, .JsxChildren, from, list, 0u16)
+            advance_tag(mut p)?
+            advance_tag(mut p)?
+            return body
+        }
+        add(mut p, mut list, parse_jsx(mut p)?)
+    }
+}
+
+/// `{expression}`, `{...expression}` for attributes, or `{}` between tags. The `}` stays current.
+priv fn parse_jsx_expression(mut p: Parser, child: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let no_in = allow_in(mut p)
+    advance(mut p)?
+    let list = Children {}
+    if p.token.kind == .RBrace {
+        if !child { fail expected(p, "an expression") }
+        add(mut p, mut list, absent(mut p))
+    } else {
+        add(mut p, mut list, parse_assign(mut p)?)
+        if p.token.kind != .RBrace { fail expected(p, "`}`") }
+    }
+    p.ctx.no_in = no_in
+    p.last_end = p.token.end
+    finish(mut p, .JsxExpression, start, list, 0u16)
+}
+
+priv fn parse_jsx_attributes(mut p: Parser) -> u64 fails { SyntaxError } {
+    let from = p.token.start
+    let list = Children {}
+    while p.token.kind is .Ident | .LBrace {
+        let start = p.token.start
+        let parts = Children {}
+        if p.token.kind == .LBrace {
+            let no_in = allow_in(mut p)
+            advance(mut p)?
+            expect(mut p, .Ellipsis, "...")?
+            add(mut p, mut parts, parse_assign(mut p)?)
+            if p.token.kind != .RBrace { fail expected(p, "`}`") }
+            p.ctx.no_in = no_in
+            advance_tag(mut p)?
+            add(mut p, mut list, finish(mut p, .JsxSpread, start, parts, 0u16))
+            continue
+        }
+        add(mut p, mut parts, parse_jsx_word(mut p, true)?)
+        if p.token.kind == .Eq {
+            advance_tag(mut p)?
+            let value = match p.token.kind {
+                .String => 0u64,
+                .LBrace => parse_jsx_expression(mut p, false)?,
+                .Lt => parse_jsx(mut p)?,
+                _ => fail expected(p, "a string, `{` or an element"),
+            }
+            let at = p.token.start
+            advance_tag(mut p)?
+            add(mut p, mut parts, if value == 0u64 { finish(mut p, .String, at, Children {}, 0u16) } else { value })
+        } else {
+            add(mut p, mut parts, absent_at(mut p, p.last_end))
+        }
+        add(mut p, mut list, finish(mut p, .JsxAttribute, start, parts, 0u16))
+    }
+    finish(mut p, .JsxAttributes, from, list, 0u16)
+}
+
+/// One name, or `space:name` when `namespaced` allows it.
+priv fn parse_jsx_word(mut p: Parser, namespaced: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    if p.token.kind != .Ident { fail expected(p, "a name") }
+    advance_tag(mut p)?
+    let first = finish(mut p, .JsxName, start, Children {}, 0u16)
+    if !namespaced || p.token.kind != .Colon { return first }
+    advance_tag(mut p)?
+    let list = Children {}
+    add(mut p, mut list, first)
+    add(mut p, mut list, parse_jsx_word(mut p, false)?)
+    finish(mut p, .JsxNamespacedName, start, list, 0u16)
+}
+
+/// `div`, `svg:path` or `Menu.Item`.
+priv fn parse_jsx_name(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let id = parse_jsx_word(mut p, true)?
+    while p.token.kind == .Dot && p.nodes[id].kind != .JsxNamespacedName {
+        advance_tag(mut p)?
+        let list = Children {}
+        add(mut p, mut list, id)
+        add(mut p, mut list, parse_jsx_word(mut p, false)?)
+        id = finish(mut p, .JsxMember, start, list, 0u16)
+    }
+    id
+}
+
+/// The name without the space and comments that can stand around its dots and colon. A name's
+/// words are the leaves created since `from`.
+priv fn jsx_name_text(p: Parser, from: u64, id: u64) -> str {
+    let mark = if p.nodes[id].kind == .JsxNamespacedName { ":" } else { "." }
+    let out = std.bytes.Bytes.new()
+    for i in from..id + 1u64 {
+        if p.nodes[i].kind != .JsxName { continue }
+        if out.len() > 0u64 { out.push_str(mark) }
+        out.push_str(std.text.from_utf8_lossy(node_text(p, i)))
+    }
+    out.into_str_lossy()
+}

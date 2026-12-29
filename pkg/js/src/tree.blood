@@ -105,6 +105,27 @@ pub enum NodeKind {
     /// expression+
     Sequence,
 
+    /// name, JsxAttributes, JsxChildren|Absent, closing name?. `<a/>` has no children node.
+    JsxElement,
+    /// JsxChildren
+    JsxFragment,
+    /// JsxAttribute or JsxSpread
+    JsxAttributes,
+    /// JsxText, JsxExpression, JsxElement or JsxFragment
+    JsxChildren,
+    /// name, String, JsxExpression, JsxElement, JsxFragment or Absent
+    JsxAttribute,
+    /// `{...expression}` among the attributes
+    JsxSpread,
+    /// expression|Absent
+    JsxExpression,
+    /// Leaves. JSX text and strings take no backslash escapes.
+    JsxText, JsxName,
+    /// JsxName, JsxName
+    JsxNamespacedName,
+    /// JsxName or JsxMember, JsxName
+    JsxMember,
+
     /// Patterns. `ObjectPattern` holds Property and Rest.
     ArrayPattern, ObjectPattern,
     /// target, default
