@@ -200,13 +200,13 @@ priv struct Start {
     stale: Vec<str>,
 }
 
-/// Does job `k` of [[open_site]].
-priv fn open_part(project: Project, tool: str, cache: Option<Cache>, state: Option<State>, workers: u64, k: u64) -> Opened
+/// Does one job of [[open_site]].
+priv fn open_part(project: Project, tool: str, cache: Option<Cache>, state: Option<State>, workers: u64, job: u64) -> Opened
     needs { std.sys.Fs, std.tasks.Tasks } {
-    if k == 0u64 { return .Content(try find_content(project, workers)) }
-    if k == 1u64 { return .Output(walk(project.out, workers, false)) }
-    if k == 2u64 { return .OutputList(read_list(project.out)) }
-    let k = k - 3u64
+    if job == 0u64 { return .Content(try find_content(project, workers)) }
+    if job == 1u64 { return .Output(walk(project.out, workers, false)) }
+    if job == 2u64 { return .OutputList(read_list(project.out)) }
+    let k = job - 3u64
     let .Some(saved) = state else {
         if k != 0u64 { return .Nothing }
         let graph = open_graph(project.config, tool, .None)
@@ -374,7 +374,7 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
     let asset_at = match_paths(content.assets, last.assets.view_of()) { asset => asset.path }
     let assets = Vec.with_capacity<Seen>(content.assets.len())
     for i in 0u64..content.assets.len() {
-        assets.push(if asset_at[i] is .Some(k) && last.assets[k].source.is_same(content.assets[i].stamp) { last.assets[k].source } else { Seen {} })
+        assets.push(if asset_at[i] is .Some(k) && last.assets[k].source.is_same(content.assets[i].stamp) { last.assets[k].source.clone() } else { Seen {} })
     }
     for page in last.pages {
         // Removing it first lets another page take its place.
@@ -604,14 +604,14 @@ priv fn copy_asset(from: str, to: str, mut buf: std.bytes.Bytes) -> (Seen, Stamp
     let closed = try std.sys.Fs.close(move target)
     let digest = copied?
     closed?
-    (Seen { stamp: Stamp.of_source(st), at, digest }, Stamp.of_output(written?))
+    (Seen { stamp: Stamp.from_source(st), at, digest }, Stamp.from_output(written?))
 }
 
 /// Puts one document in the stage, unless the file in the output folder already has these bytes.
 priv fn stage_text(stage: str, old: OldSite, path: str, text: [u8], n: u64, mut folder: str) -> SiteFile
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let digest = bdocs.graph.Digest.from_bytes(text)
-    if old.files.get_cloned(path) is .Some(was) && was.digest == digest {
+    if old.files.get_view(path) is .Some(was) && was.digest == digest {
         return SiteFile { path: path.clone(), digest, stamp: was.stamp, place: .Kept }
     }
     let (target, place) = stage_place(stage, old, path, n, mut folder)?
@@ -622,13 +622,13 @@ priv fn stage_text(stage: str, old: OldSite, path: str, text: [u8], n: u64, mut 
 /// The same for an asset, which is only read when `seen` does not know its digest.
 priv fn stage_asset(stage: str, old: OldSite, path: str, real: str, n: u64, mut seen: Seen, mut folder: str, mut buf: std.bytes.Bytes) -> SiteFile
     needs { std.sys.Fs, std.sys.Clock } fails { PageError, std.sys.IoError } {
-    if old.files.get_cloned(path) is .Some(was) {
+    if old.files.get_view(path) is .Some(was) {
         if !seen.stamp.is_telling() {
             let at = std.sys.Clock.wall().ns
             let (fd, st) = open_regular(real, MAX_ASSET_BYTES)?
             let digest = try hash_open(fd, mut buf)
             std.sys.Fs.close_quiet(move fd)
-            seen = Seen { stamp: Stamp.of_source(st), at, digest: digest? }
+            seen = Seen { stamp: Stamp.from_source(st), at, digest: digest? }
         }
         if was.digest == seen.digest { return SiteFile { path: path.clone(), digest: was.digest, stamp: was.stamp, place: .Kept } }
     }
@@ -702,7 +702,7 @@ priv fn write_site(project: Project, mut site: Site, cache: Option<Cache>, stage
     for i in 0u64..site.pages.len() {
         let .Some(at) = site.plan.site.pages[i].address else { continue }
         // The graph knows what the last build wrote. This is what is there now.
-        if !has_job.contains(site.content.pages[i].path) && old.files.get_cloned(at.output_path) is .Some(was) && was.is_saved {
+        if !has_job.contains(site.content.pages[i].path) && old.files.get_view(at.output_path) is .Some(was) && was.is_saved {
             files.push(SiteFile { path: at.output_path.clone(), digest: was.digest, stamp: was.stamp, place: .Kept })
         } else {
             todo.push(i)
@@ -737,8 +737,9 @@ priv fn write_site(project: Project, mut site: Site, cache: Option<Cache>, stage
 }
 
 /// Saves what this build learned. It is all still true when the build failed later on.
-priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec<SavedOutput>, cache: Cache) -> Option<bdocs.core.Diagnostic>
-    needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec<SavedOutput>, cache: Cache, mut times: Timings) -> Option<bdocs.core.Diagnostic>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let begin = std.sys.Clock.now()
     let plan = site.plan
     if site.saved_plan.is_empty() {
         site.saved_plan = std.tasks.run_workers<PackedAt>(bdocs.site.PLAN_PARTS) { k => cache.append_value(plan.pack_part(k).view_of()) }
@@ -761,7 +762,9 @@ priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec
         pack: cache.number, pack_len, config: pack_digest(project.config), plan: site.saved_plan.clone(), parts: [],
     }
     let parts: Vec<StatePart> = [.Graph(site.graph.snapshot()), .Pages(pages), .Files { outputs, assets }]
-    if (try cache.save(move head, parts)) is .Err(err) { return .Some(cache_warning(project, err)) }
+    let saved = try cache.save(move head, parts)
+    times.cache += std.sys.Clock.now() - begin
+    if saved is .Err(err) { return .Some(cache_warning(project, err)) }
     .None
 }
 
@@ -805,16 +808,14 @@ priv fn update_site(project: Project, tool: str, cache: Option<Cache>, state: Op
         problems.truncate(before)
         fail bad_cache()
     }
-    let t1 = std.sys.Clock.now()
     if cache is .Some(c) {
         let outputs: Vec<SavedOutput> = if written is .Ok((files, _)) {
             [SavedOutput { path: f.path.clone(), stamp: f.stamp, digest: f.digest } for f in files]
         } else {
             last_outputs
         }
-        if save_site(project, tool, mut site, move outputs, c) is .Some(warning) { problems.push(warning) }
+        if save_site(project, tool, mut site, move outputs, c, mut times) is .Some(warning) { problems.push(warning) }
     }
-    times.cache += std.sys.Clock.now() - t1
     let (_, published) = written?
     let count = 0u64
     for page in site.plan.site.pages {

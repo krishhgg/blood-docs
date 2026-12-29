@@ -37,7 +37,6 @@ priv enum Place {
     Swap(u64),
 }
 
-@derive(Copy)
 priv struct OldFile {
     digest: bdocs.graph.Digest,
     stamp: Stamp,
@@ -254,7 +253,7 @@ priv fn write_file(path: str, bytes: [u8]) -> Stamp needs { std.sys.Fs } fails {
     if written is .Err(err) { fail std.sys.io(err.kind, path) }
     if closed is .Err(err) { fail std.sys.io(err.kind, path) }
     match st {
-        .Ok(found) => Stamp.of_output(found),
+        .Ok(found) => Stamp.from_output(found),
         .Err(err) => fail std.sys.io(err.kind, path),
     }
 }
@@ -331,11 +330,11 @@ priv fn switch_site(root: str, stage: str, old: OldSite, files: Vec<SiteFile>, f
     let list = std.path.join(root, LIST_NAME)
     let lines = ListText.new()
     for file in files {
-        if old.files.get_cloned(file.path) is .Some(was) && was.digest != file.digest { lines.add(file.path, was.digest) }
+        if old.files.get_view(file.path) is .Some(was) && was.digest != file.digest { lines.add(file.path, was.digest) }
         lines.add(file.path, file.digest)
     }
     for path in removed {
-        if old.files.get_cloned(path) is .Some(was) { lines.add(path, was.digest) }
+        if old.files.get_view(path) is .Some(was) { lines.add(path, was.digest) }
     }
     let both = std.path.join(stage, "both")
     let _ = write_file(both, lines.finish())?

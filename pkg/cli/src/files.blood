@@ -60,7 +60,7 @@ priv fn follow_link(root: Folder, folder: FoundFolder, path: str, real: str, mut
         return
     }
     match st.kind {
-        .File => out.files.push(FoundFile { path: path.clone(), real: target, stamp: Stamp.of_source(st) }),
+        .File => out.files.push(FoundFile { path: path.clone(), real: target, stamp: Stamp.from_source(st) }),
         .Dir => {
             let trail = folder.trail.clone()
             trail.push(folder.real.clone())
@@ -98,7 +98,7 @@ priv fn list_folder(root: Folder, folder: FoundFolder, is_content: bool, mut out
             .File => {
                 // A file that is gone again is reported when it is opened.
                 let stamp = if (try std.sys.Fs.lstat(real)) is .Ok(st) {
-                    if is_content { Stamp.of_source(st) } else { Stamp.of_output(st) }
+                    if is_content { Stamp.from_source(st) } else { Stamp.from_output(st) }
                 } else {
                     Stamp {}
                 }
@@ -189,5 +189,5 @@ priv fn read_source(path: str, limit: u64) -> (str, Stamp) needs { std.sys.Fs } 
     let text = try { bytes.into_str()? } catch {
         std.Malformed { at } => fail PageError { message: "invalid UTF-8 at byte $at" },
     }
-    (text, Stamp.of_source(st))
+    (text, Stamp.from_source(st))
 }

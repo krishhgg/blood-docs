@@ -156,7 +156,7 @@ test "after random edits, failures and kills a build equals a clean one, on disk
 }
 
 /// How many bytes of compiled pages the cache has taken so far.
-priv fn packed_bytes(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn packed_bytes(root: str) -> u64 needs { std.sys.Fs } {
     let .Some(state) = load_state("$root/p/.blood-docs/cache", "test") else { return 0u64 }
     state.head.pack_len
 }
@@ -175,29 +175,29 @@ test "only a changed page is read, compiled and written" {
         assert first.len() == 1u64
         let list = "$root/dist/$LIST_NAME"
         let home = std.sys.Fs.stat("$root/dist/index.html")?
-        let full = packed_bytes(root)?
+        let full = packed_bytes(root)
         assert full > 0u64
 
         // Nothing changed: the warning is printed again and no page is compiled.
         let (_, again) = build_with(root, "dist", .Some("test"))
         assert again == first
-        assert packed_bytes(root)? == full
+        assert packed_bytes(root) == full
 
         // Text changed: only that page is compiled, and other files are the same ones as before.
         put("$root/p/docs/other.md", "# Other\n\nmore\n")?
         let (_, third) = build_with(root, "dist", .Some("test"))
         assert third == first
-        let grown = packed_bytes(root)? - full
+        let grown = packed_bytes(root) - full
         assert grown > 0u64 && grown < full / 2u64
         assert std.sys.Fs.stat("$root/dist/index.html")?.inode == home.inode
         assert std.sys.Fs.read_text("$root/dist/other/index.html")?.contains("more")
 
         // A heading went away: the page that links to it is not compiled, but its link is checked.
-        let before = packed_bytes(root)?
+        let before = packed_bytes(root)
         put("$root/p/docs/guide.md", "# Guide\n\n## Changed\n")?
         let (_, fourth) = build_with(root, "dist", .Some("test"))
         assert fourth.len() == 2u64
-        assert packed_bytes(root)? - before < full / 2u64
+        assert packed_bytes(root) - before < full / 2u64
 
         // The file has its old size and time, but the system knows that it was written.
         let source = "$root/p/docs/other.md"
@@ -227,11 +227,11 @@ test "a change to any compile option compiles and writes every page again" {
         let seen = Set.new<str>()
         for line in ["math = true", "mermaid = true", "syntax_highlight = false", "line_numbers = true", "toc_max_depth = 2", "toc_min_depth = 3"] {
             put("/p/blood-docs.toml", "[markdown]\n$line\n")?
-            let before = packed_bytes("")?
+            let before = packed_bytes("")
             let (is_ok, _) = build_with("", "dist", .Some("test"))
             let (_, _, want) = clean_build("")?
             assert is_ok && tree("/dist")? == want
-            assert packed_bytes("")? > before
+            assert packed_bytes("") > before
             seen.insert(std.sys.Fs.read_text("/dist/index.html")?)
         }
         assert seen.len() >= 4u64

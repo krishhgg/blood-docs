@@ -147,7 +147,7 @@ pub fn Plan.pack_part(plan: Plan, k: u64) -> buf<u8> {
             nav: plan.nav.clone(), stylesheet: plan.stylesheet.clone(), issues: plan.issues.clone(),
             shells: plan.shells.clone(), shared: [b for b in plan.shared],
         }.pack(mut out),
-        _ => [PageSummary { heading_ids: [], links: [], ..page.clone() } for page in plan.summaries].pack(mut out),
+        _ => [page.outline() for page in plan.summaries].pack(mut out),
     }
     out
 }
@@ -197,10 +197,7 @@ pub fn Plan.from_parts(config: bdocs.core.SiteConfig, move parts: Vec<PlanPart>)
 /// so when nothing but its text, headings and links changed. Otherwise the answer is `false`, the
 /// plan is unchanged, and the site needs a new one.
 pub fn Plan.replace_page(mut plan: Plan, i: u64, move summary: PageSummary) -> bool {
-    let old = plan.summaries[i]
-    // Compares every field but these two, so that a field added later counts until proven harmless.
-    let rest = PageSummary { heading_ids: old.heading_ids.clone(), links: old.links.clone(), ..summary.clone() }
-    if rest != old { return false }
+    if summary.outline() != plan.summaries[i].outline() { return false }
     plan.summaries[i] = summary
     true
 }

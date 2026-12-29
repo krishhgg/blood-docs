@@ -35,6 +35,18 @@ pub struct PageSummary {
     pub blocker: Option<str> = .None,
 }
 
+/// Everything but the page's headings and links, which are all that can change without a change to
+/// any other page. Names every field, so that a new one cannot be left out by mistake.
+pub fn PageSummary.outline(page: PageSummary) -> PageSummary {
+    let PageSummary {
+        source_path, title, slug, sidebar_label, sidebar_position, badge, draft, hidden, heading_ids: _, links: _, blocker,
+    } = page
+    PageSummary {
+        source_path: source_path.clone(), title: title.clone(), slug: slug.clone(), sidebar_label: sidebar_label.clone(),
+        sidebar_position, badge: badge.clone(), draft, hidden, heading_ids: [], links: [], blocker: blocker.clone(),
+    }
+}
+
 priv fn non_blank(text: Option<str>) -> Option<str> {
     if text is .Some(t) && !t.trim().is_empty() {
         return .Some(t.trim())

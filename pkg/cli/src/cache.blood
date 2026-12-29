@@ -27,12 +27,12 @@ pub struct Stamp {
     inode_high: u64 = 0u64,
 }
 
-pub fn Stamp.of_source(st: std.sys.Stat) -> Stamp {
+pub fn Stamp.from_source(st: std.sys.Stat) -> Stamp {
     Stamp { len: st.len, modified: st.modified.ns, changed: st.changed.ns, inode: st.inode, inode_high: st.inode_hi }
 }
 
-pub fn Stamp.of_output(st: std.sys.Stat) -> Stamp {
-    Stamp { changed: 0i64, ..Stamp.of_source(st) }
+pub fn Stamp.from_output(st: std.sys.Stat) -> Stamp {
+    Stamp { changed: 0i64, ..Stamp.from_source(st) }
 }
 
 /// A disk without times or file numbers cannot show that a file changed.
@@ -43,7 +43,7 @@ pub fn Stamp.is_telling(stamp: Stamp) -> bool { stamp.modified != 0i64 && stamp.
 pub fn Stamp.is_fine(stamp: Stamp) -> bool { stamp.is_telling() && stamp.modified % 1_000_000_000i64 != 0i64 }
 
 /// A file from the content folder as it was when its digest was taken.
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Eq, Show, bind.Pack)
 pub struct Seen {
     stamp: Stamp = Stamp {},
     /// Wall time before the file was read.
@@ -266,7 +266,7 @@ priv fn tool_id() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let path = (try std.sys.Fs.resolve("/proc/self/exe")).ok() ?? std.sys.which(started_as, .BinaryOnly) ?? ""
     let file = (try std.sys.Fs.resolve(path)).ok() ?? ""
     if (try std.sys.Fs.lstat(file)) is .Ok(st) && st.kind is .File {
-        return .Some("${bdocs.core.version_banner()} ${Stamp.of_source(st)}")
+        return .Some("${bdocs.core.version_banner()} ${Stamp.from_source(st)}")
     }
     .None
 }
