@@ -30,6 +30,8 @@ const operand = `A|→operand A&→operand keyof →operand A<→type A.b<A,→t
   import("a").b<→type A[][→type`;
 const type = `${operand} |A|→operand &A&→operand (a:→type (a?:→type (...a:→type ({a}:→type ()=>→type new(a:→type new()=>→type <A →bound <A=→type <A>()=>→type A extends →operand A extends A?→type
   A extends A?A:→type A extends infer A extends →operand`;
+const signatures = `a:→type a?:→type readonly a:→type [a:string]:→type a(a:→type a():→type
+  a<A →bound (a:→type ():→type new(a:→type new():→type get a():→type set a(a:→type a:A,b:→type a?():→type`;
 const PLACES = {
   made: atom, callee, unary,
   assign: `${unary} a+→unary a< →unary a&&→unary a=>→body_of_arrow a=>{→list async a=>→body_of_arrow async()=>await →unary async()=>{→list (a=→assign async(a=→assign
@@ -38,18 +40,19 @@ const PLACES = {
     <A,B →bound <A,>(a:→type async<A,B=→type` : ''}`,
   body: simple,
   list: `${simple} a in →unary let{a=→assign let[→binding let{[→assign let a=→assign const{a:→binding {using a=→assign function a(→params function a(){→list
-    function*a(){yield*→assign async function a(){await →unary async function a(){for await(a of →assign class A{→member class A extends →callee`,
+    function*a(){yield*→assign async function a(){await →unary async function a(){for await(a of →assign class A{→member class A extends →callee
+    ${ts ? 'type A=→type type A<B →bound interface A{→signatures interface A<B →bound interface A extends B<→type let a:→type const{a}:→type try{}catch(a:→type function a<A →bound function a(a:→type function a():→type' : ''}`,
   member: `a(){→list a(→params get[→assign set a(→params async*a(){yield →assign [→assign a=→assign static{→list static a=→assign static async a(→params
     #a@=→assign #a@(){→list constructor(){→list`,
   child: !jsx ? '' : 'a {→assign <a>→child <b/><></>{"c"}<a>→child <a.b c={→assign <a b=<>→child',
   // A method is no pattern, but the parser only finds out after reading it.
   params: 'a=→assign {a=→assign {a:→binding [→binding ...[→binding {[→assign {a(→params',
   ...ts && {
-    operand, type,
+    operand, type, signatures,
     bound: 'extends →type extends A=→type ,A →bound',
     tuple: `${type} a:→type a?:→type ...→type ...a:→type A,→tuple`,
-    members: `a:→type a?:→type readonly a:→type [a:string]:→type [a in →type [a in A]:→type [a in A as →type -readonly[a in A]-?:→type a(a:→type a():→type
-      a<A →bound (a:→type ():→type new(a:→type new():→type get a():→type set a(a:→type a:A,b:→type a?():→type`,
+    // An interface has no mapped types.
+    members: `${signatures} [a in →type [a in A]:→type [a in A as →type -readonly[a in A]-?:→type`,
   },
   binding: '{a=→assign {a:→binding [→binding [,→binding [...→binding {...→binding {[→assign {a(→params',
 };
@@ -75,7 +78,7 @@ function way(from, to) {
 function write(path) {
   let n = 0;
   const [first] = path;
-  const start = { list: '', body: '', member: 'class A{', params: 'function a(', binding: 'let[', child: 'a=<a>', type: 'a as ', operand: 'a as A|', tuple: 'a as [', members: 'a as {', bound: 'a=<A,B ' }[first.from] ?? 'a=';
+  const start = { list: '', body: '', member: 'class A{', params: 'function a(', binding: 'let[', child: 'a=<a>', type: 'a as ', operand: 'a as A|', tuple: 'a as [', members: 'a as {', signatures: 'interface A{', bound: 'a=<A,B ' }[first.from] ?? 'a=';
   return start + path.map(s => s.open.replaceAll('@', () => n++)).join('');
 }
 
@@ -92,9 +95,12 @@ const inputs = [];
 for (const a of steps) {
   for (const b of after[a.to]) {
     const back = b.to === a.from ? [] : way(b.to, a.from);
-    const cycle = back ? [a, b, ...back] : way(b.to, b.to);
-    const path = Array(Math.ceil(DEEP / cycle.length)).fill(cycle).flat();
-    inputs.push({ name: `${a.open} ${b.open}`, expected: answerTo([a, b, ...cycle], cycle), src: write(back ? path : [a, b, ...path]) });
+    // Types never lead back to an expression, so there the rest repeats something inside a type.
+    const self = way(b.to, b.to);
+    const lead = back ? [] : [a, b, ...(self ? [] : way(b.to, 'type'))];
+    const cycle = back ? [a, b, ...back] : self ?? way('type', 'type');
+    const path = [...lead, ...Array(Math.ceil(DEEP / cycle.length)).fill(cycle).flat()];
+    inputs.push({ name: `${a.open} ${b.open}`, expected: answerTo(path, cycle), src: write(path) });
   }
 }
 const pairs = inputs.length;
