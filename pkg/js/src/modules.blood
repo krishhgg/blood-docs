@@ -3,7 +3,7 @@ namespace bdocs.js
 /// An export or import name: any identifier name, or a string without lone surrogates.
 priv fn parse_module_name(mut p: Parser) -> u64 fails { SyntaxError } {
     if p.token.kind != .String { return parse_property_name(mut p)? }
-    let id = leaf(mut p, .String)?
+    let id = parse_literal(mut p, .String)?
     if has_lone_surrogate(node_text(p, id)) { fail syntax_error(node_start(p, id), "A module name cannot hold half a surrogate pair") }
     id
 }
@@ -24,7 +24,7 @@ priv fn has_lone_surrogate(raw: [u8]) -> bool {
 /// `from "module" with { type: "json" };`, added to `list`. Returns the statement's flags.
 priv fn add_source(mut p: Parser, mut list: Children) -> u16 fails { SyntaxError } {
     if p.token.kind != .String { fail expected(p, "a module name in quotes") }
-    add(mut p, mut list, leaf(mut p, .String)?)
+    add(mut p, mut list, parse_literal(mut p, .String)?)
     let start = p.token.start
     if eat_word(mut p, .With)? {
         expect(mut p, .LBrace, "{")?
@@ -33,12 +33,12 @@ priv fn add_source(mut p: Parser, mut list: Children) -> u16 fails { SyntaxError
         while p.token.kind != .RBrace {
             let at = p.token.start
             let pair = Children {}
-            let key = if p.token.kind == .String { leaf(mut p, .String)? } else { parse_property_name(mut p)? }
+            let key = if p.token.kind == .String { parse_literal(mut p, .String)? } else { parse_property_name(mut p)? }
             names.push(NameEntry { name: key_name(p, key), at })
             add(mut p, mut pair, key)
             expect(mut p, .Colon, ":")?
             if p.token.kind != .String { fail expected(p, "a string") }
-            add(mut p, mut pair, leaf(mut p, .String)?)
+            add(mut p, mut pair, parse_literal(mut p, .String)?)
             add(mut p, mut parts, finish(mut p, .Attribute, at, pair, 0u16))
             if p.token.kind != .RBrace { expect(mut p, .Comma, ",` or `}")? }
         }

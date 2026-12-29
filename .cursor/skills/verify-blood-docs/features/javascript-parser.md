@@ -47,7 +47,7 @@ export NODE_MODULES="$SCRATCH/npm/node_modules"
 ```
 
 - `js-test262` compares each verdict with what the test expects and each tree with Acorn's: node kinds, operators, flags, ranges and order. `wronglyRejected`, `wronglyAccepted` and `differentTree` must be 0. `outOfScope` counts the rows of the table above.
-- `js-fuzz` parses random programs and broken versions of them. A failure prints its seed. `node fuzz.mjs <driver> <seed> 1` repeats it. V8 decides when only Acorn disagrees, and `acornAlone` counts those programs. Every tree is also damaged once to prove that the comparison notices, so `damageMissed` must be 0.
+- `js-fuzz` parses random programs and broken versions of them. One program in four is short and holds one awkward construct, such as an escaped key or a function inside a parameter default, so that no other error hides it. A failure prints its seed. `node fuzz.mjs <driver> <seed> 1` repeats it. V8 decides when only Acorn disagrees, and `acornAlone` counts those programs. Every tree is also damaged once to prove that the comparison notices, so `damageMissed` must be 0.
 - `js-hostile` nests 38 constructs up to 100,000 deep, on the main thread and on worker tasks, and doubles 29 long inputs. A crash, or a doubling that takes over three times as long, fails.
 
 ## Gotchas

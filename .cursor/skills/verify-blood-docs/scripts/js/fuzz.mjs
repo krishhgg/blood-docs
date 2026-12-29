@@ -68,7 +68,12 @@ const result = await sharded(import.meta, check);
 if (result) {
   console.log(JSON.stringify(result.counts));
   result.problems.sort((a, b) => a.src.length - b.src.length);
-  for (const p of result.problems.slice(0, 40)) {
+  // Shows the shortest three programs for each kind of mismatch.
+  const shown = {};
+  for (const p of result.problems) {
+    const kind = p.found.replace(/\d+/g, '').replace(/`[^`]*`/g, '');
+    shown[kind] = (shown[kind] ?? 0) + 1;
+    if (shown[kind] > 3) continue;
     console.log(`seed ${p.seed} ${p.mode}${p.mutated ? ' mutated' : ''}: ${p.found}\n    ${JSON.stringify(p.src).slice(0, 400)}`);
   }
   if (result.counts.mismatches + result.counts.damageMissed) process.exitCode = 1;
