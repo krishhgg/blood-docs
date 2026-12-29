@@ -66,7 +66,7 @@ priv fn postings_room(sizes: SavedSizes, results: u64) -> u64 {
 /// Sizes are stored in units of this many bytes, rounded up, so that they take about a byte each.
 priv const SIZE_UNIT: u64 = 64u64
 
-/// The bytes of `payload` once a server compresses it, rounded up to units. Servers use zlib, commonly
+/// The bytes of a postings or page file once a server compresses it, rounded up to units. Servers use zlib, commonly
 /// at level 6. In the indexes measured, files that
 /// `GZIP_LEVEL` makes were at most 2.3% smaller than those, so add 2.5%. The checksum behind the payload
 /// isn't known yet. Its four bytes don't compress and cost at most eight.
@@ -334,9 +334,10 @@ priv fn finish_save(move laid: Layout, move sizes: Vec<u32>) -> SavedIndex {
     let build = std.hash.crc32(out.view_of())
 
     // The root file holds its own size, so measure it with a zero there. Filling that in changes the
-    // size and checksum fields, which `SIZE_UNIT` more than covers.
-    let scratch = std.compress.deflate.CompressScratch.new()
-    let units = size_units(frame_root(build, 0u32, root.view_of()).view_of(), mut scratch, mut []) + 1u32
+    // size and checksum fields, which one more unit covers. Level 9 makes some root files up to 0.4%
+    // larger than level 6, so add 0.5%.
+    let n = zlib_size(frame_root(build, 0u32, root.view_of()).view_of())
+    let units = ((n + n / 200u64 + SIZE_UNIT - 1u64) / SIZE_UNIT + 1u64).to_u32()
     saved.root = units.to_u64() * SIZE_UNIT
     let files: Vec<SavedFile> = [SavedFile { name: ROOT_FILE, bytes: frame_root(build, units, root.view_of()) }]
     for i in 0u64..postings.len() { files.push(end_file(file_name("p", i, build), postings[i].view_of())) }
