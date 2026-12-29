@@ -1,5 +1,5 @@
 // Compares bdocs.js with Acorn on random programs. Prints the seed of every mismatch. V8 settles
-// programs that only one of them accepts. Where it sides with bdocs.js, `acornAlone` counts them.
+// programs that only one of them accepts, or Babel those with `using`. Where it sides with bdocs.js, `acornAlone` counts them.
 // Every tree is then damaged once, to prove that the comparison notices.
 // Usage: node fuzz.mjs <driver> [first seed] [seeds]
 // Each seed gives four inputs: a program as a module and as a script, and a mutation of each.
@@ -12,11 +12,14 @@ import { sharded } from './shards.mjs';
 import { damage, difference, shape } from './shape.mjs';
 import { uncheckedBy } from './unchecked.mjs';
 
-const acorn = createRequire(path.resolve(process.env.NODE_MODULES, 'x.js'))('acorn');
+const require = createRequire(path.resolve(process.env.NODE_MODULES, 'x.js'));
+const acorn = require('acorn');
+const babel = require('@babel/parser');
 const [binary, first = '1', seeds = '20000'] = process.argv.slice(2);
 
-function inV8({ mode, src }) {
+function inReference({ mode, src }) {
   try {
+    if (/\busing\b/.test(src)) return !!babel.parse(src, { sourceType: mode === 'm' ? 'module' : 'script' });
     return !!(mode === 'm' ? new vm.SourceTextModule(src) : new vm.Script(src));
   } catch {
     return false;
@@ -54,7 +57,7 @@ function check(index, total) {
       }
     }
     else if (accepted && uncheckedBy(error)) return counts.unchecked++;
-    else if (accepted !== !!ast && accepted === inV8(input)) return counts.acornAlone++;
+    else if (accepted !== !!ast && accepted === inReference(input)) return counts.acornAlone++;
     else if (accepted !== !!ast) found = `ours: ${accepted ? 'accepted' : line} | acorn: ${error ?? 'accepted'}`;
     if (found) {
       counts.mismatches++;

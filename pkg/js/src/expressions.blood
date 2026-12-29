@@ -112,7 +112,7 @@ priv fn parse_yield(mut p: Parser) -> u64 fails { SyntaxError } {
     let list = Children {}
     let ends = p.token.newline || p.token.kind is .RParen | .RBracket | .RBrace | .Comma | .Semicolon | .Colon | .Eof | .In
     if ends {
-        add(mut p, mut list, absent(mut p))
+        add(mut p, mut list, absent_at(mut p, p.last_end))
     } else {
         if eat(mut p, .Star)? { flags = FLAG_DELEGATE }
         add(mut p, mut list, parse_assign(mut p)?)
@@ -193,7 +193,6 @@ priv fn parse_unary_inner(mut p: Parser) -> u64 fails { SyntaxError } {
         return finish(mut p, .Await, start, list, 0u16)
     }
     if op is .Plus | .Minus | .Bang | .Tilde | .Typeof | .Void | .Delete | .PlusPlus | .MinusMinus {
-        if p.token.escaped { fail unexpected(p) }
         advance(mut p)?
         let operand = parse_operand(mut p)?
         let update = op is .PlusPlus | .MinusMinus
@@ -442,7 +441,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
     let t = p.token
     match t.kind {
         .Number | .BigInt | .String => {
-            parse_literal(mut p, match t.kind { .Number => .Number, .BigInt => .BigInt, _ => .String })?
+            parse_literal(mut p)?
         },
         .LParen => parse_paren(mut p)?,
         .LBracket => parse_array(mut p)?,
@@ -470,9 +469,10 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
 }
 
 /// Reads a string or number. Every place that takes one comes through here.
-priv fn parse_literal(mut p: Parser, kind: NodeKind) -> u64 fails { SyntaxError } {
+/// A string or number.
+priv fn parse_literal(mut p: Parser) -> u64 fails { SyntaxError } {
     if p.token.octal && p.ctx.strict { fail syntax_error(p.token.start, "Strict code does not allow octal escapes or numbers") }
-    leaf(mut p, kind)?
+    leaf(mut p, match p.token.kind { .Number => .Number, .BigInt => .BigInt, _ => .String })?
 }
 
 /// A name, `async function`, or an arrow function whose single parameter has no parentheses.
@@ -604,7 +604,7 @@ priv fn parse_import_expression(mut p: Parser, calls: bool) -> u64 fails { Synta
             if !p.module { fail syntax_error(start, "`import.meta` is only valid in a module") }
             return leaf_from(mut p, .ImportMeta, start)?
         }
-        if !eat_word(mut p, .Defer)? { fail expected(p, "`import.meta`") }
+        if !eat_word(mut p, .Defer)? { fail expected(p, "`meta` or `defer`") }
         flags = FLAG_DEFER
     }
     if p.token.kind != .LParen || !calls { fail unexpected(p) }
@@ -625,7 +625,7 @@ priv fn parse_import_expression(mut p: Parser, calls: bool) -> u64 fails { Synta
 /// Reads a property or member key.
 priv fn parse_key(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
-    if p.token.kind is .String | .Number | .BigInt { return parse_atom(mut p)? }
+    if p.token.kind is .String | .Number | .BigInt { return parse_literal(mut p)? }
     if !eat(mut p, .LBracket)? { return parse_property_name(mut p)? }
     let no_in = allow_in(mut p)
     let list = Children {}
@@ -741,48 +741,59 @@ priv fn check_simple_target(p: Parser, target: u64) fails { SyntaxError } {
 
 /// Rewrites an expression in place as the pattern it spells. `binding` allows only names at the
 /// leaves, as declarations and parameters do.
-priv fn to_pattern(mut p: Parser, id: u64, binding: bool) fails { SyntaxError } {
-    let node = p.nodes[id]
-    let child = first_child(p, id)
-    match node.kind {
-        .Ident => check_target_name(p, id, false)?,
-        .Member | .Index | .Paren => {
-            if binding { fail invalid_target(p, id) }
-            check_simple_target(p, id)?
-        },
-        .Array | .ArrayPattern => {
-            p.nodes[id].kind = .ArrayPattern
-            while child != 0u64 {
-                if p.nodes[child].kind != .Absent { to_pattern(mut p, child, binding)? }
-                child = next_sibling(p, child)
-            }
-        },
-        .Object | .ObjectPattern => {
-            p.nodes[id].kind = .ObjectPattern
-            while child != 0u64 {
-                to_pattern(mut p, child, binding)?
-                if p.nodes[child].kind == .Rest && p.nodes[first_child(p, child)].kind is .ArrayPattern | .ObjectPattern {
-                    fail invalid_target(p, first_child(p, child))
+priv fn to_pattern(mut p: Parser, at: u64, binding: bool) fails { SyntaxError } {
+    // Reading each nested literal took at least one level too, so this never refuses more.
+    enter(mut p)?
+    let id = at
+    loop {
+        let node = p.nodes[id]
+        let child = first_child(p, id)
+        match node.kind {
+            .Ident => check_target_name(p, id, false)?,
+            .Member | .Index | .Paren => {
+                if binding { fail invalid_target(p, id) }
+                check_simple_target(p, id)?
+            },
+            .Array | .ArrayPattern => {
+                p.nodes[id].kind = .ArrayPattern
+                while child != 0u64 {
+                    if p.nodes[child].kind != .Absent { to_pattern(mut p, child, binding)? }
+                    child = next_sibling(p, child)
                 }
-                child = next_sibling(p, child)
-            }
-        },
-        .Property => to_pattern(mut p, if node.has(FLAG_SHORTHAND) { child } else { next_sibling(p, child) }, binding)?,
-        .Spread | .Rest => {
-            if node.has(FLAG_TRAILING_COMMA) { fail syntax_error(node.end.to_u64(), "A rest element must come last, with no comma after it") }
-            if p.nodes[child].kind == .Assign { fail syntax_error(node_start(p, child), "A rest element cannot have a default") }
-            p.nodes[id].kind = .Rest
-            to_pattern(mut p, child, binding)?
-        },
-        .Assign | .AssignPattern => {
-            if node.kind == .Assign && node.op != .Eq { fail invalid_target(p, id) }
-            p.nodes[id].kind = .AssignPattern
-            p.nodes[id].op = .None
-            // The left side of `=` is a pattern already, but it may hold members.
-            if binding || node.kind == .AssignPattern { to_pattern(mut p, child, binding)? }
-        },
-        _ => fail invalid_target(p, id),
+            },
+            .Object | .ObjectPattern => {
+                p.nodes[id].kind = .ObjectPattern
+                while child != 0u64 {
+                    to_pattern(mut p, child, binding)?
+                    if p.nodes[child].kind == .Rest && p.nodes[first_child(p, child)].kind is .ArrayPattern | .ObjectPattern {
+                        fail invalid_target(p, first_child(p, child))
+                    }
+                    child = next_sibling(p, child)
+                }
+            },
+            .Property => {
+                id = if node.has(FLAG_SHORTHAND) { child } else { next_sibling(p, child) }
+                continue
+            },
+            .Spread | .Rest => {
+                if node.has(FLAG_TRAILING_COMMA) { fail syntax_error(node.end.to_u64(), "A rest element must come last, with no comma after it") }
+                if p.nodes[child].kind == .Assign { fail syntax_error(node_start(p, child), "A rest element cannot have a default") }
+                p.nodes[id].kind = .Rest
+                id = child
+                continue
+            },
+            .Assign | .AssignPattern => {
+                if node.kind == .Assign && node.op != .Eq { fail invalid_target(p, id) }
+                p.nodes[id].kind = .AssignPattern
+                p.nodes[id].op = .None
+                // The left side of `=` is a pattern already, but it may hold members.
+                if binding || node.kind == .AssignPattern { id = child; continue }
+            },
+            _ => fail invalid_target(p, id),
+        }
+        break
     }
+    p.depth -= 1u64
 }
 
 /// Reads a name or destructuring pattern that declares its names.
