@@ -54,8 +54,7 @@ priv fn page_problem(corpus: Corpus, document: str, i: u64) -> Option<str> {
 /// Everything after the article.
 priv fn page_end(corpus: Corpus, i: u64) -> str {
     let pager = "<nav class=\"bdocs-pager\" aria-label=\"Previous and next\">${neighbour(corpus, corpus.prev[i], "prev", "Previous")}${neighbour(corpus, corpus.next[i], "next", "Next")}</nav>\n"
-    let path = page_path(i).replace("été", "%C3%A9t%C3%A9").replace("配信", "%E9%85%8D%E4%BF%A1")
-    let footer = "<footer class=\"bdocs-foot\"><a href=\"$EDIT_BASE/$path\">Edit this page</a></footer>\n"
+    let footer = "<footer class=\"bdocs-foot\"><a href=\"$EDIT_BASE/${encoded(page_path(i))}\">Edit this page</a></footer>\n"
     "</article>\n$pager</main>\n$footer</div></body></html>\n"
 }
 
@@ -194,30 +193,62 @@ priv struct WantedLink {
     priv text: str,
     priv target: str,
     priv kind: bdocs.compiler.LinkKind,
+    /// The path it stands for, from the root and without `.md`. A link on the same page or to
+    /// another site has none.
+    priv route: Option<str> = .None,
     /// The name of its reference, or nothing when the target stands beside the text.
     priv reference: Option<str> = .None,
+}
+
+/// The route of a page's file, which a slug does not change.
+priv fn file_route(i: u64) -> str {
+    let folder = "/${page_folder(i)}"
+    encoded(if slot_of(i) != 0u64 { "$folder${page_stem(i)}" } else if i == 0u64 { "/" } else { folder[0u64..folder.len() - 1u64].clone() })
 }
 
 /// Every link and image of a page, in order.
 priv fn wanted_links(corpus: Corpus, i: u64) -> Vec<WantedLink> {
     let total = corpus.titles.len()
     let out = [
-        WantedLink { text: "a page nearby", target: "${relative_nearby(i)}#step-1", kind: .InternalPage },
+        WantedLink { text: "a page nearby", target: "${relative_nearby(i)}#step-1", kind: .InternalPage, route: .Some(file_route(nearby(i))) },
         WantedLink { text: "the first step", target: "#step-1", kind: .Anchor },
         WantedLink { text: "the format", target: "https://example.com/format", kind: .External },
     ]
-    if has_image(i) { out.push(WantedLink { text: "Flow of records", target: "/img/flow-${i % IMAGES}.svg", kind: .Asset }) }
+    if has_image(i) {
+        let image = "/img/flow-${i % IMAGES}.svg"
+        out.push(WantedLink { text: "Flow of records", target: image.clone(), kind: .Asset, route: .Some(image) })
+    }
     for n in 1u64..corpus.sections[i] + 1u64 {
+        let to = distant(i, n, total)
+        let address = encoded(published_folder(to))
+        let bare = if to == 0u64 { "/" } else { address[0u64..address.len() - 1u64].clone() }
         out.push(WantedLink {
-            text: "page ${distant(i, n, total)}", target: section_target(i, n, total), kind: .InternalPage,
+            text: "page $to", target: section_target(i, n, total), kind: .InternalPage,
+            route: .Some(if n % 3u64 == 2u64 { bare } else { file_route(to) }),
             reference: if n % 3u64 == 2u64 { .Some("far-$n") } else { .None },
         })
-        if block_of(i, n) == .List { out.push(WantedLink { text: "compare", target: list_target(i, n, total), kind: .InternalPage }) }
+        if block_of(i, n) == .List { out.push(WantedLink { text: "compare", target: list_target(i, n, total), kind: .InternalPage, route: .Some(file_route(distant(i, n + 1u64, total))) }) }
     }
     out
 }
 
-/// What is wrong with what the compiler and the summary say about a page, or nothing.
+/// The table of contents: sections, with the heading of a list below its own.
+priv fn wanted_toc(headings: [(u64, str, str)]) -> Vec<bdocs.compiler.TocEntry> {
+    let out: Vec<bdocs.compiler.TocEntry> = []
+    for heading in headings {
+        let (level, id, text) = heading
+        let entry = bdocs.compiler.TocEntry { level, id: id.clone(), text: text.clone() }
+        if level == 2u64 { out.push(entry) } else { out[out.len() - 1u64].children.push(entry) }
+    }
+    out
+}
+
+/// The hash of the options that [[compile_options]] gives. A saved page is reused only while it
+/// stays the same. After a change to the options or the compiler's version, write the new one here.
+priv const OPTIONS_HASH: str = "ac66ba5d9c2d06a3"
+
+/// What is wrong with what the compiler and the summary say about a page, or nothing. This looks
+/// at every field of both. Hashes come from the standard library and not from `bdocs.core`.
 priv fn compiled_problem(corpus: Corpus, i: u64, page: bdocs.compiler.CompiledPage, summary: bdocs.site.PageSummary) -> Option<str> {
     let source = corpus.sources[i]
     let matter = bdocs.core.Frontmatter {
@@ -225,15 +256,21 @@ priv fn compiled_problem(corpus: Corpus, i: u64, page: bdocs.compiler.CompiledPa
         slug: if has_slug(i) { .Some("/short/$i") } else { .None },
         sidebar_position: if slot_of(i) != 0u64 { .Some((folder_size(i) - slot_of(i)).to_i64()) } else { .None },
     }
-    if page.source_path != page_path(i) || page.frontmatter != matter { return .Some("wrong path or frontmatter") }
+    if page.source_path != page_path(i) || page.dialect != .Markdown || page.frontmatter != matter { return .Some("wrong path or frontmatter") }
     if !source[page.body_offset..source.len()].starts_with("Read [a page nearby]") { return .Some("the text starts at the wrong place") }
     if !page.diagnostics.is_empty() || page.links_truncated || page.requires_js || page.script_policy != .NoScripts { return .Some("the compiler complains") }
     let article = article_html(corpus, i, false)
     if difference(page.html, article) is .Some(text) { return .Some("compiled HTML, $text") }
     if difference(page.plain_text, visible_text(article)) is .Some(text) { return .Some("plain text, $text") }
+    let source_hash = std.hash.fnv1a(source)
+    let output_hash = std.hash.fnv1a(article)
+    if page.source_hash.value != source_hash { return .Some("wrong hash of the source") }
+    if page.output_hash.value != output_hash { return .Some("wrong hash of the compiled HTML") }
+    if std.text.fmt_hex_u64(page.options_hash.value, 16u64) != OPTIONS_HASH { return .Some("the options have the hash ${std.text.fmt_hex_u64(page.options_hash.value, 16u64)}, expected $OPTIONS_HASH") }
 
     let headings = wanted_headings(corpus, i)
-    if page.headings.len() != headings.len() || summary.heading_ids.len() != headings.len() { return .Some("wrong number of headings") }
+    if page.headings.len() != headings.len() { return .Some("wrong number of headings") }
+    if page.toc != wanted_toc(headings.view_of()) { return .Some("wrong table of contents") }
     for k in 0u64..headings.len() {
         let (level, id, text) = headings[k]
         let found = page.headings[k]
@@ -242,18 +279,45 @@ priv fn compiled_problem(corpus: Corpus, i: u64, page: bdocs.compiler.CompiledPa
     }
 
     let links = wanted_links(corpus, i)
-    if page.links.len() != links.len() || summary.links.len() + 1u64 != links.len() { return .Some("wrong number of links") }
+    if page.links.len() != links.len() { return .Some("wrong number of links") }
+    let internal: Vec<bdocs.site.PageLink> = []
     for k in 0u64..links.len() {
+        let wanted = links[k]
         let link = page.links[k]
-        let in_html = page.html[link.html_start..page.html.len()].starts_with("${links[k].target}\"")
-        if link.target != links[k].target || link.text != links[k].text || link.kind != links[k].kind || link.is_image != (link.kind == .Asset) || !in_html {
+        let in_html = page.html[link.html_start..page.html.len()].starts_with("${wanted.target}\"")
+        let anchor: Option<str> = if wanted.target.ends_with("#step-1") { .Some("step-1") } else { .None }
+        let route: Option<str> = if link.resolved_route is .Some(r) { .Some(r.path.clone()) } else { .None }
+        if link.target != wanted.target || link.text != wanted.text || link.kind != wanted.kind || link.is_image != (wanted.kind == .Asset) || !in_html
+            || link.anchor != anchor || route != wanted.route || !in_block(source, link.span, "[${wanted.text}]") {
             return .Some("wrong link '${link.target}'")
         }
+        if wanted.kind != .External {
+            internal.push(bdocs.site.PageLink { target: wanted.target.clone(), kind: wanted.kind, is_image: link.is_image, route, anchor, span: link.span })
+        }
     }
-    let files = [file.path.clone() for file in page.dependencies]
-    let wanted: Vec<str> = if has_image(i) { ["img/flow-${i % IMAGES}.svg"] } else { [] }
-    if files != wanted { return .Some("wrong dependencies") }
+    if page.dependencies.len() != (if has_image(i) { 1u64 } else { 0u64 }) { return .Some("wrong number of dependencies") }
+    for file in page.dependencies {
+        if file.path != "img/flow-${i % IMAGES}.svg" || file.kind != .Asset || !in_block(source, file.span, "![") { return .Some("wrong dependency") }
+    }
+
+    let ids = [id.clone() for (_, id, _) in headings]
+    ids.sort()
+    let both = std.bytes.Bytes.new()
+    both.push_u64_le(source_hash)
+    both.push_u64_le(output_hash)
+    let wanted = bdocs.site.PageSummary {
+        source_path: page_path(i), title: corpus.titles[i].clone(), slug: matter.slug.clone(), sidebar_position: matter.sidebar_position,
+        heading_ids: ids, links: internal, fingerprint: bdocs.core.ContentHash { value: std.hash.fnv1a(both.view_of()) },
+        sidebar_label: .None, badge: .None, draft: false, hidden: false, blocker: .None,
+    }
+    if summary != wanted { return .Some("wrong summary") }
     .None
+}
+
+/// Whether a span is one paragraph of the source and has this text in it.
+priv fn in_block(source: str, span: bdocs.compiler.SourceSpan, text: str) -> bool {
+    let block = span.slice_of(source) ?? ""
+    block.contains(text) && !block.trim().contains("\n\n")
 }
 
 /// The name of the default theme's stylesheet, which holds the hash of its contents. After a change

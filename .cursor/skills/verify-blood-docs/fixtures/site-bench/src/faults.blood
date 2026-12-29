@@ -27,9 +27,11 @@ priv fn list_difference(found: [str], wanted: [str]) -> Option<str> {
 }
 
 /// Page `i` with every link and image pointing at something that is not there. The external link
-/// stays, because nobody follows it.
+/// stays, because nobody follows it. A new paragraph has the same broken link twice, and then a link
+/// that works because `%65` is an `e`.
 priv fn broken_source(corpus: Corpus, i: u64) -> str {
-    corpus.sources[i].replace("#step-1)", "#gone-1)").replace(".md)", "-gone.md)").replace(".svg)", "-gone.svg)").replace("]: /", "]: /gone/")
+    let source = corpus.sources[i].replace("#step-1)", "#gone-1)").replace(".md)", "-gone.md)").replace(".svg)", "-gone.svg)").replace("]: /", "]: /gone/")
+    "$source\n[Once](/no-gone.md), [twice](/no-gone.md) and [well](#st%65p-1).\n"
 }
 
 /// Columns count characters and not bytes.
@@ -44,6 +46,7 @@ priv fn characters(text: view str) -> u64 {
 priv fn broken_links(corpus: Corpus, i: u64, source: str) -> Vec<str> {
     let out: Vec<str> = []
     let links = wanted_links(corpus, i)
+    for text in ["Once", "twice"] { links.push(WantedLink { text: text.clone(), target: "/no.md", kind: .InternalPage }) }
     let k = 0u64
     let number = 0u64
     for line in source.split("\n") {
@@ -197,87 +200,114 @@ priv fn check_own_keys(mut corpus: Corpus, build: Build, hashes: Vec<bdocs.core.
     flip_outlines(mut corpus)
 }
 
-/// A change to one page or file that other pages show.
+/// A change that other pages show.
 @derive(Copy, Eq)
 priv enum Change { Title, Address, Order, Image, EditLink }
 
-/// Makes one change at a time and looks at pages which show it but whose own source is the same.
-/// When their HTML changes, their keys must too. A site of 1,000 pages tries every page. A larger
-/// one tries fewer, spread over the site, because each try plans the whole site again.
-priv fn check_shared_keys(corpus: Corpus, build: Build, workers: u64, mut problems: Vec<str>) needs { std.tasks.Tasks } {
+/// Makes one change at a time and looks for pages that show it but kept their key. For every kind of
+/// change, pages at the start, in the middle and at the end are tried against the whole site. Then a
+/// site of 1,000 pages tries every page, and a larger one 100 or fewer spread over the site, each
+/// against a few pages that show it, because each try plans the whole site again.
+///
+/// Today every key changes with each of these, so most keys change for nothing. That costs time but
+/// leaves no page out of date, so it is counted and not a mistake. Returns the counts as text.
+priv fn check_shared_keys(corpus: Corpus, build: Build, hashes: [bdocs.core.ContentHash], workers: u64, mut problems: Vec<str>) -> str needs { std.tasks.Tasks } {
     let total = corpus.sources.len()
+    let middle = total / 2u64
+    // The change, its page or image, and whether to look at the whole site.
+    let tries: Vec<(Change, u64, bool)> = [(.EditLink, 0u64, true)]
+    for n in [5u64, 105u64, IMAGES - 5u64] { tries.push((.Image, n, true)) }
+    // Among these are the landing page of a topic and of an area, and pages with a slug.
+    for i in [0u64, 1u64, TOPIC_PAGES, middle, middle + 1u64, middle + 7u64, total - 1u64] { push_page(mut tries, i, true) }
     let step = (total / SIZE_CYCLE) * (total / SIZE_CYCLE)
-    let tries: Vec<(Change, u64)> = [(.EditLink, 0u64)]
     let from = 0u64
     while from < total {
         let i = from + from / step % step
-        if i < total {
-            tries.push((.Title, i))
-            tries.push((.Address, i))
-            // The home page comes first wherever it asks to be.
-            if i != 0u64 { tries.push((.Order, i)) }
-        }
+        if i < total { push_page(mut tries, i, false) }
         from += step
     }
     for n in 0u64..IMAGES {
-        if has_image(n) { tries.push((.Image, n)) }
+        if has_image(n) { tries.push((.Image, n, false)) }
     }
-    let parts = std.tasks.run_workers<Vec<str>>(workers) { w =>
+    // For each page, one that links to it from anywhere.
+    let linked_from = [i for i in 0u64..total]
+    for i in 0u64..total {
+        for n in 1u64..corpus.sections[i] + 1u64 { linked_from[distant(i, n, total)] = i }
+    }
+    let parts = std.tasks.run_workers<(Vec<str>, Vec<(Change, u64, u64)>)>(workers) { w =>
         let wrong: Vec<str> = []
+        let counts: Vec<(Change, u64, u64)> = []
         let summaries = build.plan.summaries.clone()
         let out = html.Buffer.new()
         for k in 0u64..tries.len() {
             if k % workers != w { continue }
-            let (change, i) = tries[k]
+            let (change, i, whole) = tries[k]
             let config = corpus.config.clone()
             let images = corpus.images.clone()
             let kept = summaries[i].clone()
-            let shown_on: Vec<u64> = []
             match change {
-                .EditLink => {
-                    config.nav.edit_link_base = .Some("https://example.com/other")
-                    shown_on.push(i)
-                },
-                .Image => {
-                    images[i] = "img/moved.svg"
-                    shown_on.push(i)
-                },
+                .EditLink => { config.nav.edit_link_base = .Some("https://example.com/other") },
+                .Image => { images[i] = "img/moved.svg" },
                 .Title => { summaries[i].title = "Another title" },
                 .Address => { summaries[i].slug = .Some("/moved/$i") },
                 // The first entry of a folder becomes the last, and any other the first.
                 .Order => { summaries[i].sidebar_position = .Some(if slot_of(i) + 1u64 == folder_size(i) { 100_000i64 } else { -1i64 }) },
             }
-            if change is .Title | .Address | .Order {
-                if corpus.prev[i] is .Some(page) { shown_on.push(page) }
-                if corpus.next[i] is .Some(page) { shown_on.push(page) }
-            }
+            let looked_at: Vec<u64> = if whole { [page for page in 0u64..total] } else { [i, nearby(i), linked_from[i]] }
+            if !whole && corpus.prev[i] is .Some(page) { looked_at.push(page) }
+            if !whole && corpus.next[i] is .Some(page) { looked_at.push(page) }
             let plan = bdocs.site.Plan.new(config, move summaries, images.view_of())
-            let changed = false
-            for page in shown_on {
-                build.plan.render_page(page, build.pages[page], mut out)
-                let before = out.to_str()
+            let changed = 0u64
+            let new_keys = 0u64
+            for page in looked_at {
+                let new_key = plan.page_key(page) != build.keys[page]
+                if new_key { new_keys += 1u64 }
                 plan.render_page(page, build.pages[page], mut out)
-                if out.to_str() == before { continue }
-                changed = true
-                if plan.page_key(page) == build.keys[page] { wrong.push("page $page changed with ${change_name(change)} $i but kept its key") }
+                if bdocs.core.ContentHash.from_str(out.to_str()) == hashes[page] { continue }
+                changed += 1u64
+                if !new_key { wrong.push("page $page changed with ${change_name(change)} $i but kept its key") }
             }
-            if !changed { wrong.push("no page shows ${change_name(change)} $i") }
+            if changed == 0u64 { wrong.push("no page shows ${change_name(change)} $i") }
+            if whole { counts.push((change, new_keys, changed)) }
             summaries = std.mem.take(mut plan.summaries)
             summaries[i] = kept
         }
-        wrong
+        (wrong, counts)
     }
-    for wrong in parts {
-        for text in wrong { problems.push(text.clone()) }
+    let text = std.text.Builder.new()
+    for kind in [Change.Title, Change.Address, Change.Order, Change.Image, Change.EditLink] {
+        let new_keys = 0u64
+        let changed = 0u64
+        let count = 0u64
+        for (_, counts) in parts {
+            for (change, some, few) in counts {
+                if change != kind { continue }
+                new_keys += some
+                changed += few
+                count += 1u64
+            }
+        }
+        text.push_str("  ${change_name(kind)}, tries: $count, new keys: $new_keys, changed pages: $changed\n")
     }
+    for (wrong, _) in parts {
+        for line in wrong { problems.push(line.clone()) }
+    }
+    text.finish()
+}
+
+priv fn push_page(mut tries: Vec<(Change, u64, bool)>, i: u64, whole: bool) {
+    tries.push((.Title, i, whole))
+    tries.push((.Address, i, whole))
+    // The home page comes first wherever it asks to be.
+    if i != 0u64 { tries.push((.Order, i, whole)) }
 }
 
 priv fn change_name(change: Change) -> str {
     match change {
-        .Title => "the title of page",
-        .Address => "the address of page",
-        .Order => "the place of page",
+        .Title => "page title",
+        .Address => "page address",
+        .Order => "page place",
         .Image => "image",
-        .EditLink => "the edit link of page",
+        .EditLink => "edit link",
     }
 }

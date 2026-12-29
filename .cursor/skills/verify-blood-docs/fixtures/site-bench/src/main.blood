@@ -332,7 +332,7 @@ priv fn benchmark(total: u64, workers: u64, runs: u64) -> bool needs { std.sys.F
     good = passed("title edits", problems.view_of()) && good
 
     problems.clear()
-    check_shared_keys(corpus, build, workers, mut problems)
+    let key_counts = check_shared_keys(corpus, build, hashes.view_of(), workers, mut problems)
     good = passed("changes that other pages show", problems.view_of()) && good
 
     problems.clear()
@@ -375,6 +375,7 @@ priv fn benchmark(total: u64, workers: u64, runs: u64) -> bool needs { std.sys.F
     out.push_str("peak resident memory, first text edit: ${mib(edit_peak)}, from ${mib(before_edit)} before it\n")
     if clean_peak.is_some() && !resets { out.push_str("this system cannot start a new peak, so both include all earlier work\n") }
     out.push_str(shape)
+    out.push_str("keys after a change that other pages show, compared with the pages that really changed\n$key_counts")
     out.push_str("HTML: $bytes bytes and a stylesheet of ${build.plan.stylesheet.contents.len()}\n")
     out.push_str("checksum ${bdocs.core.format_hash_hex(checksum.value)}\n")
     out.push_str(if good { "PASS\n" } else { "FAIL\n" })

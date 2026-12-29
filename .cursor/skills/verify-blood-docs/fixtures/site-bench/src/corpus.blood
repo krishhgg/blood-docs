@@ -95,10 +95,11 @@ priv fn published_folder(i: u64) -> str {
     "/${page_folder(i)}${if slot_of(i) == 0u64 { "" } else { "${page_stem(i)}/" }}"
 }
 
+/// A path as a URL writes it. These are the only names outside ASCII.
+priv fn encoded(path: str) -> str { path.replace("été", "%C3%A9t%C3%A9").replace("配信", "%E9%85%8D%E4%BF%A1") }
+
 /// The page's address as links show it.
-priv fn page_href(i: u64) -> str {
-    "$BASE${published_folder(i).replace("été", "%C3%A9t%C3%A9").replace("配信", "%E9%85%8D%E4%BF%A1")}"
-}
+priv fn page_href(i: u64) -> str { "$BASE${encoded(published_folder(i))}" }
 
 priv fn first_title(i: u64) -> str {
     let subjects = ["Streams", "Consumers", "Retention", "Backups", "Quotas", "Tokens", "Replay"]

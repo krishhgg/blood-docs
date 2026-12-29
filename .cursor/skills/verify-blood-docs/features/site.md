@@ -138,7 +138,7 @@ The pages are simpler than real ones in some ways. They have no raw HTML, no H1 
 **The check.** It runs outside the clock and covers every page, not a sample. `expect.blood` works out what a page must be from the corpus and never calls `bdocs.site`. The colored HTML of the five code snippets is written out in `blocks.blood`.
 
 - Every byte of every finished page is compared, and so is its output path. This is repeated after the text edits and after each title edit.
-- So are the compiled HTML, plain text, headings, links, frontmatter and dependencies that the compiler gives for each page.
+- So is every field that the compiler and the summary give for each page, with the table of contents and the hashes. The hash of the compile options is named in `OPTIONS_HASH`.
 - The stylesheet must be the one named in `STYLESHEET`. Its name holds the hash of its contents.
 - After an edit, every page that kept its key must have kept its content.
 - A clean build of the edited site must equal what the edits led to.
@@ -147,16 +147,18 @@ A site without mistakes cannot show that a stage looked at every page. `faults.b
 
 | Change | What must follow |
 |---|---|
-| Break every internal link and image of every page | One error for each, with its code, file, line and column. The timed check must count the same number |
+| Break every internal link and image of every page, and repeat one broken link | One error for each, with its code, file, line and column. The timed check must count the same number |
 | Give every second page the address of the page before it, in other case and with other accents | One error for each pair |
 | Put a file where each page needs a folder | One error for each page and folder in the way |
 | Hide the outline of every page, which leaves its compiled HTML alone | A new key for every page |
-| Change one page's title, address or place, one image or the edit link | A new key for the neighbours or the page that show it |
+| Change one page's title, address or place, one image or the edit link | A new key for every page whose HTML changes |
 | Put a script on every page | No page may be published |
 
-The last but one needs a new plan for each try. With 1,000 pages it tries every page. With 10,000 it tries 100, spread over the site. So run 1,000 pages too when you change how keys are made.
+The last but one needs a new plan for each try. Seven pages at the start, in the middle and at the end, three images and the edit link are tried against the whole site. After that, 1,000 pages are each tried against themselves, their neighbours, a page of the same folder and a page that links to them. A site of 10,000 pages does that for 100 of them, spread over the site. So run 1,000 pages too when you change how keys are made.
 
-When the markup of the shell changes, update `page_problem` and, for everything after the article, `page_end`. When the theme changes, run its tests and the browser check, then update `STYLESHEET`. When the highlighter changes, update the snippets in `blocks.blood` and read the difference.
+Today each of these changes gives every page a new key, also where its HTML stays the same. That costs time but leaves no page out of date, so it does not fail. The run prints the new keys beside the pages that changed.
+
+When the markup of the shell changes, update `page_problem` and, for everything after the article, `page_end`. When the theme changes, run its tests and the browser check, then update `STYLESHEET`. When the compile options or the compiler version change, update `OPTIONS_HASH`. When the highlighter changes, update the snippets in `blocks.blood` and read the difference.
 
 ## Gotchas
 
