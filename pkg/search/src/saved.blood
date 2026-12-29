@@ -334,8 +334,8 @@ priv fn finish_save(move laid: Layout, move sizes: Vec<u32>) -> SavedIndex {
     let build = std.hash.crc32(out.view_of())
 
     // The root file holds its own size, so measure it with a zero there. Filling that in changes the
-    // size and checksum fields, which one more unit covers. Level 9 makes some root files up to 0.4%
-    // larger than level 6, so add 0.5%.
+    // size and checksum fields, which one more unit covers. Level 9 makes some root files up to 0.7%
+    // larger than level 6, small ones most, so add 0.5% as well.
     let n = zlib_size(frame_root(build, 0u32, root.view_of()).view_of())
     let units = ((n + n / 200u64 + SIZE_UNIT - 1u64) / SIZE_UNIT + 1u64).to_u32()
     saved.root = units.to_u64() * SIZE_UNIT
