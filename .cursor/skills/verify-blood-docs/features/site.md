@@ -85,7 +85,7 @@ PLAYWRIGHT=/path/to/playwright-core CHROMIUM=/path/to/chromium \
   "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-out" /kestrel "/tmp/blood-docs-verify-evidence-${RUN_ID}/site-shots"
 ```
 
-It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
+It turns JavaScript off and visits every page at 320, 768, 1024 and 1280 pixels in both color schemes. It fails on sideways page scroll, visible text below 4.5:1 contrast (counting transparency, and with the menu open), a request to another host, a console message, a dead link or anchor, a duplicate id, a footer that is not below the text, or a page without exactly one `h1`. It then uses only the keyboard to reach the skip link, outline and menu. `fixtures/highlighted.html` stands in for highlighted code. Look at the screenshots too, because a page can pass and still look wrong.
 
 ## Gotchas
 

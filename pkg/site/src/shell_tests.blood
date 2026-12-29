@@ -73,6 +73,32 @@ test "a sidebar with one entry shows unless that entry is the only page" {
     for page in hidden.documents { assert !page.contains("bdocs-sidebar") }
 }
 
+test "folders, groups and repeats do not turn one page into a sidebar, but a link elsewhere does" {
+    let one = [("guide/intro.md", "# Intro")]
+    let intro: bdocs.core.NavItem = .Page { path: "guide/intro.md" }
+    assert !render(bdocs.core.SiteConfig.default(), one, []).documents[0u64].contains("bdocs-sidebar")
+    let cases: Vec<(str, Vec<bdocs.core.NavItem>, bool)> = [
+        ("Guide", [intro.clone()], false),
+        ("", [group("Deep", false, [intro.clone()])], false),
+        ("", [intro.clone(), intro.clone()], false),
+        ("", [outside(1u64)], true),
+        ("Guide", [intro.clone(), outside(1u64)], true),
+    ]
+    for (title, items, shown) in cases {
+        let config = bdocs.core.SiteConfig.default()
+        config.nav.auto_sidebar = false
+        config.nav.sidebar = [bdocs.core.NavGroup { title: title.clone(), items: items.clone() }]
+        let page = render(config, one, []).documents[0u64]
+        assert page.contains("bdocs-sidebar") == shown && page.contains("bdocs-menu") == shown
+    }
+    // A version with one page does not inherit a sidebar from the group it shares with the others.
+    let config = versioned()
+    config.nav.auto_sidebar = false
+    config.nav.sidebar = [bdocs.core.NavGroup { title: "Guide", items: [.Page { path: "index.md" }, .Page { path: "b.md" }] }]
+    let site = render(config, [("index.md", "# A"), ("b.md", "# B"), ("v1/index.md", "# Old")], [])
+    assert site.documents[0u64].contains("bdocs-sidebar") && !site.documents[2u64].contains("bdocs-sidebar")
+}
+
 test "drafts have no output and hidden pages ask not to be indexed" {
     let site = render(bdocs.core.SiteConfig.default(), [("index.md", "# A"), ("d.md", "---\ndraft: true\n---\n"), ("h.md", "---\nhidden: true\n---\n")], [])
     assert site.documents[1u64].is_empty()

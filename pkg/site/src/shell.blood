@@ -85,14 +85,19 @@ priv fn home_href(config: bdocs.core.SiteConfig, site: Site, s: u64) -> str {
 
 /// A sidebar that would only list the page you are on is left out.
 priv fn has_sidebar(site: Site, tree: NavTree, scope: u64) -> bool {
-    if tree.nodes.len() != 2u64 { return tree.nodes.len() > 2u64 }
-    let only = tree.nodes[1u64]
-    if only.page.is_none() { return only.href.is_some() }
-    let listed = 0u64
-    for page in site.pages {
-        if page.scope == scope && page.address.is_some() && !page.hidden { listed += 1u64 }
+    let first: Option<u64> = .None
+    for node in tree.nodes {
+        if node.href.is_none() { continue }
+        let .Some(page) = node.page else { return true }
+        if first is .Some(seen) && seen != page { return true }
+        first = .Some(page)
     }
-    listed > 1u64
+    let .Some(only) = first else { return false }
+    for i in 0u64..site.pages.len() {
+        let page = site.pages[i]
+        if i != only && page.scope == scope && page.address.is_some() && !page.hidden { return true }
+    }
+    false
 }
 
 priv fn scope_shell(

@@ -77,13 +77,17 @@ pub fn build_stylesheet(theme: bdocs.core.ThemeConfig, mut issues: Vec<Issue>) -
     // Charter ships with Apple systems, Sitka with Windows and Noto Serif with Android.
     let serif = "Charter, \"Sitka Text\", Cambria, \"Noto Serif\", \"Source Serif 4\", serif"
     if theme.font_sans is .Some(font) {
-        // One configured face means one face everywhere, prose included.
-        sans = "${css_value("font_sans", font, sans, mut issues)}, system-ui, sans-serif"
-        if is_css_value(font) { serif = sans.clone() }
+        let face = css_value("font_sans", font, "", mut issues)
+        if !face.is_empty() {
+            // One configured face means one face everywhere, prose included.
+            sans = "$face, system-ui, sans-serif"
+            serif = sans.clone()
+        }
     }
     let mono = "ui-monospace, \"SF Mono\", \"Cascadia Code\", Consolas, \"Noto Sans Mono\", monospace"
     if theme.font_mono is .Some(font) {
-        mono = "${css_value("font_mono", font, mono, mut issues)}, ui-monospace, monospace"
+        let face = css_value("font_mono", font, "", mut issues)
+        if !face.is_empty() { mono = "$face, ui-monospace, monospace" }
     }
 
     let css = std.text.Builder.new()

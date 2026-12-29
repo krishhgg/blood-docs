@@ -51,6 +51,9 @@ function inspect() {
   const ids = [...document.querySelectorAll("[id]")].map((e) => e.id);
   if (new Set(ids).size !== ids.length) problems.push("duplicate id");
   if (document.querySelectorAll(".bdocs-sidebar [aria-current=page]").length > 1) problems.push("two current pages");
+  const main = document.querySelector("main").getBoundingClientRect();
+  const foot = document.querySelector(".bdocs-foot")?.getBoundingClientRect();
+  if (foot && (Math.abs(foot.left - main.left) > 1 || foot.top < main.bottom - 1)) problems.push("the footer is not below the text");
 
   const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
   const rgb = (color) => {
@@ -63,8 +66,20 @@ function inspect() {
     .map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
     .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
   const over = (top, under) => [0, 1, 2].map((i) => under[i] + (top[i] - under[i]) * (top[3] / 255));
+  // The page's own background covers the whole canvas. It is the root's, or the body's when the root
+  // has none, and then the body itself paints nothing.
+  const probe = root.appendChild(document.createElement("i"));
+  probe.style.backgroundColor = "Canvas";
+  const blank = rgb(getComputedStyle(probe).backgroundColor);
+  probe.remove();
+  const own = (e) => rgb(getComputedStyle(e).backgroundColor);
+  const source = own(root)[3] ? root : document.body;
   // The color behind an element's text, before opacity.
-  const surface = (e) => (e ? over(rgb(getComputedStyle(e).backgroundColor), surface(e.parentElement)) : [255, 255, 255]);
+  const surface = (e) => {
+    if (!e) return blank;
+    if (e === root) return over(own(source), blank);
+    return e === source ? surface(root) : over(own(e), surface(e.parentElement));
+  };
   let lowest = 21;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
@@ -73,7 +88,7 @@ function inspect() {
     let back = surface(element);
     let text = over(rgb(getComputedStyle(element).color), back);
     // Opacity fades an element's text and background together into what is behind the element.
-    for (let e = element; e.parentElement; e = e.parentElement) {
+    for (let e = element; e; e = e.parentElement) {
       const opacity = Number(getComputedStyle(e).opacity);
       if (opacity === 1) continue;
       const behind = surface(e.parentElement);
