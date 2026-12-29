@@ -4,6 +4,7 @@ Workspace {
         "pkg/compiler"
         "pkg/site"
         "pkg/graph"
+        "pkg/search"
         "pkg/cli"
         "pkg/bench"
         "pkg/openapi"
