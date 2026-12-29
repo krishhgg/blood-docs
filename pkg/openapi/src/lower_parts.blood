@@ -52,7 +52,7 @@ priv fn parameter_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Opt
     let .Some(r) = resolve(mut st, n, load) else { return .None }
     let own = r.description.is_some()
     if !own {
-        if memo_get(mut st, r.target, MEMO_PARAMETER) is .Some(known) { return .Some(ParameterId { index: known }) }
+        if memo_get(st, r.target, MEMO_PARAMETER) is .Some(known) { return .Some(ParameterId { index: known }) }
     }
     let .Some(parameter) = lower_parameter(mut st, r.target, load) else { return .None }
     if own { parameter.description = r.description }
@@ -98,7 +98,7 @@ priv fn header_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Option
     let .Some(r) = resolve(mut st, n, load) else { return .None }
     let own = r.description.is_some()
     if !own {
-        if memo_get(mut st, r.target, MEMO_HEADER) is .Some(known) { return .Some(HeaderId { index: known }) }
+        if memo_get(st, r.target, MEMO_HEADER) is .Some(known) { return .Some(HeaderId { index: known }) }
     }
     let id = st.headers.len().to_u32()
     st.headers.push(Header {})
@@ -195,7 +195,7 @@ priv fn request_body_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> 
     let own = r.description.is_some()
     let t = r.target
     if !own {
-        if memo_get(mut st, t, MEMO_REQUEST_BODY) is .Some(known) { return .Some(RequestBodyId { index: known }) }
+        if memo_get(st, t, MEMO_REQUEST_BODY) is .Some(known) { return .Some(RequestBodyId { index: known }) }
     }
     if !charge(mut st, n, 256) { return .None }
     if child_of(st, t, "content").is_none() {
@@ -218,7 +218,7 @@ priv fn response_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> Opti
     let own = r.description.is_some()
     let t = r.target
     if !own {
-        if memo_get(mut st, t, MEMO_RESPONSE) is .Some(known) { return .Some(ResponseId { index: known }) }
+        if memo_get(st, t, MEMO_RESPONSE) is .Some(known) { return .Some(ResponseId { index: known }) }
     }
     if !charge(mut st, n, 256) { return .None }
     let response = Response {

@@ -147,7 +147,8 @@ priv fn path_layers(mut st: State, n: NodeRef, load: str -> Option<str>) -> Vec<
         if !expect_kind(mut st, cur, .Object) { return layers }
         layers.push(cur)
         let .Some(at) = ref_of(st, cur) else { return layers }
-        if !step_allowed(mut st, at, mut seen) { return layers }
+        if !step_allowed(mut st, cur, at, seen) { return layers }
+        seen.push(cur)
         let .Some(hop) = follow(mut st, at, load) else { return layers }
         cur = hop.target
     }

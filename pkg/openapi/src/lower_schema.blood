@@ -9,39 +9,46 @@ priv fn add_schema(mut st: State, move schema: Schema, node: Option<NodeRef>) ->
 
 /// Gives a schema an ID, following references that stand alone. The schema itself is read later by
 /// [[lower_schemas]], so neither deep nesting nor cycles use the call stack.
-priv fn schema_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> SchemaId {
+priv fn schema_at(mut st: State, n: NodeRef, load: str -> Option<str>) -> SchemaId { named_schema_at(mut st, n, .None, load) }
+
+/// [[schema_at]] for a value that `name` leads to. An alias passes its target's name on instead.
+priv fn named_schema_at(mut st: State, n: NodeRef, move name: Option<str>, load: str -> Option<str>) -> SchemaId {
     let cur = n
-    let name: Option<str> = .None
-    let seen: Vec<NodeRef> = []
-    while ref_of(st, cur) is .Some(at) {
-        if st.v31 && node_of(st, cur).count > 1 { break }
+    // Every reference on the way gets the same ID, so no part of a chain is followed twice.
+    let passed: Vec<NodeRef> = []
+    let id: Option<u32> = .None
+    loop {
+        let alias = ref_of(st, cur)
+        let siblings = node_of(st, cur).count > 1
+        if st.v31 && siblings { alias = .None }
+        if alias.is_some() { name = .None }
+        id = memo_get(st, cur, MEMO_SCHEMA)
+        if id.is_some() { break }
+        let .Some(at) = alias else { break }
         let hop: Option<Hop> = .None
-        if memo_get(mut st, cur, MEMO_SCHEMA) is .Some(id) { return SchemaId { index: id } }
-        if step_allowed(mut st, at, mut seen) { hop = follow(mut st, at, load) }
+        if step_allowed(mut st, cur, at, passed) { hop = follow(mut st, at, load) }
+        passed.push(cur)
         let .Some(next) = hop else {
-            let id = add_schema(mut st, Schema { unresolved: .Some(text_of(mut st, at)) }, .None)
-            memo_set(mut st, cur, MEMO_SCHEMA, id.index)
-            return id
+            id = .Some(add_schema(mut st, Schema { unresolved: .Some(text_of(mut st, at)) }, .None).index)
+            break
         }
-        if node_of(st, cur).count > 1 {
+        if siblings {
             for c in children_of(mut st, cur) {
-                if c != at {
-                    let key = key_of(mut st, c)
-                    warn_at(mut st, c, "BD_OAS_REF_SIBLING", "OpenAPI 3.0 ignores `$key` beside `$$ref`")
-                }
+                if c == at { continue }
+                let key = key_of(mut st, c)
+                warn_at(mut st, c, "BD_OAS_REF_SIBLING", "OpenAPI 3.0 ignores `$key` beside `$$ref`")
             }
         }
         cur = next.target
         name = next.name.clone()
     }
-    if memo_get(mut st, cur, MEMO_SCHEMA) is .Some(id) {
-        let index = id.to_u64()
-        if st.schemas[index].name.is_none() { st.schemas[index].name = name }
-        return SchemaId { index: id }
+    let index = id ?? add_schema(mut st, Schema {}, .Some(cur)).index
+    if id.is_none() { memo_set(mut st, cur, MEMO_SCHEMA, index) }
+    for p in passed {
+        if memo_get(st, p, MEMO_SCHEMA).is_none() { memo_set(mut st, p, MEMO_SCHEMA, index) }
     }
-    let id = add_schema(mut st, Schema { name }, .Some(cur))
-    memo_set(mut st, cur, MEMO_SCHEMA, id.index)
-    id
+    if st.schemas[index.to_u64()].name.is_none() { st.schemas[index.to_u64()].name = name }
+    SchemaId { index }
 }
 
 priv fn schema_list(mut st: State, n: NodeRef, load: str -> Option<str>) -> Vec<SchemaId> {
@@ -110,6 +117,14 @@ priv fn add_type(mut st: State, n: NodeRef, mut types: Vec<SchemaType>) {
     report(mut st, .Error, n, "BD_OAS_VALUE", "`$name` is not a schema type", hint)
 }
 
+priv fn as_positive(mut st: State, n: NodeRef) -> Option<str> {
+    let .Some(text) = as_number(mut st, n) else { return .None }
+    if !is_zero(text) && !text.starts_with("-") { return .Some(text) }
+    let key = key_of(mut st, n)
+    report_error(mut st, n, "BD_OAS_VALUE", "`$key` must be greater than zero")
+    .None
+}
+
 /// Reads one schema's keywords. Subschemas get IDs and are read in their own turn.
 priv fn lower_schema(mut st: State, n: NodeRef, load: str -> Option<str>) -> Schema {
     let s = Schema {}
@@ -169,7 +184,7 @@ priv fn lower_schema(mut st: State, n: NodeRef, load: str -> Option<str>) -> Sch
             "writeOnly" => s.write_only = as_bool(mut st, c) ?? false,
             "minimum" => s.bounds.minimum = as_number(mut st, c),
             "maximum" => s.bounds.maximum = as_number(mut st, c),
-            "multipleOf" => s.bounds.multiple_of = as_number(mut st, c),
+            "multipleOf" => s.bounds.multiple_of = as_positive(mut st, c),
             "exclusiveMinimum" => {
                 if st.v31 { s.bounds.exclusive_minimum = as_number(mut st, c) }
                 else if as_bool(mut st, c) == .Some(true) { exclusive_min = .Some(c) }
@@ -197,13 +212,9 @@ priv fn lower_schema(mut st: State, n: NodeRef, load: str -> Option<str>) -> Sch
             handled = true
             match key {
                 "$$ref" => {
-                    if ref_of(st, n) is .Some(at) {
-                        match follow(mut st, at, load) {
-                            .Some(hop) => s.reference = .Some(schema_at(mut st, hop.target, load)),
-                            .None => s.unresolved = .Some(text_of(mut st, at)),
-                        }
-                    } else {
-                        wrong_type(mut st, c, "a string")
+                    match follow(mut st, c, load) {
+                        .Some(hop) => s.reference = .Some(named_schema_at(mut st, hop.target, hop.name.clone(), load)),
+                        .None => s.unresolved = .Some(text_of(mut st, c)),
                     }
                 },
                 "const" => s.const_json = .Some(json_at(mut st, c)),
@@ -264,21 +275,32 @@ priv fn sorted_contains(names: Vec<str>, want: str) -> bool {
 
 priv fn lower_discriminator(mut st: State, n: NodeRef, load: str -> Option<str>) -> Option<Discriminator> {
     if !expect_kind(mut st, n, .Object) { return .None }
-    let out = Discriminator { property: required_text(mut st, n, "propertyName", "a discriminator") }
+    let out = Discriminator { property: required_name(mut st, n, "propertyName", "a discriminator") ?? "" }
     for m in members(mut st, n, "mapping") {
         let .Some(text) = as_text(mut st, m) else { continue }
         // A value is a schema name in the first file, or else a reference.
-        let target = schema_named(st, text)
-        if target.is_none() {
-            if follow_text(mut st, m, text, load) is .Some(hop) { target = .Some(hop.target) }
+        let hop: Option<Hop> = .None
+        if schema_named(st, text) is .Some(target) {
+            hop = .Some(Hop { target, name: .Some(text.clone()) })
+        } else if is_file_reference(text) {
+            hop = follow_text(mut st, m, text, load)
+        } else {
+            report_error(mut st, m, "BD_OAS_REF_MISSING", "`$text` is not a schema in `components/schemas`")
         }
-        if target is .Some(t) {
+        if hop is .Some(h) {
             let value = key_of(mut st, m)
-            out.mapping.push(DiscriminatorMapping { value, schema: schema_at(mut st, t, load) })
+            out.mapping.push(DiscriminatorMapping { value, schema: named_schema_at(mut st, h.target, h.name.clone(), load) })
         }
     }
     out.extras = extras_of(mut st, n, ["propertyName", "mapping"])
     .Some(out)
+}
+
+/// Whether a mapping value that names no schema is a reference. Looking up a misspelled name as a
+/// file would add a false dependency. OpenAPI asks for `./name` where a file could look like a name.
+priv fn is_file_reference(text: str) -> bool {
+    let name = text.lower()
+    text.contains("/") || text.contains("#") || name.ends_with(".json") || name.ends_with(".yaml") || name.ends_with(".yml")
 }
 
 priv fn schema_named(st: State, name: str) -> Option<NodeRef> {

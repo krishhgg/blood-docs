@@ -120,6 +120,30 @@ for at in FILE_MISSING:7:12 REF_REMOTE:8:11 REF_OUTSIDE:9:10 FILE_MISSING:10:12 
 done
 if grep -q secret.*found=true "$EV/openapi-files.stdout"; then exit 1; fi
 
+# Broken values are errors at their own place. A misspelled mapping name is not a file.
+cat > "$SCRATCH/api/broken.yaml" <<'YAML'
+openapi: 3.0.4
+info: {title: Broken, version: "1"}
+paths: {}
+components:
+  schemas:
+    Number: {$ref: 123}
+    Pet:
+      discriminator: {propertyName: kind, mapping: {dog: Dgo}}
+      multipleOf: 0
+      minLength: 5.00
+      allOf:
+        -
+        # ----- a comment, not a list item -----
+        - {type: string}
+YAML
+"$SCRIPT" drive --expect-exit 1 openapi-broken -- openapi-driver report api/broken.yaml --all
+for at in TYPE:6:14 REF_MISSING:8:53 VALUE:9:7 TYPE:12:9; do
+  grep -Fq "error[BD_OAS_${at%%:*}] api/broken.yaml:${at#*:}:" "$EV/openapi-broken.stdout"
+done
+grep -Fq 'errors 4 ' "$EV/openapi-broken.stdout"
+test "$(grep -c '^dependency' "$EV/openapi-broken.stdout")" -eq 1
+
 # Public descriptions.
 GH=https://raw.githubusercontent.com/github/rest-api-description/969698b2f8d0d511d3ed208a3868d0772d4f5df6
 ST=https://raw.githubusercontent.com/stripe/openapi/2b75040c793dde22a3382eed6054a4bdbcf6e028/openapi
@@ -171,6 +195,10 @@ done
 - Remote references, `$anchor` names and absolute paths are errors. So is a path that leaves the first file's directory.
 - Two schemas can share an ID. A component that is only a `$ref` has its target's ID, and the target keeps its own name.
 - `reference` is set only in 3.1, for a `$ref` with other keywords beside it. Show both. In 3.0 those keywords are ignored, with a warning.
+- A discriminator `mapping` value is a schema name in the first file. It is a file reference only if it contains `/` or `#`, or ends in `.json`, `.yaml` or `.yml`. Write `./name` for any other file.
+- File names that differ only in letter case are separate files, even on a disk that ignores case. `Pet.json` and `pet.json` are two dependencies there, and their schemas get different IDs.
+- One message at one place is reported and counted once, however many references lead to it.
+- `BD_OAS_CONFLICT` marks two fields that OpenAPI does not allow together. The model keeps both.
 - In 3.0, `nullable` without `type` has no effect. It is kept in `extras` with a `BD_OAS_VALUE` warning, which accounts for every GitHub 3.0 and Stripe warning.
 - `callbacks`, `links`, `if`, `patternProperties`, `unevaluatedProperties` and similar are kept as JSON. References inside them are not followed, so files used only there are not dependencies.
 - Numbers keep their spelling. `1.50` and `1.5` are different text in the model, and different keys in an object.

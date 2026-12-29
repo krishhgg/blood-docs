@@ -31,6 +31,8 @@ priv struct Pending {
 
 priv struct State {
     files: Vec<SourceFile>,
+    /// Position in `files` by path.
+    file_ids: Map<str, u32>,
     limits: Limits,
     v31: bool,
     nodes_left: u64,
@@ -38,8 +40,14 @@ priv struct State {
     /// Set by a fatal error. Lowering then finishes early and no spec is returned.
     stopped: bool,
     pending: Vec<Pending>,
+    /// File, position, and hash of code and message of every diagnostic so far, kept or not.
+    reported: Set<(u32, u64, u64)>,
     errors: u64,
     warnings: u64,
+    /// Kept or not, everything that is not an error. This includes warnings.
+    others: u64,
+    /// IDs of values used as a second kind of object, by file, node and kind.
+    other_memo: Map<(u32, u32, u32), u32>,
     schemas: Vec<Schema>,
     /// Source of each schema, or `.None` for a placeholder that is already complete.
     schema_nodes: Vec<Option<NodeRef>>,
@@ -69,14 +77,18 @@ priv fn state_new(wanted: Limits) -> State {
     let limits = clamp_limits(wanted)
     State {
         files: [],
+        file_ids: Map.new(),
         limits,
         v31: true,
         nodes_left: limits.max_nodes,
         output_left: limits.max_output_bytes,
         stopped: false,
         pending: [],
+        reported: Set.new(),
         errors: 0,
         warnings: 0,
+        others: 0,
+        other_memo: Map.new(),
         schemas: [],
         schema_nodes: [],
         parameters: [],
@@ -89,10 +101,10 @@ priv fn state_new(wanted: Limits) -> State {
 
 // Diagnostics
 
-/// Records a diagnostic. A limit ends the load: its error is always kept, and later ones, which
-/// would only describe the unfinished model, are dropped.
+/// Records a diagnostic once, however often its place is read. A limit ends the load: its error is
+/// always kept, and later ones, which would only describe the unfinished model, are dropped.
 priv fn push_pending(mut st: State, move p: Pending) {
-    if st.stopped { return }
+    if st.stopped || !st.reported.insert((p.file, p.at, std.hash.xxh64("${p.code} ${p.message}", 0))) { return }
     let kept = st.limits.max_diagnostics
     if p.code == "BD_OAS_LIMIT" || p.code == "BD_OAS_ALIAS_LIMIT" {
         st.stopped = true
@@ -102,8 +114,9 @@ priv fn push_pending(mut st: State, move p: Pending) {
         st.errors += 1
         if st.errors <= kept { st.pending.push(p) }
     } else {
-        st.warnings += 1
-        if st.warnings <= kept { st.pending.push(p) }
+        if p.severity == .Warning { st.warnings += 1 }
+        st.others += 1
+        if st.others <= kept { st.pending.push(p) }
     }
 }
 
@@ -135,7 +148,6 @@ priv fn stop_at(mut st: State, n: NodeRef, move message: str) {
 }
 
 /// Turns pending diagnostics into located ones, ordered by file, position and then report order.
-/// Repeats of one message at one place collapse into one.
 priv fn finish_diagnostics(mut st: State) -> Vec<bdocs.core.Diagnostic> {
     let order: Vec<(u32, u64, u64)> = []
     // One budget for the whole load, so using many files does not buy more parsing.
@@ -162,14 +174,6 @@ priv fn finish_diagnostics(mut st: State) -> Vec<bdocs.core.Diagnostic> {
         let (file, at, i) = entry
         sweep_to(mut sweep, file, st.files[file.to_u64()].text, at)
         let p = st.pending[i]
-        if out.len() > 0 {
-            let last = out[out.len() - 1]
-            let same_place = last.line == sweep.line && last.col == sweep.col && last.file == st.files[file.to_u64()].path
-            if same_place && last.code == p.code && last.message == p.message {
-                if p.severity == .Error { st.errors -= 1 } else { st.warnings -= 1 }
-                continue
-            }
-        }
         out.push(bdocs.core.Diagnostic {
             severity: p.severity,
             code: p.code.clone(),
@@ -317,11 +321,54 @@ priv fn as_number(mut st: State, n: NodeRef) -> Option<str> {
 
 priv fn as_count(mut st: State, n: NodeRef) -> Option<u64> {
     let .Some(text) = as_number(mut st, n) else { return .None }
-    // JSON Schema allows an integer written as `5.0`.
-    let end = if text.ends_with(".0") { text.len() - 2 } else { text.len() }
-    let value = (try std.num.parse_u64(text[0..end])).ok()
-    if value.is_none() { report_error(mut st, n, "BD_OAS_VALUE", "`$text` is not a whole number of zero or more") }
+    let value = whole_number(text)
+    if value.is_none() { report_error(mut st, n, "BD_OAS_VALUE", "`$text` is not a whole number from 0 to ${std.u64.MAX}") }
     value
+}
+
+priv fn is_zero(number: [u8]) -> bool {
+    for c in number {
+        if c == 'e' || c == 'E' { break }
+        if c >= '1' && c <= '9' { return false }
+    }
+    true
+}
+
+/// The value of a JSON number that has no fraction. JSON Schema counts `5.00` and `1e2` as integers.
+priv fn whole_number(text: str) -> Option<u64> {
+    if is_zero(text) { return .Some(0) }
+    if text.starts_with("-") { return .None }
+    let split = text.find("e") ?? text.find("E") ?? text.len()
+    let digits = std.bytes.Bytes.new()
+    let fraction: i64 = 0
+    let after_point = false
+    let mantissa: [u8] = text[0..split]
+    for c in mantissa {
+        if c == '.' {
+            after_point = true
+        } else {
+            digits.push_byte(c)
+            if after_point { fraction += 1 }
+        }
+    }
+    let exponent: i64 = 0
+    if split < text.len() {
+        let written = text[split + 1..]
+        let .Some(value) = (try std.num.parse_i64(if written.starts_with("+") { written[1..] } else { written })).ok() else { return .None }
+        exponent = value
+    }
+    // Beyond this the value has a fraction or too many digits, and the loops below would be long.
+    let most = text.len().to_i64() + 20
+    if exponent > most || exponent < -most { return .None }
+    let shift = exponent - fraction
+    for _ in 0..shift { digits.push_byte('0') }
+    let end = digits.len()
+    while shift < 0 {
+        if end == 0 || digits.view_of()[end - 1] != '0' { return .None }
+        end -= 1
+        shift += 1
+    }
+    (try std.num.parse_u64(owned(digits.view_of()[0..end]))).ok()
 }
 
 priv fn text_field(mut st: State, n: NodeRef, key: str) -> Option<str> {
@@ -335,6 +382,24 @@ priv fn required_text(mut st: State, n: NodeRef, key: str, what: str) -> str {
         return ""
     }
     text_field(mut st, n, key) ?? ""
+}
+
+/// A required field that also cannot be empty, because it names something.
+priv fn required_name(mut st: State, n: NodeRef, key: str, what: str) -> Option<str> {
+    let text = required_text(mut st, n, key, what)
+    if !text.is_empty() { return .Some(text) }
+    if child_of(st, n, key) is .Some(c) {
+        // Any other kind of value was reported already.
+        if kind_of(st, c) == .Str { report_error(mut st, c, "BD_OAS_VALUE", "`$key` cannot be empty") }
+    }
+    .None
+}
+
+/// Reports `second` when it is beside `first` and the specification allows only one of them.
+priv fn check_exclusive(mut st: State, severity: bdocs.core.Severity, n: NodeRef, first: str, second: str) {
+    if child_of(st, n, first).is_none() { return }
+    let .Some(c) = child_of(st, n, second) else { return }
+    report(mut st, severity, c, "BD_OAS_CONFLICT", "`$second` cannot be used together with `$first`", .None)
 }
 
 priv fn bool_field(mut st: State, n: NodeRef, key: str) -> Option<bool> {
@@ -408,19 +473,22 @@ priv const MEMO_HEADER: u32 = 3
 priv const MEMO_REQUEST_BODY: u32 = 4
 priv const MEMO_RESPONSE: u32 = 5
 
-/// The ID already given to a value. A value used as two kinds of object is reported.
-priv fn memo_get(mut st: State, n: NodeRef, kind: u32) -> Option<u32> {
+/// The ID already given to a value as this kind of object.
+priv fn memo_get(st: State, n: NodeRef, kind: u32) -> Option<u32> {
     let packed = st.files[n.file.to_u64()].memo[n.node.to_u64()]
     if packed == 0 { return .None }
     if packed >> 29 == kind { return .Some((packed & 0x1FFF_FFFF) - 1) }
-    report_error(mut st, n, "BD_OAS_REF_KIND", "this object is referenced as two different kinds of component")
-    .None
+    st.other_memo.lookup((n.file, n.node, kind))
 }
 
-/// The first use of a value decides its kind.
+/// Remembers a value's ID. A value used as a second kind of object is reported, and still remembered
+/// so that it is read only once as each.
 priv fn memo_set(mut st: State, n: NodeRef, kind: u32, id: u32) {
     let f = n.file.to_u64()
     if st.files[f].memo[n.node.to_u64()] == 0 {
         st.files[f].memo[n.node.to_u64()] = (kind << 29) | (id + 1)
+        return
     }
+    st.other_memo.insert((n.file, n.node, kind), id)
+    report_error(mut st, n, "BD_OAS_REF_KIND", "this object is referenced as two different kinds of component")
 }

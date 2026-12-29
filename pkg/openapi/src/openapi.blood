@@ -33,6 +33,7 @@ pub fn LoadResult.has_errors(result: LoadResult) -> bool { result.error_count > 
 ///
 /// That check compares names only. A symbolic link can still lead outside, so a `find_file` that
 /// reads a disk must resolve links and return `.None` for a file outside that directory.
+/// Names that differ only in letter case are separate files here, even on a disk that ignores case.
 pub fn load(path: str, text: str, format: Format, find_file: str -> Option<str>) -> LoadResult {
     load_with(path, text, format, Limits {}, find_file)
 }
