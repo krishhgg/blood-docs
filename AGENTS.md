@@ -23,7 +23,7 @@ blood build bdocs.cli.main -o ./blood-docs --release
 Project-local verification skills live under `.cursor/skills/` once added:
 
 - End-to-end verification skill: `.cursor/skills/verify-blood-docs/SKILL.md` and its feature map under `.cursor/skills/verify-blood-docs/features/`.
-- Formal verification skill: `.cursor/skills/verify-blood-docs-formal/SKILL.md` covering Markdown compiler rollback and reuse, with future checks for incremental build cache coherence, dependency invalidation, and live-reload coalescing invariants.
+- Formal verification skill: `.cursor/skills/verify-blood-docs-formal/SKILL.md` covering Markdown compiler rollback and reuse, incremental build cache coherence and dependency invalidation, with a future check for live-reload coalescing.
 
 Upkeep rules:
 
