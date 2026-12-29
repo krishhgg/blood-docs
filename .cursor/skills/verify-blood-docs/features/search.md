@@ -1,110 +1,91 @@
 # Full-Text Search
 
-Find the section of a documentation site that answers a query, despite typos, accents, partial words or a different version or language.
+Find the section of a documentation site that answers a query, despite typos, accents, partial words or a different version or language, from files a static site can publish.
 
 ## Sub-features
 
-- Results point to a section, name its page and rank in the same order every time.
+- Search results point to a section, name its page and rank in the same order every time.
 - Queries match exact words, inflections, prefixes, one or two typos, compounds, accented text and Chinese, Japanese and Korean.
 - A page about the query's words, by its title, comes before a short heading elsewhere. A long query drops its most common words rather than cost more.
 - A version or locale limits results and spelling corrections to that scope. Hidden and draft pages never appear.
-- `Index.save` gives files to publish. `SearchReader` opens the first one, names the others a query needs, answers by its third call and refuses changed files.
-- One query downloads at most 256,000 bytes, compressed and with the first file. `complete` tells whether the answer equals that of the index. If not, words or results are missing, and `Index.search_as_saved` gives the same shorter answer from memory.
+- `bdocs-search` indexes a folder of Markdown, runs a query file, prints ranked sections and judges them against Recall@5 of 0.95, MRR@5 of 0.85, nothing for every query without an answer, and no hidden page.
+- Pages that don't compile are skipped. The report names each one with its reason and counts them, so an unmodified public docs folder works.
+- Every query also runs through the saved files with a new reader, which must answer exactly as the index in memory does within three calls.
+- One query downloads at most 256,000 bytes, compressed and with the first file. An answer that lost words or results to this limit says that it is incomplete, and `Index.search_as_saved` gives the same one from memory.
+- `bdocs-search bench` times builds, one-page updates and queries, checks that an updated index saves the same bytes as a rebuild, and with `--save` records what first queries download, among them the worst ones it can build.
 
 ## How to get to it (user POV)
 
-Site tooling calls `SearchDocument.from_compiled_page`, `Index.build`, `Index.put`, `Index.remove` and `Index.search` from `bdocs.search`, then `Index.save` and `SearchReader` from the published files. [FORMAT.md](../../../../pkg/search/FORMAT.md) describes those files. `blood-docs` has no search command yet, so a small driver stands in for it here.
+- Site tooling calls `SearchDocument.from_compiled_page`, `Index.build`, `Index.put`, `Index.remove`, `Index.search` and `Index.save` from `bdocs.search`. [FORMAT.md](../../../../pkg/search/FORMAT.md) describes the saved files.
+- `bdocs-search --docs DIR --queries FILE` judges ranking over any folder of `.md` and `.mdx` files.
+- `blood-docs` has no search command yet.
 
 ## Driving it with verify-blood-docs.sh
 
-Run this after launch and doctor, from the repository root. It builds the driver in a disposable copy of the workspace.
+`launch` doesn't build this tool, so build it into the same scratch folder. Run from the repository root:
 
 ```sh
-(
-set -eu
-SCRIPT=.cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh
-BIN="/tmp/blood-docs-verify-scratch-${RUN_ID}/bin"
-EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
-stage=$(mktemp -d "$PWD/.verify-stage.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-"$SCRIPT" stage "$stage"
-sed 's|    deps: \[|&\n        Dep { name: "bdocs.search", source: .Path { path: "../search" }, caps: [] }|' \
-  pkg/bench/package.blood > "$stage/pkg/bench/package.blood"
-cat > "$stage/pkg/bench/src/verify_search.blood" <<'BLOOD'
-namespace bdocs.bench
-
-fn page(id: str, version: str, src: str) -> bdocs.search.SearchDocument {
-    let compiled = bdocs.compiler.compile_markdown(id, src, bdocs.compiler.CompileOptions.default())
-    bdocs.search.SearchDocument.from_compiled_page(compiled, bdocs.search.PageOptions { page_id: id.clone(), route: "/$id", version: version.clone() })
-}
-
-fn saved_answer(files: [bdocs.search.SavedFile], query: bdocs.search.SearchQuery) -> str fails { bdocs.search.DamagedIndex } {
-    let reader = bdocs.search.SearchReader.open(files[0].bytes.view_of())?
-    for _ in 0u64..bdocs.search.SEARCH_ROUNDS {
-        match reader.search(query) {
-            .Ready { results, complete } => return if complete { std.text.show(results) } else { "incomplete" },
-            .Missing { files: wanted } => {
-                for name in wanted { for file in files { if file.name == name { reader.supply(name, file.bytes.view_of())? } } }
-            },
-        }
-    }
-    "never answered"
-}
-
-pub fn main() -> u8 {
-    let built = try bdocs.search.Index.build([
-        page("guide", "", "# Webhooks\n\n## Verify signatures\n\nCheck the signing secret.\n\n## Retry délivery\n\nEvents repeat for a day."),
-        page("old", "1", "# Settings\n\n## Legacy timeout\n\nOne minute."),
-        page("new", "2", "# Settings\n\n## Timeout\n\nFive minutes."),
-        page("ja", "", "# 設定\n\n## 環境変数の設定方法\n\n値を保存します。"),
-        page("secret", "", "---\nhidden: true\n---\n# Unreleased zeppelin"),
-    ])
-    let .Ok(index) = built else { return 1u8 }
-    let files = index.save().files
-    let broken = files[1].bytes.clone()
-    broken[0] = broken[0] ^ 1u8
-    let .Ok(reader) = try bdocs.search.SearchReader.open(files[0].bytes.view_of()) else { return 4u8 }
-    if (try reader.supply(files[1].name, broken.view_of())) is .Ok(_) { return 5u8 }
-    let out = std.text.Builder.new()
-    for (text, version) in [("verify signatures", ""), ("signatuer", ""), ("retr", ""), ("DELIVERY", ""), ("環境変数", ""),
-        ("timeout", "2"), ("legacy", "2"), ("zeppelin", "")]
-    {
-        let query = bdocs.search.SearchQuery {
-            text: text.clone(), version: if version.is_empty() { .None } else { .Some(version.clone()) }, limit: 1u64,
-        }
-        let results = index.search(query)
-        out.push_str("$text:")
-        for r in results { out.push_str(" ${r.route}#${r.heading_id}") }
-        out.push_str("\n")
-        let same = (try saved_answer(files.view_of(), query)) is .Ok(text) && text == std.text.show(results)
-        if !same { return 3u8 }
-    }
-    provide { std.sys.Host } {
-        if (try std.sys.Stdio.write_out(out.finish())) is .Err(_) { return 2u8 }
-    }
-    0u8
-}
-BLOOD
-(cd "$stage" && "${BLOOD_BIN:-blood}" build bdocs.bench.main --release -o ./verify-search)
-mv "$stage/verify-search" "$BIN/"
-"$SCRIPT" drive search -- verify-search
-diff - "$EV/search.stdout" <<'TEXT'
-verify signatures: /guide#verify-signatures
-signatuer: /guide#verify-signatures
-retr: /guide#retry-délivery
-DELIVERY: /guide#retry-délivery
-環境変数: /ja#環境変数の設定方法
-timeout: /new#timeout
-legacy:
-zeppelin:
-TEXT
-)
+VERIFY="$PWD/.cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh"
+SCRATCH="/tmp/blood-docs-verify-scratch-$RUN_ID"
+EVIDENCE="/tmp/blood-docs-verify-evidence-$RUN_ID"
+FIXTURES="$PWD/pkg/searchtool/fixtures"
+"${BLOOD_BIN:-blood}" build bdocs.searchtool.main -o ./bdocs-search --release
+mv ./bdocs-search "$SCRATCH/bin/"
 ```
 
-`legacy` occurs only in version 1 and `zeppelin` only on a hidden page, so both stay empty. The driver exits 3 if the saved files answer differently or need more than `SEARCH_ROUNDS` calls, and 5 if a changed file is accepted.
+Judge the development queries, then look at one ranking:
+
+```sh
+"$VERIFY" drive search-dev -- bdocs-search --docs "$FIXTURES/docs" --queries "$FIXTURES/queries.jsonl" --quiet
+printf 'environmnt varibles\nincident runbook\n' > "$SCRATCH/plain.txt"
+"$VERIFY" drive search-plain -- bdocs-search --docs "$FIXTURES/docs" --queries "$SCRATCH/plain.txt"
+"$VERIFY" drive --expect-exit 2 search-bad-args -- bdocs-search --docs "$FIXTURES/docs"
+printf '{"query": "webhooks", "expect": ["/nowhere"]}\n' > "$SCRATCH/wrong.jsonl"
+mkdir -p "$SCRATCH/mixed"
+cp "$FIXTURES"/docs/guides/webhooks.md "$SCRATCH/mixed/"
+printf -- '---\nauthor:\n  name: Ann\n---\n# Post\n' > "$SCRATCH/mixed/blog.md"
+"$VERIFY" drive search-skip -- bdocs-search --docs "$SCRATCH/mixed" --queries "$SCRATCH/plain.txt" --quiet
+"$VERIFY" drive --expect-exit 1 search-miss -- bdocs-search --docs "$FIXTURES/docs" --queries "$SCRATCH/wrong.jsonl"
+```
+
+- `search-dev` ends with `hidden=0`, `disagreed=0` and `limits: pass`.
+- `search-plain` puts `/guides/environment-variables` first for the misspelled query. The second query names the hidden page `internal/incident-runbook.md`, which must not appear.
+- `search-skip` names `blog.md` with its error, prints `skipped: pages=1` and still exits 0.
+- `search-miss` prints `MISS want /nowhere` and `limits: FAIL`.
+
+Measure 10,000 generated pages, then the gzipped size of each first query:
+
+```sh
+"$VERIFY" drive search-bench -- bdocs-search bench --save saved
+"$VERIFY" drive search-bench-versions -- bdocs-search bench --runs 1 --versions 4 --save saved-versions
+"$VERIFY" drive search-download -- python3 -c '
+import gzip, pathlib, sys
+LIMIT = 256000
+worst = 0
+for d in map(pathlib.Path, ("saved", "saved-versions")):
+    size = {f.name: len(gzip.compress(f.read_bytes(), 6)) for f in d.glob("*.bin")}
+    print(d, "root KiB", round(size["search.bin"] / 1024, 1), "all MiB", round(sum(size.values()) / 2**20, 2))
+    queries = {}
+    for line in (d / "first-queries.txt").read_text().splitlines():
+        kind, *files = line.split()
+        queries.setdefault(kind, []).append(sum(size[f] for f in files) / 1024)
+    for kind, kib in queries.items():
+        kib.sort()
+        print(d, kind, "KiB median", round(kib[len(kib) // 2], 1), "p95", round(kib[len(kib) * 95 // 100], 1), "max", round(kib[-1], 1))
+        worst = max(worst, kib[-1])
+sys.exit(worst * 1024 > LIMIT)
+'
+```
+
+Compare with the limits: 150 ms to build with four workers, 5 ms p95 to update one page, 2 ms p95 for exact and prefix queries, 10 ms p95 for typos, and 256,000 bytes (250 KiB) for any first query, which `search-download` enforces with the real gzip sizes. The `long` queries have 4 to 24 words and no time limit of their own. The bench reports numbers and doesn't enforce the times, because they depend on the machine. Record the load beside them. Each kind has 1,000 queries, with words that one section shows together, and `--save` records 250 first queries of each kind. The `worst` ones have up to 24 words in different large files, or one very common word, with limits of 5, 10 and 100. Some of them are incomplete, and the line `first queries` counts these.
+
+`blood test pkg/search pkg/searchtool` covers the rest: random edits against rebuilds, saved files against memory, scope isolation, changed or truncated files, and forged data behind valid checksums.
 
 ## Gotchas
 
+- `--quiet` prints only misses. Drop it to see every ranking.
+- The frontmatter keys `version`, `locale`, `hidden` and `draft` set a fixture page's scope and visibility. The folder name doesn't.
 - `page_id` must be unique across versions and locales. When a build holds two pages with one id, the last wins.
 - A single letter counts as a minor word, so `C API` finds the pages about `API` first and `C` only adds to their score. This keeps the `d` of `d'accès` harmless.
-- The driver checks behavior, not ranking quality or speed.
+- Generated pages measure speed and size. They can't show ranking quality, so judge that with real text.
+- `bench --save` adds to the folder it is given. Use a new folder, or old files count toward the total size.

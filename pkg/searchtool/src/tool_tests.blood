@@ -1,0 +1,270 @@
+namespace bdocs.searchtool
+
+priv fn parse_error(args: [str]) -> str {
+    match try parse_args(args) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn bench_error(args: [str]) -> str {
+    match try parse_bench_args(args) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "arguments are checked before any work" {
+    let options = parse_args(["--docs", "d", "--queries", "q", "--limit", "7", "--quiet"])?
+    assert options == Options { docs: "d", queries: "q", limit: 7u64, quiet: true }
+    assert parse_args(["-h"])?.show_help
+    assert parse_error([]) == "--docs and --queries are required"
+    assert parse_error(["--docs"]) == "missing value for --docs"
+    assert parse_error(["--docs", "d", "--queries", "q", "--limit", "0"]) == "--limit must be in 1..=100, got '0'"
+    assert parse_error(["--nope"]) == "unknown argument '--nope'"
+
+    assert parse_bench_args([])? == BenchOptions {}
+    assert parse_bench_args(["--pages", "20", "--versions", "2", "--save", "out"])? == BenchOptions { pages: 20u64, versions: 2u64, save: "out" }
+    assert bench_error(["--workers", "65"]) == "--workers must be in 1..=64, got '65'"
+    assert bench_error(["--docs", "d", "--versions", "2"]) == "--versions applies to generated pages, not to --docs"
+    assert bench_error(["--pages"]) == "missing value for --pages"
+}
+
+test "query files mix plain text and judged queries" {
+    let cases = parse_queries("// note\n\nplain words\n{\"query\": \"a\", \"expect\": [], \"version\": \"2\"}\n")?
+    assert cases == [
+        QueryCase { query: "plain words" },
+        QueryCase { query: "a", expect: .Some([]), version: .Some("2") },
+    ]
+    assert (try parse_queries("ok\n{\"expect\": []}")) is .Err(_)
+}
+
+priv fn hit(route: str, heading_id: str) -> bdocs.search.SearchResult {
+    bdocs.search.SearchResult {
+        page_id: route.clone(), route: route.clone(), title: "", heading_id: heading_id.clone(), heading: "", level: 2u32,
+        version: "", locale: "", score: 1.0,
+    }
+}
+
+test "limits count rank, silence and leaks" {
+    let t = Tally {}
+    t.add(["/b#x"], [hit("/a", ""), hit("/b", "y"), hit("/b", "x")])
+    assert t.recalled == 1u64 && t.mrr() < 0.34 && !t.passes()
+    // Sixth place is a miss, even though the runner can print it.
+    let six: Vec<bdocs.search.SearchResult> = []
+    for _ in 0u64..5u64 { six.push(hit("/a", "")) }
+    six.push(hit("/b", ""))
+    let late = Tally {}
+    late.add(["/b"], six.view_of())
+    assert late.recalled == 0u64 && late.recall() == 0.0
+
+    let quiet = Tally {}
+    quiet.add([], [])
+    assert quiet.passes()
+    quiet.add([], [hit("/a", "")])
+    assert quiet.silent == 1u64 && !quiet.passes()
+    assert !(Tally { hidden: 1u64 }).passes()
+    assert !(Tally { disagreed: 1u64 }).passes()
+}
+
+test "percentiles use the nearest rank" {
+    assert percentile([], 95u64) == 0u64
+    assert percentile([7u64], 50u64) == 7u64
+    assert percentile([1u64, 2u64, 3u64, 4u64], 50u64) == 2u64
+    assert percentile([1u64, 2u64, 3u64, 4u64], 95u64) == 4u64
+}
+
+test "generated pages repeat for the same number and revision" {
+    let v = Vocabulary.new(3_000u64)
+    assert synthetic_page(v, 4u64, 0u64) == synthetic_page(v, 4u64, 0u64)
+    assert synthetic_page(v, 4u64, 0u64) != synthetic_page(v, 4u64, 1u64)
+}
+
+@tag("native")
+test "the development queries meet every limit" {
+    provide { std.sys.Host } {
+        let root = "pkg/searchtool/fixtures"
+        let loaded = load_documents(std.path.join(root, "docs"))?
+        assert loaded.skipped.is_empty()
+        let docs = loaded.docs.view_of()
+        let hidden: u64 = 0u64
+        for doc in docs { if doc.hidden { hidden += 1u64 } }
+        let cases = parse_queries(read_file(std.path.join(root, "queries.jsonl"))?)?
+        let (report, total) = run_queries(docs, cases.view_of(), Options { quiet: true })?
+        assert hidden == 2u64 && cases.len() == 153u64 && total.agreed == 153u64
+        if !total.passes() { std.sys.Stdio.eprintln(report) }
+        assert total.passes()
+        assert (try load_documents(std.path.join(root, "nowhere"))) is .Err(_)
+    }
+}
+
+test "pages with only short words still give queries" {
+    let docs = [bdocs.search.SearchDocument {
+        page_id: "a", route: "/a", title: "Hi", sections: [bdocs.search.SearchSection { heading: "Hi", level: 1u32, body: "go" }],
+    }]
+    let r = Random.new(1u64)
+    let (words, _) = query_words(docs, mut r, 3u64, 3u64)
+    assert words.len() == 2u64
+}
+
+@tag("native")
+test "slugs route like the site does" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("search_docs")?
+        defer { temp.close_quiet() }
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "a.md"), "---\nslug: /reference/index\n---\n# A")?
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "index.md"), "# B")?
+        let docs = load_documents(temp.path())?.docs.clone()
+        assert docs[0].route == "/reference/index" && docs[1].route == "/"
+    }
+}
+
+@tag("native")
+test "pages that don't compile are skipped and named" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("search_skip")?
+        defer { temp.close_quiet() }
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "blog.md"), "---\nauthor:\n  name: Ann\n---\n# Post")?
+        assert (try load_documents(temp.path())) is .Err(_)
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "good.md"), "# Good")?
+        std.sys.Fs.write_atomic(std.path.join(temp.path(), "latin.md"), [35u8, 32u8, 0xE9u8])?
+        let loaded = load_documents(temp.path())?
+        assert loaded.docs.len() == 1u64 && loaded.docs[0].route == "/good"
+        assert loaded.skipped.len() == 2u64 && loaded.skipped[0].path == "blog.md" && loaded.skipped[1].path == "latin.md"
+        assert loaded.format_skipped().contains("skipped blog.md: error[BD_FM_ERROR] blog.md:2:1")
+    }
+}
+
+priv fn page(id: str, title: str, hidden: bool) -> bdocs.search.SearchDocument {
+    bdocs.search.SearchDocument { page_id: id.clone(), route: "/$id", title: title.clone(), hidden }
+}
+
+test "a leaked page or a different saved answer fails even plain queries" {
+    let plain = [QueryCase { query: "walrus" }]
+    let index = bdocs.search.Index.build([page("a", "Walrus", false)])?
+    let other = bdocs.search.Index.build([page("a", "Otter", false)])?
+    let none = Set.new<str>()
+    let (_, good) = judge(index, index.save(), none, plain, Options {})
+    assert good.passes() && good.agreed == 1u64
+    let (report, bad) = judge(index, other.save(), none, plain, Options { quiet: true })
+    assert !bad.passes() && bad.disagreed == 1u64
+    assert report.contains("DISAGREED") && report.contains("disagreed=1") && report.contains("limits: FAIL")
+
+    // The index holds a page that the caller calls hidden.
+    let secret = Set.new<str>()
+    let _ = secret.insert("a")
+    let (leak, leaked) = judge(index, index.save(), secret, plain, Options { quiet: true })
+    assert !leaked.passes() && leaked.hidden == 1u64 && leak.contains("HIDDEN") && leak.contains("limits: FAIL")
+    let judged = [QueryCase { query: "walrus", expect: .Some(["/a"]) }]
+    let (_, hidden) = run_queries([page("a", "Walrus", true), page("a", "Walrus", false)], judged, Options {})?
+    assert hidden.recalled == 1u64 && hidden.hidden == 1u64 && !hidden.passes()
+}
+
+test "one answer to a query without one fails the limits" {
+    let t = Tally { answerable: 100u64, recalled: 100u64, reciprocal: 100.0, unanswerable: 2u64, silent: 2u64 }
+    assert t.passes()
+    t.silent = 1u64
+    assert !t.passes()
+}
+
+test "misspelled words differ by one mistake, in any place" {
+    let r = Random.new(3u64)
+    let first: u64 = 0u64
+    for word in ["letter", "aaaaa", "configuration", "ab"] {
+        for _ in 0u64..200u64 {
+            let bad = misspell(word, mut r)
+            assert bad != word && bad.len() + 1u64 >= word.len() && bad.len() <= word.len() + 1u64
+            if bad.len() > 0u64 && std.bytes.of_str(bad)[0] != std.bytes.of_str(word)[0] { first += 1u64 }
+        }
+    }
+    assert first > 0u64
+}
+
+test "bench queries come from one page and exact ones find an answer" {
+    let v = Vocabulary.new(3_000u64)
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    for i in 0u64..60u64 { docs.push(synthetic_page(v, i, 0u64)) }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let r = Random.new(4u64)
+    let answered: u64 = 0u64
+    let longest: u64 = 0u64
+    for _ in 0u64..100u64 {
+        if !index.search(random_query(docs.view_of(), mut r, "exact", 3u64)).is_empty() { answered += 1u64 }
+        longest = std.num.max<u64>(longest, random_query(docs.view_of(), mut r, "long", 24u64).text.split(" ").len())
+    }
+    assert answered == 100u64 && longest > 15u64
+}
+
+test "typed mistakes and prefixes keep whole characters" {
+    let r = Random.new(6u64)
+    for word in ["설정하기", "größe", "日本", "café"] {
+        for _ in 0u64..200u64 {
+            let bad = misspell(word, mut r)
+            assert bad != word && !bad.is_empty() && !bad.contains("\u{FFFD}")
+        }
+    }
+    let docs = [bdocs.search.SearchDocument { page_id: "a", route: "/a", title: "설정하기" }]
+    for _ in 0u64..50u64 {
+        let text = random_query(docs, mut r, "prefix", 1u64).text
+        assert !text.is_empty() && "설정하기".starts_with(text)
+    }
+}
+
+test "bench queries ask for the version their words come from" {
+    let v = Vocabulary.new(3_000u64)
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    for i in 0u64..60u64 { docs.push(versioned_page(v, i, 0u64, 4u64)) }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let r = Random.new(8u64)
+    for _ in 0u64..100u64 {
+        let query = random_query(docs.view_of(), mut r, "exact", 3u64)
+        assert query.version is .Some(_) && !index.search(query).is_empty()
+    }
+}
+
+test "the worst queries use many words from many files at every limit" {
+    let v = Vocabulary.new(30_000u64)
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    for i in 0u64..300u64 { docs.push(versioned_page(v, i, 0u64, 2u64)) }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let saved = index.save()
+    let limits: Vec<u64> = []
+    let most: u64 = 0u64
+    let queries = worst_queries(index, saved.files.view_of(), docs.view_of())
+    for query in queries {
+        if !limits.contains(query.limit) { limits.push(query.limit) }
+        let .Some(answer) = answer_from_files(saved.files.view_of(), query) else { fail ToolError { message: query.text.clone() } }
+        assert agrees(answer, index, saved.sizes, query, index.search(query))
+        let postings: u64 = 0u64
+        for name in answer.fetched { if name.starts_with("p") { postings += 1u64 } }
+        most = std.num.max<u64>(most, postings)
+        assert query.version == .None || query.version == .Some("v0")
+    }
+    assert limits == [5u64, 10u64, 100u64] && most >= 24u64
+}
+
+test "a saved answer agrees only with the same results, and says if any are missing" {
+    // Titles that don't compress, so 100 results take more than one download.
+    let docs: Vec<bdocs.search.SearchDocument> = []
+    let r = Random.new(2u64)
+    for i in 0u64..800u64 {
+        let title = "common"
+        for _ in 0u64..60u64 { title.push(" ${std.text.fmt_hex_u64(r.next(), 16u64)}") }
+        docs.push(page("p$i", title, false))
+    }
+    let index = bdocs.search.Index.build(docs.view_of())?
+    let saved = index.save()
+    let query = bdocs.search.SearchQuery { text: "common", limit: 100u64 }
+    let .Some(cut) = answer_from_files(saved.files.view_of(), query) else { fail ToolError { message: "no answer" } }
+    let results = index.search(query)
+    assert !cut.complete && cut.results.len() < results.len() && results.len() == 100u64
+    assert agrees(cut, index, saved.sizes, query, results)
+    // The same results, but it claims to miss none.
+    let boast = SavedAnswer { results: cut.results.clone(), complete: true, fetched: [] }
+    assert !agrees(boast, index, saved.sizes, query, results)
+
+    let small = bdocs.search.SearchQuery { text: "common", limit: 1u64 }
+    let .Some(one) = answer_from_files(saved.files.view_of(), small) else { fail ToolError { message: "no answer" } }
+    let modest = SavedAnswer { results: one.results.clone(), complete: !one.complete, fetched: [] }
+    assert !agrees(modest, index, saved.sizes, small, index.search(small))
+}
