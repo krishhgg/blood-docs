@@ -80,7 +80,7 @@ priv fn is_still_at(folder: Held, path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Whether `at` leads to the open folder right now.
-priv fn Held.is_there(folder: Held) -> bool needs { std.sys.Fs } { folder.is_direct || is_still_at(folder, folder.at) }
+pub fn Held.is_there(folder: Held) -> bool needs { std.sys.Fs } { folder.is_direct || is_still_at(folder, folder.at) }
 
 priv fn Held.list(folder: Held) -> std.os.DirListing needs { std.sys.Fs } fails { std.sys.IoError } {
     if !folder.is_there() { fail std.sys.io(.NotDir, "") }
@@ -321,9 +321,10 @@ priv fn take_out(output: Output, stage: Held, path: str, slot: str, was: Stamp, 
     })?
 }
 
-/// Moves something from the stage to where nothing is.
-priv fn put_in(output: Output, stage: Held, slot: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Moves something from the stage to where nothing is. A new file must still be as it was written.
+priv fn put_in(output: Output, stage: Held, slot: str, path: str, now: Option<Stamp>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     between(output, stage, path, slot, { at, from =>
+        if now is .Some(stamp) && !is_same(from, stamp, true) { return .Ok(.Some(Refused { path: "${stage.name}/$slot", message: CHANGED })) }
         match try place(from, at) {
             .Ok(_) => .Ok(.None),
             .Err(err) if err.kind is .Exists || err.kind is .NotEmpty || err.kind is .NotDir || err.kind is .IsDir => .Ok(.Some(Refused { path: path.clone(), message: TAKEN })),
@@ -428,7 +429,7 @@ priv fn replace_file(output: Output, stage: Held, file: Written, was: Stamp, mut
     // The system cannot swap two names, so this one leads nowhere for a moment.
     take_out(output, stage, path, "old/${key_of(path)}", was, false)?
     steps.push(.Taken { path: path.clone() })
-    put_in(output, stage, slot, path)?
+    put_in(output, stage, slot, path, .Some(file.now))?
     steps.push(.Placed { path: path.clone(), slot, now: file.now })
 }
 
@@ -448,7 +449,7 @@ priv fn merge_new(output: Output, stage: Held, mut progress: Progress) needs { s
             if !shared.contains(folder) {
                 let is_there = output.folder.reach(folder, { at => .Ok((try std.sys.Fs.lstat(at)) is .Ok(st) && st.kind is .Dir) })?
                 if !is_there {
-                    put_in(output, stage, "new/$folder", folder)?
+                    put_in(output, stage, "new/$folder", folder, .None)?
                     progress.steps.push(.PlacedFolder { path: folder.clone() })
                     moved = "$folder/"
                     break
@@ -458,7 +459,7 @@ priv fn merge_new(output: Output, stage: Held, mut progress: Progress) needs { s
             end = std.bytes.find_byte(bytes, end + 1u64, bytes.len(), '/')
         }
         if path.starts_with(moved) { continue }
-        put_in(output, stage, "new/$path", path)?
+        put_in(output, stage, "new/$path", path, .Some(file.now))?
         progress.steps.push(.Placed { path: path.clone(), slot: "new/$path", now: file.now })
     }
 }
@@ -485,7 +486,7 @@ priv fn switch_site(output: Output, stage: Held, old: OldSite, files: Vec<NewFil
     // A full disk should stop the build here, before anything moves.
     let _ = write_list(stage, AFTER, texts.after)?
     if texts.before.is_empty() {
-        put_in(output, stage, BOTH, LIST_NAME)?
+        put_in(output, stage, BOTH, LIST_NAME, .Some(both))?
     } else {
         progress.before = replace_list(output, stage, BOTH, old.list_stamp, both, false, texts.before)?
     }
@@ -575,7 +576,7 @@ priv fn is_there(output: Output, path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn put_back(output: Output, stage: Held, slot: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    try { put_in(output, stage, slot, path)? } catch {
+    try { put_in(output, stage, slot, path, .None)? } catch {
         Refused { .. } => fail Refused { path: path.clone(), message: kept_in(stage, slot) },
         std.sys.IoError { kind, path: at } => fail std.sys.io(kind, at),
     }
@@ -771,8 +772,8 @@ pub fn Output.clean_up(output: Output, old: OldSite, files: Vec<NewFile>, worker
     try {
         for entry in std.sys.Fs.list(output.folder.at)? {
             if !entry.name.starts_with(STAGE_NAME) { continue }
-            has_stage = true
-            if !(entry.kind is .Dir) {
+            has_stage = has_stage || is_stage_name(entry.name)
+            if !(entry.kind is .Dir) || !is_stage_name(entry.name) {
                 warnings.push(bdocs.core.Diagnostic.warning("BD_BUILD_LEFTOVER", "this is not from Blood Docs. It stays here. Move it away.").with_location(std.path.join(output.shown, entry.name), 1u64, 1u64))
                 continue
             }
@@ -781,10 +782,19 @@ pub fn Output.clean_up(output: Output, old: OldSite, files: Vec<NewFile>, worker
             let rest = clear_stage(stage, known, files, workers, false)
             for path in rest.strange { warnings.push(strange_in(output, stage, path)) }
             if rest.failed is .Some(err) { fail std.sys.io(err.kind, "${stage.name}/${err.path}") }
-            let _ = delete_stage(output, stage, rest.lists, mut warnings)?
+            // A disk of its own at this place cannot be removed. The new stage gets another name.
+            if (try delete_stage(output, stage, rest.lists, mut warnings)).is_err() { warnings.push(strange_in(output, stage, "")) }
         }
     } catch { err => fail BuildStopped { problems: [problem_of(output, err)] } }
     has_stage
+}
+
+/// Whether [[Output.create_stage]] could have made a folder with this name.
+priv fn is_stage_name(name: str) -> bool {
+    let rest = name[STAGE_NAME.len()..name.len()].clone()
+    if !rest.starts_with("-") { return rest.is_empty() }
+    let n: Option<u64> = try std.text.parse_u64(rest[1u64..rest.len()].clone())
+    n is .Some(k) && rest == "-$k"
 }
 
 /// Creates a stage. An older one that had to stay keeps its name.
@@ -838,7 +848,8 @@ pub fn Output.replace_site(output: Output, old: OldSite, files: Vec<NewFile>, re
     // When something could not be deleted, the next build tries again. It needs the list of both sites.
     let is_clean = is_whole && rest.failed.is_none() && try {
         if progress.both is .Some(both) { finish_list(output, stage, progress.before, both, is_new, texts)? }
-        delete_stage(output, stage, STAGE_LISTS.to_vec(), mut warnings)?
+        // The strange ones are named already.
+        delete_stage(output, stage, [name.clone() for name in STAGE_LISTS if !rest.strange.contains(name)], mut warnings)?
     } catch {
         Refused { path, message, is_lost: _ } => {
             problems.push(refusal_of(output, Refused { path, message }))

@@ -23,6 +23,7 @@ priv struct Project {
     config_path: str,
     content: Folder,
     out: Folder,
+    /// Without a path when there is none that can be used.
     cache: Folder,
 }
 
@@ -183,11 +184,11 @@ priv fn check_folders(content: Folder, out: Folder) needs { std.sys.Fs } fails {
     }
 }
 
-/// The cache folder is written in every build, so it may not touch the content or the output.
+/// The cache folder is written in every build, so one that is used may not touch the content or the output.
 priv fn check_cache(content: Folder, out: Folder, cache: Folder) needs { std.sys.Fs } fails { BuildStopped } {
     let is_around = position(folders_up(content.path), cache.path).is_some() || position(folders_up(out.path), cache.path).is_some()
     if is_around || is_content(content, cache.path) || position(folders_up(cache.path), out.path).is_some() {
-        fail stopped("BD_BUILD_CACHE", cache.shown, "the cache needs a folder of its own, apart from the content and the output. Set cache_dir to one, such as '.blood-docs/cache'.")
+        fail stopped("BD_BUILD_CACHE", cache.shown, "the cache needs a folder of its own, apart from the content and the output. This build does without one. Set cache_dir to one, such as '.blood-docs/cache'.")
     }
 }
 
@@ -235,8 +236,18 @@ priv fn load_project(args: SiteArgs, mut warnings: Vec<bdocs.core.Diagnostic>) -
     refuse_links(out_shown)?
     let out = resolve_folder(out_shown)?
     check_folders(content, out)?
-    let cache = resolve_folder(std.path.join(args.dir, config.cache_dir.trim()))?
-    check_cache(content, out, cache)?
+    let cache_shown = std.path.join(args.dir, config.cache_dir.trim())
+    let cache = try {
+        let folder = resolve_folder(cache_shown)?
+        check_cache(content, out, folder)?
+        folder
+    } catch {
+        // The cache is never a reason to fail.
+        BuildStopped { problems, .. } => {
+            for diag in problems { warnings.push(bdocs.core.Diagnostic { severity: .Warning, ..diag.clone() }) }
+            Folder { shown: std.path.normalize(cache_shown), path: "" }
+        },
+    }
     Project { config, config_shown, config_path, content, out, cache }
 }
 

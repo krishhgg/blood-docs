@@ -809,6 +809,7 @@ priv fn update_site(project: Project, output: Output, tool: str, cache: Option<C
 /// A cache that cannot be used is not a reason to fail.
 priv fn try_cache(project: Project, tool: Option<str>, mut problems: Vec<bdocs.core.Diagnostic>) -> (Option<Cache>, Option<State>) needs { std.sys.Fs } {
     let .Some(id) = tool else { return (.None, .None) }
+    if project.cache.path.is_empty() { return (.None, .None) }
     match move try open_cache(project.cache.path, id) {
         .Ok(opened) => opened,
         .Err(err) => {

@@ -495,9 +495,56 @@ test "a new file is only used as it was written" {
             assert (try std.sys.Fs.read_text("$dist/$slot")).ok() == .Some("mine")
             std.sys.Fs.remove_tree("$dist/$STAGE_NAME")?
             assert tree(dist)? == before
+            let added = "$STAGE_NAME/new/b.txt"
+            let said = provide { Meddler(SWITCH, dist.clone(), "write $added mine", false) } { build_all(["$root/p"]) }
+            assert said.result.contains("$dist/$added:1:1: error: BD_BUILD_OUTPUT this file changed while") && said.warnings.contains("$added:1:1")
+            assert (try std.sys.Fs.read_text("$dist/$added")).ok() == .Some("mine")
+            std.sys.Fs.remove_tree("$dist/$STAGE_NAME")?
+            assert tree(dist)? == before
             let said = provide { Meddler("/swap", "$root/p/docs", "write a.txt other", false) } { build_all(["$root/p"]) }
             assert said.result == "$root/p/docs/a.txt:1:1: error: BD_BUILD_READ this file changed while the site was being built. Build again."
             assert tree(dist)? == before
+        } })?
+    }
+}
+
+/// The stage is a disk of its own, which nobody can remove.
+priv layer MountedStage: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/$STAGE_NAME/") { fail std.sys.io_of(std.os.EBUSY, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+@tag("native")
+test "a stage that cannot be removed, and names that only look like one, stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            std.sys.Fs.make_dir_all("$dist/$STAGE_NAME")?
+            for name in ["-backup", "-02", "s"] { std.sys.Fs.make_dir_all("$dist/$STAGE_NAME$name")? }
+            let said = provide { MountedStage } { build_all(["$root/p"]) }
+            assert said.result == "ok"
+            for name in ["", "-backup", "-02", "s"] {
+                assert said.warnings.contains("$dist/$STAGE_NAME$name:1:1: warning: BD_BUILD_LEFTOVER")
+                assert std.sys.Fs.exists("$dist/$STAGE_NAME$name")?
+            }
+            assert !std.sys.Fs.exists("$dist/$STAGE_NAME-2")?
+        } })?
+    }
+}
+
+@tag("native")
+test "a strange list in the stage is named once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let said = provide { Meddler(SWITCH, "$root/p/dist", "write $STAGE_NAME/$BEFORE mine", false) } { build_all(["$root/p"]) }
+            let name = "$STAGE_NAME/$BEFORE:1:1"
+            assert std.text.replace(said.warnings, name, "").len() + name.len() == said.warnings.len()
+            assert (try std.sys.Fs.read_text("$root/p/dist/$STAGE_NAME/$BEFORE")).ok() == .Some("mine")
         } })?
     }
 }
