@@ -267,6 +267,9 @@ test "an address is compared with whole addresses, and never with folders" {
         (false, [("v2", "")], [("a.md", "---\nslug: /p/q/r\n---\n[x](../../b/)"), ("b.md", "")], "'/b'"),
         (false, [("v2", "")], [("d/e/a.md", "---\nslug: /x\n---\n[x](../../../b/)"), ("b.md", "")], "/b/"),
         (false, [("v2", "")], [("a.md", "[x](%2E%2e/../b/)"), ("b.md", draft.clone())], "'b.md', which is a draft"),
+        (false, [("v2", "")], [("a.md", "---\nslug: /p/q\n---\n[x](down/../b/)"), ("b.md", "")], "/b/"),
+        // Of a folder's page and a file with its name the folder's page comes first, also when both have moved.
+        (false, [("v2", "")], [("a.md", "[x](guide/)"), ("guide.md", "---\nslug: /one\n---\n"), ("guide/index.md", "---\nslug: /two\n---\n")], "/two/"),
         // A slug gives a page a new name in its folder, but a file that has the name wins.
         (false, [("v2", "new"), ("v1", "")], [("b.md", "---\nslug: /v1/a\n---\n[x](v1/a/)")], "/new/v1/a/"),
         (false, [("v2", "new"), ("v1", "")], [("b.md", "---\nslug: /v1/a\n---\n[x](v1/a/)"), ("v1/a.md", "")], "/v1/a/"),
