@@ -3,5 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: []
-    deps: []
+    deps: [
+        Dep { name: "bdocs.core", source: .Path { path: "../core" }, caps: [] }
+    ]
 }

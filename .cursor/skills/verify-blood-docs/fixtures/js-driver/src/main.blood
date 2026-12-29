@@ -1,0 +1,64 @@
+namespace bdocs.js_driver
+
+/// Reads frames of `<mode> <length>\n<source>\n` from stdin and answers each with one line: the
+/// flat node list, or `!` and the diagnostic. Mode `m` parses a module and `s` a script. The
+/// argument `quiet` answers with the number of nodes instead of listing them. `pool` also parses
+/// each input on worker tasks, whose stacks can be smaller than the main thread's.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let quiet = std.os.args().contains("quiet")
+            let pool = std.os.args().contains("pool")
+            let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            let b = input.view_of()
+            let out = std.bytes.Bytes.new()
+            let at = 0u64
+            while at < b.len() {
+                let end = std.bytes.find_byte(b, at, b.len(), '\n')
+                let words = std.text.from_utf8_slice(b[at..end])?.split(" ")
+                let from = end + 1u64
+                let to = from + std.num.parse_u64(words[1u64])?
+                let options = bdocs.js.ParseOptions { module: words[0u64] == "m" }
+                match try std.text.from_utf8_slice(b[from..to]) {
+                    .Ok(src) => {
+                        if pool { parse_on_workers(src, options) }
+                        write_result(mut out, bdocs.js.parse("input", src, options), quiet)
+                    },
+                    .Err(_) => out.push_str("!utf8\n"),
+                }
+                at = to + 1u64
+            }
+            std.sys.Stdio.write_out(out)?
+            0u8
+        } catch {
+            _ => 1u8,
+        }
+    }
+}
+
+priv fn write_result(mut out: std.bytes.Bytes, result: bdocs.js.ParseResult, quiet: bool) {
+    for d in result.diagnostics {
+        out.push_str("!${d.code} ${d.line}:${d.col} ${d.message}\n")
+        return
+    }
+    let tree = result.tree
+    if quiet {
+        out.push_str("${tree.len()}\n")
+        return
+    }
+    out.push_str("${tree.root()}")
+    for i in 1u64..tree.len() {
+        let node = tree.node(i)
+        out.push_str(";${node.kind},${node.op},${node.flags},${node.start},${node.end},")
+        out.push_u64(tree.first_child(i))
+        out.push_str(",")
+        out.push_u64(tree.next_sibling(i))
+    }
+    out.push_str("\n")
+}
+
+priv fn parse_on_workers(src: str, options: bdocs.js.ParseOptions) needs { std.tasks.Tasks } {
+    let copies = Vec.filled(8u64, src.clone())
+    let sizes = std.tasks.par_map_dynamic(copies, 1u64) { s => bdocs.js.parse("input", s, options).tree.len() }
+    for size in sizes { assert size == sizes[0u64] }
+}
