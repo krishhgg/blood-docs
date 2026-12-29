@@ -17,6 +17,8 @@ Follow the link under "Build a site" in the README.
 After launch and doctor, run from the repository root. The script runs each `sh` block of the guide in order in an empty folder and compares its output with the `text` block below it.
 
 ```sh
+(
+set -eu
 SCRIPT=.cursor/skills/verify-blood-docs/scripts/verify-blood-docs.sh
 ROOT="/tmp/blood-docs-verify-scratch-$RUN_ID"
 EV="/tmp/blood-docs-verify-evidence-$RUN_ID"
@@ -26,6 +28,7 @@ cp -R docs "$ROOT/own/docs"
 grep -q '^PASS ' "$EV/guide.stdout"
 "$SCRIPT" drive guide-own-docs -- blood-docs build own
 test ! -s "$EV/guide-own-docs.stderr"
+)
 ```
 
 A test in `pkg/core` fails when a working setting is missing from the reference, or when one of its examples gives a warning: `blood test pkg/core/src/config_check_tests.blood`.
