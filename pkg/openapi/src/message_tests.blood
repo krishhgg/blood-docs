@@ -172,6 +172,14 @@ test "a diagnostic pays for its text once and costs almost nothing when it is on
     assert st.errors == 10_001 && st.pending.len() == 1
     assert (std.perf.heap_bytes() - start) / 10_000 < 200
     assert (after_items - st.output_left) / 10_000 >= 32
+    // So are the fixed text and the part of each name that is shown.
+    let short = state_new(Limits {})
+    let _ = add_file(mut short, "a.json", .Some("{\"${repeat("k", 10_000)}\":1}"), .Some(.Json))
+    before = short.output_left
+    report_error(mut short, NodeRef { file: 0, node: 1 }, "X", "`{}`${repeat("m", 100)}", [.Key(NodeRef { file: 0, node: 1 })])
+    let message = finish_diagnostics(mut short)[0].message.clone()
+    assert message.len() == 100 + 2 + MAX_NAME + 3
+    assert before - short.output_left >= message.len() + 96 && before - short.output_left < message.len() + 150
     // A message that is too expensive ends the load instead.
     let poor = state_new(Limits { max_output_bytes: 1_000 })
     let _ = add_file(mut poor, "$folder/a.json", .Some("{}"), .Some(.Json))

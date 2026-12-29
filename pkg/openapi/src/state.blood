@@ -30,7 +30,7 @@ priv enum Name {
     Kind(NodeRef),
     /// The path of a file.
     File(u32),
-    /// Text of this program. Only a parser's message, already shortened, can quote a document.
+    /// Text of this program, or the one message of a file that cannot be parsed.
     Word(str),
 }
 
