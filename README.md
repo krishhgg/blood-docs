@@ -31,11 +31,11 @@ blood build bdocs.cli.main -o ./blood-docs --release
 
 ## Build a site
 
+New here? [Build a site](docs/site-guide.md) goes from an empty folder to a finished site, and the [reference](docs/reference.md) lists every setting and frontmatter field.
+
 ```sh
 ./blood-docs build
 ```
-
-New here? [Build a site](docs/site-guide.md) goes from an empty folder to a finished site, and the [reference](docs/reference.md) lists every setting and frontmatter field.
 
 This reads `docs/` and writes `dist/`. Give a project folder to build another one, and `--out` to write somewhere else: `./blood-docs build website --out public`. Every link is checked. Problems are printed as `file:line:column` with a code, and errors stop the build with exit status `1`.
 

@@ -274,7 +274,7 @@ mkdir public
 cp -R dist public/kestrel
 ```
 
-To look at it, run `python3 -m http.server -d public` and open `http://localhost:8000/kestrel/`. Links in your pages stay as you wrote them.
+To look at it, run `python3 -m http.server -d public` and open `http://localhost:8000/kestrel/`. You do not have to change the links in your pages for this.
 
 The next build stops when it has to replace a file in `dist` that somebody edited, so make changes in `docs`. Leave `dist/.blood-docs-files` there: it lists the files that the build may replace.
 
@@ -284,7 +284,7 @@ Commit `docs` and `blood-docs.toml`, and leave out what a build makes:
 
 ```sh
 rm -r public
-echo 'dist/' > .gitignore
+echo 'dist/' >> .gitignore
 ```
 
 `.blood-docs/cache` holds what the next build can reuse. It keeps itself out of Git. You can delete it at any time, and the next build then does all the work again.
