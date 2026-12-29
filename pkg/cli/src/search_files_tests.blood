@@ -38,8 +38,49 @@ test "a built site can be searched from its own files" {
         let files = search_files("/p/dist")?
         let found = answers(files, "zeppelin")?
         assert std.text.join(found, "\n") == "/docs/#install-it Home [|]"
-        assert answers(files, "quokka")?.len() == 1u64
+        assert answers(files, "quokka")? == ["/docs/guide/plain/# Plain [|]"]
+        assert answers(files, "plain")? == ["/docs/guide/plain/# Plain [|]"]
         assert answers(files, "nothing")?.is_empty()
+    }
+}
+
+@tag("native")
+test "search names a page as the site does" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/getting-started.md", "---\ntitle: \"   \"\n---\nOnly a quokka here.\n")?
+        put("/p/docs/heading.md", "---\ntitle: \"   \"\n---\n# Real one\n\nOnly an axolotl here.\n")?
+        put("/p/docs/padded.md", "---\ntitle: \"  Padded  \"\n---\nOnly a narwhal here.\n")?
+        assert build(["/p"]) == "ok"
+        let files = search_files("/p/dist")?
+        for (query, page, title) in [
+            ("quokka", "getting-started", "Getting started"),
+            ("getting started", "getting-started", "Getting started"),
+            ("axolotl", "heading", "Real one"),
+            ("narwhal", "padded", "Padded"),
+            ("padded", "padded", "Padded"),
+        ] {
+            assert std.text.join(answers(files, query)?, "\n") == "/$page/# $title [|]"
+            assert std.sys.Fs.read_text("/p/dist/$page/index.html")?.contains("<title>$title ")
+        }
+    }
+}
+
+@tag("native")
+test "very small sites can be searched" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        // Only hidden pages, then one page, then one without any text.
+        put("/p/docs/index.md", "---\nhidden: true\n---\n# Zeppelin\n")?
+        assert build(["/p"]) == "ok"
+        let files = search_files("/p/dist")?
+        assert files.len() == 1u64 && answers(files, "zeppelin")?.is_empty()
+        put("/p/docs/index.md", "# Zeppelin\n")?
+        assert build(["/p"]) == "ok"
+        assert answers(search_files("/p/dist")?, "zeppelin")? == ["/# Zeppelin [|]"]
+        std.sys.Fs.remove("/p/docs/index.md")?
+        put("/p/docs/quokka.md", "")?
+        assert build(["/p"]) == "ok"
+        assert answers(search_files("/p/dist")?, "quokka")? == ["/quokka/# Quokka [|]"]
+        assert answers(search_files("/p/dist")?, "zeppelin")?.is_empty()
     }
 }
 
@@ -111,7 +152,7 @@ test "a site without search has no search files, and turning it off removes them
 @tag("native")
 test "the folder of the search files is refused to pages and assets" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
-        for path in ["$SEARCH_FOLDER/a.txt", "assets/BDocs-Search/a.txt", "$SEARCH_FOLDER.md"] {
+        for path in ["$SEARCH_FOLDER/a.txt", "assets/BDocs-Search/a.txt", "$SEARCH_FOLDER.md", SEARCH_FOLDER.clone(), "assets/BDocs-Search"] {
             put("/p/docs/index.md", "# Home\n")?
             put("/p/docs/$path", "# Mine\n")?
             let said = build_all(["/p"])
@@ -146,7 +187,7 @@ priv fn makes_index(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.ta
     let text = std.text.join(lines, "\n")
     let is_kept = text.contains(": warning: BD_BUILD_SEARCH_LARGE") && text.contains("77 different words from 1 page,")
     if is_kept {
-        assert text.contains("180 kB of the 256 kB") && text.contains("hidden: true") && text.contains("enabled = false under [search]")
+        assert text.contains("search.bin, takes 180 kB compressed, and a whole search may load 256 kB.") && text.contains("hidden: true") && text.contains("enabled = false under [search]")
     } else {
         assert text.is_empty()
         plant_size(root)?
@@ -186,7 +227,8 @@ test "a build makes a new index only when search sees a change" {
             "---\ndescription: most\n---\n# Another\n",
             "---\ndescription: most\ntags: [one]\n---\n# Another\n",
             "---\ndescription: most\ntags: [two]\n---\n# Another\n",
-            "---\ndescription: most\ntags: [two]\nslug: /fixed\n---\n# Another\n",
+            "---\ntitle: One\ndescription: most\ntags: [two]\nslug: /fixed\n---\n# Another\n",
+            "---\ntitle: Two\ndescription: most\ntags: [two]\nslug: /fixed\n---\n# Another\n",
         ] {
             put("/p/docs/other.md", page)?
             assert makes_index("")?
@@ -195,6 +237,9 @@ test "a build makes a new index only when search sees a change" {
         assert makes_index("")?
         put("/p/docs/secret.md", "---\ndraft: true\n---\n# Secret\n\nzeppelin\n")?
         assert makes_index("")?
+        // Nor does the text of a draft show.
+        put("/p/docs/secret.md", "---\ndraft: true\n---\n# Secret\n\nquokka\n")?
+        assert !makes_index("")?
         put("/p/blood-docs.toml", "base_path = \"/docs\"\n")?
         assert makes_index("")?
         for version in ["1", "2"] {
@@ -202,7 +247,15 @@ test "a build makes a new index only when search sees a change" {
             put("/p/blood-docs.toml", "base_path = \"/docs\"\n[versions]\nenabled = true\ndefault_version = \"$version\"\n\n[[versions.versions]]\nid = \"$version\"\nlabel = \"One\"\n")?
             assert makes_index("")?
         }
-        std.sys.Fs.rename("/p/docs/other.md", "/p/docs/moved.md")?
+        for locale in ["en", "fr"] {
+            // Nor has the only language.
+            put("/p/blood-docs.toml", "[i18n]\ndefault_locale = \"$locale\"\n\n[[i18n.locales]]\ncode = \"$locale\"\nlabel = \"One\"\n")?
+            assert makes_index("")?
+        }
+        // Only the names of the files change here, not the order, the addresses or the titles.
+        std.sys.Fs.rename("/p/docs/other.md", "/p/docs/p_other.md")?
+        assert makes_index("")?
+        std.sys.Fs.rename("/p/docs/index.md", "/p/docs/README.md")?
         assert makes_index("")?
 
         // One of its files is gone. The others alone would be of no use.
@@ -254,5 +307,83 @@ test "a page that is damaged in the cache is not indexed" {
         put_same_file(pack, bytes.view_of())?
         put("/p/docs/old/deep/gone.md", "# Gone\n\nzeppelin\n")?
         assert makes_index("")?
+    }
+}
+
+@tag("native")
+test "search is turned on with a page that is damaged in the cache" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        // No build has needed the text yet.
+        first_site("/p")?
+        put("/p/blood-docs.toml", "[search]\nenabled = false\n")?
+        assert build_with("", "dist", .Some("test")).0
+        let pack = "/p/.blood-docs/cache/pages-1"
+        let bytes = std.sys.Fs.read(pack)?
+        bytes[40u64] = bytes[40u64] ^ 1u8
+        put_same_file(pack, bytes.view_of())?
+        put("/p/blood-docs.toml", "[search]\nenabled = true\n")?
+        assert makes_index("")?
+    }
+}
+
+/// Fails one of the reads that get the page with the word "zeppelin" from the cache, by number.
+priv layer FailedRead(at: u64, count: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, start: u64, len: u64, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, start, len, mut out)?
+        // Other files are read from their start.
+        if start > 0u64 && std.text.from_utf8_lossy(out.view_of()).contains("zeppelin") {
+            let now = std.sync.Shared.with_mutex<u64, u64>(count, { mut n =>
+                n += 1u64
+                n
+            })
+            if now == at { fail std.sys.io_of(std.os.EIO, "pages") }
+        }
+        got
+    }
+    ..
+}
+
+@tag("native")
+test "whichever read of a page from the cache fails, the index is that of the site" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        for at in 0u64..3u64 {
+            for dir in ["/p", "/dist"] { if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? } }
+            first_site("/p")?
+            assert build_with("", "dist", .Some("test")).0
+            // This build compiles a page and stops before search sees its text.
+            put("/p/docs/old/deep/gone.md", "# Gone\n\nzeppelin\n")?
+            put("/p/docs/guide/start.md", "# Start\n\n[Bad](nowhere.md)\n")?
+            assert !build_with("", "dist", .Some("test")).0
+            put("/p/docs/guide/start.md", "# Start\n")?
+            let count = std.sync.Shared.new_mutex<u64>(0u64)
+            let (is_ok, _) = provide { FailedRead(at, count) } { build_with("", "dist", .Some("test")) }
+            let reads = std.sync.Shared.with_mutex<u64, u64>(count, { mut n => n })
+            count.release_mutex()
+            // Once to render the page and once for search. After a failure the build starts again without
+            // the cache.
+            assert reads == [2u64, 1u64, 2u64][at]
+            assert is_ok
+            let (_, _, want) = clean_build("")?
+            assert tree("/dist")? == want
+            assert answers(search_files("/dist")?, "zeppelin")?.len() == 1u64
+        }
+    }
+}
+
+@tag("native")
+test "the warning about a large index fits its size" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        first_site("/p")?
+        let warnings: Vec<bdocs.core.Diagnostic> = []
+        let .Ok(project) = move try load_project(SiteArgs { dir: "/p", out: .None }, mut warnings) else { fail std.sys.io(.NotFound, "/p") }
+        assert large_index(project, SearchSize { first_file: 179_999u64, words: 5u64, pages: 2u64 }) is .None
+        for (bytes, want) in [
+            (180_000u64, "takes 180 kB compressed, and a whole search may load 256 kB. Some"),
+            (256_000u64, "takes 256 kB compressed, and a whole search may load 256 kB. Some"),
+            (256_001u64, "takes 257 kB compressed, over the 256 kB that a whole search should load. Searches"),
+        ] {
+            let .Some(said) = large_index(project, SearchSize { first_file: bytes, words: 5u64, pages: 2u64 }) else { fail std.sys.io(.NotFound, "warning") }
+            assert said.message.contains(want)
+        }
     }
 }

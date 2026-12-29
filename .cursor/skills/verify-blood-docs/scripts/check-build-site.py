@@ -328,7 +328,10 @@ for _ in range(40):
     left += os.path.exists("k/dist/.blood-docs-stage")
     if rng.random() < 0.5:
         change()
+    # Other work on the computer changes how long a build takes, so the next kill goes by this one.
+    start = time.monotonic()
     result = subprocess.run([EXE, "build", "k"], capture_output=True, timeout=60)
+    usual = time.monotonic() - start
     print(result, flush=True)
     assert result.returncode == 0
     for line in result.stderr.decode().splitlines():

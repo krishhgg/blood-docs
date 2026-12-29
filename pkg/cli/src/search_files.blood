@@ -13,20 +13,21 @@ priv const SEARCH_FOLDER: str = "assets/bdocs-search"
 /// of 10,000 pages, no query was cut short at 158,000 bytes, and all of them at 250,000.
 priv const LARGE_SEARCH_ROOT: u64 = 180_000u64
 
+/// Refuses pages and assets that want a path in the folder of the index.
+priv fn check_search_folder(project: Project, plan: bdocs.site.Plan, mut problems: Vec<bdocs.core.Diagnostic>) {
+    if !project.config.search.enabled { return }
+    for (source, path) in plan.outputs_in(SEARCH_FOLDER) {
+        problems.push(problem("BD_BUILD_OUTPUT_NAME", "${project.content.shown}/$source",
+            "this writes '$path', but '$SEARCH_FOLDER' is kept for the search index. Rename it, or set enabled = false under [search]."))
+    }
+}
+
 /// Adds the files of the search index to the site. Drafts and hidden pages are left out.
 priv fn add_search(
     project: Project, output: Output, mut site: Site, cache: Option<Cache>, old: OldSite, workers: u64,
     mut files: Vec<NewFile>, mut problems: Vec<bdocs.core.Diagnostic>,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
     if !project.config.search.enabled { return }
-    let taken = site.plan.outputs_in(SEARCH_FOLDER)
-    if !taken.is_empty() {
-        fail BuildStopped { problems: [
-            problem("BD_BUILD_OUTPUT_NAME", "${project.content.shown}/$source",
-                "this writes '$path', but '$SEARCH_FOLDER' is kept for the search index. Rename it, or set enabled = false under [search].")
-            for (source, path) in taken
-        ] }
-    }
     let shown = [i for i in 0u64..site.pages.len() if site.plan.site.pages[i].address.is_some() && !site.plan.site.pages[i].hidden]
     let texts = Vec.filled<Option<bdocs.search.SearchDocument>>(site.pages.len(), .None)
     let unknown = [i for i in shown if site.pages[i].searched == bdocs.graph.Digest.none()]
@@ -37,8 +38,9 @@ priv fn add_search(
 
     let input = search_input(site, shown)
     let there: Vec<(str, bdocs.graph.Digest)> = []
+    let inside = "$SEARCH_FOLDER/"
     for path in old.files.keys_view() {
-        if path.starts_with("$SEARCH_FOLDER/") && old.files.get_view(path) is .Some(file) { there.push((path.clone(), file.seen.digest)) }
+        if path.starts_with(inside) && old.files.get_view(path) is .Some(file) { there.push((path.clone(), file.seen.digest)) }
     }
     if site.search.input == input && site.search.files == files_digest(mut there) {
         for (path, digest) in there { files.push(kept_file(output, path, digest, project.config_shown)) }
@@ -140,8 +142,8 @@ priv fn place_text(plan: bdocs.site.Plan, i: u64, move doc: bdocs.search.SearchD
     doc.route = href_of(plan, i)
     doc.version = version
     doc.locale = locale
-    // The site also names a page without a title or a heading.
-    if doc.title.is_empty() { doc.title = page.title.clone() }
+    // The site trims it, and names a page that has none.
+    doc.title = page.title.clone()
     doc
 }
 
@@ -153,7 +155,6 @@ priv fn push_text(mut out: std.bytes.Bytes, text: str) {
 /// Covers every field that [[place_text]] leaves alone.
 priv fn text_digest(doc: bdocs.search.SearchDocument) -> bdocs.graph.Digest {
     let out = std.bytes.Bytes.new()
-    push_text(mut out, doc.title)
     push_text(mut out, doc.description)
     out.push_u64_le(doc.tags.len())
     for tag in doc.tags { push_text(mut out, tag) }
@@ -175,7 +176,11 @@ priv fn search_input(site: Site, shown: Vec<u64>) -> bdocs.graph.Digest {
     for i in shown {
         let (version, locale) = scope_names(site.plan, i)
         let page = site.plan.site.pages[i]
-        for text in [page.source_path.clone(), href_of(site.plan, i), page.title.clone(), version, locale] { push_text(mut out, text) }
+        push_text(mut out, page.source_path)
+        push_text(mut out, href_of(site.plan, i))
+        push_text(mut out, page.title)
+        push_text(mut out, version)
+        push_text(mut out, locale)
         out.push_bytes(site.pages[i].searched.bytes)
     }
     bdocs.graph.Digest.from_bytes(out.view_of())
@@ -194,10 +199,18 @@ priv fn files_digest(mut files: Vec<(str, bdocs.graph.Digest)>) -> bdocs.graph.D
 
 priv fn large_index(project: Project, size: SearchSize) -> Option<bdocs.core.Diagnostic> {
     if size.first_file < LARGE_SEARCH_ROOT { return .None }
+    // Rounded up, so that a file over the limit never shows the limit itself.
+    let takes = (size.first_file + 999u64) / 1_000u64
+    let limit = bdocs.search.DOWNLOAD_LIMIT / 1_000u64
+    let result = if size.first_file > bdocs.search.DOWNLOAD_LIMIT {
+        "over the $limit kB that a whole search should load. Searches will leave out words and show few results."
+    } else {
+        "and a whole search may load $limit kB. Some searches will show only the best matches."
+    }
     .Some(bdocs.core.Diagnostic {
         severity: .Warning,
         hint: .Some("set hidden: true on generated pages, which also takes them out of the navigation, or enabled = false under [search]"),
         ..problem("BD_BUILD_SEARCH_LARGE", project.config_shown,
-            "the search index holds ${size.words} different words from ${plural(size.pages, "page")}, so its first file takes ${size.first_file / 1_000u64} kB of the ${bdocs.search.DOWNLOAD_LIMIT / 1_000u64} kB that a search may load. Some searches will show only the best matches."),
+            "the search index holds ${size.words} different words from ${plural(size.pages, "page")}, so its first file, ${bdocs.search.ROOT_FILE}, takes $takes kB compressed, $result"),
     })
 }

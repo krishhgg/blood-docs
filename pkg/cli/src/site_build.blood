@@ -785,6 +785,7 @@ priv fn update_site(project: Project, output: Output, tool: str, cache: Option<C
     let t0 = std.sys.Clock.now()
     let found = check_site(project, mut site, cache, workers)?
     check_names(planned_files(project, site.plan), mut found)
+    check_search_folder(project, site.plan, mut found)
     times.links = std.sys.Clock.now() - t0
 
     let before = problems.len()
