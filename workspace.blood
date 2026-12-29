@@ -3,6 +3,7 @@ Workspace {
         "pkg/core"
         "pkg/compiler"
         "pkg/site"
+        "pkg/graph"
         "pkg/cli"
         "pkg/bench"
         "pkg/openapi"
