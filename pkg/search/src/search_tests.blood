@@ -141,7 +141,7 @@ test "the guesses of a query fit their budget and every word keeps its best term
     }
     let index = Index.build(docs.view_of())?
     let c = index.core
-    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "alpha bravo carbon")
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "alpha bravo carbon", QUERY_BUDGET)
     let spent: u64 = 0u64
     let kept: u64 = 0u64
     assert groups.len() == 3u64
@@ -165,7 +165,7 @@ test "a long query fits the budget and leaves out its most common words" {
     let c = index.core
     let v = scoped_view(c, SearchQuery { text: "" })
     for text in ["$body rare unusual", "rare $body", std.text.repeat("$body rare ", 3u64)] {
-        let groups = plan(c, v, text)
+        let groups = plan(c, v, text, QUERY_BUDGET)
         let spent: u64 = 0u64
         let terms: Vec<u32> = []
         for group in groups {
@@ -212,7 +212,7 @@ test "a weak guess stays weak beside a certain word" {
     let index = Index.build([sample("a", "Alpha", "Configuration", "x"), sample("b", "Beta", "Reports", "report")])?
     let c = index.core
     // Two edits away from the only candidate, so its weight is 0.35, not 1.
-    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "confgurtion reports")
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "confgurtion reports", QUERY_BUDGET)
     assert groups[0].parts[0].words[0].weight < 0.4 && groups[0].parts[0].top < 0.4
     assert groups[1].parts[0].words[0].weight == 1.0 && groups[1].parts[0].words[1].weight == 0.95
 }
