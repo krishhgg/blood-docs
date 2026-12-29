@@ -697,12 +697,13 @@ priv fn toml_parse_version_entry(val: toml.Value, path: str) -> VersionEntry fai
 }
 
 priv fn toml_parse_versions(val: toml.Value, mut versions: VersionsConfig) fails { ConfigError } {
+    let enabled: Option<bool> = .None
     match val {
         .Table { entries } => {
             for entry in entries {
                 let p = join_path("versions", entry.key)
                 if entry.key == "enabled" {
-                    versions.enabled = toml_expect_bool(entry.value, p)?
+                    enabled = .Some(toml_expect_bool(entry.value, p)?)
                 } else if entry.key == "current_label" {
                     versions.current_label = toml_expect_str(entry.value, p)?
                 } else if entry.key == "default_version" {
@@ -731,6 +732,8 @@ priv fn toml_parse_versions(val: toml.Value, mut versions: VersionsConfig) fails
             message: "expected table",
         },
     }
+    // Whoever lists versions wants them, as with locales. Only `enabled = false` turns them off.
+    versions.enabled = enabled ?? (versions.enabled || !versions.versions.is_empty())
 }
 
 priv fn toml_parse_locale_entry(val: toml.Value, path: str) -> LocaleEntry fails { ConfigError } {
@@ -2788,6 +2791,7 @@ priv fn json_parse_version_entry(val: std.json.Value, path: str) -> VersionEntry
 }
 
 priv fn json_parse_versions(val: std.json.Value, mut versions: VersionsConfig) fails { ConfigError } {
+    let enabled: Option<bool> = .None
     match val {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
@@ -2796,7 +2800,7 @@ priv fn json_parse_versions(val: std.json.Value, mut versions: VersionsConfig) f
                 let v = values.get(i)
                 let p = join_path("versions", k)
                 if k == "enabled" {
-                    versions.enabled = json_expect_bool(v, p)?
+                    enabled = .Some(json_expect_bool(v, p)?)
                 } else if k == "current_label" {
                     versions.current_label = json_expect_str(v, p)?
                 } else if k == "default_version" {
@@ -2825,6 +2829,8 @@ priv fn json_parse_versions(val: std.json.Value, mut versions: VersionsConfig) f
             message: "expected object",
         },
     }
+    // Whoever lists versions wants them, as with locales. Only `enabled = false` turns them off.
+    versions.enabled = enabled ?? (versions.enabled || !versions.versions.is_empty())
 }
 
 priv fn json_parse_locale_entry(val: std.json.Value, path: str) -> LocaleEntry fails { ConfigError } {
@@ -3496,6 +3502,9 @@ pub fn validate_config(config: SiteConfig) -> Vec<Diagnostic> {
     }
 
     // versions
+    if config.versions.enabled && config.versions.versions.is_empty() {
+        diags.push(Diagnostic.warning("BD_CFG_NO_VERSIONS", "versions.enabled changes nothing without a [[versions.versions]] entry"))
+    }
     let seen_versions = Set.new<str>()
     for entry in config.versions.versions {
         let vid_trimmed = entry.id.trim()

@@ -1,0 +1,102 @@
+namespace bdocs.core
+
+/// Each problem as `line:column CODE message | hint`.
+priv fn problems(file: str, src: str) -> Vec<str> fails { ConfigError } {
+    [
+        "${d.line}:${d.col} ${d.code} ${d.message}${if d.hint is .Some(hint) { " | $hint" } else { "" }}"
+        for d in load_config(file, src)?.problems
+    ]
+}
+
+pub fn unknown_keys(file: str, src: str) -> Vec<str> fails { ConfigError } {
+    [p.clone() for p in problems(file, src)? if p.contains(" BD_CFG_UN")]
+}
+
+test "a key that nothing knows is named with its place" {
+    let cases: Vec<(str, str)> = [
+        ("[site]\ntitle = \"T\"\n", "1:2 BD_CFG_UNKNOWN_KEY unknown key [site], so it changes nothing | 'title' belongs above the first [section] of the file"),
+        ("\n[verions]\nenabled = true\n\n[verions.x]\n", "2:2 BD_CFG_UNKNOWN_KEY unknown key [verions], so it changes nothing | did you mean 'versions'?"),
+        ("[theme]\ntitle = \"T\"\n", "2:1 BD_CFG_UNKNOWN_KEY unknown key 'theme.title', so it changes nothing | 'title' belongs above the first [section] of the file"),
+        ("nav = { sidebar = [{ title = \"é\", itmes = [] }] }\n", "1:35 BD_CFG_UNKNOWN_KEY unknown key 'nav.sidebar[0].itmes', so it changes nothing | did you mean 'items'?"),
+        ("[[i18n.locales]]\ncode = \"en\"\nlabel = \"E\"\n\n[[i18n.locales.sidebar]]\ntitle = \"G\"\nzzz = 1\n", "7:1 BD_CFG_UNKNOWN_KEY unknown key 'i18n.locales[0].sidebar[0].zzz', so it changes nothing"),
+        // Names from docs.json mean nothing in TOML.
+        ("[navbar]\n", "1:2 BD_CFG_UNKNOWN_KEY unknown key [navbar], so it changes nothing"),
+    ]
+    for (src, want) in cases { assert problems("blood-docs.toml", src)? == [want.clone()] }
+    assert problems("docs.json", "{\n  \"colours\": {\"primary\": \"red\"},\n  \"theme\": {\"name\": \"x\"}\n}")? == [
+        "2:3 BD_CFG_UNKNOWN_KEY unknown key 'colours', so it changes nothing | did you mean 'colors'?",
+        "3:13 BD_CFG_UNKNOWN_KEY unknown key 'theme.name', so it changes nothing | 'name' belongs at the top level of the file",
+    ]
+}
+
+test "a setting of docs.json that is not supported is a warning" {
+    let src = "{\"$$schema\": \"x\", \"name\": \"T\", \"redirects\": [{\"source\": \"/a\"}],\n\"navigation\": {\"groups\": [{\"group\": \"G\", \"tag\": \"new\", \"pages\": [\"a\"]}]}}"
+    assert problems("docs.json", src)? == [
+        "1:31 BD_CFG_UNSUPPORTED_KEY Blood Docs does not support 'redirects' from docs.json, so it changes nothing",
+        "2:42 BD_CFG_UNSUPPORTED_KEY Blood Docs does not support 'navigation.groups[0].tag' from docs.json, so it changes nothing",
+    ]
+}
+
+test "settings without an effect are named once per section, and only when they were written" {
+    assert problems("blood-docs.toml", "")? == []
+    let src = "description = \"D\"\nbase_url = \"https://a.b\"\n[rss]\nenabled = true\nlimit = 5\n[search]\nenabled = true\nmode = \"lexical\"\nmax_results = 5\n[markdown]\nstrict_links = false\n"
+    assert problems("blood-docs.toml", src)? == [
+        "1:1 BD_CFG_NO_EFFECT description, base_url have no effect yet",
+        "3:2 BD_CFG_NO_EFFECT rss has no effect yet",
+        "8:1 BD_CFG_NO_EFFECT search.mode, search.max_results have no effect yet",
+    ]
+    assert problems("blood-docs.json", "{\"seo\": {\"sitemap\": true, \"sitmap\": true}, \"plugins\": [{\"name\": \"a\", \"options\": {\"any\": 1}}]}")? == [
+        "1:27 BD_CFG_UNKNOWN_KEY unknown key 'seo.sitmap', so it changes nothing | did you mean 'sitemap'?",
+        "1:2 BD_CFG_NO_EFFECT seo has no effect yet",
+        "1:44 BD_CFG_NO_EFFECT plugins has no effect yet",
+    ]
+}
+
+test "versions that are listed count unless they are turned off" {
+    let list = "[[versions.versions]]\nid = \"v1\"\nlabel = \"1\"\n"
+    assert load_config("a.toml", list)?.config.versions.enabled
+    assert !load_config("a.toml", "[versions]\nenabled = false\n$list")?.config.versions.enabled
+    assert !load_config("a.toml", "[versions]\ndefault_version = \"\"\n")?.config.versions.enabled
+    assert problems("a.toml", "[versions]\nenabled = true\n")? == ["2:1 BD_CFG_NO_VERSIONS versions.enabled changes nothing without a [[versions.versions]] entry"]
+    let json = "\"versions\": [{\"id\": \"v1\", \"label\": \"1\"}]"
+    assert load_config("a.json", "{\"versions\": {$json}}")?.config.versions.enabled
+    assert !load_config("a.json", "{\"versions\": {$json, \"enabled\": false}}")?.config.versions.enabled
+}
+
+test "an error about a value names its line" {
+    let cases: Vec<(str, str, u64, u64)> = [
+        ("a.toml", "title = \"T\"\n\n[search]\nmax_results = \"x\"\n", 4u64, 1u64),
+        ("a.toml", "[[versions.versions]]\nid = \"a\"\nlabel = \"A\"\n[[versions.versions]]\nlabel = \"b\"\n", 4u64, 12u64),
+        ("a.json", "{\n \"nav\": {\n  \"sidebar\": [\n   {\"title\": 1}]}}", 4u64, 5u64),
+        ("a.json", "{\n \"title\": \"T\",\n \"navigation\": {\"dropdowns\": []}}", 3u64, 17u64),
+    ]
+    for (file, src, line, col) in cases {
+        assert (try load_config(file, src)) is .Err(err) && err.line == line && err.col == col
+    }
+    let found = load_config("a.toml", "[theme]\naccent_light = \"red\"\npreset = \"x\"\n[markdown]\ntoc_min_depth = 9\n")?.problems
+    assert [d.line for d in found] == [3u64, 5u64, 5u64]
+}
+
+/// Tries every key of `shape` below `path` with a value that no key accepts.
+priv fn check_decoder(shape: str, before: str, after: str, path: str, depth: u64) needs { std.test.Asserts } {
+    for key in known_keys(shape) {
+        if key.json_only { continue }
+        let at = join_path(path, key.name)
+        // Only a link can be external, and only a group collapsed.
+        let link = if key.name == "external" { ", href = \"/\"" } else if key.name == "collapsed" || key.name == "icon" { ", group = \"G\"" } else { "" }
+        if key.name != "options" {
+            let found = if (try parse_toml_config("$before${key.name} = 1979-05-27$link$after")) is .Err(err) { err.path.clone() } else { "not read" }
+            if found != at { std.test.fail_msg("$at: $found") }
+        }
+        if !key.shape.is_empty() && depth < 3u64 {
+            let lists: Vec<str> = ["sidebar", "header_links", "footer_links", "items", "pages", "versions", "locales", "plugins"]
+            let is_list = lists.contains(key.name) && at != "versions"
+            let (open, close) = if is_list { ("[{ ", " }]") } else { ("{ ", " }") }
+            check_decoder(key.shape, "$before${key.name} = $open", "$close$after", if is_list { join_index(at, 0u64) } else { at }, depth + 1u64)
+        }
+    }
+}
+
+test "the decoder reads every key that is known" {
+    check_decoder("root", "", "", "", 0u64)
+}

@@ -191,6 +191,7 @@ options_json = "{\"mode\":\"strict\"}"
 "##
 
     let cfg = parse_config_auto("blood-docs.toml", toml_src)?
+    assert unknown_keys("blood-docs.toml", toml_src)? == []
     assert cfg.title == "Blood Docs"
     assert cfg.description == "Native documentation engine"
     assert cfg.base_url == "https://docs.blood-lang.org"

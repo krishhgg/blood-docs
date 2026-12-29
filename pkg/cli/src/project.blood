@@ -211,20 +211,16 @@ priv fn load_project(args: SiteArgs, mut warnings: Vec<bdocs.core.Diagnostic>) -
     let config_shown = root.shown.clone()
     let config_path = ""
     if found is .Some(file) {
-        config = try { bdocs.core.parse_config_auto(file.shown, file.text)? } catch {
+        let loaded = try { bdocs.core.load_config(file.shown, file.text)? } catch {
             err => fail BuildStopped { problems: [with_position(err.to_diagnostic(file.shown), file.shown)] },
         }
+        config = loaded.config.clone()
         config_shown = file.shown.clone()
         config_path = file.path.clone()
+        let checked = [with_position(diag, config_shown) for diag in loaded.problems]
+        if checked.any({ diag => diag.severity == .Error }) { fail BuildStopped { problems: checked } }
+        warnings.append_move(move checked)
     }
-    let failed = false
-    let checked: Vec<bdocs.core.Diagnostic> = []
-    for diag in bdocs.core.validate_config(config) {
-        failed = failed || diag.severity == .Error
-        checked.push(with_position(diag, config_shown))
-    }
-    if failed { fail BuildStopped { problems: checked } }
-    for diag in move checked { warnings.push(diag) }
 
     let content = resolve_folder(std.path.join(args.dir, config.src_dir.trim()))?
     let kind = (try std.sys.Fs.lstat(content.path)).ok()
