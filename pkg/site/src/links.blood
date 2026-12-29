@@ -114,10 +114,15 @@ priv fn has_anchor(page: PageSummary, anchor: str) -> bool {
     anchor.is_empty() || std.text.eq_ignore_ascii_case(anchor, "top") || page.has_heading(anchor)
 }
 
-/// Heading ids are lower case, so `#Max_Size` most likely meant `#max_size` or `#max-size`.
+/// The heading an anchor most likely meant, whatever its case and whether it has `_` or `-`. So
+/// `#Max_Size` finds `max-size`, and links to `#max-size` still lead to a heading that is now
+/// `max_size`. Of several it is the first in the order of [[PageSummary.heading_ids]].
 priv fn anchor_hint(page: PageSummary, anchor: str) -> Option<str> {
-    for close in [bdocs.compiler.slugify_heading(anchor), bdocs.compiler.slugify_heading(anchor.replace("_", "-"))] {
-        if page.has_heading(close) { return .Some("did you mean '#$close'?") }
+    let wanted = bdocs.compiler.slugify_heading(anchor.replace("_", "-"))
+    for id in page.heading_ids {
+        // Most ids have no `_` and are already in that form.
+        let same = if id.contains("_") { bdocs.compiler.slugify_heading(id.replace("_", "-")) == wanted } else { id == wanted }
+        if same { return .Some("did you mean '#$id'?") }
     }
     .None
 }

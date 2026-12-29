@@ -107,7 +107,7 @@
   <span class="tok-kw">throw new</span> <span class="tok-fn">Error</span>(<span class="tok-str">`could not write ${batch.length} messages to ${stream}`</span>);
 }
 </code></pre>
-<p>Keys are remembered for 24 hours. See <a href="/kestrel/reference/configuration/#idempotency-window"><code>idempotency_window</code></a> to change that.</p>
+<p>Keys are remembered for 24 hours. See <a href="/kestrel/reference/configuration/#idempotency_window"><code>idempotency_window</code></a> to change that.</p>
 <!-- index.html -->
 <p>Kestrel accepts messages over HTTP, writes them to an append-only log and hands them to consumers in order. There is no broker cluster to run and no client library to install.</p>
 <p>Start with the <a href="/kestrel/quickstart/">quickstart</a>. It takes a message from <code>curl</code> to a running consumer. If you already have Kestrel running, the <a href="/kestrel/guides/producers/">producer guide</a> and the <a href="/kestrel/guides/consumers/">consumer guide</a> cover the parts you will touch every day.</p>
@@ -149,19 +149,19 @@
 </ol>
 <!-- reference/configuration/index.html -->
 <p>Kestrel reads <code>kestrel.toml</code> from the data folder. Every setting has a default, so an empty file is valid.</p>
-<h2 id="data-dir"><code>data_dir</code></h2>
+<h2 id="data_dir"><code>data_dir</code></h2>
 <p>Where streams are stored. Defaults to the folder that contains <code>kestrel.toml</code>.</p>
-<h2 id="idempotency-window"><code>idempotency_window</code></h2>
+<h2 id="idempotency_window"><code>idempotency_window</code></h2>
 <p>How long a batch key is remembered. Defaults to <code>24h</code>.</p>
 <pre class="bdocs-code"><code class="language-toml"><span class="tok-prop">idempotency_window</span> = <span class="tok-str">&quot;24h&quot;</span>
 </code></pre>
-<h2 id="max-message-bytes"><code>max_message_bytes</code></h2>
-<p>The largest message Kestrel accepts. A larger one gets <a href="/kestrel/errors/#kst-e-message-exceeds-configured-maximum-bytes"><code>KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES</code></a>.</p>
+<h2 id="max_message_bytes"><code>max_message_bytes</code></h2>
+<p>The largest message Kestrel accepts. A larger one gets <a href="/kestrel/errors/#kst_e_message_exceeds_configured_maximum_bytes"><code>KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES</code></a>.</p>
 <!-- errors/index.html -->
 <p>Errors arrive as JSON with a stable <code>code</code>.</p>
-<h2 id="kst-e-message-exceeds-configured-maximum-bytes">KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES</h2>
-<p>The message is larger than <a href="/kestrel/reference/configuration/#max-message-bytes"><code>max_message_bytes</code></a>. Split it, or raise the limit.</p>
-<h2 id="kst-e-stream-locked">KST_E_STREAM_LOCKED</h2>
+<h2 id="kst_e_message_exceeds_configured_maximum_bytes">KST_E_MESSAGE_EXCEEDS_CONFIGURED_MAXIMUM_BYTES</h2>
+<p>The message is larger than <a href="/kestrel/reference/configuration/#max_message_bytes"><code>max_message_bytes</code></a>. Split it, or raise the limit.</p>
+<h2 id="kst_e_stream_locked">KST_E_STREAM_LOCKED</h2>
 <p>Another process has the data folder open.</p>
 <!-- reference/legacy-api/index.html -->
 <h2 id="endpoints">Endpoints</h2>

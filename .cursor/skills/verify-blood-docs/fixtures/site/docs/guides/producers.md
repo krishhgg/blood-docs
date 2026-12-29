@@ -49,4 +49,4 @@ async function send(stream, batch) {
 }
 ```
 
-Keys are remembered for 24 hours. See [`idempotency_window`](/reference/configuration#idempotency-window) to change that.
+Keys are remembered for 24 hours. See [`idempotency_window`](/reference/configuration#idempotency_window) to change that.

@@ -321,3 +321,19 @@ test "an image that names a page says that it needs an image file" {
     ]
     assert found[0u64].hint == .Some("to link to the page, leave out the '!'")
 }
+
+test "a broken anchor names the heading that differs only in case, underscores and hyphens" {
+    let cases: Vec<(str, str, Option<str>)> = [
+        ("# `idempotency_window`", "idempotency-window", .Some("idempotency_window")), ("# Max size", "Max_Size", .Some("max-size")),
+        ("# KST_E_LOCKED now", "kst-e-locked-now", .Some("kst_e_locked-now")), ("# `__init__`", "init", .Some("__init__")),
+        ("# a_b\n\n# a_b", "a-b-1", .Some("a_b-1")), ("# a_b\n\n# a b", "A_-B", .Some("a-b")), ("# a_b", "ab", .None), ("# a_b", "a-b-1", .None),
+    ]
+    let config = bdocs.core.SiteConfig.default()
+    for (headings, anchor, near) in cases {
+        let pages = [page_at("a.md", "[x](b.md#$anchor)"), page_at("b.md", headings)]
+        let site = plan_site(config, pages, [])
+        let issues = check_links(config, site, Lookup.new(site), pages)
+        let hint: Option<str> = if near is .Some(id) { .Some("did you mean '#$id'?") } else { .None }
+        assert issues.len() == 1u64 && issues[0u64].diagnostic.code == "BD_SITE_BROKEN_ANCHOR" && issues[0u64].diagnostic.hint == hint
+    }
+}
