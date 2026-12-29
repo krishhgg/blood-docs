@@ -59,6 +59,7 @@ Feature journeys currently mapped:
 - [features/dependency-graph.md](features/dependency-graph.md) — release benchmark that checks build plans for a 10,000-page site.
 - [features/javascript-parser.md](features/javascript-parser.md) — release driver compared with Acorn, TypeScript and Test262, random programs and hostile input.
 - [features/build-page.md](features/build-page.md) — publish the Quickstart, inspect the standalone page and recover from failed builds.
+- [features/search.md](features/search.md) — search compiled pages with a release driver.
 - [features/syntax-highlighting.md](features/syntax-highlighting.md) — release fixture for highlighted code blocks across languages, fence styles and HTML payloads.
 - [features/site.md](features/site.md) — release driver that builds a fixture site and checks its routes, collisions, navigation and links, then a browser check with JavaScript off.
 - [features/openapi.md](features/openapi.md) — release driver for the OpenAPI model over split files, links and matching JSON and YAML.
