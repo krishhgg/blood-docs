@@ -5,9 +5,8 @@ namespace bdocs.js
 priv enum Position { List, If, Label, Other }
 
 priv fn parse_program(mut p: Parser) -> u64 fails { SyntaxError } {
-    if std.bytes.starts_with(p.src, "#!") { p.token.end = line_end(p.src, 0u64) }
     p.ctx = Context { strict: p.module, await_expression: p.module, using_allowed: p.module }
-    p.token = scan_after(p, p.token.end)?
+    p.token = scan_after(p, 0u64)?
     let list = Children {}
     parse_directives(mut p, mut list, true)?
     while p.token.kind != .Eof { add(mut p, mut list, parse_statement(mut p, .List, true)?) }
@@ -59,29 +58,61 @@ priv fn parse_statement(mut p: Parser, position: Position, top: bool) -> u64 fai
     id
 }
 
-priv fn parse_statement_inner(mut p: Parser, position: Position, _top: bool) -> u64 fails { SyntaxError } {
+priv fn parse_statement_inner(mut p: Parser, position: Position, top: bool) -> u64 fails { SyntaxError } {
     let t = p.token
     let start = t.start
     if t.kind == .LBrace { return parse_block(mut p)? }
     if t.kind == .Semicolon { return leaf(mut p, .EmptyStatement)? }
     if t.kind == .Keyword {
         match t.word {
+            .Var | .Const => return parse_variables(mut p, position)?,
             .Function => return parse_function_declaration(mut p, start, position, false)?,
-            .Return => return parse_return(mut p)?,
-            .Var | .Const | .Class | .If | .For | .While | .With | .Do | .Throw | .Break | .Continue | .Switch | .Try
-            | .Debugger | .Export => fail unsupported_statement(start),
-            .Import => {
+            .Class => {
+                if position != .List { fail unexpected(p) }
+                return parse_class(mut p, true, false)?
+            },
+            .If => return parse_if(mut p)?,
+            .For => return parse_for(mut p)?,
+            .While | .With => {
+                if t.word == .With && p.ctx.strict { fail syntax_error(start, "Strict code does not allow `with`") }
+                advance(mut p)?
+                let list = Children {}
+                add(mut p, mut list, parse_condition(mut p)?)
+                add(mut p, mut list, if t.word == .While { parse_loop_body(mut p)? } else { parse_statement(mut p, .Other, false)? })
+                return finish(mut p, if t.word == .While { .While } else { .With }, start, list, 0u16)
+            },
+            .Do => return parse_do_while(mut p)?,
+            .Return | .Throw => return parse_exit(mut p, t.word == .Return)?,
+            .Break | .Continue => return parse_jump(mut p, t.word == .Break)?,
+            .Switch => return parse_switch(mut p)?,
+            .Try => return parse_try(mut p)?,
+            .Debugger => {
+                advance(mut p)?
+                let flags = end_statement(mut p)?
+                return finish(mut p, .Debugger, start, Children {}, flags)
+            },
+            .Import | .Export => {
                 let next = peek(p)?
-                if !(next.kind is .LParen | .Dot) { fail unsupported_statement(start) }
+                if t.word == .Export || !(next.kind is .LParen | .Dot) {
+                    if !top { fail syntax_error(start, "`import` and `export` belong at the top level") }
+                    if !p.module { fail syntax_error(start, "`import` and `export` need a module") }
+                    return if t.word == .Import { parse_import(mut p)? } else { parse_export(mut p)? }
+                }
             },
             _ => {},
         }
     }
-    let next = if t.kind == .Ident { peek(p)? } else { t }
-    if at_word(p, .Let) || next.kind == .Colon { fail unsupported_statement(start) }
-    if at_word(p, .Async) && next.word == .Function && !next.newline && !next.escaped {
-        advance(mut p)?
-        return parse_function_declaration(mut p, start, position, true)?
+    if at_let(p, position == .List)? || at_using(p, false)? != .None { return parse_variables(mut p, position)? }
+    if at_word(p, .Async) {
+        let next = peek(p)?
+        if next.word == .Function && !next.newline && !next.escaped {
+            advance(mut p)?
+            return parse_function_declaration(mut p, start, position, true)?
+        }
+    }
+    if t.kind == .Ident {
+        let next = peek(p)?
+        if next.kind == .Colon { return parse_labeled(mut p, position)? }
     }
     let list = Children {}
     add(mut p, mut list, parse_expression(mut p)?)
@@ -89,18 +120,317 @@ priv fn parse_statement_inner(mut p: Parser, position: Position, _top: bool) -> 
     finish(mut p, .ExpressionStatement, start, list, flags)
 }
 
-priv fn unsupported_statement(at: u64) -> SyntaxError { syntax_error(at, "This statement is not supported yet") }
+/// True when `let` begins a declaration. Without a statement list, only `let [` is refused as an
+/// expression.
+priv fn at_let(p: Parser, in_list: bool) -> bool fails { SyntaxError } {
+    if !at_word(p, .Let) { return false }
+    let next = peek(p)?
+    if next.kind == .LBracket { return true }
+    in_list && next.kind is .LBrace | .Ident
+}
 
-priv fn parse_return(mut p: Parser) -> u64 fails { SyntaxError } {
+/// `.Using` or `.AwaitUsing` when such a declaration begins here, else `.None`.
+priv fn at_using(p: Parser, in_for: bool) -> TokenKind fails { SyntaxError } {
+    let kind = TokenKind.Using
+    let name = Token {}
+    if at_word(p, .Using) {
+        name = peek(p)?
+    } else if at_word(p, .Await) && p.ctx.await_expression {
+        let next = peek(p)?
+        if next.word != .Using || next.escaped || next.newline { return .None }
+        kind = .AwaitUsing
+        name = scan_after(p, next.end)?
+    } else {
+        return .None
+    }
+    if name.newline || name.kind != .Ident { return .None }
+    // `for (using of xs)` loops over `xs`, but `for (using of = x;;)` declares `of`.
+    if in_for && kind == .Using && name.word == .Of && !name.escaped && scan_after(p, name.end)?.kind != .Eq { return .None }
+    kind
+}
+
+/// Reads the declaring keyword and its declarators, without the closing semicolon.
+priv fn parse_declarators(mut p: Parser, in_for: bool) -> u64 fails { SyntaxError } {
     let start = p.token.start
-    if !p.ctx.in_function { fail syntax_error(start, "`return` is only valid in a function") }
+    let using = at_using(p, in_for)?
+    let op: TokenKind = if using != .None { using } else if at_word(p, .Var) { .Var } else if at_word(p, .Const) { .Const } else { .Let }
+    if op == .AwaitUsing { advance(mut p)? }
     advance(mut p)?
     let list = Children {}
-    if p.token.kind == .Semicolon || can_end_statement(p) {
+    loop {
+        let at = p.token.start
+        if using != .None && p.token.kind is .LBrace | .LBracket { fail expected(p, "a name") }
+        let parts = Children {}
+        let target = parse_binding(mut p, op != .Var)?
+        add(mut p, mut parts, target)
+        if eat(mut p, .Eq)? {
+            add(mut p, mut parts, parse_assign(mut p)?)
+        } else {
+            let looped = in_for && (p.token.kind == .In || at_word(p, .Of))
+            if !looped && (op is .Const | .Using | .AwaitUsing || p.nodes[target].kind != .Ident) {
+                fail expected(p, "an initializer")
+            }
+            add(mut p, mut parts, absent_at(mut p, p.last_end))
+        }
+        add(mut p, mut list, finish(mut p, .Declarator, at, parts, 0u16))
+        if !eat(mut p, .Comma)? { break }
+    }
+    finish_op(mut p, .VariableDeclaration, op, start, list, 0u16)
+}
+
+priv fn parse_variables(mut p: Parser, position: Position) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    if position != .List && !at_word(p, .Var) { fail syntax_error(start, "A declaration needs a block here") }
+    if at_using(p, false)? != .None && !p.ctx.using_allowed {
+        fail syntax_error(start, "`using` needs a block, function or module around it")
+    }
+    let id = parse_declarators(mut p, false)?
+    let flags = end_statement(mut p)?
+    p.nodes[id].flags = flags
+    p.nodes[id].end = p.last_end.to_u32()
+    id
+}
+
+/// `(expression)`, returning the expression.
+priv fn parse_condition(mut p: Parser) -> u64 fails { SyntaxError } {
+    expect(mut p, .LParen, "(")?
+    let id = parse_expression(mut p)?
+    expect(mut p, .RParen, ")")?
+    id
+}
+
+priv fn parse_if(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, parse_condition(mut p)?)
+    add(mut p, mut list, parse_statement(mut p, .If, false)?)
+    add(mut p, mut list, if eat_word(mut p, .Else)? { parse_statement(mut p, .If, false)? } else { absent_at(mut p, p.last_end) })
+    finish(mut p, .If, start, list, 0u16)
+}
+
+/// An unnamed label marks the loop or switch itself, for a plain `break` or `continue`.
+priv fn parse_loop_body(mut p: Parser) -> u64 fails { SyntaxError } {
+    p.labels.push(Label { name: "", is_loop: true })
+    let id = parse_statement(mut p, .Other, false)?
+    p.labels.truncate(p.labels.len() - 1u64)
+    id
+}
+
+priv fn parse_do_while(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, parse_loop_body(mut p)?)
+    if !eat_word(mut p, .While)? { fail expected(p, "`while`") }
+    add(mut p, mut list, parse_condition(mut p)?)
+    // A semicolon is always optional here, even on the same line.
+    let flags = if eat(mut p, .Semicolon)? { 0u16 } else { FLAG_NO_SEMICOLON }
+    finish(mut p, .DoWhile, start, list, flags)
+}
+
+priv fn parse_for(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let await_at = p.token.start
+    let is_await = p.ctx.await_expression && eat_word(mut p, .Await)?
+    expect(mut p, .LParen, "(")?
+    let list = Children {}
+    let first = p.token
+    let next = peek(p)?
+    let declares = at_word(p, .Var) || at_word(p, .Const) || at_let(p, true)? || at_using(p, true)? != .None
+    if first.kind == .Semicolon {
+        add(mut p, mut list, absent(mut p))
+    } else {
+        let before = p.pending.object_error
+        p.pending.object_error = NO_POS
+        p.ctx.no_in = true
+        let head = if declares { parse_declarators(mut p, true)? } else if is_await { parse_postfix(mut p)? } else { parse_for_expression(mut p)? }
+        p.ctx.no_in = false
+        add(mut p, mut list, head)
+        let is_of = at_word(p, .Of)
+        if is_of || p.token.kind == .In {
+            if is_await && !is_of { fail syntax_error(await_at, "`for await` needs `of`") }
+            if declares {
+                check_loop_declaration(p, head, is_of)?
+            } else {
+                let plain_async = first.word == .Async && !first.escaped && next.word == .Of && !is_await
+                if is_of && (plain_async || (first.word == .Let && !first.escaped)) { fail unexpected(p) }
+                if p.nodes[head].kind == .Assign { fail invalid_target(p, head) }
+                if !is_call_target(p, head) { to_pattern(mut p, head, false)? }
+                p.pending.object_error = before
+            }
+            advance(mut p)?
+            add(mut p, mut list, if is_of { parse_assign(mut p)? } else { parse_expression(mut p)? })
+            expect(mut p, .RParen, ")")?
+            add(mut p, mut list, parse_loop_body(mut p)?)
+            return finish(mut p, if is_of { .ForOf } else { .ForIn }, start, list, if is_await { FLAG_AWAIT } else { 0u16 })
+        }
+        refuse_object_error(p)?
+        p.pending.object_error = before
+    }
+    if is_await { fail syntax_error(await_at, "`for await` needs `of`") }
+    expect(mut p, .Semicolon, ";")?
+    add(mut p, mut list, if p.token.kind == .Semicolon { absent(mut p) } else { parse_expression(mut p)? })
+    expect(mut p, .Semicolon, ";")?
+    add(mut p, mut list, if p.token.kind == .RParen { absent(mut p) } else { parse_expression(mut p)? })
+    expect(mut p, .RParen, ")")?
+    add(mut p, mut list, parse_loop_body(mut p)?)
+    finish(mut p, .For, start, list, 0u16)
+}
+
+/// The expression at the head of a `for`, which may still become the loop's target.
+priv fn parse_for_expression(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let first = parse_maybe_pattern(mut p)?
+    if p.token.kind != .Comma { return first }
+    refuse_object_error(p)?
+    let list = Children {}
+    add(mut p, mut list, first)
+    while eat(mut p, .Comma)? { add(mut p, mut list, parse_assign(mut p)?) }
+    finish(mut p, .Sequence, start, list, 0u16)
+}
+
+priv fn check_loop_declaration(p: Parser, id: u64, is_of: bool) fails { SyntaxError } {
+    let op = p.nodes[id].op
+    let first = first_child(p, id)
+    let target = first_child(p, first)
+    if next_sibling(p, first) != 0u64 { fail syntax_error(node_start(p, id), "A loop declares exactly one variable") }
+    if !is_of && op is .Using | .AwaitUsing { fail syntax_error(node_start(p, id), "`for...in` cannot declare with `using`") }
+    // Sloppy scripts keep `for (var a = 1 in b)`.
+    let allowed = !is_of && op == .Var && !p.ctx.strict && p.nodes[target].kind == .Ident
+    if p.nodes[next_sibling(p, target)].kind != .Absent && !allowed {
+        fail syntax_error(node_start(p, id), "A loop variable cannot have an initializer")
+    }
+}
+
+/// `return` and `throw`.
+priv fn parse_exit(mut p: Parser, is_return: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    if is_return && !p.ctx.in_function { fail syntax_error(start, "`return` is only valid in a function") }
+    advance(mut p)?
+    let list = Children {}
+    if is_return && (p.token.kind == .Semicolon || can_end_statement(p)) {
         add(mut p, mut list, absent_at(mut p, p.last_end))
     } else {
+        if p.token.newline { fail syntax_error(p.last_end, "`throw` needs its value on the same line") }
         add(mut p, mut list, parse_expression(mut p)?)
     }
     let flags = end_statement(mut p)?
-    finish(mut p, .Return, start, list, flags)
+    finish(mut p, if is_return { .Return } else { .Throw }, start, list, flags)
+}
+
+/// `break` and `continue`.
+priv fn parse_jump(mut p: Parser, is_break: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    let name = ""
+    if p.token.kind != .Semicolon && !can_end_statement(p) {
+        add(mut p, mut list, parse_label(mut p)?)
+        name = decode_name(node_text(p, list.first))
+    } else {
+        add(mut p, mut list, absent_at(mut p, p.last_end))
+    }
+    let found = false
+    for i in p.ctx.labels_from..p.labels.len() {
+        if p.labels[i].name == name && (is_break || p.labels[i].is_loop) { found = true }
+    }
+    if !found { fail syntax_error(start, "There is no matching loop, switch or label to jump to") }
+    let flags = end_statement(mut p)?
+    finish(mut p, if is_break { .Break } else { .Continue }, start, list, flags)
+}
+
+/// Labels can be called `arguments` even where the variable is out of reach.
+priv fn parse_label(mut p: Parser) -> u64 fails { SyntaxError } {
+    let no_arguments = p.ctx.no_arguments
+    p.ctx.no_arguments = false
+    let id = parse_name(mut p)?
+    p.ctx.no_arguments = no_arguments
+    id
+}
+
+priv fn parse_labeled(mut p: Parser, position: Position) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let list = Children {}
+    add(mut p, mut list, parse_label(mut p)?)
+    let name = decode_name(node_text(p, list.first))
+    advance(mut p)?
+    for i in p.ctx.labels_from..p.labels.len() {
+        if p.labels[i].name == name { fail syntax_error(start, "This label is already in use") }
+    }
+    // Several labels can stand before one loop, and `continue` accepts each of them.
+    if p.label_run_end != start { p.label_run_from = p.labels.len() }
+    p.label_run_end = p.token.start
+    if at_word(p, .For) || at_word(p, .While) || at_word(p, .Do) {
+        for i in p.label_run_from..p.labels.len() { p.labels[i].is_loop = true }
+        p.labels.push(Label { name, is_loop: true })
+    } else {
+        p.labels.push(Label { name, is_loop: false })
+    }
+    add(mut p, mut list, parse_statement(mut p, if position is .List | .Label { .Label } else { .Other }, false)?)
+    p.labels.truncate(p.labels.len() - 1u64)
+    finish(mut p, .Labeled, start, list, 0u16)
+}
+
+priv fn parse_switch(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let using_allowed = p.ctx.using_allowed
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, parse_condition(mut p)?)
+    expect(mut p, .LBrace, "{")?
+    p.labels.push(Label { name: "", is_loop: false })
+    p.ctx.using_allowed = false
+    let has_default = false
+    while p.token.kind != .RBrace {
+        let at = p.token.start
+        let parts = Children {}
+        if eat_word(mut p, .Case)? {
+            add(mut p, mut parts, parse_expression(mut p)?)
+        } else {
+            if !at_word(p, .Default) || has_default { fail expected(p, "`case` or `}`") }
+            has_default = true
+            advance(mut p)?
+            add(mut p, mut parts, absent(mut p))
+        }
+        expect(mut p, .Colon, ":")?
+        while !(p.token.kind == .RBrace || at_word(p, .Case) || at_word(p, .Default)) {
+            add(mut p, mut parts, parse_statement(mut p, .List, false)?)
+        }
+        add(mut p, mut list, finish(mut p, .Case, at, parts, 0u16))
+    }
+    p.ctx.using_allowed = using_allowed
+    p.labels.truncate(p.labels.len() - 1u64)
+    advance(mut p)?
+    finish(mut p, .Switch, start, list, 0u16)
+}
+
+priv fn parse_try(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, parse_block(mut p)?)
+    let at = p.token.start
+    let caught = eat_word(mut p, .Catch)?
+    if caught {
+        let parts = Children {}
+        if eat(mut p, .LParen)? {
+            add(mut p, mut parts, parse_binding(mut p, false)?)
+            expect(mut p, .RParen, ")")?
+        } else {
+            add(mut p, mut parts, absent(mut p))
+        }
+        add(mut p, mut parts, parse_block(mut p)?)
+        add(mut p, mut list, finish(mut p, .CatchClause, at, parts, 0u16))
+    } else {
+        add(mut p, mut list, absent(mut p))
+    }
+    if eat_word(mut p, .Finally)? {
+        add(mut p, mut list, parse_block(mut p)?)
+    } else {
+        if !caught { fail expected(p, "`catch` or `finally`") }
+        add(mut p, mut list, absent_at(mut p, p.last_end))
+    }
+    finish(mut p, .Try, start, list, 0u16)
 }
