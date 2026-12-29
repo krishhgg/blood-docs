@@ -8,7 +8,8 @@ Find the section of a documentation site that answers a query, despite typos, ac
 - Queries match exact words, inflections, prefixes, one or two typos, compounds, accented text and Chinese, Japanese and Korean.
 - A page about the query's words, by its title, comes before a short heading elsewhere. A long query drops its most common words rather than cost more.
 - A version or locale limits results and spelling corrections to that scope. Hidden and draft pages never appear.
-- `Index.save` gives files to publish. `SearchReader` opens the first one, names the others a query needs, answers exactly as the index does by its third call and refuses changed files.
+- `Index.save` gives files to publish. `SearchReader` opens the first one, names the others a query needs, answers by its third call and refuses changed files.
+- One query downloads at most 256,000 bytes, compressed and with the first file. `complete` tells whether the answer equals that of the index. If not, words or results are missing, and `Index.search_as_saved` gives the same shorter answer from memory.
 
 ## How to get to it (user POV)
 
@@ -41,7 +42,7 @@ fn saved_answer(files: [bdocs.search.SavedFile], query: bdocs.search.SearchQuery
     let reader = bdocs.search.SearchReader.open(files[0].bytes.view_of())?
     for _ in 0u64..bdocs.search.SEARCH_ROUNDS {
         match reader.search(query) {
-            .Ready { results } => return std.text.show(results),
+            .Ready { results, complete } => return if complete { std.text.show(results) } else { "incomplete" },
             .Missing { files: wanted } => {
                 for name in wanted { for file in files { if file.name == name { reader.supply(name, file.bytes.view_of())? } } }
             },
@@ -59,7 +60,7 @@ pub fn main() -> u8 {
         page("secret", "", "---\nhidden: true\n---\n# Unreleased zeppelin"),
     ])
     let .Ok(index) = built else { return 1u8 }
-    let files = index.save()
+    let files = index.save().files
     let broken = files[1].bytes.clone()
     broken[0] = broken[0] ^ 1u8
     let .Ok(reader) = try bdocs.search.SearchReader.open(files[0].bytes.view_of()) else { return 4u8 }
