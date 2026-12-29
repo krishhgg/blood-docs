@@ -327,6 +327,29 @@ test "a chain of references is followed once, however often it is used" {
 }
 
 @timeout(ms: 20000)
+test "the last of many files is found as fast as the first" {
+    // Long names that differ only at the end make comparing them one by one slow.
+    let folder = repeat("a", 2_000)
+    let times: Vec<u64> = []
+    for wanted in [1u64, 254] {
+        let refs = ""
+        for i in 1..255 { refs.push("\"k$i\":{\"$$ref\":\"$i.json\"},") }
+        for i in 0..4_000 { refs.push("\"u$i\":{\"$$ref\":\"$wanted.json\"},") }
+        let best = std.u64.MAX
+        for _ in 0..3 {
+            let start = std.perf.now_ns()
+            let r = load("a.json", wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"$folder/0.json\"}}}"), .Json, { p =>
+                .Some(if p.ends_with("/0.json") { "{\"properties\":{$refs\"z\":true}}" } else { "{}" })
+            })
+            best = std.num.min<u64>(best, std.perf.now_ns() - start)
+            assert !r.has_errors() && r.dependencies.len() == 256
+        }
+        times.push(best)
+    }
+    assert times[1] < times[0] * 2
+}
+
+@timeout(ms: 20000)
 test "a long chain of bare references is refused, not followed forever" {
     let members = std.bytes.Bytes.new()
     for i in 0..5_000 { members.push_str("\"S$i\":{\"$$ref\":\"#/components/schemas/S${i + 1}\"},") }
