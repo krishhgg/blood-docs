@@ -56,7 +56,7 @@ test "a new reader answers every scoped query like memory, however little it may
         }
         let index = Index.build(docs.view_of()) ?? return false
         // A few bytes of postings each, so nothing arrives by chance.
-        let files = save_with(index, 1u64 + t.pick(60u64)).files
+        let files = (save_with(index, 1u64 + t.pick(60u64), 1u64 + t.pick(600u64)) ?? return false).files
         for _ in 0u64..6u64 {
             let query = random_query(mut t, words.view_of())
             query.text = "${query.text} ${pick_words(mut t, words.view_of(), t.pick(4u64))}"
@@ -84,7 +84,7 @@ test "neighbors that are common only elsewhere cost no extra rounds" {
     for i in 0u64..64u64 { docs.push(scoped("good-$i", "", "en", "handl9")) }
     for i in 0u64..130u64 { docs.push(scoped("de-$i", "", "de", all)) }
     let index = Index.build(docs.view_of())?
-    let files = save_with(index, 64u64).files
+    let files = save_with(index, 64u64, PAGES_PER_FILE)?.files
     let query = SearchQuery { text: "handlr", locale: .Some("en"), limit: 20u64 }
     let want = index.search(query)
     let reader = SearchReader.open(files[0].bytes.view_of())?
@@ -99,7 +99,7 @@ test "counts around each step switch correction alike in memory and in files" {
             for i in 0u64..rare { docs.push(scoped("rare-$i", "", "en", "handlr")) }
             for i in 0u64..common { docs.push(scoped("common-$i", "", "en", "handler")) }
             let index = Index.build(docs.view_of())?
-            let files = index.save().files
+            let files = index.save()?.files
             let reader = SearchReader.open(files[0].bytes.view_of())?
             let query = SearchQuery { text: "handlr", locale: .Some("en") }
             let want = index.search(query)
@@ -117,7 +117,7 @@ test "several forms of a rare word add up alike in memory and in files" {
         for i in 0u64..4u64 { docs.push(scoped("rare-$i", "0", locale, if i < 2u64 { "handlr" } else { "handlrs" })) }
         for i in 0u64..80u64 { docs.push(scoped("common-$i", "${i / 64u64}", locale, "handler")) }
         let index = Index.build(docs.view_of())?
-        let files = index.save().files
+        let files = index.save()?.files
         let reader = SearchReader.open(files[0].bytes.view_of())?
         let query = SearchQuery { text: "handlr", locale: .Some(locale.clone()), limit: 20u64 }
         let want = index.search(query)
@@ -134,49 +134,69 @@ test "every heading level survives saving" {
     let doc = sample("p", "Title", "Heading", "word")
     doc.sections[0].level = std.u32.MAX
     let index = Index.build([doc])?
-    let files = index.save().files
+    let files = index.save()?.files
     let reader = SearchReader.open(files[0].bytes.view_of())?
     let query = SearchQuery { text: "word" }
     assert index.search(query)[0].level == std.u32.MAX
     assert show(search_saved(files.view_of(), mut reader, query)?.view_of()) == show(index.search(query).view_of())
 }
 
-/// A root file with this payload behind a valid checksum.
-priv fn forged_root(payload: [u8]) -> Vec<u8> { frame_root(7u32, 1u32, payload) }
+/// An unpacked root file with this payload, then one postings file and one page file of one item.
+priv fn small_root(payload: [u8]) -> Vec<u8> { root_with([payload, ONE_FILE, ONE_FILE]) }
+
+/// One file with one item, of one unit, and its sum.
+priv const ONE_FILE: [u8; 7] = [1u8, 1u8, 1u8, 9u8, 9u8, 9u8, 9u8]
+
+priv fn root_with(parts: Vec<[u8]>) -> Vec<u8> {
+    let out = std.bytes.of_str(MAGIC)
+    for part in parts { out.push_bytes(part) }
+    out
+}
 
 test "a root file that contradicts itself is refused" {
-    // One scope "", "", one page of one section, length step 0, one word "a". Its entry has count
-    // step 1 and step 0 of scope 0. Then one postings
-    // file of one word and one unit, and one page file of one unit.
-    let sound: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8]
-    assert (try SearchReader.open(forged_root(sound).view_of())) is .Ok(_)
-    let no_pages: [u8] = [1u8, 0u8, 0u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8]
-    let unused_scope: [u8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    let too_common: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 22u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8]
-    let nowhere: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8]
-    let no_entry: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8]
-    let longer: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 0u8]
-    // The last number spelled in two bytes instead of one.
-    let padded: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0x81u8, 0u8]
+    // One scope "", "", average 16, one page of one section, one word "a". Its entry has count
+    // step 1 and step 0 of scope 0.
+    let sound: [u8] = [1u8, 0u8, 0u8, 16u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+    assert (try SearchReader.open(small_root(sound).view_of())) is .Ok(_)
+    let no_pages: [u8] = [1u8, 0u8, 0u8, 16u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+    let too_common: [u8] = [1u8, 0u8, 0u8, 16u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 22u8, 1u8, 0u8, 0u8]
+    let nowhere: [u8] = [1u8, 0u8, 0u8, 16u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 0u8, 0u8]
+    let no_entry: [u8] = [1u8, 0u8, 0u8, 16u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8]
     // Two entries where the only word uses the first.
-    let unused_entry: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 2u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8]
-    // The same scope twice, with a page each.
-    let twin_scopes: [u8] = [2u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8]
-    let empty_file: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8]
-    let huge_file: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8]
-    for bad in [unused_entry, twin_scopes, empty_file, huge_file, no_pages, unused_scope, too_common, nowhere, no_entry, longer, padded] {
-        assert (try SearchReader.open(forged_root(bad).view_of())) is .Err(_)
+    let unused_entry: [u8] = [1u8, 0u8, 0u8, 16u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 2u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8, 0u8]
+    let no_average: [u8] = [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+    for bad in [no_average, unused_entry, no_pages, too_common, nowhere, no_entry] {
+        assert (try SearchReader.open(small_root(bad).view_of())) is .Err(_)
+    }
+    // The same scope twice, with a page each, and then two different ones.
+    let two_pages: [u8] = [1u8, 2u8, 1u8, 9u8, 9u8, 9u8, 9u8]
+    for (letter, ok) in [(97u8, false), (98u8, true)] {
+        let scopes: [u8] = [2u8, 1u8, 97u8, 0u8, 16u8, 1u8, letter, 0u8, 16u8, 2u8, 0u8, 1u8, 1u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+        assert ((try SearchReader.open(root_with([scopes, ONE_FILE, two_pages]).view_of())) is .Ok(_)) == ok
+    }
+    let unused_scope: [u8] = [1u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try SearchReader.open(root_with([unused_scope]).view_of())) is .Err(_)
+    // No items in a file, more than there are, fewer, no size, a huge size, half a sum, a number spelled
+    // in two bytes, and a byte too many.
+    let tables: Vec<[u8]> = [
+        [1u8, 0u8, 1u8, 9u8, 9u8, 9u8, 9u8], [1u8, 2u8, 1u8, 9u8, 9u8, 9u8, 9u8], [0u8], [1u8, 1u8, 0u8, 9u8, 9u8, 9u8, 9u8],
+        [1u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8, 9u8, 9u8, 9u8, 9u8], [1u8, 1u8, 1u8, 9u8, 9u8],
+        [1u8, 0x81u8, 0u8, 1u8, 9u8, 9u8, 9u8, 9u8], [1u8, 1u8, 1u8, 9u8, 9u8, 9u8, 9u8, 9u8],
+    ]
+    for table in tables {
+        assert (try SearchReader.open(root_with([sound, ONE_FILE, table]).view_of())) is .Err(_)
+        assert (try SearchReader.open(root_with([sound, table, ONE_FILE]).view_of())) is .Err(_)
     }
     // Two scopes with one section each. The word's own step must agree with its scopes.
     // The entry holds one number: step 0 of the first scope, of the second, step 1, and a scope too many.
     for (step, number, ok) in [(1u8, 0u8, true), (1u8, 3u8, true), (2u8, 0u8, false), (1u8, 1u8, false), (1u8, 6u8, false)] {
-        let two: [u8] = [2u8, 0u8, 0u8, 1u8, 97u8, 0u8, 2u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, step, 1u8, number, 0u8, 1u8, 1u8, 1u8, 1u8]
-        assert ((try SearchReader.open(forged_root(two).view_of())) is .Ok(_)) == ok
+        let two: [u8] = [2u8, 0u8, 0u8, 16u8, 1u8, 97u8, 0u8, 16u8, 2u8, 0u8, 1u8, 1u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, step, 1u8, number, 0u8]
+        assert ((try SearchReader.open(root_with([two, ONE_FILE, two_pages]).view_of())) is .Ok(_)) == ok
     }
     // One section in each scope makes two, which is step 2.
     for (step, ok) in [(0u8, false), (1u8, false), (2u8, true), (3u8, false), (23u8, false), (255u8, false)] {
-        let both: [u8] = [2u8, 0u8, 0u8, 1u8, 97u8, 0u8, 2u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 16u8, 97u8, 0u8, 1u8, step, 2u8, 0u8, 3u8, 0u8, 1u8, 1u8, 1u8, 1u8]
-        assert ((try SearchReader.open(forged_root(both).view_of())) is .Ok(_)) == ok
+        let both: [u8] = [2u8, 0u8, 0u8, 16u8, 1u8, 97u8, 0u8, 16u8, 2u8, 0u8, 1u8, 1u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, step, 2u8, 0u8, 3u8, 0u8]
+        assert ((try SearchReader.open(root_with([both, ONE_FILE, two_pages]).view_of())) is .Ok(_)) == ok
     }
 }
 
@@ -195,8 +215,10 @@ test "edited and rebuilt indexes save equal files, which answer like memory" {
     let words = WORDS.split(" ")
     verify.property(seed: 7u64, trials: 150u64) { mut t =>
         let (index, live) = random_edits(mut t, words.view_of()) ?? return false
-        let files = index.save().files
-        if files != (Index.build(live.view_of()) ?? return false).save().files { return false }
+        let (words_size, pages_size) = (1u64 + t.pick(300u64), 1u64 + t.pick(300u64))
+        let files = (save_with(index, words_size, pages_size) ?? return false).files
+        let rebuilt = Index.build(live.view_of()) ?? return false
+        if files != (save_with(rebuilt, words_size, pages_size) ?? return false).files { return false }
         let reader = SearchReader.open(files[0].bytes.view_of()) ?? return false
         for _ in 0u64..6u64 {
             let query = random_query(mut t, words.view_of())
@@ -207,7 +229,8 @@ test "edited and rebuilt indexes save equal files, which answer like memory" {
     }
 }
 
-priv fn saved_sample() -> Vec<SavedFile> fails { TooManySections } {
+/// One postings file and several page files.
+priv fn saved_sample() -> Vec<SavedFile> fails { TooManySections, FileTooLarge } {
     let words = WORDS.split(" ")
     let docs: Vec<SearchDocument> = []
     for i in 0u64..40u64 {
@@ -216,51 +239,121 @@ priv fn saved_sample() -> Vec<SavedFile> fails { TooManySections } {
         doc.version = (["", "1"])[i % 2u64].clone()
         docs.push(move doc)
     }
-    Index.build(docs.view_of())?.save().files
+    save_with(Index.build(docs.view_of())?, POSTINGS_PER_FILE, 300u64)?.files
+}
+
+/// Whether a reader takes these bytes for that file.
+priv fn is_taken(files: [SavedFile], name: str, bytes: [u8]) -> bool fails { DamagedIndex } {
+    if name == ROOT_FILE { return (try SearchReader.open(bytes)) is .Ok(_) }
+    let reader = SearchReader.open(files[0].bytes.view_of())?
+    (try reader.supply(name, bytes)) is .Ok(_)
 }
 
 test "any changed, missing or extra byte is refused" {
     let files = saved_sample()?
-    // A root, one postings file and five files of eight pages.
-    assert files.len() == 7u64
+    assert files.len() > 4u64 && files[1].name.starts_with("p") && files[2].name.starts_with("d")
     for file in files {
-        let reader = SearchReader.open(files[0].bytes.view_of())?
-        let step = std.num.max<u64>(file.bytes.len() / 200u64, 1u64)
+        let bytes = file.bytes.view_of()
+        assert is_taken(files.view_of(), file.name, bytes)?
+        let step = std.num.max<u64>(bytes.len() / 200u64, 1u64)
         let at: u64 = 0u64
-        while at < file.bytes.len() {
+        while at < bytes.len() {
             let flipped = file.bytes.clone()
             flipped[at] = flipped[at] ^ 16u8
-            for bad in [flipped.view_of(), file.bytes.view_of()[0u64..at]] {
-                let refused = if file.name == ROOT_FILE { (try SearchReader.open(bad)) is .Err(_) } else { (try reader.supply(file.name, bad)) is .Err(_) }
-                assert refused
+            // A few bits don't matter to the contents: the time in gzip's header, those left over at the end, or
+            // which of two equal places a match is copied from.
+            if is_taken(files.view_of(), file.name, flipped.view_of())? {
+                assert contents_of(SavedFile { name: file.name.clone(), bytes: move flipped })? == contents_of(file)?
             }
+            assert !is_taken(files.view_of(), file.name, bytes[0u64..at])?
             at += step
         }
         let longer = file.bytes.clone()
         longer.push(0u8)
-        assert if file.name == ROOT_FILE { (try SearchReader.open(longer.view_of())) is .Err(_) } else { (try reader.supply(file.name, longer.view_of())) is .Err(_) }
+        assert !is_taken(files.view_of(), file.name, longer.view_of())?
+        // A second gzip file behind the first, also one that holds nothing.
+        for more in [bytes, std.compress.gzip.compress([]).view_of()] {
+            let twice = file.bytes.clone()
+            twice.push_bytes(more)
+            assert !is_taken(files.view_of(), file.name, twice.view_of())?
+        }
+        for page in ["", "<!doctype html><title>Not found</title>"] { assert !is_taken(files.view_of(), file.name, std.bytes.of_str(page))? }
     }
-    let reader = SearchReader.open(files[0].bytes.view_of())?
-    assert (try reader.supply("p0-00000000.bin", files[1].bytes.view_of())) is .Err(_)
     // A sound file under another file's name, and one from another build.
-    assert (try reader.supply(files[2].name, files[3].bytes.view_of())) is .Err(_)
-    let other = Index.build([sample("p1", "a", "b", "c")])?.save().files
-    assert (try reader.supply(other[1].name, other[1].bytes.view_of())) is .Err(_)
-    assert (try reader.supply(files[1].name, other[1].bytes.view_of())) is .Err(_)
-    assert (try reader.supply("../search.bin", files[0].bytes.view_of())) is .Err(_)
+    assert !is_taken(files.view_of(), files[2].name, files[3].bytes.view_of())?
+    let other = Index.build([sample("p1", "a", "b", "c")])?.save()?.files
+    assert !is_taken(files.view_of(), other[1].name, other[1].bytes.view_of())?
+    assert !is_taken(files.view_of(), files[1].name, other[1].bytes.view_of())?
+    let hex = files[1].name[1u64..9u64].clone()
+    for name in ["p00000000.bin", "d$hex.bin", "p$hex", "p$hex.bin2", "p${std.text.ascii_upper_str(hex)}.bin", "p", "", "é", "../search.bin"] {
+        if name != files[1].name { assert !is_taken(files.view_of(), name, files[1].bytes.view_of())? }
+    }
 }
 
-priv fn payload_of(file: SavedFile) -> [u8] { file.bytes.view_of()[0u64..file.bytes.len() - 4u64] }
+test "files that a host has unpacked are read as well" {
+    let files = saved_sample()?
+    let plain: Vec<SavedFile> = []
+    for file in files { plain.push(SavedFile { name: file.name.clone(), bytes: contents_of(file)? }) }
+    for query in ["alpha", "handler", "body"] {
+        let packed = SearchReader.open(files[0].bytes.view_of())?
+        let unpacked = SearchReader.open(plain[0].bytes.view_of())?
+        let want = search_saved(files.view_of(), mut packed, SearchQuery { text: query.clone() })?
+        assert show(search_saved(plain.view_of(), mut unpacked, SearchQuery { text: query.clone() })?.view_of()) == show(want.view_of())
+    }
+    // Their names still tell them apart.
+    assert !is_taken(files.view_of(), files[2].name, plain[3].bytes.view_of())?
+}
+
+priv fn contents_of(file: SavedFile) -> Vec<u8> fails { DamagedIndex } {
+    let (contents, _) = unpack(file.name, file.bytes.view_of())?
+    contents
+}
+
+test "the index of another version is refused" {
+    let root = contents_of(saved_sample()?[0])?
+    assert root[4] == 2u8 && (try SearchReader.open(root.view_of())) is .Ok(_)
+    for version in [1u8, 3u8] {
+        root[4] = version
+        for bytes in [root.clone(), std.compress.gzip.compress_level(root.view_of(), ROOT_LEVEL)] {
+            assert (try SearchReader.open(bytes.view_of())) is .Err(_) && (try SearchClient.open(bytes.view_of())) is .Err(_)
+        }
+    }
+}
+
+test "nothing unpacks to more than the limit" {
+    let files = saved_sample()?
+    // Zeros shrink a thousandfold.
+    let bomb = std.compress.gzip.compress_level(Vec.filled<u8>(UNPACKED_LIMIT + 1u64, 0u8).view_of(), 1u8)
+    assert bomb.len() < 100_000u64
+    for name in [ROOT_FILE.clone(), files[1].name.clone()] {
+        assert (try unpack(name, bomb.view_of())) is .Err(DamagedIndex { reason: "too large", .. })
+        assert !is_taken(files.view_of(), name, bomb.view_of())?
+    }
+    assert unpack("p", std.compress.gzip.compress_level(Vec.filled<u8>(UNPACKED_LIMIT, 0u8).view_of(), 1u8).view_of())?.0.len() == UNPACKED_LIMIT
+}
+
+test "a build refuses a file that no reader would unpack" {
+    // One heading of the length that just fits, and one byte more. Its page takes 30 more bytes.
+    let head = "x"
+    while head.len() < UNPACKED_LIMIT { head = "$head$head" }
+    let index = Index.build([sample("p", "", head, "word")])?
+    let long = index.core.docs[0].meta.len() - 2u64 * head.len()
+    assert (try index.save()) is .Err(FileTooLarge { what: "p", .. })
+    let half = (UNPACKED_LIMIT - long) / 2u64
+    let doc = sample("p", "", head[0u64..half].clone(), "word")
+    let last = Index.build([doc])?
+    assert last.core.docs[0].meta.len() < UNPACKED_LIMIT && last.save()?.files.len() == 3u64
+}
 
 // A checksum only proves the bytes arrived. These bytes pass it, yet were never saved by us.
 test "forged data behind a valid checksum never traps" {
-    let files = saved_sample()?
+    let files: Vec<Vec<u8>> = []
+    for file in saved_sample()? { files.push(contents_of(file)?) }
     let words = WORDS.split(" ")
     verify.property(seed: 21u64, trials: 1_500u64) { mut t =>
-        let root = files[0].bytes.clone()
         let which = t.pick(3u64)
-        let bytes = if which == 0u64 { files[0].bytes.clone() } else { payload_of(files[which]).to_vec() }
-        let floor: u64 = if which == 0u64 { 9u64 } else { 0u64 }
+        let bytes = files[which].clone()
+        let floor: u64 = if which == 0u64 { MAGIC.len() } else { 0u64 }
         for _ in 0u64..1u64 + t.pick(3u64) {
             let at = floor + t.pick(bytes.len() - floor)
             match t.pick(3u64) {
@@ -269,22 +362,17 @@ test "forged data behind a valid checksum never traps" {
                 _ => { if bytes.len() > floor + 20u64 { bytes.truncate(std.num.max<u64>(at, floor + 20u64)) } },
             }
         }
-        if which == 0u64 {
-            let crc = std.hash.crc32(bytes.view_of()[9u64..bytes.len()])
-            root = [66u8, 68u8, 83u8, 88u8, 1u8]
-            root.push_u32_le(crc)
-            root.push_bytes(bytes.view_of()[9u64..bytes.len()])
-        }
-        let .Ok(reader) = try SearchReader.open(root.view_of()) else { return true }
-        // Bypass the shard checksums, which already refuse these bytes, to reach the decoders.
-        for i in 0u64..reader.sizes.firsts.len() {
-            let end = if i + 1u64 < reader.sizes.firsts.len() { reader.sizes.firsts[i + 1u64].to_u64() } else { terms_len(reader.core.terms) }
-            let _ = read_postings(mut reader.core, if which == 1u64 { bytes.view_of() } else { payload_of(files[1]) }, reader.sizes.firsts[i].to_u64(), end)
+        let .Ok(reader) = try SearchReader.open(if which == 0u64 { bytes.view_of() } else { files[0].view_of() }) else { return true }
+        // Bypass the names, which already refuse these bytes, to reach the decoders.
+        for i in 0u64..reader.sums.len() {
+            let end = file_end(reader.sizes.firsts.view_of(), i, terms_len(reader.core.terms))
+            let _ = read_postings(mut reader.core, if which == 1u64 { bytes.view_of() } else { files[1].view_of() }, reader.sizes.firsts[i].to_u64(), end)
         }
         for i in 0u64..reader.pages.len() {
-            let first = i * PAGES_PER_FILE
-            let end = std.num.min<u64>(first + PAGES_PER_FILE, reader.core.docs.len())
-            reader.pages[i] = read_pages(mut reader.core, if which == 2u64 { bytes.view_of() } else { payload_of(files[2u64 + i]) }, first, end)
+            let end = file_end(reader.sizes.page_firsts.view_of(), i, reader.core.norms.len())
+            let page_file = files[std.num.min<u64>(2u64 + i, files.len() - 1u64)].view_of()
+            let contents = if which == 2u64 { bytes.view_of() } else { page_file[0u64..page_file.len() - 1u64] }
+            if is_page_file(reader.core, contents, reader.sizes.page_firsts[i].to_u64(), end) { reader.pages[i] = .Some(contents.to_vec()) }
         }
         for _ in 0u64..3u64 { let _ = reader.search(random_query(mut t, words.view_of())) }
         true
@@ -302,14 +390,14 @@ test "worker count and duplicate ids don't change the index" {
             one_by_one.put(doc) ?? return false
             docs.push(move doc)
         }
-        let want = one_by_one.save().files
+        let want = (one_by_one.save() ?? return false).files
         for parts in [1u64, 2u64, 5u64] {
             let built: Vec<IndexPart> = []
             for w in 0u64..parts {
                 built.push(IndexPart.build(docs.view_of()[docs.len() * w / parts..docs.len() * (w + 1u64) / parts]) ?? return false)
             }
             let index = Index.from_parts(move built) ?? return false
-            if index.save().files != want { return false }
+            if (index.save() ?? return false).files != want { return false }
         }
         true
     }
@@ -331,7 +419,7 @@ test "a scoped query asks for no postings of words found only elsewhere" {
         scoped("one", "1", "en", "zeppelin manual"),
         scoped("two", "2", "en", "bicycle manual"),
     ])?
-    let files = index.save().files
+    let files = index.save()?.files
     let reader = SearchReader.open(files[0].bytes.view_of())?
     let elsewhere = reader.search(SearchQuery { text: "zeppelin", version: .Some("2") })
     assert elsewhere is .Ready { .. }
@@ -342,18 +430,19 @@ test "a scoped query asks for no postings of words found only elsewhere" {
 test "a rare word never shares its file with a long list" {
     // `common` is in every section, and each rare word sorts right before or after it.
     let docs: Vec<SearchDocument> = []
-    for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "common commom commop" } else { "common" })) }
+    for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "common commom" } else if i == 8u64 { "common commop" } else { "common" })) }
     let index = Index.build(docs.view_of())?
     let limit: u64 = 200u64
-    let files = save_with(index, limit).files
+    let files = save_with(index, limit, PAGES_PER_FILE)?.files
     let reader = SearchReader.open(files[0].bytes.view_of())?
+    assert files.len() == 1u64 + reader.sums.len() + reader.page_sums.len()
     let c = reader.core
     let last = reader.sizes.firsts.len() - 1u64
     let alone: u64 = 0u64
     for i in 0u64..reader.sizes.firsts.len() {
         let end = if i == last { terms_len(c.terms) } else { reader.sizes.firsts[i + 1u64].to_u64() }
-        // Four bytes are the checksum.
-        if files[i + 1u64].bytes.len() - 4u64 > limit {
+        // The last byte only keeps names apart.
+        if contents_of(files[i + 1u64])?.len() - 1u64 > limit {
             assert end - reader.sizes.firsts[i].to_u64() == 1u64
             alone += 1u64
         }
@@ -362,152 +451,26 @@ test "a rare word never shares its file with a long list" {
     assert alone == 3u64
 }
 
-test "a reader of a replaced index gives no mixed answer" {
-    let old = Index.build([sample("a", "Page", "Heading", "zeppelin"), sample("b", "Other", "Heading", "quokka")])?.save()
-    let new = Index.build([sample("a", "Page", "Heading", "zeppelin again"), sample("b", "Other", "Heading", "quokka")])?.save()
-    let query = SearchQuery { text: "zeppelin" }
-    let reader = SearchReader.open(old.files[0].bytes.view_of())?
-    let .Missing { files: wanted } = reader.search(query) else { fail DamagedIndex { file: "", reason: "answered without files" } }
-    // The new site has none of these names, and its own files are refused, also under an old name.
-    for file in new.files {
-        assert !wanted.contains(file.name)
-        for name in [file.name.clone(), wanted[0].clone()] { assert (try reader.supply(name, file.bytes.view_of())) is .Err(_) }
-    }
-    // Nothing was taken in, so the reader still asks for the same files.
-    assert reader.search(query) is .Missing { files: again } && again == wanted
-    // Loading the root file again is all that it takes.
-    let next = SearchReader.open(new.files[0].bytes.view_of())?
-    let results = search_saved(new.files.view_of(), mut next, query)?
-    assert results.len() == 1u64 && results[0].page_id == "a"
-}
-
-priv fn gzip_size(file: SavedFile) -> u64 { std.compress.gzip.compress(file.bytes.view_of()).len() }
-
-/// Words that people don't spell: `hashes` and error codes, identifiers (`code`), or several `scripts`.
-priv fn odd_word(kind: str, mut seed: u64) -> str {
-    let (from, letters, length) = match kind {
-        "hashes" => (0u32, 16u64, 10u64),
-        "code" => (0u32, 36u64, 8u64),
-        // Cyrillic, Greek, Arabic and Latin.
-        _ => ([0x430u32, 0x3B1u32, 0x628u32, 0x61u32][(seed >> 8u64) % 4u64], 24u64, 7u64),
-    }
-    let word = if kind == "scripts" || seed % 2u64 == 0u64 { "" } else if kind == "code" { "fn_" } else { "err_" }
-    for _ in 0u64..length {
-        seed = std.hash.mix64(seed + 1u64)
-        let n = ((seed >> 8u64) % letters).to_u32()
-        word.push(std.text.from_scalar(if from > 0u32 { from + n } else if n < 10u32 { 48u32 + n } else { 87u32 + n }))
-    }
-    word
-}
-
-/// The root file, and the size that it states, of 600 pages with 6,000 such words. The `code` pages
-/// have four versions.
-priv fn odd_site(kind: str) -> (Vec<u8>, u64) fails { TooManySections } {
-    let seed: u64 = 7u64
-    let docs: Vec<SearchDocument> = []
-    for i in 0u64..600u64 {
-        let text = "deploy the config"
-        for _ in 0u64..9u64 { text.push(" ${odd_word(kind, mut seed)}") }
-        docs.push(SearchDocument {
-            page_id: "p$i", route: "/p$i", title: "Release ${odd_word(kind, mut seed)}",
-            version: if kind == "code" { "${i % 4u64}" } else { "" }, description: move text,
-        })
-    }
-    let saved = Index.build(docs.view_of())?.save()
-    (saved.files[0].bytes.clone(), saved.sizes.root)
-}
-
-/// Bytes for each way to write a block: nothing, a few bytes, one long run, noise that is stored, a
-/// repeat from far away, and more than one block of skewed letters.
-priv fn odd_bytes(kind: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let seed: u64 = 5u64
-    let length: u64 = match kind { "nothing" => 0u64, "few" => 5u64, "run" => 5_000u64, "letters" => 40_000u64, _ => 20_000u64 }
-    for i in 0u64..length {
-        seed = std.hash.mix64(seed + 1u64)
-        let n = seed >> 8u64
-        out.push((match kind {
-            "run" => 97u64,
-            "letters" => 97u64 + std.num.min<u64>(n % 26u64, (n >> 8u64) % 26u64),
-            "repeat" => if i < 12_000u64 { n % 256u64 } else { out[i - 12_000u64].to_u64() },
-            _ => n % 256u64,
-        }).to_u8())
-    }
-    out
-}
-
-// The zlib sizes below are what Python's `len(gzip.compress(data, 6))`, or 9, gave for exactly these
-// bytes. When a change to the format changes the bytes, measure them again.
-
-test "the root file states a size that covers zlib, whatever its words" {
-    for (kind, crc, level_6, level_9) in [
-        ("hashes", 0xAEBA_47C9u32, 43_765u64, 43_760u64),
-        ("code", 0x168A_4591u32, 39_787u64, 39_785u64),
-        ("scripts", 0x67E5_621Eu32, 31_396u64, 31_393u64),
-    ] {
-        let (bytes, stated) = odd_site(kind)?
-        // Without the header, which holds the stated size.
-        assert std.hash.crc32(bytes.view_of()[17u64..bytes.len()]) == crc
-        // Not much more either, because results pay for it.
-        assert stated >= std.num.max<u64>(level_6, level_9) && stated <= level_6 + level_6 / 100u64
-        // Among equally good Huffman codes, zlib may pick one that takes a few bits more or less to describe.
-        let counted = zlib_size(bytes.view_of())
-        assert counted + 8u64 >= level_6 && counted <= level_6 + 8u64
-    }
-}
-
-test "zlib sizes are right for every form of block" {
-    for (kind, crc, level_6) in [
-        ("nothing", 0u32, 20u64),
-        ("few", 0x5346_D0F4u32, 25u64),
-        ("run", 0x4CF4_5976u32, 41u64),
-        ("noise", 0xC3DB_4DFFu32, 20_028u64),
-        ("repeat", 0x5A8E_6217u32, 12_153u64),
-        ("letters", 0x3054_A3E2u32, 24_750u64),
-    ] {
-        let bytes = odd_bytes(kind)
-        assert std.hash.crc32(bytes.view_of()) == crc
-        assert zlib_size(bytes.view_of()) == level_6
-    }
-}
-
-test "saved sizes cover zlib, which makes some files larger" {
-    // Letters, the early ones more often.
-    let payload: Vec<u8> = []
-    let seed: u64 = 3u64
-    while payload.len() < 10_000u64 {
-        let pick: Vec<u64> = []
-        for _ in 0u64..2u64 {
-            seed = std.hash.mix64(seed + 1u64)
-            pick.push((seed >> 8u64) % 26u64)
-        }
-        payload.push((97u64 + std.num.min<u64>(pick[0], pick[1])).to_u8())
-    }
-    // Python's `len(gzip.compress(payload, 6))` for exactly these bytes. Measure again if they change.
-    assert std.hash.crc32(payload.view_of()) == 0xC8C1_BF32u32
-    let zlib: u64 = 6_123u64
-    let scratch = std.compress.deflate.CompressScratch.new()
-    let out: Vec<u8> = []
-    let size = size_units(payload.view_of(), mut scratch, mut out).to_u64() * SIZE_UNIT
-    assert size >= zlib && size <= zlib + zlib / 20u64
-}
-
-test "saved sizes cover what gzip makes of each file" {
+test "saved sizes are those of the files" {
     let words = WORDS.split(" ")
     verify.property(seed: 5u64, trials: 60u64) { mut t =>
         let (index, _) = random_edits(mut t, words.view_of()) ?? return false
-        let saved = save_with(index, 1u64 + t.pick(300u64))
+        let saved = save_with(index, 1u64 + t.pick(300u64), 1u64 + t.pick(300u64)) ?? return false
         let reader = SearchReader.open(saved.files[0].bytes.view_of()) ?? return false
-        if reader.sizes != saved.sizes || saved.sizes.root < gzip_size(saved.files[0]) { return false }
-        for i in 1u64..saved.files.len() {
-            let p = i - 1u64
-            let n = saved.sizes.postings.len()
-            let size = (if p < n { saved.sizes.postings[p] } else { saved.sizes.pages[p - n] }).to_u64()
-            // Rounded up, but not by much.
-            let real = gzip_size(saved.files[i])
-            if size < real || size > real + real / 20u64 + 2u64 * SIZE_UNIT { return false }
+        if reader.sizes != saved.sizes || saved.sizes.root != saved.files[0].bytes.len() { return false }
+        let names = Set.new<str>()
+        for file in saved.files { if !names.insert(file.name.clone()) { return false } }
+        let named: u64 = 1u64
+        for (kind, sums, sizes) in [("p", reader.sums.view_of(), saved.sizes.postings.view_of()), ("d", reader.page_sums.view_of(), saved.sizes.pages.view_of())] {
+            for i in 0u64..sums.len() {
+                // Files with equal contents share one.
+                if ![sums[k] for k in 0u64..i].contains(sums[i]) { named += 1u64 }
+                for file in saved.files {
+                    if file.name == file_name(kind, sums[i]) && (sizes[i].to_u64() < file.bytes.len() || sizes[i].to_u64() >= file.bytes.len() + SIZE_UNIT) { return false }
+                }
+            }
         }
-        saved.files.len() == 1u64 + saved.sizes.postings.len() + saved.sizes.pages.len()
+        saved.files.len() == named
     }
 }
 
@@ -526,7 +489,7 @@ test "no query downloads more than the limit, and a cut answer says so" {
         // Edits first, so the index numbers its words and pages in another order than the files do.
         let index = Index.new()
         for i in 0u64..docs.len() { index.put(docs[docs.len() - 1u64 - i]) ?? return false }
-        let saved = save_with(index, 1u64 + t.pick(60u64))
+        let saved = (save_with(index, 1u64 + t.pick(60u64), 1u64 + t.pick(600u64)) ?? return false)
         let sizes = saved.sizes.clone()
         let files = saved.files.view_of()
         for _ in 0u64..6u64 {
@@ -549,11 +512,11 @@ test "no query downloads more than the limit, and a cut answer says so" {
             } else {
                 cut += 1u64
             }
-            let bytes = gzip_size(files[0])
+            let bytes = files[0].bytes.len()
             let postings: u64 = 0u64
             for i in fetched {
-                bytes += gzip_size(files[i])
-                if i <= sizes.postings.len() { postings += 1u64 }
+                bytes += files[i].bytes.len()
+                if files[i].name.starts_with("p") { postings += 1u64 }
             }
             let pages = fetched.len() - postings
             if bytes > sizes.limit && (postings > 1u64 || pages > 1u64) { return false }
@@ -567,9 +530,9 @@ test "words in one file count once, and the best result always stays" {
     let docs: Vec<SearchDocument> = []
     for i in 0u64..40u64 { docs.push(sample("p$i", "Page $i", "", "alpha bravo")) }
     let index = Index.build(docs.view_of())?
-    let saved = index.save()
+    let saved = save_with(index, POSTINGS_PER_FILE, 200u64)?
     let sizes = saved.sizes.clone()
-    assert sizes.postings.len() == 1u64 && sizes.pages.len() == 5u64
+    assert sizes.postings.len() == 1u64 && sizes.pages.len() > 4u64 && sizes.pages.len() < 11u64
     let query = SearchQuery { text: "alpha bravo", limit: 40u64 }
     // Just enough for that file and every page file.
     sizes.limit = postings_file_end(sizes)
@@ -580,7 +543,7 @@ test "words in one file count once, and the best result always stays" {
     sizes.limit = 0u64
     let least = index.search_as_saved(query, sizes)
     // All pages of the first page file, which is loaded anyway.
-    assert !least.complete && least.results.len() == PAGES_PER_FILE
+    assert !least.complete && least.results.len() * 2u64 == sizes.page_firsts[1].to_u64()
 }
 
 priv fn postings_file_end(sizes: SavedSizes) -> u64 {
@@ -597,10 +560,10 @@ test "a root file that lies about sizes only changes what is left out" {
         docs.push(sample("p$i", words[at], words[at + 1u64], "${words[at + 2u64]} ${words[at + 3u64]} body"))
     }
     let index = Index.build(docs.view_of())?
-    let files = save_with(index, 20u64).files
+    let files = save_with(index, 20u64, PAGES_PER_FILE)?.files
     verify.property(seed: 43u64, trials: 300u64) { mut t =>
         let reader = SearchReader.open(files[0].bytes.view_of()) ?? return false
-        let lies = [1u64, 64u64, 5_000u64, 256_000u64, MAX_FILE_BYTES]
+        let lies = [64u64, 128u64, 5_000u64, 256_000u64, MAX_FILE_BYTES]
         reader.sizes.root = ([0u64, 255_000u64, 256_000u64, std.u32.MAX.to_u64() * SIZE_UNIT])[t.pick(4u64)]
         for i in 0u64..reader.sizes.postings.len() { reader.sizes.postings[i] = lies[t.pick(5u64)].to_u32() }
         for i in 0u64..reader.sizes.pages.len() { reader.sizes.pages[i] = lies[t.pick(5u64)].to_u32() }
@@ -619,7 +582,166 @@ test "saving on several workers gives the same files" {
     let index = Index.build(docs.view_of())?
     provide { std.tasks.PoolTasks } {
         for workers in [1u64, 2u64, 3u64, 50u64] {
-            assert index.save_parallel(workers) == index.save() && Index.new().save_parallel(workers) == Index.new().save()
+            assert index.save_parallel(workers)? == index.save()? && Index.new().save_parallel(workers)? == Index.new().save()?
+        }
+    }
+}
+
+/// Pages of 68 words each, most of them rare, in a few versions.
+priv fn many_pages() -> Vec<SearchDocument> {
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..400u64 {
+        let body = "every page"
+        for k in 0u64..66u64 { body.push(" ${std.text.fmt_hex_u64(std.hash.mix64(i * 66u64 + k) % 6_000u64, 4u64)}x") }
+        let doc = sample("page-${1_000u64 + i}", "Title $i", "Heading $i", body)
+        doc.sections.push(SearchSection { heading_id: "more", heading: "More", level: 3u32, body: "every end" })
+        docs.push(move doc)
+    }
+    docs
+}
+
+/// How many postings and page files of `after` are not in `before`.
+priv fn new_files(before: SavedIndex, after: SavedIndex) -> (u64, u64) {
+    let postings: u64 = 0u64
+    let pages: u64 = 0u64
+    for file in after.files {
+        if file.name == ROOT_FILE || before.files.contains(file) { continue }
+        if file.name.starts_with("p") { postings += 1u64 } else { pages += 1u64 }
+    }
+    (postings, pages)
+}
+
+/// The pages after an edit of the page in the middle.
+priv fn edited(docs: Vec<SearchDocument>, kind: str) -> Vec<SearchDocument> fails { std.NotFound } {
+    let at = docs.len() / 2u64
+    let out = docs.clone()
+    match kind {
+        "sentence" => out[at].sections[0].body.push(" zeppelin quokka"),
+        // From 68 words to 98, which is another length step.
+        "paragraph" => out[at].sections[0].body.push(std.text.repeat(" zeppelin quokka", 15u64)),
+        "title" => { out[at].title = "Zeppelin quokka" },
+        "heading" => out[at].sections.insert(1u64, SearchSection { heading_id: "z", heading: "Zeppelin", level: 2u32, body: "quokka" })?,
+        "page" => out.insert(at, sample("page-1199b", "Zeppelin", "Quokka", "axolotl"))?,
+        _ => { let _ = out.remove(at)? },
+    }
+    out
+}
+
+test "an edit changes only the files that hold it" {
+    let docs = many_pages()
+    let before = save_with(Index.build(docs.view_of())?, 1_024u64, 1_024u64)?
+    assert before.sizes.postings.len() > 80u64 && before.sizes.pages.len() > 15u64
+    // A section with another length step also changes the level of its other words.
+    for (kind, most_postings, most_pages) in [("sentence", 4u64, 0u64), ("paragraph", 70u64, 0u64), ("title", 8u64, 2u64), ("heading", 6u64, 2u64), ("page", 1_000u64, 2u64), ("removal", 1_000u64, 2u64)] {
+        let after = save_with(Index.build(edited(docs, kind)?.view_of())?, 1_024u64, 1_024u64)?
+        let (postings, pages) = new_files(before, after)
+        assert postings > 0u64 && postings <= most_postings && pages <= most_pages
+        assert (pages > 0u64) == (kind != "sentence" && kind != "paragraph")
+    }
+}
+
+/// The items that begin a file, given their names and sizes.
+priv fn begins_of(sizes: [(u64, u64)]) -> Vec<u64> {
+    let borders = new_borders(512u64, 1_024u64)
+    let begins: Vec<u64> = []
+    for (name, bytes) in sizes { if begins_file(mut borders, std.bytes.of_str("w$name"), bytes) { begins.push(name) } }
+    begins
+}
+
+test "borders settle right after a new word, whatever the sizes" {
+    // Only small items, so nothing but the rule brings the borders back. Filling every file to the brim
+    // moves all borders behind a new word.
+    let sizes: Vec<(u64, u64)> = []
+    for i in 0u64..20_000u64 { sizes.push((i * 2u64, 3u64 + std.hash.mix64(i) % 9u64)) }
+    let before = begins_of(sizes.view_of())
+    let changed: u64 = 0u64
+    for k in 0u64..100u64 {
+        let more = sizes.clone()
+        more.insert(k * 150u64, (k * 300u64 + 1u64, 7u64))?
+        for name in begins_of(more.view_of()) { if !before.contains(name) { changed += 1u64 } }
+    }
+    // On average less than one border moves.
+    assert before.len() > 150u64 && changed < 100u64
+}
+
+/// A page that differs from another one only in its id, with a page file of its own.
+priv fn twin(id: str) -> SearchDocument {
+    let doc = sample(id, "Twin", std.text.repeat("long heading ", 400u64), "word")
+    doc.route = "/twin"
+    doc
+}
+
+// These two words have the same CRC-32, and so has any text with one in place of the other.
+test "two files with the same sum get different names" {
+    let (one, two) = ("iiwucoup", "uejgtcuo")
+    assert std.hash.crc32(std.bytes.of_str(one)) == std.hash.crc32(std.bytes.of_str(two))
+    let index = Index.build([twin(two), twin(one)])?
+    let files = index.save()?.files
+    assert files.len() == 4u64 && files[2].name != files[3].name
+    // The first page keeps the name that it has alone.
+    let alone = Index.build([twin(one)])?.save()?.files
+    let other = Index.build([twin(two)])?.save()?.files
+    assert alone[2] == files[2] && other[2].name == files[2].name && other[2].bytes != files[2].bytes
+    let (first, second) = (contents_of(files[2])?, contents_of(files[3])?)
+    assert first[first.len() - 1u64] == 0u8 && second[second.len() - 1u64] == 1u8
+    let reader = SearchReader.open(files[0].bytes.view_of())?
+    let results = search_saved(files.view_of(), mut reader, SearchQuery { text: "word" })?
+    assert ["${r.page_id}" for r in results] == ["iiwucoup", "uejgtcuo"]
+    // Three with one sum, of which two are the same.
+    let parts: Vec<Content> = []
+    for word in [one.clone(), two.clone(), one.clone(), two.clone()] { parts.push(Content { bytes: std.bytes.of_str(word), end: 0u64, sum: 0u32 }) }
+    name_parts(mut parts)
+    assert parts[0].sum == parts[2].sum && parts[1].sum == parts[3].sum && parts[0].sum != parts[1].sum
+}
+
+test "a page with thousands of headings is split at them" {
+    let docs = many_pages()
+    let giant = sample("giant", "Reference", "Overview", "every option")
+    for i in 0u64..6_000u64 {
+        giant.sections.push(SearchSection {
+            heading_id: "h${std.hash.mix64(i)}", heading: "Option ${std.text.fmt_hex_u64(std.hash.mix64(i), 16u64)}", level: 3u32, body: "every value",
+        })
+    }
+    docs.push(giant.clone())
+    let index = Index.build(docs.view_of())?
+    let saved = index.save()?
+    for file in saved.files { if file.name.starts_with("d") { assert contents_of(file)?.len() <= PAGES_PER_FILE + 64u64 } }
+    // So every query keeps nearly all of the limit for words, and a usual one fits.
+    assert postings_room(saved.sizes, 10u64) + saved.sizes.root > 200_000u64
+    assert saved.sizes.usual_query(index.term_count()).total() < DOWNLOAD_LIMIT
+    let queries: Vec<str> = ["every page", "title 7", "heading 250", "more end", "reference", "overview"]
+    for i in [0u64, 1u64, 2_999u64, 5_998u64, 5_999u64] { queries.push("option ${std.text.fmt_hex_u64(std.hash.mix64(i), 16u64)}") }
+    for text in queries {
+        let query = SearchQuery { text: text.clone() }
+        let reader = SearchReader.open(saved.files[0].bytes.view_of())?
+        assert show(search_saved(saved.files.view_of(), mut reader, query)?.view_of()) == show(index.search(query).view_of())
+    }
+    // A new heading in the middle changes only the part that holds it, or the two on both sides of a border.
+    giant.sections.insert(3_000u64, SearchSection { heading_id: "new", heading: "Something new", level: 3u32, body: "every value" })?
+    docs[docs.len() - 1u64] = giant
+    let (_, pages) = new_files(saved, Index.build(docs.view_of())?.save()?)
+    assert pages > 0u64 && pages <= 2u64
+}
+
+test "a search over two versions ranks like one over their files" {
+    // The pages of one version are much longer, so a level means other counts there.
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..30u64 {
+        for (version, more) in [("1", 1u64), ("2", 40u64)] {
+            let doc = sample("$version/p$i", "Page $i", "Part", "alpha ${std.text.repeat("bravo ", i % 5u64)}${std.text.repeat("other text ", more * (1u64 + i % 7u64))}")
+            doc.version = version.clone()
+            docs.push(doc)
+        }
+    }
+    let index = Index.build(docs.view_of())?
+    assert scope_average(index.core.scopes[0]) * 10u64 < scope_average(index.core.scopes[1])
+    let files = index.save()?.files
+    for version in [Option<str>.None, .Some("1"), .Some("2")] {
+        for text in ["alpha", "bravo", "alpha bravo", "page other", "other"] {
+            let query = SearchQuery { text: text.clone(), version: version.clone(), limit: 100u64 }
+            let reader = SearchReader.open(files[0].bytes.view_of())?
+            let results = search_saved(files.view_of(), mut reader, query)?
+            assert !results.is_empty() && show(results.view_of()) == show(index.search(query).view_of())
         }
     }
 }

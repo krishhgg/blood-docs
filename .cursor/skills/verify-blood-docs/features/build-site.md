@@ -34,7 +34,7 @@ What a change costs:
 | A compile option | every page | every page | every page | new if it changes what a page says |
 | A new version of `blood-docs` | every page | every page | every page | new |
 
-A new search index is made from every page and gives all its files but `search.bin` new names, so all of them are written and the old ones removed. An index that is kept is not made at all.
+A new search index is made from every page, but only files with other contents get other names. A new sentence, title or heading replaces about as many files as it has new words, one with titles and `search.bin`. If a section becomes clearly longer or shorter, the files with its other words can change too. A page that is added, removed or renamed replaces most files with words. An index that is kept is not made at all.
 
 A rendered page that comes out as before is not written. So a new page of one version writes that version's pages, whose sidebar names it, and its counterparts in other versions and languages, whose lists lead to it.
 
@@ -54,7 +54,7 @@ cp -R "$SKILL/fixtures/site" "$ROOT/kestrel"
 cp -R "$SKILL/fixtures/broken-site" "$ROOT/broken"
 
 "$SCRIPT" drive build-site -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 19 files written, 0 unchanged, 0 removed.' | diff - "$EV/build-site.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 18 files written, 0 unchanged, 0 removed.' | diff - "$EV/build-site.stdout"
 test ! -s "$EV/build-site.stderr"
 "$SCRIPT" drive build-site-driver -- site-driver build "$SKILL/fixtures/site" "$EV/build-site-expected"
 mkdir -p "$EV/build-site-expected/guides/deploy/images"
@@ -62,11 +62,11 @@ cp "$SKILL/fixtures/site/docs/guides/deploy/images/topology.svg" "$EV/build-site
 diff -r --exclude=.blood-docs-files --exclude=bdocs-search "$EV/build-site-expected" "$ROOT/kestrel/dist"
 
 "$SCRIPT" drive build-site-again -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 0 files written, 19 unchanged, 0 removed.' | diff - "$EV/build-site-again.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 0 files written, 18 unchanged, 0 removed.' | diff - "$EV/build-site-again.stdout"
 
 echo 'One more sentence.' >> "$ROOT/kestrel/docs/index.md"
 "$SCRIPT" drive build-site-edit -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 5 files written, 14 unchanged, 3 removed.' | diff - "$EV/build-site-edit.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 3 files written, 15 unchanged, 1 removed.' | diff - "$EV/build-site-edit.stdout"
 cp -R "$ROOT/kestrel" "$ROOT/kestrel-fresh"
 rm -r -- "$ROOT/kestrel-fresh/dist" "$ROOT/kestrel-fresh/.blood-docs"
 "$SCRIPT" drive build-site-fresh -- blood-docs build kestrel-fresh

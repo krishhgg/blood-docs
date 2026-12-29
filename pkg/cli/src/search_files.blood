@@ -9,10 +9,6 @@ namespace bdocs.cli
 /// Holds nothing but the index, so a page or an asset that wants a path here is refused.
 priv const SEARCH_FOLDER: str = "assets/bdocs-search"
 
-/// From here on, `search.bin` leaves too little of `DOWNLOAD_LIMIT` for some queries. On generated sites
-/// of 10,000 pages, no query was cut short at 158,000 bytes, and all of them at 250,000.
-priv const LARGE_SEARCH_ROOT: u64 = 180_000u64
-
 /// Refuses pages and assets that want a path in the folder of the index.
 priv fn check_search_folder(project: Project, plan: bdocs.site.Plan, mut problems: Vec<bdocs.core.Diagnostic>) {
     if !project.config.search.enabled { return }
@@ -67,14 +63,18 @@ priv fn add_search(
         for (path, digest) in there { files.push(kept_file(output, path, digest, project.config_shown)) }
     } else {
         let index = index_pages(project, site, shown, texts, cache, workers)?
-        let saved = index.save_parallel(workers)
+        let saved = match move try index.save_parallel(workers) {
+            .Ok(files) => files,
+            .Err(err) => fail too_long(project, err),
+        }
         let made: Vec<(str, bdocs.graph.Digest)> = []
         for file in saved.files {
             let new = new_text(output, old, "$SEARCH_FOLDER/${file.name}", file.bytes.view_of(), project.config_shown)
             made.push((new.path.clone(), new.digest))
             files.push(new)
         }
-        let size = SearchSize { first_file: saved.sizes.root, words: index.term_count(), pages: index.page_count() }
+        let usual = saved.sizes.usual_query(index.term_count())
+        let size = SearchSize { first_file: usual.root, word_files: usual.postings, page_files: usual.pages, words: index.term_count(), pages: index.page_count() }
         site.search = SavedSearch { input, files: files_digest(mut made), size }
     }
     if large_index(project, site.search.size) is .Some(warning) { problems.push(warning) }
@@ -145,6 +145,11 @@ priv fn index_pages(
 priv fn too_large(project: Project, err: bdocs.search.TooManySections) -> BuildStopped {
     stopped("BD_BUILD_SEARCH", project.config_shown,
         "the site has ${err.sections} sections, more than the search index can hold. Set enabled = false under [search].")
+}
+
+priv fn too_long(project: Project, err: bdocs.search.FileTooLarge) -> BuildStopped {
+    stopped("BD_BUILD_SEARCH", project.config_shown,
+        "'${err.what}' takes ${err.bytes} bytes in the search index, and browsers unpack at most ${bdocs.search.UNPACKED_LIMIT}. Split the page, set hidden: true on it, or set enabled = false under [search].")
 }
 
 /// The version and the language of page `i`, or empty names on a site without them.
@@ -221,20 +226,23 @@ priv fn files_digest(mut files: Vec<(str, bdocs.graph.Digest)>) -> bdocs.graph.D
     bdocs.graph.Digest.from_bytes(out.view_of())
 }
 
+/// Rounded up, so that a size over the limit never shows the limit itself.
+priv fn kb(bytes: u64) -> str { "${(bytes + 999u64) / 1_000u64} kB" }
+
+/// Warns when a usual search needs more than it may load. All sizes are those of real files.
 priv fn large_index(project: Project, size: SearchSize) -> Option<bdocs.core.Diagnostic> {
-    if size.first_file < LARGE_SEARCH_ROOT { return .None }
-    // Rounded up, so that a file over the limit never shows the limit itself.
-    let takes = (size.first_file + 999u64) / 1_000u64
-    let limit = bdocs.search.DOWNLOAD_LIMIT / 1_000u64
-    let result = if size.first_file > bdocs.search.DOWNLOAD_LIMIT {
-        "over the $limit kB that a whole search should load. Searches will leave out words and show few results."
-    } else {
-        "and a whole search may load $limit kB. Some searches will show only the best matches."
+    let limit = bdocs.search.DOWNLOAD_LIMIT
+    let total = size.first_file + size.word_files + size.page_files
+    if total <= limit { return .None }
+    let first = "${bdocs.search.ROOT_FILE} with ${size.words} different words from ${plural(size.pages, "page")}"
+    let most = if size.first_file >= std.num.max<u64>(size.word_files, size.page_files) { "The largest part is $first." } else {
+        "The largest part is the ${if size.word_files > size.page_files { "places of the words" } else { "titles and headings" }}."
     }
+    let result = if size.first_file > limit { "Searches will leave out words and show few results." } else { "Some searches will show only the best matches." }
     .Some(bdocs.core.Diagnostic {
         severity: .Warning,
         hint: .Some("set hidden: true on generated pages, which also takes them out of the navigation, or enabled = false under [search]"),
         ..problem("BD_BUILD_SEARCH_LARGE", project.config_shown,
-            "the search index holds ${size.words} different words from ${plural(size.pages, "page")}, so its first file, ${bdocs.search.ROOT_FILE}, takes $takes kB compressed, $result"),
+            "a usual search needs ${kb(total)} and may load ${limit / 1_000u64} kB: ${kb(size.first_file)} for ${bdocs.search.ROOT_FILE}, ${kb(size.word_files)} for three words and ${kb(size.page_files)} for ten results. $most $result"),
     })
 }

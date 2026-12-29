@@ -210,10 +210,10 @@ priv fn largest_words(mut words: Vec<Costly>, count: u64) -> str {
 }
 
 priv fn save_files(index: bdocs.search.Index, docs: [bdocs.search.SearchDocument], options: BenchOptions)
-    needs { std.sys.Fs, std.sys.Stdio } fails { ToolError, std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio } fails { ToolError, std.sys.IoError, bdocs.search.FileTooLarge }
 {
     let dir = options.save.clone()
-    let saved = index.save()
+    let saved = index.save()?
     let files = saved.files.view_of()
     let bytes: u64 = 0u64
     std.sys.Fs.make_dir_all(dir)?
@@ -251,7 +251,7 @@ priv fn versioned_page(v: Vocabulary, i: u64, revision: u64, versions: u64) -> b
 
 pub fn run_bench(options: BenchOptions) -> ()
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { ToolError, std.sys.IoError, bdocs.search.TooManySections }
+    fails { ToolError, std.sys.IoError, bdocs.search.TooManySections, bdocs.search.FileTooLarge }
 {
     let vocabulary = Vocabulary.new(60_000u64)
     let docs = if options.docs.is_empty() {
@@ -293,7 +293,7 @@ pub fn run_bench(options: BenchOptions) -> ()
         let samples: Vec<u64> = []
         for _ in 0u64..options.runs {
             let start = std.perf.now_ns()
-            let saved = index.save_parallel(workers)
+            let saved = index.save_parallel(workers)?
             samples.push(std.perf.now_ns() - start)
             assert !saved.files.is_empty()
         }
@@ -323,7 +323,7 @@ pub fn run_bench(options: BenchOptions) -> ()
         docs[at] = move doc
     }
     report("update one page", move updates)?
-    if index.save() != bdocs.search.Index.build(docs.view_of())?.save() { fail ToolError { message: "the updated index differs from a rebuild" } }
+    if index.save()? != bdocs.search.Index.build(docs.view_of())?.save()? { fail ToolError { message: "the updated index differs from a rebuild" } }
     std.sys.Stdio.write_out("updated index: saves the same bytes as a rebuild\n")?
 
     for (kind, most) in KINDS {

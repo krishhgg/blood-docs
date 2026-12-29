@@ -57,13 +57,13 @@ priv fn format_result(rank: u64, r: bdocs.search.SearchResult) -> str {
 /// Index the pages, run every case and return the report and overall totals.
 pub fn run_queries(
     docs: [bdocs.search.SearchDocument], cases: [QueryCase], options: Options,
-) -> (str, Tally) fails { bdocs.search.TooManySections } {
+) -> (str, Tally) fails { bdocs.search.TooManySections, bdocs.search.FileTooLarge } {
     let hidden = Set.new<str>()
     for doc in docs {
         if doc.hidden { let _ = hidden.insert(doc.page_id.clone()) }
     }
     let index = bdocs.search.Index.build(docs)?
-    judge(index, index.save(), hidden, cases, options)
+    judge(index, index.save()?, hidden, cases, options)
 }
 
 /// Run the cases on an index and on the files published for it.
@@ -124,14 +124,14 @@ priv fn judge(
 priv fn run(options: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError, std.sys.IoError } {
     let cases = parse_queries(read_file(options.queries)?)?
     let loaded = load_documents(options.docs)?
-    let outcome = try run_queries(loaded.docs.view_of(), cases.view_of(), options)
-    match outcome {
-        .Ok((report, total)) => {
-            std.sys.Stdio.write_out("${loaded.format_skipped()}skipped: pages=${loaded.skipped.len()}\n$report")?
-            if total.passes() { 0u8 } else { 1u8 }
-        },
-        .Err(e) => { fail ToolError { message: "too many sections: ${e.sections}" } },
+    let (report, total) = try {
+        run_queries(loaded.docs.view_of(), cases.view_of(), options)?
+    } catch {
+        bdocs.search.TooManySections { sections } => { fail ToolError { message: "too many sections: $sections" } }
+        bdocs.search.FileTooLarge { what, bytes } => { fail ToolError { message: "'$what' takes $bytes bytes in the index, too many for a reader" } }
     }
+    std.sys.Stdio.write_out("${loaded.format_skipped()}skipped: pages=${loaded.skipped.len()}\n$report")?
+    if total.passes() { 0u8 } else { 1u8 }
 }
 
 pub fn main() -> u8 {
@@ -148,6 +148,10 @@ pub fn main() -> u8 {
                 }
                 bdocs.search.TooManySections { sections } => {
                     std.sys.Stdio.eprintln("error: too many sections: $sections")
+                    1u8
+                }
+                bdocs.search.FileTooLarge { what, bytes } => {
+                    std.sys.Stdio.eprintln("error: '$what' takes $bytes bytes in the index, too many for a reader")
                     1u8
                 }
                 std.sys.IoError { .. } => 1u8

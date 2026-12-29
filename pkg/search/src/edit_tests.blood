@@ -319,12 +319,12 @@ test "building on several workers gives the same index" {
         let docs: Vec<SearchDocument> = []
         for _ in 0u64..t.pick(20u64) { docs.push(random_doc(mut t, words.view_of())) }
         let one = Index.build(docs.view_of()) ?? return false
-        let saved = one.save()
+        let saved = one.save() ?? return false
         provide { std.tasks.PoolTasks } {
             for workers in [0u64, 1u64, 2u64, 3u64, 50u64] {
                 let index = Index.build_parallel(docs.view_of(), workers) ?? return false
                 check_counters(index)
-                if dump(index) != dump(one) || index.save() != saved { return false }
+                if dump(index) != dump(one) || (index.save() ?? return false) != saved { return false }
             }
         }
         true

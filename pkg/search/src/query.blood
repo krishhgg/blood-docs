@@ -1,13 +1,8 @@
 namespace bdocs.search
 
-// Ranking follows BM25F. A term's field counts are weighted, normalized by length and added
-// before saturating, so a word in the heading outranks the same word repeated in the body.
-priv const K1: f32 = 1.2
-priv const HEADING_WEIGHT: f32 = 5.0
-/// How much a longer heading counts less for each of its words.
-priv const HEADING_SLOPE: f32 = 0.25
-priv const BODY_WEIGHT: f32 = 1.0
-priv const CODE_WEIGHT: f32 = 0.7
+// Ranking follows BM25F. level.blood says what one word is worth in one section, and this file puts
+// the words of a query together.
+
 /// How much of its page's own score a section inherits: `Install` under `Postgres`.
 priv const PAGE_SHARE: f32 = 0.35
 /// Bonus for a page title that holds the query's words, in proportion to how many of them it holds.
@@ -69,21 +64,19 @@ priv struct Group {
     priv optional: bool,
 }
 
-/// The sections a query may return, and their averages.
+/// The sections a query may return.
 priv struct View {
     priv all: bool,
     priv allowed: Vec<bool>,
     priv sections: u64,
-    priv length: u64,
 }
 
 priv fn scoped_view(core: Core, query: SearchQuery) -> View {
-    let view_ = View { all: true, allowed: [], sections: 0u64, length: 0u64 }
+    let view_ = View { all: true, allowed: [], sections: 0u64 }
     for scope in core.scopes {
         let ok = scope_accepts(query.version, scope.version) && scope_accepts(query.locale, scope.locale)
         if ok {
             view_.sections += scope.sections
-            view_.length += scope.length
         } else {
             view_.all = false
         }
@@ -660,55 +653,31 @@ priv struct Scores {
     priv doc_order: Vec<u32>,
 }
 
-/// Precomputed `weight / length norm` for each value the packed fields can take.
-priv struct Norms {
-    priv heading: [f32; 64],
-    priv body: [f32; 512],
-    priv code: [f32; 128],
-}
-
-priv fn norms(v: View) -> Norms {
-    let out = Norms { heading: [0.0; 64], body: [0.0; 512], code: [0.0; 128] }
-    let average = std.num.max<u64>(v.length, 1u64).to_f32() / std.num.max<u64>(v.sections, 1u64).to_f32()
-    for step in 0u64..16u64 {
-        // Headings compare with a fixed three words: `Caching` answers `caching` a little better
-        // than `Caching strategies for remote builds`.
-        let heading = 1.0 - HEADING_SLOPE + HEADING_SLOPE * step.to_f32() / 3.0
-        for n in 0u64..4u64 { out.heading[step * 4u64 + n] = HEADING_WEIGHT * n.to_f32() / heading }
-        let body = 0.4 + 0.6 * LENGTH_STEPS[step].to_f32() / average
-        for n in 0u64..32u64 { out.body[step * 32u64 + n] = BODY_WEIGHT * n.to_f32() / body }
-        for n in 0u64..8u64 { out.code[step * 8u64 + n] = CODE_WEIGHT * n.to_f32() / body }
-    }
-    out
-}
-
 /// Score every posting of some terms. A section keeps its best term, so rare misspellings and
 /// inflections of one word don't add up. Returns the sections touched.
-priv fn score_set(core: Core, v: View, table: Norms, set: [Candidate], top: f32, mut s: Scores, mut touched: Vec<u32>) {
+priv fn score_set(core: Core, v: View, tables: [Weights], set: [Candidate], top: f32, mut s: Scores, mut touched: Vec<u32>) {
     for c in set {
         for posting in core_postings(core, c.term.to_u64()) {
             if !v.admits(core, posting) { continue }
             let at = (posting >> SECTION_SHIFT).to_u64()
-            let norm = core.norms[at].to_u64()
-            let p = posting.to_u64()
-            let step = norm & 15u64
-            let tf = table.heading[(norm >> 4u64) * 4u64 + (p >> 8u64 & 3u64)]
-                + table.body[step * 32u64 + (p >> 3u64 & 31u64)] + table.code[step * 8u64 + (p & 7u64)]
-            let score = c.weight / top * tf / (K1 + tf)
+            let level = if core.has_levels { posting & LEVEL_MASK } else {
+                level_of(tables[core.section_scope[at].to_u64()], core.norms[at], posting)
+            }
+            let score = c.weight / top * level.to_f32() / LEVELS.to_f32()
             if s.set[at] == 0.0 { touched.push(at.to_u32()) }
             if score > s.set[at] { s.set[at] = score }
-            if (p >> 8u64 & 3u64) != 0u64 && c.weight >= 0.35 { s.part_heading[at] = true }
+            if posting & HEADING_MAX != 0u32 && c.weight >= 0.35 { s.part_heading[at] = true }
         }
     }
 }
 
 /// Score a part: its words, or the names they belong to, whichever says more about a section.
-priv fn score_part(core: Core, v: View, table: Norms, part: Part, mut s: Scores, mut found: Vec<u32>, mut touched: Vec<u32>) {
+priv fn score_part(core: Core, v: View, tables: [Weights], part: Part, mut s: Scores, mut found: Vec<u32>, mut touched: Vec<u32>) {
     touched.clear()
     for set in [part.words.view_of(), part.names.view_of()] {
         if set.len() == 0u64 { continue }
         found.clear()
-        score_set(core, v, table, set, part.top, mut s, mut found)
+        score_set(core, v, tables, set, part.top, mut s, mut found)
         let idf = rarity(v.sections, found.len())
         for section in found {
             let at = section.to_u64()
@@ -757,7 +726,7 @@ priv fn required(words: u64) -> u64 {
 
 priv fn rank(core: Core, v: View, groups: [Group], limit: u64) -> Vec<Hit> {
     let sections = core.norms.len()
-    let table = norms(v)
+    let tables = if core.has_levels { [] } else { [weights_for(scope_average(scope)) for scope in core.scopes] }
     let s = Scores {
         total: Vec.filled<f32>(sections, 0.0), matched: Vec.filled<u32>(sections, 0u32),
         set: Vec.filled<f32>(sections, 0.0), part: Vec.filled<f32>(sections, 0.0), part_heading: Vec.filled<bool>(sections, false),
@@ -781,7 +750,7 @@ priv fn rank(core: Core, v: View, groups: [Group], limit: u64) -> Vec<Hit> {
             s.hits = Vec.filled<u8>(sections, 0u8)
         }
         for part in groups[g].parts {
-            score_part(core, v, table, part, mut s, mut found, mut touched)
+            score_part(core, v, tables.view_of(), part, mut s, mut found, mut touched)
             let share: f32 = if groups[g].optional { OPTIONAL_WEIGHT } else { 1.0 }
             for section in touched {
                 let at = section.to_u64()
@@ -866,16 +835,18 @@ priv fn record(mut s: Scores, core: Core, at: u64, bit: u32, score: f32) {
     s.doc_matched[doc] |= bit
 }
 
-priv fn describe(core: Core, hit: Hit) -> Option<SearchResult> {
+/// A result with what `meta` says about it: the id, route and title of its page, and the headings of
+/// the sections from `next` on, or none if the hit is a page's first section.
+priv fn describe(core: Core, hit: Hit, meta: [u8], next: u32) -> Option<SearchResult> {
     let doc = core.docs[core.section_doc[hit.section.to_u64()].to_u64()]
-    let r = std.bytes.Reader.new(doc.meta.view_of())
+    let r = std.bytes.Reader.new(meta)
     let page_id = read_text(mut r)?
     let route = read_text(mut r)?
     let title = read_text(mut r)?
     let level: u32 = 0u32
     let heading_id = ""
     let heading = ""
-    for _ in doc.base..hit.section {
+    for _ in next..hit.section + 1u32 {
         level = read_varint(mut r)?.to_u32()
         heading_id = read_text(mut r)?
         heading = read_text(mut r)?
@@ -914,7 +885,10 @@ priv fn find(core: Core, query: SearchQuery, budget: u64, sizes: SavedSizes) -> 
 
 priv fn describe_all(core: Core, hits: [Hit]) -> Vec<SearchResult> {
     let results = Vec.with_capacity<SearchResult>(hits.len())
-    for hit in hits { if describe(core, hit) is .Some(result) { results.push(result.clone()) } }
+    for hit in hits {
+        let doc = core.docs[core.section_doc[hit.section.to_u64()].to_u64()]
+        if describe(core, hit, doc.meta.view_of(), doc.base + 1u32) is .Some(result) { results.push(result.clone()) }
+    }
     results
 }
 

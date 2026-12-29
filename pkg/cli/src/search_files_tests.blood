@@ -123,12 +123,12 @@ test "only a change that search can see replaces its files" {
         put("/p/docs/index.md", "# Home\n\n[Guide](old/deep/gone.md)\n")?
         assert build(["/p"]) == "ok"
         assert search_files("/p/dist")? == first
-        put("/p/docs/index.md", "# Home\n\n[Guides](old/deep/gone.md)\n")?
+        put("/p/docs/index.md", "# Home\n\n[Guide](old/deep/gone.md) zeppelin\n")?
         assert build(["/p"]) == "ok"
         let second = search_files("/p/dist")?
-        // Every name is new, and no old file stays.
-        assert second.len() == first.len()
-        for name in second.keys_view() { assert name == bdocs.search.ROOT_FILE || !first.contains(name) }
+        // The words of all pages fit in one file, which is new. The titles did not change.
+        assert second.len() == 3u64 && first.len() == 3u64
+        for name in second.keys_view() { assert name == bdocs.search.ROOT_FILE || first.contains(name) == name.starts_with("d") }
         // The number of workers doesn't show.
         provide { EightWorkers } { assert build(["/p", "--out", "/eight"]) == "ok" }
         assert search_files("/eight")? == second
@@ -152,7 +152,9 @@ test "a site without search has no search files, and turning it off removes them
 @tag("native")
 test "the folder of the search files is refused to pages and assets" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
-        for path in ["$SEARCH_FOLDER/a.txt", "assets/BDocs-Search/a.txt", "$SEARCH_FOLDER.md", SEARCH_FOLDER.clone(), "assets/BDocs-Search"] {
+        for path in ["$SEARCH_FOLDER/a.txt", "assets/BDocs-Search/a.txt", "$SEARCH_FOLDER.md", SEARCH_FOLDER.clone(), "assets/BDocs-Search",
+            // The long s is another form of the letter.
+            "aſſets/bdocs-ſearch/é.txt", "assets/bdocs-ſearch"] {
             put("/p/docs/index.md", "# Home\n")?
             put("/p/docs/$path", "# Mine\n")?
             let said = build_all(["/p"])
@@ -161,6 +163,8 @@ test "the folder of the search files is refused to pages and assets" {
             std.sys.Fs.remove_tree("/p/docs")?
         }
         put("/p/docs/assets/bdocs-searching/a.md", "# Home\n")?
+        put("/p/docs/assets/bdocs-séarch/a.txt", "x")?
+        put("/p/docs/é/$SEARCH_FOLDER/a.txt", "x")?
         put("/p/docs/assets/search/a.txt", "x")?
         assert build(["/p"]) == "ok"
     }
@@ -174,7 +178,7 @@ priv fn plant_size(root: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.
     let parts: Vec<StatePart> = []
     for k in 0u64..STATE_PARTS { if state.part(k) is .Some(part) { parts.push(part) } }
     let head = state.head.clone()
-    head.search.size = SearchSize { first_file: LARGE_SEARCH_ROOT, words: 77u64, pages: 1u64 }
+    head.search.size = SearchSize { first_file: 300_000u64, words: 77u64, pages: 1u64 }
     replace_state(folder, encode_state(head, parts).view_of())?
 }
 
@@ -185,9 +189,9 @@ priv fn makes_index(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.ta
     let (_, _, want) = clean_build(root)?
     assert tree("$root/dist")? == want
     let text = std.text.join(lines, "\n")
-    let is_kept = text.contains(": warning: BD_BUILD_SEARCH_LARGE") && text.contains("77 different words from 1 page,")
+    let is_kept = text.contains(": warning: BD_BUILD_SEARCH_LARGE") && text.contains("77 different words from 1 page.")
     if is_kept {
-        assert text.contains("search.bin, takes 180 kB compressed, and a whole search may load 256 kB.") && text.contains("hidden: true") && text.contains("enabled = false under [search]")
+        assert text.contains("needs 300 kB and may load 256 kB: 300 kB for search.bin,") && text.contains("hidden: true") && text.contains("enabled = false under [search]")
     } else {
         assert text.is_empty()
         plant_size(root)?
@@ -286,7 +290,7 @@ test "after search was off, or a build failed, the index is that of the site" {
         assert answers(search_files("/dist")?, "quokka")?.len() == 1u64
 
         // Nor does one that fails while it writes.
-        put("/p/docs/index.md", "# Home\n\nmarmalade\n")?
+        put("/p/docs/index.md", "# Home\n\nmarmalade jam jar\n")?
         assert !(provide { Faults(20u64, true, true) } { build_with("", "dist", .Some("test")) }).0
         let _ = build_with("", "dist", .Some("test"))
         assert answers(search_files("/dist")?, "marmalade")?.len() == 1u64
@@ -376,14 +380,16 @@ test "the warning about a large index fits its size" {
         first_site("/p")?
         let warnings: Vec<bdocs.core.Diagnostic> = []
         let .Ok(project) = move try load_project(SiteArgs { dir: "/p", out: .None }, mut warnings) else { fail std.sys.io(.NotFound, "/p") }
-        assert large_index(project, SearchSize { first_file: 179_999u64, words: 5u64, pages: 2u64 }) is .None
-        for (bytes, want) in [
-            (180_000u64, "takes 180 kB compressed, and a whole search may load 256 kB. Some"),
-            (256_000u64, "takes 256 kB compressed, and a whole search may load 256 kB. Some"),
-            (256_001u64, "takes 257 kB compressed, over the 256 kB that a whole search should load. Searches"),
+        let size = SearchSize { first_file: 200_000u64, word_files: 11_000u64, page_files: 45_000u64, words: 5u64, pages: 2u64 }
+        assert large_index(project, size) is .None
+        for (large, wanted) in [
+            (SearchSize { page_files: 45_001u64, ..size }, ["needs 257 kB and may load 256 kB: 200 kB for search.bin, 11 kB for three words and 46 kB for ten results", "part is search.bin with 5 different words from 2 pages. Some searches"]),
+            (SearchSize { first_file: 256_001u64, ..size }, ["needs 313 kB", "257 kB for search.bin, 11 kB for three words and 45 kB for ten results. The largest part is search.bin with 5 different words from 2 pages. Searches will leave out words"]),
+            (SearchSize { first_file: 1_000u64, page_files: 250_000u64, ..size }, ["1 kB for search.bin", "part is the titles and headings. Some"]),
+            (SearchSize { first_file: 100_000u64, word_files: 120_000u64, ..size }, ["120 kB for three words", "part is the places of the words. Some"]),
         ] {
-            let .Some(said) = large_index(project, SearchSize { first_file: bytes, words: 5u64, pages: 2u64 }) else { fail std.sys.io(.NotFound, "warning") }
-            assert said.message.contains(want)
+            let .Some(said) = large_index(project, large) else { fail std.sys.io(.NotFound, "warning") }
+            for text in wanted { assert said.message.contains(text) }
         }
     }
 }
