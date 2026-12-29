@@ -176,16 +176,18 @@ test "a rewrite is paid for by the postings that changed" {
 }
 
 test "a rewrite gives back page slots and scopes" {
+    // The pages share their words and leave from the end, so only slots and scopes stay behind.
     let index = Index.new()
-    for i in 0u64..1_500u64 { index.put(SearchDocument { page_id: "p$i", route: "/p", title: "Page $i", version: "v$i" })? }
-    for i in 0u64..1_500u64 { if i != 700u64 { assert index.remove("p$i") } }
-    // Enough changes came together, so most slots are gone without asking.
-    assert index.core.docs.len() <= SPARE + 2u64 && index.core.scopes.len() <= SPARE + 2u64
+    for i in 0u64..3_000u64 { index.put(SearchDocument { page_id: "p$i", route: "/p", title: "Page", version: "${i % 1_500u64}" })? }
+    for i in 0u64..3_000u64 { index.put(SearchDocument { page_id: "p$i", route: "/p", title: "Page", version: "0" })? }
+    assert index.core.docs.len() == 3_000u64 && index.core.scopes.len() <= SPARE + 2u64
+    for i in 1u64..3_000u64 { assert index.remove("p${3_000u64 - i}") }
+    assert index.core.docs.len() <= SPARE + 2u64
     compact(mut index)
     check_counters(index)
     assert index.core.docs.len() == 1u64 && index.core.scopes.len() == 1u64 && index.free_docs.is_empty()
-    assert dump(index) == dump(Index.build([SearchDocument { page_id: "p700", route: "/p", title: "Page 700", version: "v700" }])?)
-    index.put(SearchDocument { page_id: "p700", route: "/p", title: "Again", version: "v1" })?
+    assert dump(index) == dump(Index.build([SearchDocument { page_id: "p0", route: "/p", title: "Page", version: "0" }])?)
+    index.put(SearchDocument { page_id: "p0", route: "/p", title: "Again", version: "v1" })?
     assert index.page_count() == 1u64
 }
 
