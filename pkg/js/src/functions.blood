@@ -1,0 +1,138 @@
+namespace bdocs.js
+
+priv fn parse_function_declaration(
+    mut p: Parser, start: u64, position: Position, is_async: bool,
+) -> u64 fails { SyntaxError } {
+    // Sloppy scripts allow a plain function as the body of an `if` or label.
+    if position == .Other || (position != .List && (p.ctx.strict || is_async)) {
+        fail syntax_error(start, "A function declaration needs a block here")
+    }
+    advance(mut p)?
+    if position != .List && p.token.kind == .Star { fail unexpected(p) }
+    let generator = eat(mut p, .Star)?
+    let name = parse_name(mut p)?
+    check_target_name(p, name, false)?
+    parse_function(mut p, start, name, method_flags(is_async, generator), false)?
+}
+
+/// A function expression, from the word `function`.
+priv fn parse_function_expression(mut p: Parser, start: u64, is_async: bool) -> u64 fails { SyntaxError } {
+    advance(mut p)?
+    let generator = eat(mut p, .Star)?
+    let outer = p.ctx
+    p.ctx = Context { generator, is_async, static_block: false, no_arguments: false, ..outer }
+    // The function's own name does not count against parameters it stands in.
+    let before = p.pending
+    let name = if p.token.kind == .LParen { absent(mut p) } else { parse_name(mut p)? }
+    if p.nodes[name].kind == .Ident { check_target_name(p, name, false)? }
+    p.pending = before
+    p.ctx = outer
+    parse_function(mut p, start, name, method_flags(is_async, generator), false)?
+}
+
+priv fn method_flags(is_async: bool, generator: bool) -> u16 {
+    (if is_async { FLAG_ASYNC } else { 0u16 }) | (if generator { FLAG_GENERATOR } else { 0u16 })
+}
+
+/// Reads parameters and a body after an optional name. `method` allows `super.x`.
+priv fn parse_function(mut p: Parser, start: u64, name: u64, flags: u16, method: bool) -> u64 fails { SyntaxError } {
+    enter(mut p)?
+    let outer = p.ctx
+    let is_async = flags & FLAG_ASYNC != 0u16
+    p.ctx = Context {
+        strict: outer.strict, in_function: true, generator: flags & FLAG_GENERATOR != 0u16,
+        is_async, await_expression: is_async, new_target: true, super_property: method,
+        super_call: method && outer.super_call, using_allowed: true, labels_from: p.labels.len(),
+    }
+    let before = p.pending
+    p.pending = Pending {}
+    let list = Children {}
+    add(mut p, mut list, name)
+    let params = parse_params(mut p)?
+    add(mut p, mut list, params)
+    add(mut p, mut list, parse_function_body(mut p, params, name, method)?)
+    p.ctx = outer
+    p.pending = before
+    p.depth -= 1u64
+    finish(mut p, .Function, start, list, flags)
+}
+
+/// The function of a method, getter, setter or constructor, from its parameters.
+priv fn parse_method(mut p: Parser, flags: u16, super_call: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let outer = p.ctx.super_call
+    p.ctx.super_call = super_call
+    let id = parse_function(mut p, start, absent(mut p), flags & (FLAG_ASYNC | FLAG_GENERATOR), true)?
+    p.ctx.super_call = outer
+    let first = first_child(p, next_sibling(p, first_child(p, id)))
+    if flags & FLAG_GET != 0u16 && first != 0u64 { fail syntax_error(start, "A getter takes no parameters") }
+    if flags & FLAG_SET != 0u16 && (first == 0u64 || next_sibling(p, first) != 0u64 || p.nodes[first].kind == .Rest) {
+        fail syntax_error(start, "A setter takes exactly one parameter")
+    }
+    id
+}
+
+priv fn parse_params(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    expect(mut p, .LParen, "(")?
+    let list = Children {}
+    while p.token.kind != .RParen {
+        let at = p.token.start
+        let parts = Children {}
+        let rest = eat(mut p, .Ellipsis)?
+        let target = parse_binding(mut p, false)?
+        add(mut p, mut parts, target)
+        if rest {
+            add(mut p, mut list, finish(mut p, .Rest, at, parts, 0u16))
+            break
+        }
+        if eat(mut p, .Eq)? {
+            add(mut p, mut parts, parse_assign(mut p)?)
+            add(mut p, mut list, finish(mut p, .AssignPattern, at, parts, 0u16))
+        } else {
+            add(mut p, mut list, target)
+        }
+        if p.token.kind != .RParen { expect(mut p, .Comma, ",` or `)")? }
+    }
+    expect(mut p, .RParen, ")")?
+    let bad = std.num.min(p.pending.yield_at, p.pending.await_at)
+    if bad != NO_POS { fail syntax_error(bad, "Parameters cannot use `yield` or `await`") }
+    finish(mut p, .Params, start, list, 0u16)
+}
+
+/// Reads a braced body in the current context. `unique` refuses repeated parameter names.
+priv fn parse_function_body(mut p: Parser, params: u64, name: u64, unique: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let simple = true
+    let child = first_child(p, params)
+    while child != 0u64 {
+        if p.nodes[child].kind != .Ident { simple = false }
+        child = next_sibling(p, child)
+    }
+    p.pending = Pending {}
+    expect(mut p, .LBrace, "{")?
+    let list = Children {}
+    parse_directives(mut p, mut list, simple)?
+    check_params(p, params, name, unique || !simple)?
+    add_statements(mut p, mut list)?
+    // The token after the body belongs to the code outside it.
+    advance(mut p)?
+    finish(mut p, .Block, start, list, 0u16)
+}
+
+/// Checks names again now that the body has settled whether the function is strict.
+priv fn check_params(p: Parser, params: u64, name: u64, unique: bool) fails { SyntaxError } {
+    if name != 0u64 && p.nodes[name].kind == .Ident && p.ctx.strict { check_target_name(p, name, false)? }
+    let names = []
+    collect_names(p, params, mut names)
+    if p.ctx.strict {
+        for entry in names {
+            let word = find_word(entry.name)
+            if word is .Eval | .Arguments || is_strict_reserved(word) {
+                fail syntax_error(entry.at, "Strict code does not allow this parameter name")
+            }
+        }
+    }
+    if names.len() < 2u64 || !(unique || p.ctx.strict) { return }
+    if repeated_name(move names) is .Some(at) { fail syntax_error(at, "This parameter name is already used") }
+}
