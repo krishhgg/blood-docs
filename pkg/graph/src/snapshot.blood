@@ -1,0 +1,144 @@
+namespace bdocs.graph
+
+/// Changes whenever saved fields or key layouts change meaning.
+pub const SNAPSHOT_VERSION: u32 = 1u32
+
+/// Page facts and the key they were compiled for.
+@derive(Eq, Show)
+pub struct CompiledRecord {
+    pub key: Digest,
+    pub facts: PageFacts,
+}
+
+@derive(Eq, Show)
+pub struct FileRecord {
+    pub path: str,
+    pub source: Digest,
+    pub is_page: bool,
+    /// Sorted by path. Empty for a page that must be compiled again.
+    pub deps: Vec<str>,
+    /// Absent for shared files and for pages that must be compiled again.
+    pub compiled: Option<CompiledRecord>,
+}
+
+@derive(Eq, Show)
+pub struct OutputRecord {
+    pub output: str,
+    pub key: Digest,
+}
+
+/// Everything a later process needs to continue from this build, as plain owned data.
+///
+/// To save it, encode these fields in order after `version`: a length before each string and list,
+/// a tag before each option, and 32 raw bytes for each digest. Write the file atomically with a
+/// checksum, twice per build: after `plan_render` but before the first output is written or deleted,
+/// and after `commit`. With only the second one, a crash leaves files that no snapshot knows about.
+/// If the caller also saves compiled pages, those must be on disk before a snapshot that lists them.
+/// If the version or checksum does not match, delete the output directory and start from
+/// `Graph.new`, since the list of old outputs is lost.
+///
+/// Files and outputs are sorted by path, so equal states encode to equal bytes. Keys are computed
+/// again on load. A record whose key no longer matches is compiled again.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub version: u32,
+    pub env: BuildEnv,
+    pub files: Vec<FileRecord>,
+    pub outputs: Vec<OutputRecord>,
+    pub navigation: Option<Digest>,
+}
+
+/// The snapshot was written by a version with a different layout.
+@derive(Copy, Eq, Show)
+pub struct SnapshotVersion {
+    pub found: u32,
+}
+
+/// Copies the state out. Deleted files are dropped, and so are facts that must not be cached.
+pub fn Graph.snapshot(mut g: Graph) -> Snapshot {
+    refresh(mut g)
+    let names = g.paths.keys_view()
+    let files: Vec<FileRecord> = []
+    for at in g.by_path {
+        let node = g.nodes[at]
+        if !node.present {
+            continue
+        }
+        let deps = Vec.with_capacity<str>(node.deps.len())
+        if !node.page || (node.compiled.is_some() && !node.unsure) {
+            for dep in node.deps {
+                deps.push(names[dep].clone())
+            }
+        }
+        let compiled: Option<CompiledRecord> = .None
+        if node.compiled is .Some(key) && !node.unsure {
+            if node.facts is .Some(facts) {
+                compiled = .Some(CompiledRecord { key, facts: export_facts(g, facts, deps) })
+            }
+        }
+        files.push(FileRecord {
+            path: names[at].clone(),
+            source: node.source,
+            is_page: node.page,
+            deps,
+            compiled,
+        })
+    }
+    let outputs: Vec<OutputRecord> = []
+    for target in 0u64..g.built.len() {
+        if g.built[target] is .Some(key) {
+            outputs.push(OutputRecord { output: g.outputs.keys_view()[target].clone(), key })
+        }
+    }
+    outputs.sort_by { a, b => a.output.cmp(b.output) }
+    Snapshot { version: SNAPSHOT_VERSION, env: g.env.clone(), files, outputs, navigation: g.built_navigation }
+}
+
+priv fn export_facts(g: Graph, facts: Facts, deps: Vec<str>) -> PageFacts {
+    let names = g.outputs.keys_view()
+    let links = Vec.with_capacity<PageLink>(facts.links.len())
+    for link in facts.links {
+        links.push(PageLink { output: names[link.target].clone(), anchor: link.anchor.clone() })
+    }
+    PageFacts {
+        output: names[facts.target].clone(),
+        title: facts.title.clone(),
+        order: facts.order,
+        draft: facts.draft,
+        hidden: facts.hidden,
+        nav_extra: facts.nav_extra,
+        anchors: facts.anchors.clone(),
+        links,
+        deps: deps.clone(),
+        has_errors: facts.has_errors,
+        is_cacheable: facts.is_cacheable,
+    }
+}
+
+/// Rebuilds a graph. Report the files that changed since the snapshot before planning. The caller
+/// must also know that the listed outputs are still on disk.
+pub fn Graph.restore(snapshot: Snapshot) -> Graph fails { SnapshotVersion } {
+    if snapshot.version != SNAPSHOT_VERSION {
+        fail SnapshotVersion { found: snapshot.version }
+    }
+    let g = Graph.new(snapshot.env)
+    for file in snapshot.files {
+        if file.is_page {
+            g.set_page(file.path, file.source)
+            if file.compiled is .Some(compiled) {
+                g.record(0u64, file.path, compiled.facts)
+                let at = node_index(mut g, file.path)
+                g.nodes[at].recorded = .None
+                g.nodes[at].compiled = .Some(compiled.key)
+            }
+        } else {
+            g.set_shared(file.path, file.source, file.deps)
+        }
+    }
+    for record in snapshot.outputs {
+        let target = output_index(mut g, record.output)
+        g.built[target] = .Some(record.key)
+    }
+    g.built_navigation = snapshot.navigation
+    g
+}
