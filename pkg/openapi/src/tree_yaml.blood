@@ -1,0 +1,333 @@
+namespace bdocs.openapi
+
+/// Byte offset of a parsed scalar or alias in `src`, or `.None` when the parser decoded it elsewhere.
+///
+/// `yaml` keeps offsets private, but refuses a source that ends before the scalar does. The
+/// shortest accepted prefix therefore ends where the scalar ends.
+priv fn yaml_scalar_offset(doc: yaml.Doc, src: [u8], id: yaml.NodeId) -> Option<u64> {
+    let len = doc.as_bytes_with(src, id).len()
+    if len == 0 || doc.as_bytes_with(src[0..0], id).len() > 0 { return .None }
+    let lo = len
+    let hi = src.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if doc.as_bytes_with(src[0..mid], id).len() > 0 { hi = mid } else { lo = mid + 1 }
+    }
+    // The span leaves out an opening quote and the `*` of an alias.
+    let marked = doc.kind(id) == .Alias || doc.scalar_style(id) is .Single | .Double
+    .Some(if marked && lo > len { lo - len - 1 } else { lo - len })
+}
+
+/// Largest source that is parsed again to find one position, which takes up to 25 milliseconds.
+priv const MAX_REPARSE_BYTES: u64 = 1_048_576
+
+/// Bytes one file may spend on parsing again, however many positions are asked for.
+priv const REPARSE_BUDGET: u64 = 4_194_304
+
+/// The least one of those costs, so that a small file cannot ask for thousands.
+priv const MIN_REPARSE_COST: u64 = 65_536
+
+/// Nodes searched on each side for a nearby position.
+priv const MAX_OFFSET_STEPS: u32 = 64
+
+/// Offset of a node. A list or map is found by the first value inside it, however it is written.
+///
+/// An empty collection, or a scalar the parser decoded, has no span to find it by, so the source is
+/// parsed again up to it while `budget` lasts. After that, or in a source over
+/// [[MAX_REPARSE_BYTES]], it gets the offset of the first scalar near it, looking after it first.
+priv fn yaml_offset(doc: yaml.Doc, src: [u8], node: u32, mut budget: u64) -> u64 {
+    // The first child of a collection is the next node.
+    let first = node
+    while doc.kind(yaml.NodeId { idx: first }) is .Map | .Seq && doc.child_count(yaml.NodeId { idx: first }) > 0 { first += 1 }
+    if yaml_scalar_offset(doc, src, yaml.NodeId { idx: first }) is .Some(at) { return at }
+    let cost = std.num.max<u64>(src.len(), MIN_REPARSE_COST)
+    if src.len() <= MAX_REPARSE_BYTES && cost <= budget {
+        budget -= cost
+        // With room for only the nodes before this one, the parser stops where this one starts.
+        // Long tag prefixes can decode to far more than the source, so that is limited too.
+        let again = yaml.Doc.new()
+        let scratch = yaml.ParseScratch.new()
+        let options = yaml.Options { max_nodes: node.to_u64(), max_decoded_bytes: MAX_REPARSE_BYTES }
+        if (try yaml.Doc.parse_view_into_with(src, options, mut scratch, mut again)) is .Err(e) && e.kind == .NodeLimit {
+            return std.num.min<u64>(e.offset, src.len())
+        }
+    }
+    for step in 1..MAX_OFFSET_STEPS + 1 {
+        if yaml_scalar_offset(doc, src, yaml.NodeId { idx: node + step }) is .Some(at) { return at }
+    }
+    for step in 1..std.num.min<u32>(MAX_OFFSET_STEPS, node) + 1 {
+        if yaml_scalar_offset(doc, src, yaml.NodeId { idx: node - step }) is .Some(at) { return at }
+    }
+    0
+}
+
+/// Position of the one error that stops a file from being read.
+priv fn yaml_fatal_offset(doc: yaml.Doc, src: [u8], node: u32) -> u64 {
+    let budget = REPARSE_BUDGET
+    yaml_offset(doc, src, node, mut budget)
+}
+
+priv struct YamlBuilder {
+    tree: Tree,
+    /// Aliased collections being expanded, to catch one that contains itself.
+    active: Vec<u32>,
+    alias_left: u64,
+    max_nodes: u64,
+    /// Tags outside the core schema, which have no meaning in an API description.
+    tagged: Vec<u32>,
+}
+
+priv struct YamlTree {
+    tree: Tree,
+    doc: yaml.Doc,
+    tagged: Vec<u32>,
+    /// What [[yaml_offset]] may still spend on this file.
+    reparse_left: u64 = REPARSE_BUDGET,
+}
+
+priv fn yaml_error(e: yaml.Error) -> TreeError {
+    let limit = e.kind is .DepthLimit | .NodeLimit | .DecodedLimit | .InputTooLarge
+    let code = if limit { "BD_OAS_LIMIT" } else if e.kind == .AliasLimit { "BD_OAS_ALIAS_LIMIT" } else { "BD_OAS_SYNTAX" }
+    TreeError { code, at: e.offset, message: "invalid YAML: ${e.msg}" }
+}
+
+priv fn yaml_tree(text: str, limits: Limits) -> YamlTree fails { TreeError } {
+    let src: [u8] = text
+    let doc = yaml.Doc.new()
+    let scratch = yaml.ParseScratch.new()
+    let options = yaml.Options {
+        max_nodes: limits.max_nodes.saturating_mul(2),
+        max_input_bytes: limits.max_file_bytes,
+    }
+    try {
+        yaml.Doc.parse_view_into_with(src, options, mut scratch, mut doc)?
+    } catch {
+        yaml.Error { kind, line, col, offset, msg } => {
+            fail yaml_error(yaml.Error { kind, line, col, offset, msg: msg.clone() })
+        },
+    }
+    let .Some(root) = doc.root_id() else {
+        fail TreeError { code: "BD_OAS_SYNTAX", at: 0, message: "the document is empty" }
+    }
+    let b = YamlBuilder {
+        tree: tree_new(src.len()),
+        active: [],
+        alias_left: limits.max_alias_nodes,
+        max_nodes: limits.max_nodes,
+        tagged: [],
+    }
+    yaml_value(mut b, doc, src, root, root.idx, (0, 0), 0, false)?
+    YamlTree { tree: b.tree, doc, tagged: b.tagged }
+}
+
+/// Pays for `len` bytes copied out of an alias.
+priv fn yaml_spend(mut b: YamlBuilder, doc: yaml.Doc, src: [u8], origin: u32, len: u64) fails { TreeError } {
+    let cost = 1 + len / 64
+    if cost > b.alias_left {
+        fail TreeError {
+            code: "BD_OAS_ALIAS_LIMIT",
+            at: yaml_fatal_offset(doc, src, origin),
+            message: "YAML aliases expand to too many values",
+        }
+    }
+    b.alias_left -= cost
+}
+
+priv fn yaml_note_tag(mut b: YamlBuilder, doc: yaml.Doc, src: [u8], id: yaml.NodeId, origin: u32) {
+    let .Some(tag) = doc.tag_with(src, id) else { return }
+    if tag.eq("!") { return }
+    for name in ["str", "null", "bool", "int", "float", "map", "seq"] {
+        if is_core_tag(tag, name) { return }
+    }
+    // A key and its value point at the same place.
+    if b.tagged.len() == 0 || b.tagged[b.tagged.len() - 1] != origin { b.tagged.push(origin) }
+}
+
+/// Adds one value. `origin` is the YAML node to point at, which is the key of an object member.
+priv fn yaml_value(
+    mut b: YamlBuilder,
+    doc: yaml.Doc,
+    src: [u8],
+    id: yaml.NodeId,
+    origin: u32,
+    key: (u32, u32),
+    depth: u64,
+    aliased: bool,
+) fails { TreeError } {
+    if b.tree.nodes.len() >= b.max_nodes {
+        fail TreeError { code: "BD_OAS_LIMIT", at: yaml_fatal_offset(doc, src, origin), message: "more than ${b.max_nodes} values" }
+    }
+    let kind = doc.kind(id)
+    if kind == .Alias {
+        let .Some(target) = doc.resolve(id) else {
+            fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_fatal_offset(doc, src, id.idx), message: "invalid YAML: unknown alias" }
+        }
+        if b.active.contains(target.idx) {
+            fail TreeError { code: "BD_OAS_ALIAS_LIMIT", at: yaml_fatal_offset(doc, src, id.idx), message: "a YAML alias contains itself" }
+        }
+        b.active.push(target.idx)
+        yaml_value(mut b, doc, src, target, origin, key, depth, true)?
+        b.active.truncate(b.active.len() - 1)
+        return
+    }
+    if aliased { yaml_spend(mut b, doc, src, origin, doc.as_bytes_with(src, id).len())? }
+    yaml_note_tag(mut b, doc, src, id, origin)
+    if kind == .Scalar {
+        let (kind, body) = yaml_scalar(mut b.tree, doc, src, id, origin)?
+        tree_add(mut b.tree, kind, key, body, origin.to_u64())
+        return
+    }
+    if depth >= MAX_DEPTH {
+        fail TreeError {
+            code: "BD_OAS_LIMIT",
+            at: yaml_fatal_offset(doc, src, origin),
+            message: "nested more than $MAX_DEPTH levels deep",
+        }
+    }
+    // An alias can name a collection that is still open, so remember this one too.
+    let is_map = kind == .Map
+    let anchored = doc.anchor_with(src, id).is_some()
+    if anchored { b.active.push(id.idx) }
+    let at = tree_add(mut b.tree, if is_map { .Object } else { .Array }, key, (0, 0), origin.to_u64())
+    let count: u64 = 0
+    let next = doc.first_child(id)
+    while next is .Some(child) {
+        if is_map {
+            let .Some(name_id) = doc.resolve(child) else {
+                fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_fatal_offset(doc, src, child.idx), message: "invalid YAML: unknown alias" }
+            }
+            if doc.kind(name_id) != .Scalar {
+                fail TreeError { code: "BD_OAS_SYNTAX", at: yaml_fatal_offset(doc, src, child.idx), message: "a mapping key must be a scalar" }
+            }
+            let .Some(value) = doc.next_child(id, child) else { break }
+            // A key costs as much as a value, or an alias could copy a long one for free.
+            if aliased || doc.kind(child) == .Alias {
+                yaml_spend(mut b, doc, src, child.idx, doc.as_bytes_with(src, name_id).len())?
+            }
+            yaml_note_tag(mut b, doc, src, name_id, child.idx)
+            // JSON keys are text, so `0x10` and `16` are one key, as are `~` and `null`.
+            let (name_kind, spelled) = yaml_scalar(mut b.tree, doc, src, name_id, child.idx)?
+            let name = if name_kind == .Null { tree_push_text(mut b.tree, "null") } else { spelled }
+            yaml_value(mut b, doc, src, value, child.idx, name, depth + 1, aliased)?
+            next = doc.next_child(id, value)
+        } else {
+            yaml_value(mut b, doc, src, child, child.idx, (0, 0), depth + 1, aliased)?
+            next = doc.next_child(id, child)
+        }
+        count += 1
+    }
+    if anchored { b.active.truncate(b.active.len() - 1) }
+    if tree_close(mut b.tree, at, count) is .Some(twice) {
+        fail duplicate_key(b.tree, twice, yaml_fatal_offset(doc, src, b.tree.nodes[twice.to_u64()].origin))
+    }
+}
+
+priv fn is_core_tag(tag: [u8], name: str) -> bool {
+    let prefix: [u8] = "tag:yaml.org,2002:"
+    let suffix: [u8] = name
+    tag.len() == prefix.len() + suffix.len() && std.bytes.starts_with(tag, prefix) && tag[prefix.len()..].eq(suffix)
+}
+
+/// Applies the YAML 1.2 core schema, so `200` is a number and `3.1.0` is a string. Adds the
+/// scalar's text to the tree and returns where it is.
+priv fn yaml_scalar(
+    mut t: Tree, doc: yaml.Doc, src: [u8], id: yaml.NodeId, origin: u32,
+) -> (NodeKind, (u32, u32)) fails { TreeError } {
+    let bytes = doc.as_bytes_with(src, id)
+    if doc.is_null_with(src, id) { return (.Null, (0, 0)) }
+    if doc.as_bool_with(src, id) is .Some(value) {
+        return (.Bool, tree_push_text(mut t, if value { "true" } else { "false" }))
+    }
+    if yaml_number(doc, src, id, bytes, origin)? is .Some(number) {
+        return (.Number, tree_push_text(mut t, number))
+    }
+    (.Str, tree_push_text(mut t, bytes))
+}
+
+/// Longest `0x` or `0o` number that is converted, because the work grows with its square.
+priv const MAX_RADIX_DIGITS: u64 = 64
+
+/// Spells a YAML number the way JSON does. JSON has no infinity or NaN, so those stay text.
+priv fn yaml_number(
+    doc: yaml.Doc, src: [u8], id: yaml.NodeId, bytes: [u8], origin: u32,
+) -> Option<str> fails { TreeError } {
+    if bytes.len() == 0 { return .None }
+    let first = bytes[0]
+    if !(first >= '0' && first <= '9') && first != '-' && first != '+' && first != '.' { return .None }
+    let tag = doc.tag_with(src, id)
+    let int_tag = tag is .Some(name) && is_core_tag(name, "int")
+    if bytes.len() > 2 && first == '0' && (bytes[1] == 'x' || bytes[1] == 'o') {
+        let digits = bytes[2..]
+        let base: u8 = if bytes[1] == 'x' { 16 } else { 8 }
+        let plain = tag.is_none() && doc.scalar_style(id) == .Plain
+        if !(plain || int_tag) || !is_radix(digits, base) { return .None }
+        if digits.len() > MAX_RADIX_DIGITS {
+            fail TreeError {
+                code: "BD_OAS_LIMIT",
+                at: yaml_fatal_offset(doc, src, origin),
+                message: "a hexadecimal or octal number has more than $MAX_RADIX_DIGITS digits",
+            }
+        }
+        return .Some(radix_to_decimal(digits, base))
+    }
+    let signed: u64 = if first == '-' || first == '+' { 1 } else { 0 }
+    if int_tag {
+        // `yaml` reads floats of any size but whole numbers only up to 64 bits.
+        if signed == bytes.len() { return .None }
+        for b in bytes[signed..] {
+            if !is_digit(b) { return .None }
+        }
+    } else if doc.as_f64_with(src, id).is_none() {
+        return .None
+    }
+    // `.inf` and `.nan` are the only spellings with an `n`.
+    for b in bytes {
+        if b == 'n' || b == 'N' { return .None }
+    }
+    let out = std.bytes.Bytes.new()
+    if first == '-' { out.push_byte('-') }
+    let i = signed
+    while i + 1 < bytes.len() && bytes[i] == '0' && is_digit(bytes[i + 1]) { i += 1 }
+    if i < bytes.len() && bytes[i] == '.' { out.push_byte('0') }
+    while i < bytes.len() {
+        out.push_byte(bytes[i])
+        if bytes[i] == '.' && (i + 1 == bytes.len() || !is_digit(bytes[i + 1])) { out.push_byte('0') }
+        i += 1
+    }
+    .Some(owned(out.view_of()))
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_radix(digits: [u8], base: u8) -> bool {
+    for d in digits {
+        if (std.enc.hex_nibble(d) ?? 255) >= base { return false }
+    }
+    true
+}
+
+priv fn radix_to_decimal(digits: [u8], base: u8) -> str {
+    // Decimal digits, lowest first.
+    let decimal: Vec<u64> = [0]
+    for d in digits {
+        let carry = (std.enc.hex_nibble(d) ?? 0).to_u64()
+        for place in mut decimal {
+            carry += place * base.to_u64()
+            place = carry % 10
+            carry /= 10
+        }
+        while carry > 0 {
+            decimal.push(carry % 10)
+            carry /= 10
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(decimal.len())
+    let i = decimal.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte('0' + decimal[i].to_u8())
+    }
+    owned(out.view_of())
+}

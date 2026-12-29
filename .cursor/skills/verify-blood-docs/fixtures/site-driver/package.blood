@@ -1,0 +1,11 @@
+Package {
+    name: "bdocs.site_driver"
+    version: "0.1.0"
+    src: "src"
+    entry: "bdocs.site_driver.main"
+    deps: [
+        Dep { name: "bdocs.core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "bdocs.compiler", source: .Path { path: "../compiler" }, caps: [] }
+        Dep { name: "bdocs.site", source: .Path { path: "../site" }, caps: [] }
+    ]
+}

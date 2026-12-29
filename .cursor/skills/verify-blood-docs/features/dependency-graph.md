@@ -21,21 +21,22 @@ Add `bdocs.graph` as a dependency. It has `caps: []` and never opens a file. One
 1. Create a `Graph` with a `BuildEnv`, or load one with `Graph.restore`.
 2. Report changed files with `set_page`, `set_shared` and `remove`. Reporting an unchanged file does nothing, so a full scan is fine.
 3. Compile the pages from `plan_compile`, and pass each result to `record` with the plan's `revision`.
-4. Call `plan_render`. Apply `delete`, then write `render`. If it fails with `NeedsCompile`, a file changed during the build, so go back to step 3.
-5. Call `commit` once everything is on disk.
+4. Call `plan_render`. If it fails with `NeedsCompile`, go back to step 3. That happens when a file changed during the build, and can happen after `Graph.restore`.
+5. Save a snapshot. Then apply `delete` and write `render`. If `navigation_changed` is set, write any file that shows the whole navigation, such as a sitemap.
+6. Call `commit` with that latest plan once everything is on disk, and save a snapshot again.
 
 From a `CompiledPage`, fill `PageFacts` like this:
 
 | `PageFacts` | Source |
 | --- | --- |
 | `output` | `route.to_output_rel_path(clean_urls)` |
-| `links` | links with a `resolved_route`, through the same function, and their `anchor` |
+| `links` | links whose `kind` is `InternalPage`, with their `resolved_route` through the same function and their `anchor`. A link such as `#setup` uses the page's own `output`. |
 | `anchors` | `headings[].id` |
-| `deps` | `dependencies[].path` |
+| `deps` | `dependencies[].path`, which includes images and other assets |
 | `has_errors`, `is_cacheable` | the methods with those names |
 | `nav_extra` | a digest of other fields that navigation shows, such as `sidebar_label` and `badge` |
 
-`Graph.snapshot` returns plain data. Its documentation describes how to encode it. Save it after `plan_render` and again after `commit`, so a crash between them cannot leave a stale file.
+`Graph.snapshot` returns plain data. Its documentation describes how to encode it. With the two saves above, a crash cannot leave a stale file: until `commit`, every output being written or deleted counts as unknown.
 
 ## Driving it with verify-blood-docs.sh
 
@@ -73,6 +74,7 @@ Run `blood test pkg/graph` for the other sub-features. The property test builds 
 
 ## Gotchas
 
+- A `RenderJob.key` is `Digest.none()` when the page's facts may be incomplete. Such a page is written in every build. Never treat two of these keys as equal content.
 - `plans_correct` compares the exact number of pages compiled, rendered and reused. A missed time limit does not fail the run, because a busy machine can cause it. Record the load and run it again.
 - The times cover graph calls only. Reading and hashing files, compiling, rendering and writing are extra.
 - `shared_file_100_users` includes recording all 100 pages again.

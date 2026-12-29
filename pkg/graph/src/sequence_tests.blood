@@ -16,6 +16,8 @@ priv struct TestPage {
     priv hidden: bool = false,
     priv has_errors: bool = false,
     priv truncated: bool = false,
+    /// Reported as a shared file. The bytes and imports stay the same.
+    priv partial: bool = false,
     priv output: u64,
     priv anchor: u64 = 0u64,
     /// Output and anchor. Anchor 0 links to the page itself.
@@ -96,7 +98,7 @@ priv fn compile_text(site: TestSite, page: u64) -> str {
                 out.push("missing")
             }
         } else if site.pages[file - SHARED] is .Some(p) {
-            out.push(page_source(p))
+            out.push("${page_source(p)} partial ${p.partial}")
             deps = p.deps.clone()
         } else {
             out.push("missing")
@@ -108,6 +110,11 @@ priv fn compile_text(site: TestSite, page: u64) -> str {
         }
     }
     out
+}
+
+/// Page `i`, unless it is missing or only a file for others to import.
+priv fn real_page(site: TestSite, i: u64) -> Option<TestPage> {
+    if site.pages[i] is .Some(page) && !page.partial { .Some(page.clone()) } else { .None }
 }
 
 /// A page has errors by itself or because it imports a shared file with text 2.
@@ -148,7 +155,7 @@ priv fn page_facts(site: TestSite, page: TestPage) -> PageFacts {
 /// First page in path order that publishes `output`.
 priv fn publisher(site: TestSite, output: u64) -> Option<u64> {
     for i in 0u64..PAGES {
-        if site.pages[i] is .Some(page) {
+        if real_page(site, i) is .Some(page) {
             if page.output == output && !page_fails(site, page) && (!page.draft || site.drafts) {
                 return .Some(i)
             }
@@ -160,7 +167,7 @@ priv fn publisher(site: TestSite, output: u64) -> Option<u64> {
 priv fn navigation_text(site: TestSite) -> str {
     let out = ""
     for i in 0u64..PAGES {
-        if site.pages[i] is .Some(page) {
+        if real_page(site, i) is .Some(page) {
             if publisher(site, page.output) == .Some(i) && !page.hidden {
                 out.push("\nnav $i ${page.output} ${page.title} ${page.badge} ${page.draft}")
                 if page.order is .Some(order) {
@@ -208,7 +215,12 @@ priv fn scan(mut g: Graph, site: TestSite) {
     g.set_env(site_env(site))
     for i in 0u64..PAGES {
         if site.pages[i] is .Some(page) {
-            g.set_page(file_name(SHARED + i), Digest.from_str(page_source(page)))
+            let source = Digest.from_str(page_source(page))
+            if page.partial {
+                g.set_shared(file_name(SHARED + i), source, [file_name(dep) for dep in page.deps])
+            } else {
+                g.set_page(file_name(SHARED + i), source)
+            }
         } else {
             g.remove(file_name(SHARED + i))
         }
@@ -241,7 +253,7 @@ priv fn page_number(path: str) -> u64 {
 priv fn compile_listed(mut g: Graph, site: TestSite, mut cache: Vec<str>) -> bool {
     let todo = g.plan_compile()
     for i in 0u64..PAGES {
-        if site.pages[i] is .Some(page) {
+        if real_page(site, i) is .Some(page) {
             if (page.truncated || page_fails(site, page)) && !todo.pages.contains(file_name(SHARED + i)) {
                 return false
             }
@@ -249,7 +261,7 @@ priv fn compile_listed(mut g: Graph, site: TestSite, mut cache: Vec<str>) -> boo
     }
     for path in todo.pages {
         let i = page_number(path)
-        if site.pages[i] is .Some(page) {
+        if real_page(site, i) is .Some(page) {
             cache[i] = compile_text(site, i)
             g.record(todo.revision, path, page_facts(site, page))
         }
@@ -322,7 +334,7 @@ priv fn random_page(mut t: std.Tape) -> TestPage {
 
 /// Makes one change. Edits to a missing file create it.
 priv fn mutate(mut site: TestSite, mut t: std.Tape) {
-    let action = t.pick(20u64)
+    let action = t.pick(21u64)
     let i = t.pick(PAGES)
     if action == 0u64 {
         site.options = t.pick(2u64)
@@ -374,6 +386,7 @@ priv fn mutate(mut site: TestSite, mut t: std.Tape) {
             page.deps = random_deps(mut t, SHARED + PAGES)
             page.badge = t.pick(2u64)
         },
+        19u64 => { page.partial = !page.partial },
         _ => { page.text = t.pick(4u64) },
     }
     site.pages[i] = .Some(page)
@@ -390,6 +403,8 @@ priv fn run_sequence(mut t: std.Tape) -> bool {
     let g = Graph.new(site_env(site))
     let cache: Vec<str> = ["", "", "", "", ""]
     let disk: std.OrderedMap<str, str> = std.OrderedMap.new()
+    // A file like a sitemap, written before the pages and only when the plan says so.
+    let sitemap = "none"
     for _ in 0u64..(3u64 + t.pick(6u64)) {
         for _ in 0u64..t.pick(4u64) {
             mutate(mut site, mut t)
@@ -410,6 +425,9 @@ priv fn run_sequence(mut t: std.Tape) -> bool {
         let .Ok(plan) = (try g.plan_render()) else { return false }
         if interruption == 1u64 {
             // The process stops partway through writing and starts again from its last snapshot.
+            if plan.navigation_changed && t.pick(2u64) == 0u64 {
+                sitemap = navigation_text(site)
+            }
             let work = plan.delete.len() + plan.render.len()
             apply_plan(plan, site, cache, t.pick(work + 1u64), mut disk)
             let .Ok(next) = (try Graph.restore(g.snapshot())) else { return false }
@@ -418,9 +436,12 @@ priv fn run_sequence(mut t: std.Tape) -> bool {
         }
         let expected = clean_outputs(site)
         // The first build of a sequence starts with an empty disk, so reuse must be real.
+        if plan.navigation_changed {
+            sitemap = navigation_text(site)
+        }
         apply_plan(plan, site, cache, std.u64.MAX, mut disk)
         g.commit(plan)
-        if !same_outputs(disk, expected) || plan.reuse.len() + plan.render.len() != expected.len() {
+        if sitemap != navigation_text(site) || !same_outputs(disk, expected) || plan.reuse.len() + plan.render.len() != expected.len() {
             return false
         }
         let fresh = Graph.new(site_env(site))
@@ -435,7 +456,9 @@ priv fn run_sequence(mut t: std.Tape) -> bool {
             || plan.cycles != clean.cycles
             || plan.collisions != clean.collisions
             || plan.broken != clean.broken
-            || plan.navigation != clean.navigation {
+            || plan.navigation != clean.navigation
+            // The same plan whatever order the files were reported in, and no work left over.
+            || g.plan_compile().pages != fresh.plan_compile().pages {
             return false
         }
     }

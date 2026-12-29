@@ -1,7 +1,8 @@
 /// Decides what a documentation build must redo after a change.
 ///
 /// One build is: `set_page`, `set_shared` and `remove` for every changed file, `plan_compile`,
-/// `record` for each page it lists, `plan_render`, write the outputs, then `commit`.
+/// `record` for each page it lists, `plan_render`, save a snapshot, write the outputs, `commit`,
+/// then save a snapshot again.
 /// Nothing here reads a file. A build that reuses outputs leaves the same outputs as a clean one.
 namespace bdocs.graph
 
@@ -92,11 +93,10 @@ pub struct BrokenLink {
 pub struct RenderJob {
     pub page: str,
     pub output: str,
-    /// Covers everything the output is made from.
+    /// Covers everything the output is made from. `Digest.none()` if the page's facts may be
+    /// incomplete, because no key can cover a file that was not reported.
     pub key: Digest,
     pub broken_links: Vec<BrokenLink>,
-    /// Where the planning graph keeps this output.
-    priv slot: u64,
 }
 
 /// A published page with broken links.
@@ -133,7 +133,8 @@ pub struct RenderPlan {
 }
 
 /// `plan_render` needs current facts for every page, and this one has none. Its facts were never
-/// recorded, or something it uses changed during the build. Start again from `plan_compile`.
+/// recorded, or something it uses changed during the build. After `Graph.restore` it can also be a
+/// page whose import had not been compiled yet. Start again from `plan_compile`.
 @derive(Eq, Show)
 pub struct NeedsCompile {
     pub page: str,
@@ -180,6 +181,11 @@ priv struct Node {
     priv recorded: Option<u64> = .None,
     /// The key that `facts` belong to.
     priv compiled: Option<Digest> = .None,
+    /// `compiled` was accepted while this page was tainted. Such facts can miss a change to any
+    /// file, so they last until something changes or the build ends.
+    priv unsure: bool = false,
+    /// Revision that unsure facts were compiled at.
+    priv compiled_at: u64 = 0u64,
     priv relink: bool = true,
     priv broken: Vec<BrokenLink> = [],
     priv render_key: Digest,
@@ -297,9 +303,7 @@ pub fn Graph.plan_compile(mut g: Graph) -> CompilePlan {
         if !g.nodes[at].page {
             continue
         }
-        if g.nodes[at].tainted {
-            g.nodes[at].compiled = .None
-        }
+        expire(mut g.nodes[at])
         if g.nodes[at].compiled != .Some(g.nodes[at].key) {
             pages.push(names[at].clone())
         }
@@ -366,8 +370,9 @@ pub fn Graph.record(mut g: Graph, revision: u64, path: str, facts: PageFacts) {
 
 /// Compares the site with the committed outputs. The answer stays the same until `commit`.
 ///
-/// Until then, every output to write or delete counts as unknown, so an interrupted build repeats
-/// them. To survive a crash, save a snapshot after this call as well as after `commit`.
+/// Until then, every output to write or delete counts as unknown, and so does a navigation change,
+/// so an interrupted build repeats them. To survive a crash, save a snapshot after this call and
+/// before the first write or delete, and again after `commit`.
 pub fn Graph.plan_render(mut g: Graph) -> RenderPlan fails { NeedsCompile } {
     refresh(mut g)
     for at in g.by_path {
@@ -388,14 +393,13 @@ pub fn Graph.plan_render(mut g: Graph) -> RenderPlan fails { NeedsCompile } {
     for at in g.by_path {
         let node = g.nodes[at]
         if node.facts is .Some(facts) && g.owners[facts.target] == at {
-            if node.tainted || g.built[facts.target] != .Some(node.render_key) {
+            if node.unsure || g.built[facts.target] != .Some(node.render_key) {
                 g.built[facts.target] = .Some(Digest.none())
                 render.push(RenderJob {
                     page: names[at].clone(),
                     output: outputs[facts.target].clone(),
-                    key: node.render_key,
+                    key: if node.unsure { Digest.none() } else { node.render_key },
                     broken_links: node.broken.clone(),
-                    slot: facts.target,
                 })
             } else {
                 reuse.push(outputs[facts.target].clone())
@@ -412,32 +416,44 @@ pub fn Graph.plan_render(mut g: Graph) -> RenderPlan fails { NeedsCompile } {
         }
     }
     delete.sort()
+    let navigation_changed = g.built_navigation != .Some(g.navigation)
+    if navigation_changed {
+        g.built_navigation = .None
+    }
     RenderPlan {
         render,
         reuse,
         delete,
         navigation: g.navigation,
-        navigation_changed: g.built_navigation != .Some(g.navigation),
+        navigation_changed,
         cycles: import_cycles(g),
         collisions,
         broken,
     }
 }
 
-/// Records that every step of `plan` is on disk. If any step failed, do not call this: the next
-/// plan then repeats the work.
+/// Records that every step of `plan`, the latest one, is on disk. If any step failed, do not call
+/// this: the next plan then repeats the work.
 pub fn Graph.commit(mut g: Graph, plan: RenderPlan) {
     for output in plan.delete {
         let target = output_index(mut g, output)
         g.built[target] = .None
     }
     for job in plan.render {
-        // Another graph can number its outputs differently from the one that made the plan.
-        let known = job.slot < g.built.len() && g.outputs.keys_view()[job.slot] == job.output
-        let target = if known { job.slot } else { output_index(mut g, job.output) }
+        let target = output_index(mut g, job.output)
         g.built[target] = .Some(job.key)
     }
     g.built_navigation = .Some(plan.navigation)
+    for node in mut g.nodes {
+        expire(mut node)
+    }
+}
+
+priv fn expire(mut node: Node) {
+    if node.unsure {
+        node.compiled = .None
+        node.unsure = false
+    }
 }
 
 priv fn node_index(mut g: Graph, path: str) -> u64 {
@@ -472,6 +488,7 @@ priv fn forget_page(mut g: Graph, at: u64) {
     g.nodes[at].facts = .None
     g.nodes[at].recorded = .None
     g.nodes[at].compiled = .None
+    g.nodes[at].unsure = false
 }
 
 /// Replaces a file's dependencies and reports whether they changed.
@@ -507,6 +524,7 @@ priv fn push_text(mut buf: std.bytes.Bytes, text: str) {
 priv fn push_file(mut buf: std.bytes.Bytes, path: str, node: Node) {
     push_text(mut buf, path)
     push_flag(mut buf, node.present)
+    push_flag(mut buf, node.page)
     buf.push_bytes(node.source.bytes)
     buf.push_u64_le(node.deps.len())
 }
@@ -518,9 +536,15 @@ priv fn refresh(mut g: Graph) {
     }
     for node in mut g.nodes {
         if node.recorded is .Some(revision) {
-            let current = node.newest <= revision && g.env_touched <= revision
+            let current = node.newest <= revision && g.env_touched <= revision && revision <= g.revision
             node.compiled = if current { .Some(node.key) } else { .None }
+            node.compiled_at = revision
+            node.unsure = false
             node.recorded = .None
+        }
+        node.unsure = node.unsure || (node.tainted && node.compiled.is_some())
+        if node.compiled_at != g.revision {
+            expire(mut node)
         }
     }
 }
@@ -554,6 +578,8 @@ priv fn refresh_keys(mut g: Graph) {
                 tainted = tainted || !facts.is_cacheable
             }
             for dep in node.deps {
+                // Files in the same group are counted above. Their flags here are still old.
+                if g.groups.group_of[dep] == group { continue }
                 stale = stale || changed[dep]
                 newest = std.num.max<u64>(newest, g.nodes[dep].newest)
                 tainted = tainted || g.nodes[dep].tainted

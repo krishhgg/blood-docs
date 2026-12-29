@@ -1,0 +1,15 @@
+title = "Kestrel"
+description = "A small, durable message queue."
+base_path = "/kestrel"
+
+[nav]
+repo_url = "https://git.example.test/kestrel"
+
+[[nav.header_links]]
+label = "Guides"
+href = "/guides"
+
+[[nav.header_links]]
+label = "Changelog"
+href = "https://git.example.test/kestrel/releases"
+external = true

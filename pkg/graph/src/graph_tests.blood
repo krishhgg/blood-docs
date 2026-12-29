@@ -243,6 +243,93 @@ test "a page whose first compile is bad is compiled again" {
     }
 }
 
+test "facts from a bad page do not outlive it" {
+    let bad = [PageFacts { is_cacheable: false, ..plain("x") }, PageFacts { has_errors: true, ..plain("x") }]
+    for facts in bad {
+        let g = Graph.new(test_env("o"))
+        g.set_page("x", Digest.from_str("1"))
+        g.set_page("p", Digest.from_str("1"))
+        let all: Map<str, PageFacts> = Map.new()
+        all.insert("x", facts.clone())
+        all.insert("p", PageFacts { deps: ["x"], ..plain("p") })
+        let (_, _) = build(mut g, all)
+        // The same file, now only imported.
+        g.set_shared("x", Digest.from_str("1"), [])
+        let (compiled, plan) = build(mut g, all)
+        assert compiled == ["p"]
+        assert rendered(plan) == ["p"]
+    }
+    // An unlisted file changes after a commit, or during a build.
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { is_cacheable: false, ..plain("a") })
+    let (_, plan) = build(mut g, facts)
+    assert plan.render[0].key == Digest.none()
+    assert (try g.plan_render()) is .Err(NeedsCompile { .. })
+    let todo = g.plan_compile()
+    g.record(todo.revision, "a", facts.get_cloned("a") ?? plain("a"))
+    g.set_shared("unlisted", Digest.from_str("1"), [])
+    assert (try g.plan_render()) is .Err(NeedsCompile { .. })
+}
+
+test "a page in a cycle is reused again once it is good" {
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { is_cacheable: false, deps: ["a"], ..plain("a") })
+    let (_, _) = build(mut g, facts)
+    facts.insert("a", PageFacts { deps: ["a"], ..plain("a") })
+    let (_, _) = build(mut g, facts)
+    let (compiled, plan) = build(mut g, facts)
+    assert compiled.is_empty() && plan.reuse == ["a.html"]
+}
+
+test "a file that appears is a change even without a digest" {
+    let g = Graph.new(test_env("o"))
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { deps: ["s"], ..plain("a") })
+    g.set_page("a", Digest.from_str("1"))
+    let (_, _) = build(mut g, facts)
+    g.set_shared("s", Digest.none(), [])
+    let (compiled, _) = build(mut g, facts)
+    assert compiled == ["a"]
+}
+
+test "plans do not depend on the order of calls" {
+    let plans: Vec<RenderPlan> = []
+    for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"]] {
+        let g = Graph.new(test_env("o"))
+        for page in order {
+            g.set_page(page, Digest.from_str("1"))
+        }
+        let todo = g.plan_compile()
+        for page in order {
+            g.record(todo.revision, page, PageFacts { links: [PageLink { output: "none.html" }], ..plain(page) })
+        }
+        plans.push(g.plan_render()?)
+    }
+    assert plans[0] == plans[1] && plans[1] == plans[2]
+}
+
+test "a navigation change that was not committed is planned again" {
+    let g = Graph.new(test_env("o"))
+    g.set_page("a", Digest.from_str("1"))
+    let (_, _) = build(mut g, Map.new())
+    let facts: Map<str, PageFacts> = Map.new()
+    facts.insert("a", PageFacts { title: "new", ..plain("a") })
+    g.set_page("a", Digest.from_str("2"))
+    let todo = g.plan_compile()
+    g.record(todo.revision, "a", facts.get_cloned("a") ?? plain("a"))
+    assert g.plan_render()?.navigation_changed && g.plan_render()?.navigation_changed
+    // The process may have written the new navigation before it stopped.
+    let next = Graph.restore(g.snapshot())?
+    next.set_page("a", Digest.from_str("1"))
+    let (_, plan) = build(mut next, Map.new())
+    assert plan.navigation_changed
+    assert !build(mut next, Map.new()).1.navigation_changed
+}
+
 test "an edit during a build is not lost" {
     let g = Graph.new(test_env("o"))
     g.set_page("a", Digest.from_str("1"))
