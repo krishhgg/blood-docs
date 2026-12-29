@@ -237,3 +237,10 @@ test "Unicode tables agree with known members" {
     for c in parts { assert !is_id_start(c) && is_id_part(c) }
     for c in others { assert !is_id_part(c) }
 }
+
+test "short, empty and misplaced digits are refused" {
+    for text in ["'\\u{}'", "'\\u006'", "'\\xg1'"] { assert lex_error(text) == "1 Invalid escape sequence" }
+    for (text, at) in [("0b12", 3u64), ("0o78", 3u64), ("0n0", 2u64)] { assert lex_error(text) == "$at Invalid number" }
+    assert scan_token("0x1en", 0u64, false)?.kind == .BigInt
+    for line in ["\r", "\u{2028}", "\u{2029}"] { assert (try regex_end("/a\\${line}/", 0u64)) is .Err(_) }
+}

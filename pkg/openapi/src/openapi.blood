@@ -1,0 +1,64 @@
+/// Loads an OpenAPI 3.0 or 3.1 description into an [[ApiSpec]]. This package reads no files and
+/// uses no network: the caller supplies the text and a function that finds other local files.
+namespace bdocs.openapi
+
+/// A file that affects the result. Rebuild when it changes, or appears if it was not found.
+@derive(Eq, Show)
+pub struct Dependency {
+    pub path: str,
+    pub found: bool,
+}
+
+@derive(Eq, Show)
+pub struct LoadResult {
+    /// Missing when the first file could not be read as OpenAPI 3, or a limit was reached. Other
+    /// errors leave out only the part they describe, so check [[LoadResult.has_errors]] too.
+    pub spec: Option<ApiSpec>,
+    /// The first file, then others in the order they were needed.
+    pub dependencies: Vec<Dependency>,
+    /// Ordered by file, then position. At most `max_diagnostics` errors and as many others.
+    pub diagnostics: Vec<bdocs.core.Diagnostic>,
+    /// Totals, including any left out of `diagnostics`.
+    pub error_count: u64,
+    pub warning_count: u64,
+}
+
+pub fn LoadResult.has_errors(result: LoadResult) -> bool { result.error_count > 0 }
+
+/// Loads the description in `text`.
+///
+/// `path` names it in diagnostics and is the base for relative references. `find_file` receives a
+/// normalized path such as `api/common.yaml` and returns that file's text. It is called at most
+/// once per path, never with a URL, and never with a path outside the first file's directory.
+///
+/// That check compares names only. A symbolic link can still lead outside, so a `find_file` that
+/// reads a disk must resolve links and return `.None` for a file outside that directory.
+/// Names that differ only in letter case are separate files here, even on a disk that ignores case.
+pub fn load(path: str, text: str, format: Format, find_file: str -> Option<str>) -> LoadResult {
+    load_with(path, text, format, Limits {}, find_file)
+}
+
+/// [[load]] with lower limits. A value above the default counts as the default.
+pub fn load_with(
+    path: str,
+    text: str,
+    format: Format,
+    limits: Limits,
+    find_file: str -> Option<str>,
+) -> LoadResult {
+    let st = state_new(limits)
+    let _ = add_file(mut st, std.path.normalize_in(.Posix, path), .Some(text.clone()), .Some(format))
+    let spec: Option<ApiSpec> = .None
+    if st.files[0].usable && read_version(mut st) {
+        let built = lower_spec(mut st, find_file)
+        if !st.stopped { spec = .Some(built) }
+    }
+    let diagnostics = finish_diagnostics(mut st)
+    LoadResult {
+        spec,
+        dependencies: [Dependency { path: f.path.clone(), found: f.found } for f in st.files],
+        diagnostics,
+        error_count: st.errors,
+        warning_count: st.warnings,
+    }
+}
