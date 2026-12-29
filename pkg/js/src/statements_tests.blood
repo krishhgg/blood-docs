@@ -82,7 +82,7 @@ test "statement, class and module errors have a position" {
         ("while (a) function b() {}", "1:11 A function declaration needs a block here"),
         ("for (let a, b of c);", "1:6 A loop declares exactly one variable"),
         ("for (let a = 1 of b);", "1:6 A loop variable cannot have an initializer"),
-        ("if (a) b; else \\u0069f (c) d", "1:23 Expected `;`"),
+        ("if (a) b; else \\u0069f (c) d", "1:16 Unexpected `\\u0069f`"),
         ("for (a ? b : c in d;;);", "1:6 Invalid assignment or binding target"),
         ("for (async of a);", "1:15 Expected `=>`"),
         ("for (let of a);", "1:13 Expected `;`"),
