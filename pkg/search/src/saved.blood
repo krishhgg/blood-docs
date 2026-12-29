@@ -87,7 +87,7 @@ priv fn save_with(index: Index, postings_per_file: u64) -> Vec<SavedFile> {
     let terms: Vec<u32> = []
     for id in c.order { if c.counts[id.to_u64()] > 0u32 { terms.push(id) } }
     push_dictionary(mut root, c, terms.view_of())
-    push_scope_sets(mut root, c, terms.view_of(), scopes.view_of())
+    push_counts(mut root, c, terms.view_of(), scopes.view_of())
 
     let ends: Vec<u64> = []
     let out = std.bytes.Bytes.new()
@@ -161,15 +161,13 @@ priv fn end_file(move name: str, payload: [u8]) -> SavedFile {
 priv const TERM_MARK: u8 = 32u8
 priv const LONG_JUMP: u8 = 31u8
 
-/// Rough section counts, then the terms. Planning compares only rough counts, and the exact ones
-/// sit with the postings.
+/// The number of terms, then the terms.
 ///
 /// A term is one mark and the bytes it doesn't share with the term before. The mark is 16 plus
 /// the change in how many are shared, which repeats enough to compress well. A change that
 /// doesn't fit is `LONG_JUMP` and the shared length itself.
 priv fn push_dictionary(mut root: std.bytes.Bytes, c: Core, terms: [u32]) {
     push_varint(mut root, terms.len())
-    for term in terms { root.push_byte(count_step(c.counts[term.to_u64()])) }
     let last: u64 = 0u64
     for i in 0u64..terms.len() {
         let term = terms_get(c.terms, terms[i].to_u64())
@@ -189,15 +187,15 @@ priv fn push_dictionary(mut root: std.bytes.Bytes, c: Core, terms: [u32]) {
     root.push_byte(0u8)
 }
 
-/// In which scopes each term occurs, and how often to one of the `SCOPE_FLOORS`, so a query limited
-/// to one version plans without any postings. Few combinations occur, so each is listed once and
-/// terms refer to them, the most used ones by the smallest numbers. With one scope the count steps already say it all, and the table is left out.
-priv fn push_scope_sets(mut root: std.bytes.Bytes, c: Core, terms: [u32], scopes: [u32]) {
-    if scopes.len() == 1u64 { return }
+/// How common each term is: its count step in the whole index and, for each scope that holds it, the
+/// step of `SCOPE_FLOORS` there. A query plans with nothing else, and exact counts sit with the
+/// postings. Few combinations occur, so each is listed once and terms refer to them, the most used
+/// ones by the smallest numbers.
+priv fn push_counts(mut root: std.bytes.Bytes, c: Core, terms: [u32], scopes: [u32]) {
     let renumbered = Vec.filled<u32>(c.scopes.len(), NONE)
     for i in 0u64..scopes.len() { renumbered[scopes[i].to_u64()] = i.to_u32() }
     let ids = Map.new<Vec<u32>, u64>()
-    let sets: Vec<Vec<u32>> = []
+    let entries: Vec<Vec<u32>> = []
     let uses: Vec<u64> = []
     let column: Vec<u64> = []
     let counts = Vec.filled<u32>(scopes.len(), 0u32)
@@ -205,73 +203,72 @@ priv fn push_scope_sets(mut root: std.bytes.Bytes, c: Core, terms: [u32], scopes
         for posting in core_postings(c, term.to_u64()) {
             counts[renumbered[c.section_scope[(posting >> SECTION_SHIFT).to_u64()].to_u64()].to_u64()] += 1u32
         }
-        // A scope and its step as one number, for the scopes that hold the term.
-        let set: Vec<u32> = []
+        // The count step, then a scope and its step as one number.
+        let entry: Vec<u32> = [count_step(c.counts[term.to_u64()]).to_u32()]
         for i in 0u64..counts.len() {
-            if counts[i] > 0u32 { set.push(i.to_u32() * STEPS + scope_step(counts[i]).to_u32()) }
+            if counts[i] > 0u32 { entry.push(i.to_u32() * STEPS + scope_step(counts[i]).to_u32()) }
             counts[i] = 0u32
         }
-        let id = ids.get(set) ?? ids.len()
+        let id = ids.get(entry) ?? ids.len()
         if id == ids.len() {
-            sets.push(set.clone())
+            entries.push(entry.clone())
             uses.push(0u64)
-            let _ = ids.insert(move set, id)
+            let _ = ids.insert(move entry, id)
         }
         uses[id] += 1u64
         column.push(id)
     }
-    // Stable, so equally common sets keep the order in which the words use them.
+    // Stable, so equally common entries keep the order in which the words use them.
     let order: Vec<u64> = []
-    for id in 0u64..sets.len() { order.push(id) }
+    for id in 0u64..entries.len() { order.push(id) }
     order.sort_by { a, b => uses[b].cmp(uses[a]) }
-    let place = Vec.filled<u64>(sets.len(), 0u64)
-    push_varint(mut root, sets.len())
+    let place = Vec.filled<u64>(entries.len(), 0u64)
+    push_varint(mut root, entries.len())
     for i in 0u64..order.len() {
+        let entry = entries[order[i]].view_of()
         place[order[i]] = i
-        push_varint(mut root, sets[order[i]].len())
-        for entry in sets[order[i]] { push_varint(mut root, entry.to_u64()) }
+        root.push_byte(entry[0].to_u8())
+        push_varint(mut root, entry.len() - 1u64)
+        for k in 1u64..entry.len() { push_varint(mut root, entry[k].to_u64()) }
     }
     for id in column { push_varint(mut root, place[id]) }
 }
 
-/// A scope and its step share a number: `scope * 5 + step`.
-priv const STEPS: u32 = 5u32
+/// A scope and its step share a number: `scope * 3 + step`.
+priv const STEPS: u32 = 3u32
 
-priv fn read_scope_sets(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
-    if c.scopes.len() == 1u64 {
-        for count in SCOPE_FLOORS { c.scope_sets.push([(0u32, count)]) }
-        for count in c.counts { c.term_scopes.push(scope_step(count).to_u32()) }
-        return .Some(())
-    }
-    // The least and the most sections that the steps of a set can mean together.
-    let ranges: Vec<(u64, u64)> = []
+priv fn read_counts(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
+    let floors: Vec<u32> = []
     for _ in 0u64..read_count(mut r)? {
+        let step = r.u8()?
+        if !is_possible(step, c.norms.len()) { return .None }
         let set: Vec<(u32, u32)> = []
+        // The least and the most sections that these scopes can mean together.
         let least: u64 = 0u64
         let most: u64 = 0u64
         for _ in 0u64..read_count(mut r)? {
-            let entry = read_varint(mut r)?.to_u32()
-            let scope = entry / STEPS
-            let step = (entry % STEPS).to_u64()
+            let number = read_varint(mut r)?.to_u32()
+            let scope = number / STEPS
+            let at = (number % STEPS).to_u64()
             if scope.to_u64() >= c.scopes.len() || !set.is_empty() && scope <= set[set.len() - 1u64].0 { return .None }
             let sections = c.scopes[scope.to_u64()].sections
-            let count = SCOPE_FLOORS[step]
+            let count = SCOPE_FLOORS[at]
             if count.to_u64() > sections { return .None }
             set.push((scope, count))
             least += count.to_u64()
-            most += if step + 1u64 < SCOPE_FLOORS.len() { std.num.min<u64>(SCOPE_FLOORS[step + 1u64].to_u64() - 1u64, sections) } else { sections }
+            most += if at + 1u64 < SCOPE_FLOORS.len() { std.num.min<u64>(SCOPE_FLOORS[at + 1u64].to_u64() - 1u64, sections) } else { sections }
         }
-        if set.is_empty() { return .None }
-        c.scope_sets.push(move set)
-        ranges.push((least, most))
-    }
-    for t in 0u64..terms_len(c.terms) {
-        let id = read_varint(mut r)?
-        if id >= c.scope_sets.len() { return .None }
         // The word's own step has to allow the sum of its scopes.
-        let count = c.counts[t].to_u64()
-        let (least, most) = ranges[id]
-        if least > 2u64 * count - 1u64 || most < count { return .None }
+        let floor = count_floor(step)
+        if least > 2u64 * floor.to_u64() - 1u64 || most < floor.to_u64() { return .None }
+        c.scope_sets.push(move set)
+        floors.push(floor)
+    }
+    for _ in 0u64..terms_len(c.terms) {
+        let id = read_varint(mut r)?
+        if id >= floors.len() { return .None }
+        // Stands in for the exact count until the postings arrive.
+        c.counts.push(floors[id])
         c.term_scopes.push(id.to_u32())
     }
     .Some(())
@@ -377,7 +374,7 @@ priv fn read_root(mut r: std.bytes.Reader) -> Option<SearchReader> {
     }
     for scope in c.scopes { if scope.sections == 0u64 { return .None } }
     read_dictionary(mut r, mut c)?
-    read_scope_sets(mut r, mut c)?
+    read_counts(mut r, mut c)?
 
     let firsts: Vec<u32> = []
     let first: u64 = 0u64
@@ -394,12 +391,6 @@ priv fn read_root(mut r: std.bytes.Reader) -> Option<SearchReader> {
 
 priv fn read_dictionary(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
     let n = read_count(mut r)?
-    for _ in 0u64..n {
-        let step = r.u8()?
-        if !is_possible(step, c.norms.len()) { return .None }
-        // Stands in for the exact count until the postings arrive.
-        c.counts.push(count_floor(step))
-    }
     c.terms = terms_new(n)
     let term = std.bytes.Bytes.new()
     let last = std.bytes.Bytes.new()
