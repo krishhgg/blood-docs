@@ -27,7 +27,7 @@ priv fn CloseTag.closing_str(tag: CloseTag) -> str {
         .H6 => "</h6>\n",
         .PreCode => "</code></pre>\n",
         .FigureCode => "</code></pre></figure>\n",
-        .Table => "</table>\n",
+        .Table => "</table></div>\n",
         .Thead => "</thead>\n",
         .Tbody => "</tbody>\n",
         .Tr => "</tr>\n",
@@ -1519,7 +1519,7 @@ priv fn render_table_block(
     }
     let ncols = layout.end - layout.start
     if ncols == 0u64
-        || !open_tag(mut s, "<table>\n", .Table, max_out)
+        || !open_tag(mut s, "<div class=\"bdocs-scroll\"><table>\n", .Table, max_out)
         || !open_tag(mut s, "<thead>\n", .Thead, max_out)
         || !open_tag(mut s, "<tr>\n", .Tr, max_out)
     {

@@ -291,7 +291,7 @@ priv fn config_href(site: Site, lookup: Lookup, scope: u64, href: str, external:
         return .Ok(ConfigLink { href: target.clone(), external: true })
     }
     if has_scheme(target) {
-        return .Err("is not a kind of address a sidebar can open")
+        return .Err("is not a kind of address a link can open")
     }
     if link.kind is .Anchor && external {
         return .Ok(ConfigLink { href: target.clone(), external: false })

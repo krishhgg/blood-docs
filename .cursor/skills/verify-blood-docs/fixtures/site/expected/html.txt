@@ -59,7 +59,7 @@
 </code></pre>
 <h2 id="batching">Batching</h2>
 <p>Send many messages in one request by separating them with newlines. The whole batch is written with one disk flush.</p>
-<table>
+<div class="bdocs-scroll"><table>
 <thead>
 <tr>
 <th style="text-align:right">Batch size</th>
@@ -88,7 +88,7 @@
 <td style="text-align:right">4.2 ms</td>
 </tr>
 </tbody>
-</table>
+</table></div>
 <h3 id="choosing-a-size">Choosing a size</h3>
 <p>Start with 100. Go higher only if you can afford to lose or resend that many messages at once.</p>
 <h4 id="memory-per-batch">Memory per batch</h4>
