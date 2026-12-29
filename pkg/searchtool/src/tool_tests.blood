@@ -267,4 +267,14 @@ test "a saved answer agrees only with the same results, and says if any are miss
     let .Some(one) = answer_from_files(saved.files.view_of(), small) else { fail ToolError { message: "no answer" } }
     let modest = SavedAnswer { results: one.results.clone(), complete: !one.complete, fetched: [] }
     assert !agrees(modest, index, saved.sizes, small, index.search(small))
+    // A complete answer that memory doesn't share.
+    assert one.complete && agrees(one, index, saved.sizes, small, index.search(small))
+    assert !agrees(one, index, saved.sizes, small, [])
+
+    // Even a quiet report shows a query whose saved answer is cut short.
+    let cases = [QueryCase { query: "common" }]
+    let (report, total) = judge(index, saved, Set.new<str>(), cases, Options { quiet: true, limit: 100u64 })
+    assert total.agreed == 1u64 && report.contains("query: common") && report.contains("INCOMPLETE")
+    let (short, _) = judge(index, saved, Set.new<str>(), cases, Options { quiet: true })
+    assert !short.contains("query: common")
 }

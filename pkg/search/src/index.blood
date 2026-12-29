@@ -212,11 +212,23 @@ priv fn finish_part(move b: PartBuilder) -> IndexPart {
 }
 
 /// Analyze documents without touching shared state, so any number of parts can be built at once.
+/// When two share a `page_id`, only the last one is kept.
 pub fn IndexPart.build(docs: [SearchDocument]) -> IndexPart fails { TooManySections } {
-    build_within(docs, MAX_SECTIONS)?
+    build_within(docs, replaced_docs(docs).view_of(), MAX_SECTIONS)?
 }
 
-priv fn build_within(docs: [SearchDocument], limit: u64) -> IndexPart fails { TooManySections } {
+/// Which documents a later one with the same `page_id` replaces.
+priv fn replaced_docs(docs: [SearchDocument]) -> Vec<bool> {
+    let replaced = Vec.filled<bool>(docs.len(), false)
+    let later = Set.new<str>()
+    for i in 0u64..docs.len() {
+        let at = docs.len() - 1u64 - i
+        replaced[at] = !later.insert(docs[at].page_id.clone())
+    }
+    replaced
+}
+
+priv fn build_within(docs: [SearchDocument], replaced: [bool], limit: u64) -> IndexPart fails { TooManySections } {
     let b = PartBuilder.new(docs.len())
     let bytes: u64 = 0u64
     for doc in docs {
@@ -225,7 +237,10 @@ priv fn build_within(docs: [SearchDocument], limit: u64) -> IndexPart fails { To
     // Prose yields about one posting for every nine bytes.
     b.postings.reserve(bytes / 8u64)
     b.part.entry_term.reserve(bytes / 8u64)
-    for doc in docs {
+    for i in 0u64..docs.len() {
+        // Such a page would only take up sections, and the limit doesn't count it.
+        if replaced[i] { continue }
+        let doc = docs[i]
         if doc.hidden {
             // Without sections, this only cancels an earlier page with the same id.
             b.part.docs.push(PartDoc {
@@ -314,7 +329,7 @@ pub struct Index {
     priv free_sections: Vec<(u32, u32)>,
     /// Words that no page holds any longer.
     priv unused_terms: u64,
-    /// Postings added and taken away since the last rewrite. They pay for the next one.
+    /// Postings, sections and pages added and taken away since the last rewrite. They pay for the next one.
     priv changes: u64,
 }
 
@@ -374,15 +389,19 @@ pub fn Index.build_parallel(docs: [SearchDocument], workers: u64) -> Index
 {
     let n = std.num.clamp<u64>(workers, 1u64, std.num.max<u64>(docs.len(), 1u64))
     if n == 1u64 { return Index.build(docs)? }
+    let replaced = replaced_docs(docs)
     let built = std.tasks.run_workers<Result<IndexPart, TooManySections>>(n) { w =>
-        try IndexPart.build(docs[docs.len() * w / n..docs.len() * (w + 1u64) / n])
+        let from = docs.len() * w / n
+        let to = docs.len() * (w + 1u64) / n
+        try build_within(docs[from..to], replaced.view_of()[from..to], MAX_SECTIONS)
     }
     let parts = Vec.with_capacity<IndexPart>(n)
     for part in move built { parts.push(part?) }
     Index.from_parts(move parts)?
 }
 
-/// Join parts in order.
+/// Join parts in order. A page in a later part replaces one with the same `page_id` in an earlier
+/// part, but the section limit counts both.
 pub fn Index.from_parts(move parts: Vec<IndexPart>) -> Index fails { TooManySections } {
     let index = empty_index()
     let sections: u64 = 0u64
@@ -587,6 +606,7 @@ priv fn withdraw(mut index: Index, slot: u32) {
         index.core.scopes[scope].length -= LENGTH_STEPS[step.to_u64()]
     }
     index.core.scopes[scope].sections -= count.to_u64()
+    index.changes += count.to_u64() + 1u64
     index.core.docs[d].count = 0u32
 }
 
@@ -658,8 +678,8 @@ priv fn take_sections(mut index: Index, count: u32) -> u32 {
 }
 
 /// Rewrite the index once its unused words, sections, page slots or scopes outnumber those in use by
-/// more than `SPARE`, and enough postings have changed to pay for it. Each changed posting pays for
-/// copying `COPIES` entries, so what an edit costs on average doesn't depend on the size of the index.
+/// more than `SPARE`, and enough has changed to pay for it. Each posting, section and page that
+/// was added or taken away pays for copying `COPIES` entries, so what an edit costs on average doesn't depend on the size of the index.
 /// The index therefore holds at most twice what its pages need plus `SPARE`, or as many unused
 /// entries as changes since the last rewrite.
 priv const SPARE: u64 = 1_024u64
@@ -675,7 +695,8 @@ priv fn compact_if_sparse(mut index: Index) {
     let words = terms_len(index.core.terms)
     let sparse = is_sparse(index.unused_terms, words) || is_sparse(index.core.norms.len() - sections, index.core.norms.len())
         || is_sparse(index.free_docs.len(), index.core.docs.len()) || is_sparse(idle, index.core.scopes.len())
-    if sparse && index.changes * COPIES >= index.posting_count() + words + index.core.norms.len() { compact(mut index) }
+    let entries = index.posting_count() + words + index.core.norms.len() + index.core.docs.len()
+    if sparse && index.changes * COPIES >= entries { compact(mut index) }
 }
 
 /// Whether the unused part of a list outnumbers the rest by more than `SPARE`.
@@ -804,6 +825,7 @@ pub fn Index.put(mut index: Index, doc: SearchDocument) fails { TooManySections 
         index.core.scopes[scope.to_u64()].length += LENGTH_STEPS[(part.norms[s] & 15u8).to_u64()]
     }
     index.core.scopes[scope.to_u64()].sections += count.to_u64()
+    index.changes += count.to_u64() + 1u64
     index.core.docs[d].base = base
     index.core.docs[d].count = count
     index.core.docs[d].scope = scope

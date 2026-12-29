@@ -364,6 +364,27 @@ test "a rare word never shares its file with a long list" {
 
 priv fn gzip_size(file: SavedFile) -> u64 { std.compress.gzip.compress(file.bytes.view_of()).len() }
 
+test "saved sizes cover zlib, which makes some files larger" {
+    // Letters, the early ones more often.
+    let payload: Vec<u8> = []
+    let seed: u64 = 3u64
+    while payload.len() < 10_000u64 {
+        let pick: Vec<u64> = []
+        for _ in 0u64..2u64 {
+            seed = std.hash.mix64(seed + 1u64)
+            pick.push((seed >> 8u64) % 26u64)
+        }
+        payload.push((97u64 + std.num.min<u64>(pick[0], pick[1])).to_u8())
+    }
+    // Python's `len(gzip.compress(payload, 6))` for exactly these bytes. Measure again if they change.
+    assert std.hash.crc32(payload.view_of()) == 0xC8C1_BF32u32
+    let zlib: u64 = 6_123u64
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let out: Vec<u8> = []
+    let size = size_units(payload.view_of(), mut scratch, mut out).to_u64() * SIZE_UNIT
+    assert size >= zlib && size <= zlib + zlib / 20u64
+}
+
 test "saved sizes cover what gzip makes of each file" {
     let words = WORDS.split(" ")
     verify.property(seed: 5u64, trials: 60u64) { mut t =>

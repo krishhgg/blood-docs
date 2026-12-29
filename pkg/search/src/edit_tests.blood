@@ -271,8 +271,9 @@ test "words, scopes and sections that no page uses don't pile up" {
 
 test "too many sections fail before anything changes" {
     let page = SearchDocument { page_id: "a", route: "/a", title: "Page", sections: [SearchSection {}, SearchSection { level: 2u32 }, SearchSection { level: 2u32 }] }
-    assert build_within([page.clone(), page.clone()], 6u64)?.norms.len() == 6u64
-    assert (try build_within([page.clone(), page.clone()], 5u64)) is .Err(TooManySections { sections: 6u64 })
+    let other = SearchDocument { page_id: "b", ..page.clone() }
+    assert build_within([page.clone(), other.clone()], [false, false], 6u64)?.norms.len() == 6u64
+    assert (try build_within([page.clone(), other], [false, false], 5u64)) is .Err(TooManySections { sections: 6u64 })
 
     let index = Index.build([page.clone()])?
     let before = dump(index)
@@ -285,6 +286,82 @@ test "too many sections fail before anything changes" {
     assert (try index.put(longer)) is .Err(TooManySections { .. })
     index.core.scopes[0].sections = 3u64
     assert dump(index) == before && index.page_count() == 1u64
+}
+
+test "the section limit counts a repeated page once" {
+    let page = SearchDocument { page_id: "a", route: "/a", title: "Old", sections: [SearchSection {}, SearchSection { level: 2u32 }, SearchSection { level: 2u32 }] }
+    let last = SearchDocument { title: "New", ..page.clone() }
+    let hidden = SearchDocument { hidden: true, ..page.clone() }
+    let docs = [page.clone(), page.clone(), last.clone()]
+    assert build_within(docs, replaced_docs(docs).view_of(), 3u64)?.norms.len() == 3u64
+    assert dump(Index.build(docs)?) == dump(Index.build([last])?)
+    // The hidden page stays in the part, because it may replace one in an earlier part.
+    let gone = [page.clone(), hidden]
+    let part = build_within(gone, replaced_docs(gone).view_of(), 0u64)?
+    assert part.norms.is_empty() && part.docs.len() == 1u64
+    provide { std.tasks.PoolTasks } {
+        for workers in [1u64, 2u64, 3u64] { assert Index.build_parallel(docs, workers)?.core.norms.len() == 3u64 }
+    }
+}
+
+test "building on several workers gives the same index" {
+    let words = WORDS.split(" ")
+    verify.property(seed: 17u64, trials: 60u64) { mut t =>
+        let docs: Vec<SearchDocument> = []
+        for _ in 0u64..t.pick(20u64) { docs.push(random_doc(mut t, words.view_of())) }
+        let one = Index.build(docs.view_of()) ?? return false
+        let saved = one.save()
+        provide { std.tasks.PoolTasks } {
+            for workers in [0u64, 1u64, 2u64, 3u64, 50u64] {
+                let index = Index.build_parallel(docs.view_of(), workers) ?? return false
+                check_counters(index)
+                if dump(index) != dump(one) || index.save() != saved { return false }
+            }
+        }
+        true
+    }
+}
+
+test "removing pages pays for a rewrite" {
+    // Twenty words of its own for each page. The first pages leave, so no free tail is cut off.
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..500u64 {
+        let text = ""
+        for w in 0u64..20u64 { text.push("word${i}x$w ") }
+        docs.push(SearchDocument { page_id: "p$i", route: "/p", title: "Page", description: move text })
+    }
+    let index = Index.build(docs.view_of())?
+    for i in 0u64..300u64 { assert index.remove("p$i") }
+    assert terms_len(index.core.terms) < 6_000u64
+    check_counters(index)
+}
+
+test "pages without words also pay for a rewrite" {
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..4_000u64 { docs.push(SearchDocument { page_id: "p$i", route: "/p" }) }
+    let index = Index.build(docs.view_of())?
+    for i in 0u64..3_900u64 { assert index.remove("p$i") }
+    assert index.core.docs.len() <= 2u64 * index.page_count() + SPARE + 2u64
+    assert index.core.norms.len() <= 2u64 * index.page_count() + SPARE + 2u64
+    check_counters(index)
+}
+
+test "a page may move while the index makes room for it" {
+    let docs: Vec<SearchDocument> = []
+    for id in ["x", "a", "b", "c"] { docs.push(SearchDocument { page_id: id.clone(), route: "/$id", title: "Page $id", sections: [SearchSection { heading: "First $id", level: 2u32 }] }) }
+    let index = Index.build(docs.view_of())?
+    assert index.remove("x")
+    // Pretend that short gaps fill the index, so a longer page needs a rewrite, which renumbers all pages.
+    let gaps = MAX_SECTIONS - index.core.norms.len()
+    index.core.norms.append_copy(Vec.filled<u8>(gaps, 0u8))
+    index.core.section_scope.append_copy(Vec.filled<u32>(gaps, 0u32))
+    index.core.section_doc.append_copy(Vec.filled<u32>(gaps, NONE))
+    let longer = docs[2].clone()
+    for i in 0u64..3u64 { longer.sections.push(SearchSection { heading: "More $i", level: 2u32 }) }
+    index.put(longer)?
+    check_counters(index)
+    assert index.core.norms.len() == 9u64
+    assert dump(index) == dump(Index.build([docs[1].clone(), longer, docs[3].clone()])?)
 }
 
 test "headings count their words without the minor ones" {
