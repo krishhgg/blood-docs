@@ -4,7 +4,7 @@ namespace bdocs.compiler
 /// including any leading UTF-8 BOM and frontmatter bytes.
 ///
 /// Invariant: constructors (`new`, `empty`, `shift`, `merge`) always uphold `start <= end`.
-@derive(Copy, Eq, Hash, Ord, Show)
+@derive(Copy, Eq, Hash, Ord, Show, bind.Pack)
 pub struct SourceSpan {
     pub start: u64,
     pub end: u64,

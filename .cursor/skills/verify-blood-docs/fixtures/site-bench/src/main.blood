@@ -95,7 +95,7 @@ priv fn clean_build(corpus: Corpus, workers: u64) -> (Build, Vec<u64>) needs { s
     let t2 = std.perf.now_ns()
     let issues = count_issues(plan, workers)
     let t3 = std.perf.now_ns()
-    let keys = [plan.page_key(i) for i in 0u64..total]
+    let keys = [page_key(plan, page.source_hash) for page in pages]
     let t4 = std.perf.now_ns()
     let rendered = render(plan, pages.view_of(), all.view_of(), workers)
     let t5 = std.perf.now_ns()
@@ -104,6 +104,11 @@ priv fn clean_build(corpus: Corpus, workers: u64) -> (Build, Vec<u64>) needs { s
         for size in list { sizes.push(size) }
     }
     (Build { pages, plan, keys, sizes, issues }, stages([t0, t1, t2, t3, t4, t5]))
+}
+
+/// Identifies a finished page the way `blood-docs build` does: by its source and by what the pages share.
+priv fn page_key(plan: bdocs.site.Plan, source: bdocs.core.ContentHash) -> bdocs.core.ContentHash {
+    bdocs.core.ContentHash.combine(bdocs.core.ContentHash.from_bytes(plan.shared), source)
 }
 
 /// Brings `build` up to date after the source of page `edited` changed. Returns the pages it
@@ -121,7 +126,7 @@ priv fn edit_build(corpus: Corpus, mut build: Build, edited: u64, workers: u64) 
     // A changed heading can break a link on any page, so every page is checked again.
     let issues = count_issues(plan, workers)
     let t3 = std.perf.now_ns()
-    let keys = [plan.page_key(i) for i in 0u64..plan.site.pages.len()]
+    let keys = [page_key(plan, if i == edited { page.source_hash } else { build.pages[i].source_hash }) for i in 0u64..plan.site.pages.len()]
     let stale: Vec<u64> = []
     for i in 0u64..keys.len() {
         if keys[i] != build.keys[i] { stale.push(i) }

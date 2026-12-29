@@ -1,7 +1,7 @@
 namespace bdocs.compiler
 
 /// Input authoring dialect for a documentation page.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, bind.Pack)
 pub enum DocDialect {
     Markdown,
     Mdx,
@@ -25,7 +25,7 @@ pub fn DocDialect.from_path(path: str) -> DocDialect {
 /// - `NoScripts`: strictly zero `<script>` tags may be emitted.
 /// - `DataOnly`: only compiler-approved inert data scripts (such as JSON-LD) may be emitted.
 /// - `Interactive`: compiler-authorized interactive runtime assets may be emitted.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, bind.Pack)
 pub enum ScriptPolicy {
     NoScripts,
     DataOnly,
@@ -33,7 +33,7 @@ pub enum ScriptPolicy {
 }
 
 /// Explicit per-page resource bounds enforced by the compiler pipeline.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct CompileLimits {
     pub max_input_bytes: u64 = 4_194_304u64,
     pub max_output_bytes: u64 = 8_388_608u64,
@@ -51,7 +51,7 @@ pub fn CompileLimits.default() -> CompileLimits {
 }
 
 /// Deterministic page compilation configuration and cache-key parameters.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct CompileOptions {
     pub dialect: DocDialect = .Markdown,
     pub allow_raw_html: bool = false,
@@ -125,7 +125,7 @@ pub fn CompileOptions.fingerprint(options: CompileOptions) -> bdocs.core.Content
 }
 
 /// Owned heading extracted from a compiled document.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Heading {
     pub level: u64,
     pub id: str,
@@ -134,7 +134,7 @@ pub struct Heading {
 }
 
 /// Hierarchical table-of-contents node derived from extracted headings.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct TocEntry {
     pub level: u64,
     pub id: str,
@@ -143,7 +143,7 @@ pub struct TocEntry {
 }
 
 /// Classification of a hyperlink or asset reference extracted from a page.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, bind.Pack)
 pub enum LinkKind {
     InternalPage,
     Anchor,
@@ -153,7 +153,7 @@ pub enum LinkKind {
 }
 
 /// Owned link record extracted from a page for cross-page verification and rewriting.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct ExtractedLink {
     pub target: str,
     pub resolved_route: Option<bdocs.core.RoutePath> = .None,
@@ -170,7 +170,7 @@ pub struct ExtractedLink {
 }
 
 /// Kind of external file dependency referenced during page compilation.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, bind.Pack)
 pub enum PageDependencyKind {
     Import,
     Partial,
@@ -179,7 +179,7 @@ pub enum PageDependencyKind {
 }
 
 /// Owned dependency edge recorded for incremental cache invalidation.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct PageDependency {
     pub path: str,
     pub kind: PageDependencyKind,
@@ -188,7 +188,7 @@ pub struct PageDependency {
 }
 
 /// Fully owned compiled page IR produced by the capability-free compiler pipeline.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct CompiledPage {
     pub source_path: str,
     pub dialect: DocDialect,

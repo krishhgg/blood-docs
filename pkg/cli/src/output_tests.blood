@@ -47,13 +47,16 @@ priv fn step_in(count: std.sync.Shared<std.sync.Mutex<u64>>, root: str, what: st
     if fails_then { fail std.sys.io_of(std.os.EIO, "") }
 }
 
-/// `what` is `link PATH TARGET` or `write PATH TEXT`.
+/// `what` is `link PATH TARGET`, `write PATH TEXT` or `folder PATH`.
 priv fn meddle(root: str, what: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let words = what.split(" ")
     let path = "$root/${words[1u64]}"
     if words[0u64] == "link" {
         std.sys.Fs.rename(path, "$root/aside")?
         std.sys.Fs.symlink(words[2u64], path)?
+    } else if words[0u64] == "folder" {
+        std.sys.Fs.rename(path, "$root/aside")?
+        put("$path/mine.txt", "mine")?
     } else {
         put(path, words[2u64])?
     }
@@ -414,7 +417,7 @@ test "after a kill at any step and an edit, the next build works" {
 }
 
 /// Overwrites a file in place, as long as before and with the old time, right before `SWITCH` is made.
-priv layer SameLook(path: str): std.sys.Fs needs { std.sys.Fs } {
+priv layer EditedInPlace(path: str): std.sys.Fs needs { std.sys.Fs } {
     fn create_dir_mode(at: str, mode: u32) fails { std.sys.IoError } {
         if at.ends_with(SWITCH) {
             let was = std.sys.Fs.stat(path)?
@@ -435,7 +438,7 @@ test "an edit that keeps the length and the time of a file is not lost" {
         on_disk({ root => try {
             small_site(root)?
             let path = "$root/p/dist/a.txt"
-            let result = provide { SameLook(path.clone()) } { build(["$root/p"]) }
+            let result = provide { EditedInPlace(path.clone()) } { build(["$root/p"]) }
             assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT this file changed while")
             assert tree("$root/p/dist")?.contains("a.txt = me!")
         } })?
@@ -443,7 +446,7 @@ test "an edit that keeps the length and the time of a file is not lost" {
         on_disk({ root => try {
             small_site(root)?
             let list = "$root/p/dist/$LIST_NAME"
-            let result = provide { SameLook(list.clone()), Faults(1_000_000u64, false, false) } { build(["$root/p"]) }
+            let result = provide { EditedInPlace(list.clone()), Faults(1_000_000u64, false, false) } { build(["$root/p"]) }
             assert result.contains("$list:1:1: error: BD_BUILD_OUTPUT this list changed while")
             assert ((try std.sys.Fs.read_text(list)).ok() ?? "").starts_with("me!")
         } })?
@@ -492,9 +495,56 @@ test "a new file is only used as it was written" {
             assert (try std.sys.Fs.read_text("$dist/$slot")).ok() == .Some("mine")
             std.sys.Fs.remove_tree("$dist/$STAGE_NAME")?
             assert tree(dist)? == before
+            let added = "$STAGE_NAME/new/b.txt"
+            let said = provide { Meddler(SWITCH, dist.clone(), "write $added mine", false) } { build_all(["$root/p"]) }
+            assert said.result.contains("$dist/$added:1:1: error: BD_BUILD_OUTPUT this file changed while") && said.warnings.contains("$added:1:1")
+            assert (try std.sys.Fs.read_text("$dist/$added")).ok() == .Some("mine")
+            std.sys.Fs.remove_tree("$dist/$STAGE_NAME")?
+            assert tree(dist)? == before
             let said = provide { Meddler("/swap", "$root/p/docs", "write a.txt other", false) } { build_all(["$root/p"]) }
             assert said.result == "$root/p/docs/a.txt:1:1: error: BD_BUILD_READ this file changed while the site was being built. Build again."
             assert tree(dist)? == before
+        } })?
+    }
+}
+
+/// The stage is a disk of its own, which nobody can remove.
+priv layer MountedStage: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/$STAGE_NAME/") { fail std.sys.io_of(std.os.EBUSY, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+@tag("native")
+test "a stage that cannot be removed, and names that only look like one, stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            std.sys.Fs.make_dir_all("$dist/$STAGE_NAME")?
+            for name in ["-backup", "-02", "s"] { std.sys.Fs.make_dir_all("$dist/$STAGE_NAME$name")? }
+            let said = provide { MountedStage } { build_all(["$root/p"]) }
+            assert said.result == "ok"
+            for name in ["", "-backup", "-02", "s"] {
+                assert said.warnings.contains("$dist/$STAGE_NAME$name:1:1: warning: BD_BUILD_LEFTOVER")
+                assert std.sys.Fs.exists("$dist/$STAGE_NAME$name")?
+            }
+            assert !std.sys.Fs.exists("$dist/$STAGE_NAME-2")?
+        } })?
+    }
+}
+
+@tag("native")
+test "a strange list in the stage is named once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let said = provide { Meddler(SWITCH, "$root/p/dist", "write $STAGE_NAME/$BEFORE mine", false) } { build_all(["$root/p"]) }
+            let name = "$STAGE_NAME/$BEFORE:1:1"
+            assert std.text.replace(said.warnings, name, "").len() + name.len() == said.warnings.len()
+            assert (try std.sys.Fs.read_text("$root/p/dist/$STAGE_NAME/$BEFORE")).ok() == .Some("mine")
         } })?
     }
 }
@@ -789,4 +839,19 @@ test "links lead to content only, and never to the finished site" {
         assert build(args) == "ok"
         assert std.sys.Fs.read_text("$root/docs/.site/shown.txt")? == "yes"
     }
+}
+
+@tag("native")
+test "a folder that takes the place of an output during a build is not replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try try_folder(root) })?
+        provide { PlainPaths } { on_disk({ root => try try_folder(root) })? }
+    }
+}
+
+priv fn try_folder(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    small_site(root)?
+    let result = provide { Meddler(SWITCH, root.clone(), "folder p/dist/a.txt", false) } { build(["$root/p"]) }
+    assert result.contains("dist/a.txt:1:1: error: BD_BUILD_OUTPUT this file changed while")
+    assert (try std.sys.Fs.read_text("$root/p/dist/a.txt/mine.txt")).ok() == .Some("mine")
 }

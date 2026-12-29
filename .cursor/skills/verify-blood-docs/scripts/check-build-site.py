@@ -1,5 +1,5 @@
 """Drives the release binary through the cases of features/build-site.md. Runs in an empty folder."""
-import fcntl, os, random, shutil, signal, stat, subprocess, sys, time
+import fcntl, os, random, resource, shutil, signal, stat, subprocess, sys, time
 from pathlib import Path
 
 assert __debug__ and os.geteuid() != 0
@@ -34,6 +34,14 @@ def tree(folder):
             path = os.path.join(base, name)
             found[os.path.relpath(path, folder)] = os.readlink(path) if os.path.islink(path) else open(path, "rb").read()
     return found
+
+
+def clean(project):
+    """What a build of the same content leaves when it has no cache and no old site."""
+    shutil.rmtree("clean", ignore_errors=True)
+    shutil.copytree(f"{project}/docs", "clean/docs")
+    build(0, "clean")
+    return tree("clean/dist")
 
 
 # No configuration, the current folder, and ordinary permissions.
@@ -174,6 +182,107 @@ assert "another build" in build(1, "a")
 os.close(fd)
 build(0, "a")
 
+# Only what changed is written, and broken links are reported again although no page is compiled.
+cache = "a/.blood-docs/cache"
+site = tree("a/dist")
+assert " 0 files written, 4 unchanged, 0 removed" in build(0, "a")
+put("a/docs/next.md", "# Changed\n\nMore.\n")
+assert " 1 file written, 3 unchanged, 0 removed" in build(0, "a")
+assert tree("a/dist") == clean("a")
+put("a/docs/next.md", "# Changed\n\n## Gone\n")
+put("a/docs/index.md", "# Home\n\n[Next](next.md#gone) ![x](x.svg)\n")
+build(0, "a")
+put("a/docs/next.md", "# Changed\n")
+broken = build(1, "a")
+assert broken.startswith("a/docs/index.md:3:8: error: BD_SITE_BROKEN_ANCHOR ")
+assert build(1, "a") == broken
+put("a/docs/next.md", "# Changed\n\n## Gone\n")
+
+# A warning about a page that did not change names the file from where this command was started.
+put("w/docs/index.md", "# Home\n\n<b>raw</b>\n")
+put("w/blood-docs.toml", "[markdown]\nstrict_links = false\n")
+for args, cwd, start in [(["w"], ".", "w/"), ([], "w", ""), ([".."], "w/docs", "../"), ([os.path.abspath("w")], ".", os.path.abspath("w") + "/"), (["w", "--out", "w/other"], ".", "w/"), (["w"], ".", "w/")]:
+    for _ in range(2):
+        result = subprocess.run([EXE, "build", *args], cwd=cwd, capture_output=True, check=True, timeout=60)
+        assert result.stderr.decode().startswith(f"{start}docs/index.md:3:1: warning: BD_MD_RAW_HTML "), (args, result.stderr)
+
+# A cache that is old, damaged, or from another program never changes the result.
+build(0, "a")
+shutil.copytree(cache, "old-cache")
+site = tree("a/dist")
+for case in ["old", "missing", "no pack", "no state", "damaged pack", "damaged state", "foreign pack", "foreign state", "foreign file", "other program"]:
+    put("a/docs/next.md", f"# Changed\n\n## Gone\n\n{case}\n")
+    if case == "old":
+        build(0, "a")
+        put("a/docs/index.md", f"# Home {case}\n\n[Next](next.md#gone) ![x](x.svg)\n")
+        shutil.rmtree(cache)
+        shutil.copytree("old-cache", cache)
+    elif case == "missing":
+        shutil.rmtree("a/.blood-docs")
+    elif case.startswith("no "):
+        for name in os.listdir(cache):
+            if name.startswith("pages-" if case == "no pack" else "state"):
+                os.unlink(f"{cache}/{name}")
+    elif case.startswith("damaged"):
+        for name in os.listdir(cache):
+            if name.startswith("pages-" if case == "damaged pack" else "state"):
+                data = bytearray(open(f"{cache}/{name}", "rb").read())
+                for at in range(40, len(data), 97):
+                    data[at] ^= 1
+                put(f"{cache}/{name}", bytes(data))
+        put("a/docs/new.md", f"# New {case}\n")
+    elif case.startswith("foreign"):
+        names = [n for n in os.listdir(cache) if n.startswith({"foreign pack": "pages-", "foreign state": "state"}.get(case, "?"))] or ["notes"]
+        put(f"{cache}/{names[0]}", "my own file, longer than any mark")
+    elif case == "other program":
+        shutil.copy2(EXE, "copy")
+        subprocess.run([os.path.abspath("copy"), "build", "a"], check=True, stdout=subprocess.DEVNULL)
+    result = subprocess.run([EXE, "build", "a"], capture_output=True, timeout=60)
+    print(case, result, flush=True)
+    assert result.returncode == 0
+    # With somebody else's state it is not our folder, so it is left alone, with a warning.
+    assert (b"BD_BUILD_CACHE" in result.stderr) == (case == "foreign state")
+    assert tree("a/dist") == clean("a")
+    if case.startswith("foreign"):
+        assert tree(cache)[names[0]] == b"my own file, longer than any mark"
+        shutil.rmtree("a/.blood-docs")
+        build(0, "a")
+# A huge state is not read into memory.
+size = 512 << 20
+os.truncate(f"{cache}/state", size)
+limit = lambda: resource.setrlimit(resource.RLIMIT_AS, (size, size))
+result = subprocess.run([EXE, "build", "a"], capture_output=True, preexec_fn=limit, timeout=60)
+print("huge state", result, flush=True)
+assert result.returncode == 0 and not result.stderr and os.path.getsize(f"{cache}/state") < size
+assert tree("a/dist") == clean("a")
+
+# A cache folder that is a link to nowhere is not made.
+put("l/docs/index.md", "# Home\n")
+os.mkdir("l/.blood-docs")
+os.symlink(os.path.abspath("nowhere"), "l/.blood-docs/cache")
+assert "l/.blood-docs/cache:1:1: warning: BD_BUILD_CACHE this is a symbolic link to nowhere" in build(0, "l", warns=True)
+assert not os.path.exists("nowhere") and tree("l/dist") == clean("l")
+
+# An edit of the output is found right after the build that wrote the file and after one that read it,
+# also when the edit keeps the size and puts the time back. Without the cache it is still found.
+shutil.rmtree("a/.blood-docs", ignore_errors=True)
+page = "a/dist/next/index.html"
+for n in range(20):
+    put("a/docs/next.md", f"# Changed\n\n## Gone\n\nround {n}\n")
+    for _ in range(1 + n % 3):
+        build(0, "a")
+    ours, times = open(page, "rb").read(), os.stat(page)
+    with open(page, "r+b") as file:
+        file.write(ours.replace(b"round", b"mine!"))
+    if n % 2:
+        os.utime(page, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert "this file changed after Blood Docs wrote it" in build(1, "a")
+    shutil.rmtree("a/.blood-docs")
+    assert "this file changed after Blood Docs wrote it" in build(1, "a")
+    with open(page, "r+b") as file:
+        file.write(ours)
+assert " 0 files written, " in build(0, "a")
+
 # Builds that start together in a folder that does not exist yet: one of them always works.
 for n in range(10):
     children = [subprocess.Popen([EXE, "build", "a", "--out", f"new{n}/site"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for _ in range(3)]
@@ -197,7 +306,8 @@ def change():
             del pages[name]
             os.unlink(f"k/docs/{name}")
         else:
-            pages[name] = f"# Page {rng.randrange(1000)}\n\n" + "Some text. " * rng.randrange(200) + "\n"
+            title = rng.randrange(1000) if name not in pages or rng.random() < 0.1 else pages[name].split()[2]
+            pages[name] = f"# Page {title}\n\n" + "Some text. " * rng.randrange(200) + "\n"
             put(f"k/docs/{name}", pages[name])
 
 
@@ -226,8 +336,6 @@ for _ in range(40):
     if result.stderr:
         shutil.rmtree("k/dist/.blood-docs-stage")
         build(0, "k")
-    shutil.rmtree("clean", ignore_errors=True)
-    build(0, "k", "--out", "clean")
-    assert tree("k/dist") == tree("clean")
+    assert tree("k/dist") == clean("k")
 print(f"PASS {hit} of 40 builds were killed, {left} while writing")
 assert hit > 5

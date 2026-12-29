@@ -22,7 +22,7 @@ priv struct Wanted {
 /// Pages and assets by every name a link can use, for the whole site or below one scope's folders
 /// and route prefix. `guide.md` and `guide/index.md` are different files, and without clean URLs
 /// they are also different pages, so nothing here may merge them.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 priv struct Names {
     priv files: Map<str, u64>,
     /// Routes that follow from source paths. A folder's landing page is under [[landing_key]].
@@ -39,7 +39,8 @@ priv struct Names {
 @derive(Eq, Show)
 pub struct Lookup {
     priv all: Names,
-    /// Parallel to [[Site.scopes]].
+    /// Parallel to [[Site.scopes]]. Only settings are looked up here, so a plan that was read back
+    /// has none.
     priv scoped: Vec<Names>,
 }
 
@@ -161,14 +162,28 @@ priv fn below_prefix(route: str, prefix: str) -> str {
     if rest.is_empty() { "/" } else { rest }
 }
 
+/// Whether every path and route in the only scope is also the site-wide one.
+priv fn is_flat(site: Site) -> bool {
+    if site.scopes.len() != 1u64 || !site.prefixes[0u64].is_empty() { return false }
+    for page in site.pages {
+        if page.scoped_path.len() != page.source_path.len() { return false }
+    }
+    for asset in site.assets {
+        if asset.scoped_path.len() != asset.source_path.len() { return false }
+    }
+    true
+}
+
 pub fn Lookup.new(site: Site) -> Lookup {
     let found = Lookup { all: Names.new(), scoped: [Names.new() for _ in site.scopes] }
+    let flat = is_flat(site)
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
         found.all.add_source(site, page.source_path, i)
+        if page.address is .Some(address) { add_route(mut found.all.routes, address.route, i) }
+        if flat { continue }
         found.scoped[page.scope].add_source(site, page.scoped_path, i)
         if page.address is .Some(address) {
-            add_route(mut found.all.routes, address.route, i)
             add_route(mut found.scoped[page.scope].routes, below_prefix(address.route, site.prefixes[page.scope]), i)
         }
     }
@@ -179,8 +194,9 @@ pub fn Lookup.new(site: Site) -> Lookup {
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
         let .Some(address) = page.address else { continue }
-        let prefix = site.prefixes[page.scope]
         add_aliases(mut found.all.routes, address, address.route, i)
+        if flat { continue }
+        let prefix = site.prefixes[page.scope]
         add_aliases(mut found.scoped[page.scope].routes, address, below_prefix(address.route, prefix), i)
         let folders = page.source_path.len() - page.scoped_path.len()
         let folder = if folders == 0u64 { "" } else { file_route(page.source_path[0u64..folders - 1u64].clone()) }
@@ -204,8 +220,9 @@ pub fn Lookup.new(site: Site) -> Lookup {
     for i in 0u64..site.assets.len() {
         let asset = site.assets[i]
         found.all.assets.insert(file_route(asset.source_path), i)
-        found.scoped[asset.scope].assets.insert(file_route(asset.scoped_path), i)
+        if !flat { found.scoped[asset.scope].assets.insert(file_route(asset.scoped_path), i) }
     }
+    if flat { found.scoped[0u64] = found.all.clone() }
     for i in 0u64..site.assets.len() {
         let route = site.assets[i].address.route
         if !found.all.assets.contains(route) {

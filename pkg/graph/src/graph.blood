@@ -14,9 +14,9 @@ priv const CYCLE_KEY: u8 = 2u8
 priv const SCANNED_ANCHORS: u64 = 32u64
 
 /// Inputs shared by every page. A change to any of them recompiles the whole site.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct BuildEnv {
-    /// Digest of the compile options fingerprint.
+    /// Digest of the compile options, every field included.
     pub options: Digest,
     /// Digest of the site configuration, theme and templates included.
     pub config: Digest,
@@ -39,7 +39,7 @@ priv fn BuildEnv.digest(env: BuildEnv) -> Digest {
 }
 
 /// A link to a page of this site, named by the output file that serves it.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct PageLink {
     pub output: str,
     /// Heading ID, or empty for the page itself.
@@ -47,7 +47,7 @@ pub struct PageLink {
 }
 
 /// What compiling one page revealed.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct PageFacts {
     /// Output file path. It is also the page's identity as a link target.
     pub output: str,
@@ -212,6 +212,7 @@ pub struct Graph {
     priv moved: Vec<bool>,
     /// Render key of each committed output, or `Digest.none()` if its content is unknown.
     priv built: Vec<Option<Digest>>,
+    priv site: Digest,
     priv navigation: Digest,
     priv nav_stale: bool,
     priv built_navigation: Option<Digest>,
@@ -233,6 +234,7 @@ pub fn Graph.new(env: BuildEnv) -> Graph {
         owners: [],
         moved: [],
         built: [],
+        site: Digest.none(),
         navigation: Digest.none(),
         nav_stale: true,
         built_navigation: .None,
@@ -251,6 +253,16 @@ pub fn Graph.set_env(mut g: Graph, env: BuildEnv) {
     g.keys_stale = true
     for node in mut g.nodes {
         node.stale = true
+    }
+}
+
+/// Reports a digest of what pages show about the rest of the site, for a caller that plans the site
+/// itself. It counts as part of the navigation, so a change to it writes every page again without
+/// compiling any. A restored graph starts without one, so report it before every `plan_render`.
+pub fn Graph.set_site(mut g: Graph, site: Digest) {
+    if g.site != site {
+        g.site = site
+        g.nav_stale = true
     }
 }
 
@@ -683,7 +695,8 @@ priv fn refresh_navigation(mut g: Graph) {
         return
     }
     let buf = std.bytes.Bytes.with_capacity(128u64 * (g.nodes.len() + 1u64))
-    buf.push_bytes(b"bdocs.graph.navigation.v1\0")
+    buf.push_bytes(b"bdocs.graph.navigation.v2\0")
+    buf.push_bytes(g.site.bytes)
     for at in g.by_path {
         if g.nodes[at].facts is .Some(facts) && g.owners[facts.target] == at && !facts.hidden {
             push_text(mut buf, g.paths.keys_view()[at])

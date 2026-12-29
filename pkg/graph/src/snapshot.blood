@@ -1,17 +1,17 @@
 namespace bdocs.graph
 
 /// Changes whenever saved fields or key layouts change meaning.
-pub const SNAPSHOT_VERSION: u32 = 1u32
+pub const SNAPSHOT_VERSION: u32 = 2u32
 
 /// Page facts and the key they were compiled for.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct CompiledRecord {
     /// Final only after `plan_render`. Before that it can stand on a page that is not compiled yet.
     pub key: Digest,
     pub facts: PageFacts,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct FileRecord {
     pub path: str,
     pub source: Digest,
@@ -22,7 +22,7 @@ pub struct FileRecord {
     pub compiled: Option<CompiledRecord>,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct OutputRecord {
     pub output: str,
     pub key: Digest,
@@ -34,13 +34,15 @@ pub struct OutputRecord {
 /// a tag before each option, and 32 raw bytes for each digest. Write the file atomically with a
 /// checksum, twice per build: after `plan_render` but before the first output is written or deleted,
 /// and after `commit`. With only the second one, a crash leaves files that no snapshot knows about.
+/// One save after `commit` is enough for a caller that also saves a digest of each output, and before
+/// the next build renders every page whose output no longer has that digest.
 /// If the caller also saves compiled pages, those must be on disk before a snapshot that lists them.
 /// If the version or checksum does not match, delete the output directory and start from
 /// `Graph.new`, since the list of old outputs is lost.
 ///
 /// Files and outputs are sorted by path, so equal states encode to equal bytes. Keys are computed
 /// again on load. A record whose key no longer matches is compiled again.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Snapshot {
     pub version: u32,
     pub env: BuildEnv,

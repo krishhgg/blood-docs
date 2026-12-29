@@ -32,6 +32,14 @@ priv layer Faults(at: u64, stays_down: bool, can_swap: bool): std.sys.Fs needs {
         count_change(count, at, stays_down)?
         std.sys.Fs.rename(from, to)?
     }
+    fn write_at(fd: std.os.Fd, at_byte: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.write_at(fd, at_byte, bytes)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        count_change(count, at, stays_down)?
+        std.sys.Fs.rename_os(from, to)?
+    }
     fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         count_change(count, at, stays_down)?
         std.sys.Fs.link_os(from, to)?
@@ -96,7 +104,7 @@ priv fn build_all(args: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Clock, std
     let problems: Vec<bdocs.core.Diagnostic> = []
     let times = Timings {}
     let parsed = try { site_args(args.view_of())? } catch { err => return Said { result: err.message, warnings: "", state: .Unchanged } }
-    let built = try build_site(parsed, mut problems, mut times)
+    let built = try build_site(parsed, .Some("test"), mut problems, mut times)
     let warnings = std.text.join([format_problem(d) for d in problems if d.severity == .Warning], "\n")
     match move built {
         .Ok(_) => Said { result: "ok", warnings, state: .New },
@@ -473,7 +481,7 @@ test "any error stops the build before the output folder changes" {
         // A failed first build leaves no folder behind.
         put("/q/docs/index.md", "# Q")?
         let failed = 0u64
-        for at in 1u64..60u64 {
+        for at in 1u64..80u64 {
             if (provide { Faults(at, false, true) } { build(["/q", "--out", "/new/deep/out"]) }) == "ok" {
                 std.sys.Fs.remove_tree("/new")?
             } else {

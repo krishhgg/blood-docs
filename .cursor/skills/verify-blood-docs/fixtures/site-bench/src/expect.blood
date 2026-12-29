@@ -302,12 +302,9 @@ priv fn compiled_problem(corpus: Corpus, i: u64, page: bdocs.compiler.CompiledPa
 
     let ids = [id.clone() for (_, id, _) in headings]
     ids.sort()
-    let both = std.bytes.Bytes.new()
-    both.push_u64_le(source_hash)
-    both.push_u64_le(output_hash)
     let wanted = bdocs.site.PageSummary {
         source_path: page_path(i), title: corpus.titles[i].clone(), slug: matter.slug.clone(), sidebar_position: matter.sidebar_position,
-        heading_ids: ids, links: internal, fingerprint: bdocs.core.ContentHash { value: std.hash.fnv1a(both.view_of()) },
+        heading_ids: ids, links: internal,
         sidebar_label: .None, badge: .None, draft: false, hidden: false, blocker: .None,
     }
     if summary != wanted { return .Some("wrong summary") }

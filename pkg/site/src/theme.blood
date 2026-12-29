@@ -1,7 +1,7 @@
 namespace bdocs.site
 
 /// A generated file, ready to write below the output directory.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct OutputFile {
     pub path: str,
     pub contents: str,
