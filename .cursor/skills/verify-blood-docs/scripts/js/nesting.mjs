@@ -1,6 +1,6 @@
 // Nests every construct of the grammar inside every construct that can hold it, thousands deep, on
 // the main thread and on worker tasks. Each input must give `BD_JS_LIMIT`, never a crash. Chains
-// such as `a=a=a=` or `A|A|A|` do not nest, so for those only the end is missing.
+// such as `a=a=a=` or `A|A|A|` do not nest, so the depth limit does not count them.
 // Usage: node nesting.mjs <driver> [mode]        mode `mx` adds JSX, `tm` TypeScript, `tmx` both
 import { spawnSync } from 'node:child_process';
 
@@ -79,7 +79,18 @@ function write(path) {
   let n = 0;
   const [first] = path;
   const start = { list: '', body: '', member: 'class A{', params: 'function a(', binding: 'let[', child: 'a=<a>', type: 'a as ', operand: 'a as A|', tuple: 'a as [', members: 'a as {', signatures: 'interface A{', bound: 'a=<A,B ' }[first.from] ?? 'a=';
-  return start + path.map(s => s.open.replaceAll('@', () => n++)).join('');
+  return close(start + path.map(s => s.open.replaceAll('@', () => n++)).join(''));
+}
+
+const END = { '${': '}', '`': '`', '<': '>', '(': ')', '[': ']', '{': '}' };
+// Ends every bracket, so that only the depth is wrong. A `<` that nothing ends gets another error.
+function close(src) {
+  const ends = [];
+  for (const [t] of src.matchAll(/=>|\$\{|[`<>()[\]{}]/g)) {
+    if (t === ends.at(-1)) ends.pop();
+    else if (END[t]) ends.push(END[t]);
+  }
+  return `${src} ${ends.reverse().join('')}`;
 }
 
 const CHAIN = new Set(['a=', 'a||=', '[a]=', '{a}=', 'a?b:', 'if(a);else ', 'A|', 'A&', ',A ', 'A,']);
@@ -89,7 +100,7 @@ const GUESS = new Set(['a<', 'a<A,', 'new a<', '<A,B ', '<A,>(a:', 'async<A,B=',
 const isGuess = path => path.some(s => GUESS.has(s.open)) || (path.some(s => /^class.* extends $/.test(s.open)) && path.some(s => s.open.includes('a<A>')));
 // `A|keyof A|` is flat, but `keyof keyof` is not.
 const isChain = cycle => cycle.every((s, i) => CHAIN.has(s.open) || (s.open === 'keyof ' && cycle[(i + 1) % cycle.length].open !== 'keyof '));
-const answerTo = (path, cycle = path) => (isGuess(path) ? /^(!BD_JS_|\d+$)/ : isChain(cycle) ? /^!BD_JS_SYNTAX/ : /^!BD_JS_LIMIT/);
+const answerTo = (path, cycle = path) => (isGuess(path) ? /^(!BD_JS_|\d+$)/ : isChain(cycle) ? /^(!BD_JS_SYNTAX|\d+$)/ : /^!BD_JS_LIMIT/);
 
 const inputs = [];
 for (const a of steps) {

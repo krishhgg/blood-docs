@@ -120,8 +120,8 @@ priv struct Parser {
     /// Results of guesses that need not be made again.
     priv guessed: Map<GuessKey, u64>,
     priv remembers: bool,
-    /// Each `<` here is never closed, whatever is read. See `find_unclosed`.
-    priv unclosed: Set<u64>,
+    /// What `find_unclosed` knows about a `<`.
+    priv angles: Map<u64, Angle>,
     priv class_depth: u64 = 0u64,
     priv private_names: Vec<PrivateName> = [],
 }
@@ -388,7 +388,7 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         typescript: options.typescript,
         max_depth: options.limits.max_depth,
         guessed: Map.new(),
-        unclosed: Set.new(),
+        angles: Map.new(),
         remembers: options.remember_guesses,
     }
     match try parse_program(mut p) {

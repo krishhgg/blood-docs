@@ -342,11 +342,22 @@ test "the search for a missing `>` never takes a list that ends for one that doe
             let options = ParseOptions { typescript: true, jsx }
             assert show_both(src, options).contains("(Call (Instantiation c (TypeArgs ")
             let p = Parser {
-                src: src.clone(), nodes: [], module: true, jsx, typescript: true, max_depth: 512u64, guessed: Map.new(), unclosed: Set.new(), remembers: true,
+                src: src.clone(), nodes: [], module: true, jsx, typescript: true, max_depth: 512u64, guessed: Map.new(), angles: Map.new(), remembers: true,
             }
             find_unclosed(mut p, 2u64)
-            assert "$row: ${p.unclosed.contains(2u64)} ${p.unclosed.contains(8u64)}" == "$row: $finds false"
+            assert "$row: ${is_unclosed(p, 2u64)} ${is_unclosed(p, 8u64)}" == "$row: $finds false"
         }
+    }
+}
+
+test "searches from lists around each other read the text once" {
+    for tail in ["b", "b${">".repeat(300u64)}", "/"] {
+        let src = "${"a<".repeat(300u64)}$tail"
+        let p = Parser {
+            src: src.clone(), nodes: [], module: true, jsx: false, typescript: true, max_depth: 512u64, guessed: Map.new(), angles: Map.new(), remembers: true,
+        }
+        for i in 0u64..300u64 { find_unclosed(mut p, 599u64 - i * 2u64) }
+        assert p.rewound < 4u64 * src.len()
     }
 }
 

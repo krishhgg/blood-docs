@@ -125,7 +125,7 @@ priv fn parse_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
     if !at_angle(mut p) { fail expected(p, "`<`") }
     // An error inside also ends a guess that begins at any `<` still open around it. Remembering all
     // of them keeps flat code like `a < b, a < b, a < b` linear.
-    if p.unclosed.contains(start) { fail expected(p, "`>`") }
+    if is_unclosed(p, start) { fail expected(p, "`>`") }
     let key = guess_key(p, .TypeArgs, start)
     match try parse_type_args_inner(mut p, start) {
         .Ok(id) => id,
@@ -133,13 +133,27 @@ priv fn parse_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
             // `a < b, a < b` looks nested to the guess, but none of these `<` has its `>`.
             if error.message == TOO_DEEP {
                 find_unclosed(mut p, start)
-                if p.unclosed.contains(start) { fail expected(p, "`>`") }
+                if is_unclosed(p, start) { fail expected(p, "`>`") }
             }
             if error.code != "BD_JS_LIMIT" { remember(mut p, key, 0u64) }
             fail error
         },
     }
 }
+
+/// How a `<` ends.
+@derive(Copy)
+priv enum Angle {
+    /// By a `>`, before this offset.
+    Closed(u64),
+    /// By the end of what is around it, at this offset, so it opens no type arguments in any reading.
+    Unclosed(u64),
+    Unsure,
+}
+
+priv fn angle_at(p: Parser, at: u64) -> Option<Angle> { match try p.angles.get(at) { .Ok(found) => .Some(found), .Err(_) => .None } }
+
+priv fn is_unclosed(p: Parser, at: u64) -> bool { angle_at(p, at) is .Some(.Unclosed(_)) }
 
 /// Something `find_unclosed` is inside of.
 @derive(Copy)
@@ -162,7 +176,12 @@ priv enum Opened {
 /// where a `/` surely divides and a `<` surely compares or opens types, and gives up elsewhere, so it
 /// reads those tokens right too. It then has to meet the `>` first. A `>` that compares can only hide
 /// a missing one.
+///
+/// Lists around each other all ask, from the inside out. Each search jumps over what an earlier one
+/// has read, so together they read the text once.
 priv fn find_unclosed(mut p: Parser, start: u64) {
+    // Stays if the search gives up.
+    let _ = p.angles.insert(start, .Unsure)
     let open: Vec<Opened> = []
     let last = Token {}
     // Whether `/` after `last` divides, and whether the text of a template follows it.
@@ -191,6 +210,16 @@ priv fn find_unclosed(mut p: Parser, start: u64) {
         // After a type, a line break can end the statement.
         let continues = divides && !t.newline
         if is_spent(p) || !continues && (t.kind is .Slash | .SlashEq || p.jsx && t.kind == .Lt && at != start) { return }
+        if t.kind == .Lt && at != start && angle_at(p, t.start) is .Some(found) {
+            match found {
+                .Closed(end) => at = end,
+                .Unclosed(end) => at = end,
+                .Unsure => return,
+            }
+            divides = false
+            last = Token {}
+            continue
+        }
         at = t.end
         divides = t.kind is .Number | .String | .RBracket || t.kind == .Ident && t.word == .None
         match t.kind {
@@ -202,10 +231,13 @@ priv fn find_unclosed(mut p: Parser, start: u64) {
             },
             .LParen => open.push(if last.word is .If | .While | .For | .With | .Await { Opened.Head } else { Opened.Bracket }),
             .LBracket | .LBrace => open.push(.Bracket),
-            .Gt => if open[open.len() - 1u64] is .Angle(_) { open.truncate(open.len() - 1u64) },
+            .Gt => if open[open.len() - 1u64] is .Angle(angle) {
+                let _ = p.angles.insert(angle, .Closed(t.end))
+                open.truncate(open.len() - 1u64)
+            },
             .RParen | .RBracket | .RBrace | .Semicolon | .Eof => {
                 while !open.is_empty() && open[open.len() - 1u64] is .Angle(angle) {
-                    let _ = p.unclosed.insert(angle)
+                    let _ = p.angles.insert(angle, .Unclosed(t.start))
                     open.truncate(open.len() - 1u64)
                 }
                 if open.is_empty() || t.kind == .Eof { return }
