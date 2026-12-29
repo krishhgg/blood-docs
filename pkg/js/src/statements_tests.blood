@@ -11,6 +11,17 @@ test "classes and import expressions become trees" {
     }
 }
 
+test "else if chains of any length fit" {
+    assert show("if (a) b; else if (c) {} else if (d) ; else e")
+        == "(Program (If a (ExpressionStatement b) (If c (Block) (If d ; (ExpressionStatement e)))))"
+    let chain = "if (a) ; ${"else if (a) {} ".repeat(20000u64)}"
+    for end in ["", "else ;", "else { }"] {
+        assert parse("a.js", "$chain$end", ParseOptions {}).diagnostics.is_empty()
+    }
+    let nested = "if (a) { if (b) ; else if (c) ; else ".repeat(600u64)
+    assert parse("a.js", nested, ParseOptions {}).diagnostics[0u64].code == "BD_JS_LIMIT"
+}
+
 test "statements and module items become trees" {
     for (src, expected) in [
         ("var a, { b } = c; let d = 1; const [e] = f\n",

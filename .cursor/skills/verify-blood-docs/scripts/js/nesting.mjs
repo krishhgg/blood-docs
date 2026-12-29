@@ -1,5 +1,6 @@
 // Nests every construct of the grammar inside every construct that can hold it, thousands deep, on
-// the main thread and on worker tasks. Each input must give `BD_JS_LIMIT`, never a crash.
+// the main thread and on worker tasks. Each input must give `BD_JS_LIMIT`, never a crash. Chains
+// such as `a=a=a=` do not nest, so for those only the end is missing.
 // Usage: node nesting.mjs <driver> [mode]        mode `mx` adds JSX
 import { spawnSync } from 'node:child_process';
 
@@ -61,11 +62,14 @@ function write(path) {
   return start + path.map(s => s.open.replaceAll('@', () => n++)).join('');
 }
 
+const CHAIN = new Set(['a=', 'a||=', '[a]=', '{a}=', 'a?b:', 'if(a);else ']);
+const answerTo = path => (path.every(s => CHAIN.has(s.open)) ? '!BD_JS_SYNTAX' : '!BD_JS_LIMIT');
+
 const inputs = [];
 for (const a of steps) {
   for (const b of after[a.to]) {
     const cycle = b.to === a.from ? [a, b] : [a, b, ...way(b.to, a.from)];
-    inputs.push({ name: cycle.map(s => s.open).join(' '), src: write(Array(Math.ceil(DEEP / cycle.length)).fill(cycle).flat()) });
+    inputs.push({ name: cycle.map(s => s.open).join(' '), expected: answerTo(cycle), src: write(Array(Math.ceil(DEEP / cycle.length)).fill(cycle).flat()) });
   }
 }
 const pairs = inputs.length;
@@ -78,7 +82,7 @@ for (let i = 0; i < 2000; i++) {
     path.push(after[place][next(after[place].length)]);
     place = path.at(-1).to;
   }
-  inputs.push({ name: `random ${i}`, src: write(path) });
+  inputs.push({ name: `random ${i}`, expected: answerTo(path), src: write(path) });
 }
 
 function answers(batch) {
@@ -94,9 +98,9 @@ const wrong = {};
 for (let i = 0; i < inputs.length; i += 200) {
   const batch = inputs.slice(i, i + 200);
   answers(batch).forEach((answer, k) => {
-    if (!answer.startsWith('!BD_JS_LIMIT')) (wrong[answer.replace(/\d+:\d+/, '')] ??= []).push(`${batch[k].name}: ${answer} ${batch[k].src.slice(0, 100)}`);
+    if (!answer.startsWith(batch[k].expected)) (wrong[answer.replace(/\d+:\d+/, '')] ??= []).push(`${batch[k].name}: ${answer} ${batch[k].src.slice(0, 100)}`);
   });
 }
 for (const [kind, list] of Object.entries(wrong)) console.log(`FAIL ${list.length} times ${kind}\n  ${list.slice(0, 3).join('\n  ')}`);
-console.log(`${steps.length} constructs, ${pairs} pairs and ${inputs.length - pairs} random mixes, each ${DEEP} deep: ${Object.values(wrong).flat().length} without a limit`);
+console.log(`${steps.length} constructs, ${pairs} pairs and ${inputs.length - pairs} random mixes, each ${DEEP} deep: ${Object.values(wrong).flat().length} wrong`);
 if (Object.keys(wrong).length) process.exitCode = 1;
