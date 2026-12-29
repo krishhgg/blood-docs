@@ -278,6 +278,24 @@ components:
     ]
 }
 
+test "fields beside every reference on the way are checked" {
+    // Nothing else reads the parts, so only the way through them can find their mistakes.
+    let r = load_rest("3.1.0", """
+components:
+  responses:
+    A: {$$ref: '#/x-parts/Bare'}
+    B: {description: b}
+x-parts:
+  Bare: {$$ref: '#/x-parts/One'}
+  One: {$$ref: '#/x-parts/Two', x-one: 1}
+  Two: {$$ref: '#/components/responses/B', x-two: 2}
+""")
+    assert shown(r) == [
+        "warning BD_OAS_REF_SIBLING 10:32 `x-one` beside `$$ref` is ignored here",
+        "warning BD_OAS_REF_SIBLING 11:43 `x-two` beside `$$ref` is ignored here",
+    ]
+}
+
 test "a list of types cannot be empty" {
     let r = load_schemas("\"A\":{\"type\":[]},\"B\":{\"type\":[\"string\"]}")
     assert codes(r) == ["BD_OAS_VALUE"]
