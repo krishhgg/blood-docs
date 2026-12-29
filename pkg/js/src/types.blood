@@ -26,30 +26,30 @@ priv struct Checkpoint {
 
 /// What a guess looked for. Its result is remembered, because nested guesses would otherwise double
 /// the work at each level.
-@derive(Copy)
+@derive(Copy, Eq, Hash)
 priv enum Guess { Return, GenericArrow, TypeArgs, Constraint, Function }
 
-/// The whole setting of a guess at `at`: its kind and all that its result can depend on.
+/// A guess and everything that its result can depend on, so that it counts nowhere else.
 ///
-/// These fields are left out: `labels_from`, because a statement inside a guess stands in a function
-/// that sets its own; `pending`, which every guess clears or only adds to; `depth`, because code
-/// that is too deep is refused in the end; and `returns`, which the first expression inside consumes.
-priv fn guess_key(p: Parser, guess: Guess, at: u64) -> u64 {
-    let key = at * 8u64 + match guess { .Return => 0u64, .GenericArrow => 1u64, .TypeArgs => 2u64, .Constraint => 3u64, .Function => 4u64 }
-    let c = p.ctx
-    for bit in [
-        c.strict, c.in_function, c.generator, c.is_async, c.await_expression, c.new_target, c.super_property, c.super_call,
-        c.no_arguments, c.static_block, c.no_in, c.using_allowed, p.no_conditional, p.class_depth > 0u64,
-    ] {
-        key = key * 2u64 + if bit { 1u64 } else { 0u64 }
-    }
-    key
+/// Left out are `pending`, which every guess clears or only adds to, `depth`, because code that is too
+/// deep is refused in the end, and `returns`, which the first expression inside consumes.
+@derive(Copy, Eq, Hash)
+priv struct GuessKey {
+    priv guess: Guess,
+    priv at: u64,
+    priv ctx: Context,
+    priv no_conditional: bool,
+    priv class_depth: u64,
+}
+
+priv fn guess_key(p: Parser, guess: Guess, at: u64) -> GuessKey {
+    GuessKey { guess, at, ctx: p.ctx, no_conditional: p.no_conditional, class_depth: p.class_depth }
 }
 
 /// The result is 0 where the guess failed.
-priv fn remember(mut p: Parser, key: u64, result: u64) { let _ = p.guessed.insert(key, result) }
+priv fn remember(mut p: Parser, key: GuessKey, result: u64) { let _ = p.guessed.insert(key, result) }
 
-priv fn recall(p: Parser, key: u64) -> Option<u64> {
+priv fn recall(p: Parser, key: GuessKey) -> Option<u64> {
     if !p.remembers { return .None }
     match try p.guessed.get(key) { .Ok(result) => .Some(result), .Err(_) => .None }
 }
@@ -716,6 +716,9 @@ priv fn parse_signature(mut p: Parser, kind: NodeKind, start: u64, move list: Ch
 // Types inside expressions.
 
 /// Reads `<T>` after an expression, or returns 0 where the `<` compares or shifts.
+///
+/// TypeScript also takes a list with errors in it, and then refuses `a < (b > (c))`. That is ordinary
+/// JavaScript, so an error means a comparison here.
 priv fn try_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
     let at = p.token.start
     let key = guess_key(p, .TypeArgs, at)

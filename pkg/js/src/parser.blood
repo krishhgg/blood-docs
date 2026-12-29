@@ -31,7 +31,7 @@ pub struct ParseResult {
 priv const NO_POS: u64 = 18_446_744_073_709_551_615u64
 
 /// Grammar parameters and early-error state that a function or class changes for its own code.
-@derive(Copy)
+@derive(Copy, Eq, Hash)
 priv struct Context {
     priv strict: bool = false,
     priv in_function: bool = false,
@@ -116,8 +116,8 @@ priv struct Parser {
     priv no_conditional: bool = false,
     /// How far failed guesses have gone back in total.
     priv rewound: u64 = 0u64,
-    /// Results of guesses that need not be made again, under the keys that `guess_key` writes.
-    priv guessed: Map<u64, u64>,
+    /// Results of guesses that need not be made again.
+    priv guessed: Map<GuessKey, u64>,
     priv remembers: bool,
     /// Labels from `label_run_from` on all belong to the statement at `label_run_end`.
     priv label_run_from: u64 = 0u64,
