@@ -1,6 +1,6 @@
 // Feeds bdocs.js deeply nested and very long input. Every case must finish, and doubling a long
-// input must not take much more than twice the time.
-// Usage: node hostile.mjs <driver>
+// input must not take much more than twice the time and memory.
+// Usage: node hostile.mjs <driver>        needs GNU time at /usr/bin/time
 import { spawnSync } from 'node:child_process';
 
 const binary = process.argv[2];
@@ -9,15 +9,18 @@ const NESTED = {
   arrow: ['a => ', '1', ''], asyncArrow: ['async (a) => ', '1', ''], arrowDefault: ['(a = ', '1', ') => 1'],
   functionBody: ['(function () {', '', '})'], method: ['({ m() {', '', '} })'], block: ['{', '', '}'],
   unary: ['- ', '1', ''], typeof: ['typeof ', '1', ''], update: ['++a[', '0', ']'], power: ['a ** ', '1', ''],
-  assign: ['a = ', '1', ''], conditional: ['a ? b : ', '1', ''], consequent: ['a ? ', '1', ' : b'],
+  assign: ['[a = ', '1', ']'], conditional: ['[a ? b : ', '1', ']'], consequent: ['a ? ', '1', ' : b'],
   call: ['f(', '', ')'], asyncCall: ['async(', '', ')'], index: ['a[', '0', ']'], template: ['`${', '1', '}`'],
   new: ['new ', 'A', ''], await: ['await ', '1', ''], class: ['(class { x = ', '1', '})'],
   heritage: ['(class extends ', 'A', ' {})'], heritageOnly: ['(class extends ', '', ''], staticBlock: ['class A { static {', '', '} }'],
-  if: ['if (a) ', ';', ''], elseIf: ['if (a) ; else ', ';', ''], for: ['for (;;) ', ';', ''], while: ['while (a) ', ';', ''],
+  if: ['if (a) ', ';', ''], else: ['if (a) ; else {', '', '}'], for: ['for (;;) ', ';', ''], while: ['while (a) ', ';', ''],
   do: ['do ', ';', ' while (a)'], label: ['', '', ''], switch: ['switch (a) { default: ', '', '}'],
   try: ['try {', '', '} finally {}'], spread: ['[...', 'a', ']'], computed: ['({[', 'a', ']: 1})'], opens: ['([{a:', '', ''],
+  jsx: ['<a>', '', '</a>'], jsxFragment: ['<>', '', '</>'], jsxAttribute: ['<a b={', '1', '}/>'], jsxChild: ['<a>{', '1', '}</a>'],
+  jsxValue: ['<a b=', '<c/>', '/>'], jsxOpens: ['<a b={(', '', ''],
 };
 const LONG = {
+  elseIf: n => 'if(a);else '.repeat(n) + ';', conditionals: n => 'a ? b : '.repeat(n) + '1', assignments: n => 'a = '.repeat(n) + '1',
   statements: n => 'a = b + 1;\n'.repeat(n), binary: n => 'a + '.repeat(n) + '1', members: n => 'a' + '.b'.repeat(n * 2),
   calls: n => 'a' + '(1)'.repeat(n), optional: n => 'a' + '?.b'.repeat(n), sequence: n => 'a, '.repeat(n) + 'a',
   array: n => `[${'1,'.repeat(n)}]`, params: n => `(${Array.from({ length: n }, (_, i) => `a${i}`)}) => 1`,
@@ -30,16 +33,21 @@ const LONG = {
   privateUses: n => `class Z { #a; x = ${'class { x = '.repeat(100)}[${'this.#a,'.repeat(n)}]${'}'.repeat(100)} }`,
   attributes: n => `import "a" with { ${Array.from({ length: n }, (_, i) => `a${i}: "b"`)} }`,
   slashes: n => 'a\n' + '/a'.repeat(n), parens: n => '() '.repeat(n), async: n => 'async '.repeat(n), lets: n => 'let\n'.repeat(n),
+  jsxSiblings: n => `<>${'<a/>b'.repeat(n)}</>`, jsxText: n => `<a>${'b\n'.repeat(n * 2)}</a>`, jsxAttributes: n => `<a ${'b="c" '.repeat(n)}/>`,
+  jsxMember: n => `<a${'.b'.repeat(n)}></a${'.b'.repeat(n)}>`, jsxUnclosed: n => `<a>${'<b/>{}'.repeat(n)}`,
   exports: n => `export { ${'a as b, '.repeat(n)} } from "a"`, classMembers: n => `class A { ${'a(){}b;'.repeat(n)} }`,
 };
+
+// JSX cases need the JSX grammar. Everything else runs without it.
+const modeOf = name => (name.startsWith('jsx') ? 'mx' : 'm');
 
 function parse(mode, src, extra = []) {
   const input = Buffer.from(`${mode} ${Buffer.byteLength(src)}\n${src}\n`);
   const start = process.hrtime.bigint();
-  const r = spawnSync(binary, ['quiet', ...extra], { input, maxBuffer: 2 ** 28, timeout: 60_000 });
+  const r = spawnSync('/usr/bin/time', ['-f', '%M', binary, 'quiet', ...extra], { input, maxBuffer: 2 ** 28, timeout: 60_000 });
   const ms = Number(process.hrtime.bigint() - start) / 1e6;
   if (r.status !== 0) throw new Error(`driver died: ${r.status ?? r.signal}`);
-  return { ms, answer: r.stdout.toString().trim().slice(0, 100) };
+  return { ms, mib: Number(r.stderr.toString().trim().split('\n').at(-1)) / 1024, answer: r.stdout.toString().trim().slice(0, 100) };
 }
 
 let failed = 0;
@@ -49,7 +57,7 @@ for (const [name, [open, middle, close]] of Object.entries(NESTED)) {
   const accepted = [];
   for (const depth of [10, 100, 250, 1000, 100_000]) {
     const parts = name === 'label' ? [Array.from({ length: depth }, (_, i) => `a${i}: `).join(''), ';', ''] : [open.repeat(depth), middle, close.repeat(depth)];
-    const { answer } = parse('m', parts.join(''), ['pool']);
+    const { answer } = parse(modeOf(name), parts.join(''), ['pool']);
     if (!answer.startsWith('!')) accepted.push(depth);
     if (depth === 100_000 && !answer.startsWith('!')) fail(`${name}: accepted ${depth} levels`);
     if (depth === 100_000 && !answer.startsWith('!BD_JS_LIMIT')) fail(`${name}: ${answer}`);
@@ -58,12 +66,15 @@ for (const [name, [open, middle, close]] of Object.entries(NESTED)) {
 }
 for (const [name, make] of Object.entries(LONG)) {
   const size = 160_000;
-  const best = n => Math.min(...[0, 1, 2].map(() => parse('m', make(n)).ms));
+  const best = n => Math.min(...[0, 1, 2].map(() => parse(modeOf(name), make(n)).ms));
   const [one, two] = [best(size), best(size * 2)];
-  const { answer } = parse('m', make(size));
-  if (/LIMIT.*bytes?/.test(parse('m', make(size * 2)).answer)) fail(`${name}: input is over the byte limit`);
+  const { answer, mib } = parse(modeOf(name), make(size));
+  const twice = parse(modeOf(name), make(size * 2));
+  // Only labels nest here.
+  if (name !== 'labels' && twice.answer.startsWith('!BD_JS_LIMIT')) fail(`${name}: ${twice.answer}`);
   const ratio = two / one;
-  console.log(`long ${name}: ${one.toFixed(0)} ms, ${two.toFixed(0)} ms, x${ratio.toFixed(2)} ${answer}`);
+  console.log(`long ${name}: ${one.toFixed(0)} ms, ${two.toFixed(0)} ms, x${ratio.toFixed(2)}, ${twice.mib.toFixed(0)} MiB ${answer}`);
   if (ratio > 3 && two > 200) fail(`${name}: doubling the input took ${ratio.toFixed(2)} times as long`);
+  if (!(twice.mib < 64 || twice.mib < 3 * mib)) fail(`${name}: doubling the input took ${mib.toFixed(0)} MiB to ${twice.mib.toFixed(0)} MiB`);
 }
 if (failed) process.exitCode = 1;

@@ -66,40 +66,69 @@ priv fn refuse_object_error(p: Parser) fails { SyntaxError } {
     }
 }
 
+/// An assignment or conditional whose last operand is still to come.
+@derive(Copy)
+priv struct Tail {
+    priv start: u64,
+    priv op: TokenKind,
+    priv operands: Children,
+}
+
 /// Parses an assignment expression that a surrounding literal may still turn into a pattern.
 /// Errors that would then be fine stay in `pending.object_error`.
+///
+/// `a = b = c` and `a ? b : c ? d : e` end in another such expression. The loop reads those without
+/// nesting, so generated chains of any length fit.
 priv fn parse_maybe_pattern(mut p: Parser) -> u64 fails { SyntaxError } {
     enter(mut p)?
-    let start = p.token.start
-    let id = if at_word(p, .Yield) && p.ctx.generator {
-        parse_yield(mut p)?
-    } else {
-        let before = p.pending.object_error
+    let before = p.pending.object_error
+    let tails: Vec<Tail> = []
+    let id = 0u64
+    loop {
+        let start = p.token.start
         p.pending.object_error = NO_POS
-        p.arrow_at = start
-        let left = parse_conditional(mut p)?
-        let kind = p.nodes[left].kind
-        if !(kind is .Object | .Array) { refuse_object_error(p)? }
-        if kind != .Arrow { join_operator(mut p) }
-        let op = p.token.kind
-        let result = left
-        if kind != .Arrow && is_assignment(op) {
-            if op == .Eq && !is_call_target(p, left) {
-                to_pattern(mut p, left, false)?
-                p.pending.object_error = NO_POS
-            } else {
-                refuse_object_error(p)?
-                if op is .AmpAmpEq | .PipePipeEq | .QuestionQuestionEq || !is_call_target(p, left) { check_simple_target(p, left)? }
-            }
-            advance(mut p)?
-            let list = Children {}
-            add(mut p, mut list, left)
-            add(mut p, mut list, parse_assign(mut p)?)
-            result = finish_op(mut p, .Assign, op, start, list, 0u16)
+        if at_word(p, .Yield) && p.ctx.generator {
+            id = parse_yield(mut p)?
+            break
         }
-        if before != NO_POS { p.pending.object_error = before }
-        result
+        p.arrow_at = start
+        id = parse_binary(mut p, 0u64)?
+        let kind = p.nodes[id].kind
+        if !(kind is .Object | .Array) { refuse_object_error(p)? }
+        if kind == .Arrow { break }
+        join_operator(mut p)
+        let op = p.token.kind
+        if op != .Question && !is_assignment(op) { break }
+        let operands = Children {}
+        add(mut p, mut operands, id)
+        if op == .Eq && !is_call_target(p, id) {
+            to_pattern(mut p, id, false)?
+            p.pending.object_error = NO_POS
+        } else {
+            refuse_object_error(p)?
+            if op != .Question && (op is .AmpAmpEq | .PipePipeEq | .QuestionQuestionEq || !is_call_target(p, id)) { check_simple_target(p, id)? }
+        }
+        advance(mut p)?
+        if op == .Question {
+            let no_in = allow_in(mut p)
+            add(mut p, mut operands, parse_assign(mut p)?)
+            p.ctx.no_in = no_in
+            expect(mut p, .Colon, ":")?
+        }
+        tails.push(Tail { start, op, operands })
     }
+    // Only a whole literal can become a pattern, not the last operand of something else.
+    if !tails.is_empty() { refuse_object_error(p)? }
+    while (try tails.pop()) is .Ok(tail) {
+        let operands = tail.operands
+        add(mut p, mut operands, id)
+        id = if tail.op == .Question {
+            finish(mut p, .Conditional, tail.start, operands, 0u16)
+        } else {
+            finish_op(mut p, .Assign, tail.op, tail.start, operands, 0u16)
+        }
+    }
+    if before != NO_POS { p.pending.object_error = before }
     p.depth -= 1u64
     id
 }
@@ -118,22 +147,6 @@ priv fn parse_yield(mut p: Parser) -> u64 fails { SyntaxError } {
         add(mut p, mut list, parse_assign(mut p)?)
     }
     finish(mut p, .Yield, start, list, flags)
-}
-
-priv fn parse_conditional(mut p: Parser) -> u64 fails { SyntaxError } {
-    let start = p.token.start
-    let condition = parse_binary(mut p, 0u64)?
-    if p.token.kind != .Question || p.nodes[condition].kind == .Arrow { return condition }
-    refuse_object_error(p)?
-    advance(mut p)?
-    let list = Children {}
-    add(mut p, mut list, condition)
-    let no_in = allow_in(mut p)
-    add(mut p, mut list, parse_assign(mut p)?)
-    p.ctx.no_in = no_in
-    expect(mut p, .Colon, ":")?
-    add(mut p, mut list, parse_assign(mut p)?)
-    finish(mut p, .Conditional, start, list, 0u16)
 }
 
 /// Parses operators that bind tighter than `floor`.
@@ -447,6 +460,12 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
         .LBracket => parse_array(mut p)?,
         .LBrace => parse_object(mut p)?,
         .Backtick => parse_template(mut p, false)?,
+        .Lt if p.jsx => {
+            let id = parse_jsx(mut p)?
+            advance(mut p)?
+            if p.token.kind == .Lt { fail syntax_error(p.token.start, "Wrap neighboring JSX elements in a parent or `<>`") }
+            id
+        },
         .Slash | .SlashEq => {
             p.token.end = regex_end(p.src, t.start)?
             leaf(mut p, .Regex)?
@@ -469,7 +488,6 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
 }
 
 /// Reads a string or number. Every place that takes one comes through here.
-/// A string or number.
 priv fn parse_literal(mut p: Parser) -> u64 fails { SyntaxError } {
     if p.token.octal && p.ctx.strict { fail syntax_error(p.token.start, "Strict code does not allow octal escapes or numbers") }
     leaf(mut p, match p.token.kind { .Number => .Number, .BigInt => .BigInt, _ => .String })?
