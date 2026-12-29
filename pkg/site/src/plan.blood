@@ -8,6 +8,7 @@ priv struct ScopeShell {
     /// From the end of the page's own metadata to the start of the sidebar's entries.
     priv masthead: str,
     priv footer: str,
+    priv has_sidebar: bool,
     priv sidebar: Sidebar,
 }
 

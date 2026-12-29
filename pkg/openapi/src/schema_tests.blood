@@ -1,0 +1,390 @@
+namespace bdocs.openapi
+
+priv fn wrap(version: str, rest: str) -> str {
+    "{\"openapi\":\"$version\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{}$rest}"
+}
+
+priv fn load_text(text: str) -> LoadResult {
+    load("api.json", text, format_of("", text), { _ => .None })
+}
+
+/// Loads a 3.1 document from the given `components/schemas` members.
+priv fn load_schemas(members: str) -> LoadResult {
+    load_text(wrap("3.1.0", ",\"components\":{\"schemas\":{$members}}"))
+}
+
+priv fn codes(r: LoadResult) -> Vec<str> { [d.code.clone() for d in r.diagnostics] }
+
+priv fn spec_of(r: LoadResult) -> ApiSpec fails { NotFound } {
+    let .Some(spec) = r.spec else { fail NotFound {} }
+    spec.clone()
+}
+
+priv fn named(spec: ApiSpec, name: str) -> SchemaId fails { NotFound } {
+    for s in spec.components.schemas {
+        if s.name.eq(name) { return s.schema }
+    }
+    fail NotFound {}
+}
+
+test "a schema that contains itself is a repeated ID" {
+    let r = load_schemas("\"Node\":{\"properties\":{\"next\":{\"$$ref\":\"#/components/schemas/Node\"},\"all\":{\"items\":{\"$$ref\":\"#/components/schemas/Node\"}}}}")
+    let spec = spec_of(r)?
+    let node = named(spec, "Node")?
+    assert r.diagnostics.is_empty()
+    assert spec.schemas.len() == 2
+    assert spec.schema(node).properties[0].schema == node
+    assert spec.schema(spec.schema(node).properties[1].schema).items == .Some(node)
+    assert spec.schema(node).name == .Some("Node")
+}
+
+test "a three-schema cycle closes on the first ID" {
+    let r = load_schemas("\"A\":{\"properties\":{\"b\":{\"$$ref\":\"#/components/schemas/B\"}}},\"B\":{\"items\":{\"$$ref\":\"#/components/schemas/C\"}},\"C\":{\"allOf\":[{\"$$ref\":\"#/components/schemas/A\"}]}")
+    let spec = spec_of(r)?
+    let a = named(spec, "A")?
+    let b = spec.schema(a).properties[0].schema
+    let .Some(c) = spec.schema(b).items else { fail NotFound {} }
+    assert r.diagnostics.is_empty()
+    assert b == named(spec, "B")? && c == named(spec, "C")?
+    assert spec.schema(c).all_of == [a]
+}
+
+test "references that only lead to each other are cut and reported" {
+    let bare = load_schemas("\"A\":{\"$$ref\":\"#/components/schemas/B\"},\"B\":{\"$$ref\":\"#/components/schemas/A\"}")
+    assert codes(bare) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_CYCLE"]
+    let bare_spec = spec_of(bare)?
+    assert named(bare_spec, "A")? == named(bare_spec, "B")?
+    assert bare_spec.schema(named(bare_spec, "A")?).unresolved.is_some()
+    // With other keywords beside them each schema exists, so the loop is in `reference`.
+    let beside = load_schemas("\"A\":{\"$$ref\":\"#/components/schemas/B\",\"title\":\"a\"},\"B\":{\"$$ref\":\"#/components/schemas/A\",\"title\":\"b\"}")
+    assert codes(beside) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_CYCLE"]
+    let spec = spec_of(beside)?
+    for name in ["A", "B"] {
+        let schema = spec.schema(named(spec, name)?)
+        assert schema.reference.is_none() && schema.unresolved.is_some()
+    }
+}
+
+test "keywords beside a reference count in 3.1 and are reported in 3.0" {
+    let members = "\"Pet\":{\"type\":\"object\"},\"Mine\":{\"$$ref\":\"#/components/schemas/Pet\",\"description\":\"d\",\"deprecated\":true}"
+    let new = load_schemas(members)
+    let spec = spec_of(new)?
+    let mine = named(spec, "Mine")?
+    assert new.diagnostics.is_empty()
+    assert spec.schema(mine).reference == .Some(named(spec, "Pet")?)
+    assert spec.schema(mine).description == .Some("d") && spec.schema(mine).deprecated
+    let old = load_text(wrap("3.0.3", ",\"components\":{\"schemas\":{$members}}"))
+    assert codes(old) == ["BD_OAS_REF_SIBLING", "BD_OAS_REF_SIBLING"]
+    let old_spec = spec_of(old)?
+    assert named(old_spec, "Mine")? == named(old_spec, "Pet")?
+}
+
+test "pointer escapes reach path items and odd names" {
+    let r = load_schemas("\"a/b~c\":{\"type\":\"string\"},\"~1\":{\"type\":\"integer\"},\"R\":{\"anyOf\":[{\"$$ref\":\"#/components/schemas/a~1b~0c\"},{\"$$ref\":\"#/components/schemas/~01\"},{\"$$ref\":\"#/components/schemas/%7E1\"}]}")
+    let spec = spec_of(r)?
+    let any = spec.schema(named(spec, "R")?).any_of.clone()
+    assert any[0] == named(spec, "a/b~c")?
+    assert any[1] == named(spec, "~1")?
+    // `%7E1` decodes to `~1`, which names the key `/`.
+    assert codes(r) == ["BD_OAS_REF_MISSING"]
+}
+
+test "3.0 and 3.1 spellings give the same schema" {
+    let old = load_text(wrap("3.0.3", ",\"components\":{\"schemas\":{\"A\":{\"type\":\"number\",\"nullable\":true,\"minimum\":1.50,\"exclusiveMinimum\":true,\"example\":2}}}"))
+    let new = load_schemas("\"A\":{\"type\":[\"number\",\"null\"],\"exclusiveMinimum\":1.50,\"examples\":[2]}")
+    assert old.diagnostics.is_empty() && new.diagnostics.is_empty()
+    assert spec_of(old)?.schemas == spec_of(new)?.schemas
+}
+
+test "`nullable` without `type` is kept but adds nothing" {
+    let r = load_text(wrap("3.0.3", ",\"components\":{\"schemas\":{\"A\":{\"nullable\":true}}}"))
+    let a = spec_of(r)?.schemas[0]
+    assert a.types.is_empty() && a.extras == [Extra { name: "nullable", json: "true" }]
+    assert codes(r) == ["BD_OAS_VALUE"]
+}
+
+test "a reference that is not a string is an error in every version" {
+    for version in ["3.0.3", "3.1.0"] {
+        for (value, got) in [("123", "a number"), ("true", "a boolean"), ("null", "null"), ("{}", "an object")] {
+            for beside in ["", ",\"type\":\"string\""] {
+                let r = load_text(wrap(version, ",\"components\":{\"schemas\":{\"Bad\":{\"$$ref\":$value$beside}}}"))
+                assert ["${d.code} ${d.message}" for d in r.diagnostics] == ["BD_OAS_TYPE `$$ref` must be a string, not $got"]
+                let spec = spec_of(r)?
+                assert spec.schema(named(spec, "Bad")?).unresolved.is_some()
+            }
+        }
+    }
+}
+
+test "a target is named by its own key, not by an alias or a neighbor" {
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"Bare\":{\"$$ref\":\"c.json#/$$defs/Owner\"},\"Beside\":{\"$$ref\":\"c.json#/$$defs/Other\",\"title\":\"t\"},\"First\":{\"$$ref\":\"d.json\"},\"Again\":{\"$$ref\":\"#/components/schemas/First\"}}}")
+    let r = load("api.json", text, .Json, { p =>
+        .Some(if p == "c.json" { "{\"$$defs\":{\"Owner\":{},\"Other\":{}}}" } else { "{}" })
+    })
+    let spec = spec_of(r)?
+    assert spec.schema(named(spec, "Bare")?).name == .Some("Owner")
+    let beside = spec.schema(named(spec, "Beside")?)
+    let .Some(other) = beside.reference else { fail NotFound {} }
+    assert beside.name == .Some("Beside") && spec.schema(other).name == .Some("Other")
+    assert named(spec, "First")? == named(spec, "Again")?
+    assert spec.schema(named(spec, "First")?).name.is_none()
+}
+
+test "a discriminator maps names and files, and a misspelled name is not a file" {
+    let mapping = "\"cat\":\"Cat\",\"local\":\"#/components/schemas/Cat\",\"dog\":\"dog.json\",\"cow\":\"./cow\",\"typo\":\"Catt\""
+    let members = "\"Pet\":{\"discriminator\":{\"propertyName\":\"kind\",\"mapping\":{$mapping},\"x-a\":1}},\"Cat\":{},\"Bad\":{\"discriminator\":{\"propertyName\":\"\"}}"
+    let asked: Vec<str> = []
+    let r = load("api/a.json", wrap("3.1.0", ",\"components\":{\"schemas\":{$members}}"), .Json, { p =>
+        asked.push(p.clone())
+        .Some("{}")
+    })
+    let spec = spec_of(r)?
+    let .Some(d) = spec.schema(named(spec, "Pet")?).discriminator else { fail NotFound {} }
+    assert d.property == "kind" && d.extras.len() == 1
+    assert [m.value.clone() for m in d.mapping] == ["cat", "local", "dog", "cow"]
+    let cat = named(spec, "Cat")?
+    assert d.mapping[0].schema == cat && d.mapping[1].schema == cat
+    assert asked == ["api/dog.json", "api/cow"] && r.dependencies.len() == 3
+    assert ["${d.code} ${d.message}" for d in r.diagnostics] == [
+        "BD_OAS_REF_MISSING `Catt` is not a schema in `components/schemas`",
+        "BD_OAS_VALUE `propertyName` cannot be empty",
+    ]
+}
+
+test "counts accept every spelling of a whole number" {
+    for (text, value) in [
+        ("5", 5u64), ("5.00", 5), ("1e2", 100), ("1E+2", 100), ("1.50e1", 15), ("1200e-2", 12), ("0.0e9", 0),
+        ("-0", 0), ("0e99999999999999999999", 0), ("18446744073709551615", std.u64.MAX), ("0.0000000000000000000000001e25", 1),
+    ] {
+        assert whole_number(text) == .Some(value)
+    }
+    for text in ["-1", "1.5", "5e-1", "1e-9223372036854775808", "1e20", "1e99999999999999999999", "18446744073709551616"] {
+        assert whole_number(text).is_none()
+    }
+    let r = load_schemas("\"A\":{\"minLength\":5.00,\"maxLength\":1e2,\"minItems\":1.5,\"multipleOf\":0.01},\"B\":{\"multipleOf\":0.0},\"C\":{\"multipleOf\":-2}")
+    let spec = spec_of(r)?
+    assert spec.schemas[0].bounds == Bounds { min_length: .Some(5), max_length: .Some(100), multiple_of: .Some("0.01") }
+    assert spec.schemas[1].bounds == Bounds {} && spec.schemas[2].bounds == Bounds {}
+    assert codes(r) == ["BD_OAS_VALUE", "BD_OAS_VALUE", "BD_OAS_VALUE"]
+}
+
+test "fields 3.1 added are unknown in 3.0, and a license has one source" {
+    let info = "\"info\":{\"title\":\"T\",\"version\":\"1\",\"summary\":\"s\",\"license\":{\"name\":\"MIT\",\"identifier\":\"MIT\",\"url\":\"https://example.com\"}}"
+    let old = load_text("{\"openapi\":\"3.0.4\",$info,\"paths\":{}}")
+    let new = load_text("{\"openapi\":\"3.1.1\",$info,\"paths\":{}}")
+    let left = [d.message.clone() for d in old.diagnostics if d.code == "BD_OAS_UNKNOWN_FIELD"]
+    assert left == [
+        "`summary` is not a field OpenAPI defines here; it is kept as JSON",
+        "`identifier` is not a field OpenAPI defines here; it is kept as JSON",
+    ]
+    assert spec_of(old)?.info.summary.is_none() && spec_of(old)?.info.extras.len() == 1
+    assert ["${d.severity.label()} ${d.message}" for d in new.diagnostics if d.code == "BD_OAS_CONFLICT"] == [
+        "warning `url` cannot be used together with `identifier`",
+    ]
+    let .Some(license) = spec_of(new)?.info.license else { fail NotFound {} }
+    assert spec_of(new)?.info.summary == .Some("s") && license.identifier.is_some() && license.url.is_some()
+}
+
+test "a value used as two kinds of object is reported once and remembered as both" {
+    let st = state_new(Limits {})
+    let _ = add_file(mut st, "a.json", .Some("{}"), .Some(.Json))
+    memo_set(mut st, ROOT, MEMO_SCHEMA, 7)
+    assert memo_get(st, ROOT, 2).is_none()
+    memo_set(mut st, ROOT, 2, 0)
+    assert memo_get(st, ROOT, MEMO_SCHEMA) == .Some(7) && memo_get(st, ROOT, 2) == .Some(0)
+    assert [d.code.clone() for d in finish_diagnostics(mut st)] == ["BD_OAS_REF_KIND"]
+}
+
+test "a repeated diagnostic is counted once and leaves room for others" {
+    // Every use of the alias reads the same bad line.
+    let uses = repeat("    - *bad\n", 600)
+    let text = "openapi: 3.1.0\ninfo: {title: T, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n   A:\n    x-bad: &bad {type: nope}\n    allOf:\n${uses}    type: last\n"
+    let r = load_with("a.yaml", text, .Yaml, Limits { max_diagnostics: 2 }, { _ => .None })
+    let errors = [d.message.clone() for d in r.diagnostics if d.severity == .Error]
+    assert errors == ["`nope` is not a schema type", "`last` is not a schema type"]
+    assert r.error_count == 2
+    // Information is kept like a warning, but is not counted as one.
+    let st = state_new(Limits { max_diagnostics: 2 })
+    let _ = add_file(mut st, "a.json", .Some("{}"), .Some(.Json))
+    for message in ["a", "a", "b", "c"] { report(mut st, .Info, ROOT, "X", message, [], .None) }
+    assert st.warnings == 0 && st.errors == 0 && finish_diagnostics(mut st).len() == 2
+}
+
+test "unmodeled keywords are kept by name and reported" {
+    let r = load_schemas("\"A\":{\"if\":{\"const\":1},\"x-order\":3,\"colour\":\"red\",\"required\":[\"b\"],\"properties\":{\"b\":true,\"c\":false}}")
+    let spec = spec_of(r)?
+    let a = spec.schema(named(spec, "A")?)
+    assert a.extras == [
+        Extra { name: "if", json: "{\"const\":1}" },
+        Extra { name: "x-order", json: "3" },
+        Extra { name: "colour", json: "\"red\"" },
+    ]
+    assert codes(r) == ["BD_OAS_UNSUPPORTED", "BD_OAS_UNKNOWN_FIELD"]
+    assert a.properties[0].required && !a.properties[1].required
+    assert spec.schema(a.properties[0].schema).always == .Some(true)
+}
+
+test "references cross files, return to the first file and list every dependency" {
+    let files: Map<str, str> = Map.new()
+    files.insert("api/models/pet.yaml", "type: object\nproperties:\n  owner: {$$ref: '../common.json#/$$defs/Owner'}\n  self: {$$ref: 'pet.yaml'}\n  tag: {$$ref: '../root.yaml#/components/schemas/Tag'}\n")
+    files.insert("api/common.json", "{\"$$defs\":{\"Owner\":{\"type\":\"string\"}}}")
+    files.insert("api/unused.yaml", "type: string")
+    let root = "openapi: 3.1.0\ninfo: {title: T, version: '1'}\ncomponents:\n  schemas:\n    Tag: {type: string, format: tag}\n    Pet: {$$ref: ./models/pet.yaml}\n    Lost: {$$ref: 'models/lost.yaml#/A'}\n    Lost2: {$$ref: 'models/../models/lost.yaml#/B'}\n    Up: {$$ref: ../../secret.yaml}\n"
+    let asked: Vec<str> = []
+    let r = load("api/root.yaml", root, .Yaml, { p =>
+        asked.push(p.clone())
+        files.lookup(p)
+    })
+    assert asked == ["api/models/pet.yaml", "api/models/lost.yaml", "api/common.json"]
+    assert r.dependencies == [
+        Dependency { path: "api/root.yaml", found: true },
+        Dependency { path: "api/models/pet.yaml", found: true },
+        Dependency { path: "api/models/lost.yaml", found: false },
+        Dependency { path: "api/common.json", found: true },
+    ]
+    assert codes(r) == ["BD_OAS_FILE_MISSING", "BD_OAS_FILE_MISSING", "BD_OAS_REF_OUTSIDE"]
+    assert r.diagnostics[0].file == "api/root.yaml" && r.diagnostics[0].line == 7 && r.diagnostics[0].col == 12
+    let spec = spec_of(r)?
+    let pet = named(spec, "Pet")?
+    let p = spec.schema(pet).properties
+    assert spec.schema(p[0].schema).name == .Some("Owner")
+    assert p[1].schema == pet
+    assert p[2].schema == named(spec, "Tag")?
+    assert spec.schema(named(spec, "Lost")?).unresolved == .Some("models/lost.yaml#/A")
+}
+
+test "remote references are reported and never looked up" {
+    let asked: u64 = 0
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"https://example.com/a.json#/A\"},\"B\":{\"$$ref\":\"//example.com/b\"},\"C\":{\"$$ref\":\"file:///etc/hosts\"}}}")
+    let r = load("api.json", text, .Json, { _ =>
+        asked += 1
+        .None
+    })
+    assert asked == 0
+    assert codes(r) == ["BD_OAS_REF_REMOTE", "BD_OAS_REF_REMOTE", "BD_OAS_REF_REMOTE"]
+    assert r.diagnostics[0].hint.is_some()
+    assert r.dependencies.len() == 1
+}
+
+test "a broken referenced file is reported in that file" {
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"b.json#/A\"}}}")
+    let r = load("api.json", text, .Json, { _ => .Some("{\n  \"A\": }") })
+    assert codes(r) == ["BD_OAS_SYNTAX"]
+    assert r.diagnostics[0].file == "b.json" && r.diagnostics[0].line == 2
+    assert r.spec.is_some() && r.has_errors()
+}
+
+test "JSON and YAML point at the same key" {
+    let body = "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"T\", \"version\": \"1\"},\n \"components\": {\"schemas\": {\"é\": {\"type\" : 5}}}}"
+    let json = load("a", "\u{FEFF}$body", .Json, { _ => .None })
+    let yaml = load("a", body, .Yaml, { _ => .None })
+    assert json.diagnostics == yaml.diagnostics
+    assert json.diagnostics[0].line == 2 && json.diagnostics[0].col == 35
+}
+
+test "unsupported versions explain themselves" {
+    assert codes(load_text("{\"swagger\":\"2.0\"}")) == ["BD_OAS_VERSION"]
+    assert codes(load_text("{\"openapi\":\"3.2.0\"}")) == ["BD_OAS_VERSION"]
+    assert codes(load_text("openapi: 3.1")) == ["BD_OAS_VERSION"]
+    for bad in ["3.0.banana", "3.1.", "3.1.0-", "3.1.-1", "3.1.0.1", "3.10.0"] {
+        assert codes(load_text(wrap(bad, ""))) == ["BD_OAS_VERSION"]
+    }
+    for good in ["3.0.4", "3.1.12", "3.1.0-rc1"] { assert !load_text(wrap(good, "")).has_errors() }
+    assert codes(load_text("{}")) == ["BD_OAS_VERSION"]
+    assert codes(load_text("[]")) == ["BD_OAS_TYPE"]
+    assert load_text("{\"swagger\":\"2.0\"}").spec.is_none()
+}
+
+@timeout(ms: 20000)
+test "large inputs with many references stay near linear" {
+    // Every reference looks up a name in an object of 40,000 members.
+    let n: u64 = 40_000
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"components\":{\"schemas\":{")
+    for i in 0..n {
+        if i > 0 { b.push_byte(',') }
+        // A chain of 40,000 schemas would overflow a recursive reader.
+        b.push_str("\"S$i\":{\"properties\":{\"next\":{\"$$ref\":\"#/components/schemas/S${(i + 1) % n}\"}}}")
+    }
+    b.push_str("}}}")
+    let r = load("api", b.to_str()?, .Json, { _ => .None })
+    let spec = spec_of(r)?
+    assert r.diagnostics.is_empty() && spec.schemas.len() == n
+}
+
+test "a chain of references is followed once, however often it is used" {
+    let members = std.bytes.Bytes.new()
+    for i in 0..98 { members.push_str("\"C$i\":{\"$$ref\":\"#/components/schemas/C${i + 1}\"},") }
+    members.push_str("\"C98\":{\"type\":\"string\"}")
+    let uses = std.bytes.Bytes.new()
+    for i in 0..2_000 { uses.push_str("\"p$i\":{\"$$ref\":\"#/components/schemas/C0\"},") }
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"Big\":{\"properties\":{${uses.to_str()?}\"z\":true}},${members.to_str()?}}}")
+    // Following the whole chain for every use would need more than ten times this.
+    let r = load_with("api.json", text, .Json, Limits { max_output_bytes: 1_000_000 }, { _ => .None })
+    let spec = spec_of(r)?
+    assert !r.has_errors() && spec.schemas.len() == 3
+    assert named(spec, "C0")? == named(spec, "C98")? && spec.schema(named(spec, "C0")?).name == .Some("C98")
+}
+
+@timeout(ms: 20000)
+test "the last of many files is found as fast as the first" {
+    // Names of one length that differ only at the end make comparing them one by one slow.
+    let folder = repeat("a", 2_000)
+    let times: Vec<u64> = []
+    for wanted in [101u64, 354] {
+        let refs = ""
+        for i in 101..355 { refs.push("\"k$i\":{\"$$ref\":\"$i.json\"},") }
+        for i in 0..4_000 { refs.push("\"u$i\":{\"$$ref\":\"$wanted.json\"},") }
+        let best = std.u64.MAX
+        for _ in 0..3 {
+            let start = std.perf.now_ns()
+            let r = load("a.json", wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"$folder/100.json\"}}}"), .Json, { p =>
+                .Some(if p.ends_with("/100.json") { "{\"properties\":{$refs\"z\":true}}" } else { "{}" })
+            })
+            best = std.num.min<u64>(best, std.perf.now_ns() - start)
+            assert !r.has_errors() && r.dependencies.len() == 256
+        }
+        times.push(best)
+    }
+    assert times[1] < times[0] * 2
+}
+
+test "a long chain of bare references is one schema" {
+    let members = std.bytes.Bytes.new()
+    for i in 0..5_000 { members.push_str("\"S$i\":{\"$$ref\":\"#/components/schemas/S${i + 1}\"},") }
+    members.push_str("\"S5000\":{\"type\":\"string\"}")
+    let r = load_schemas(members.to_str()?)
+    let spec = spec_of(r)?
+    assert r.diagnostics.is_empty() && spec.schemas.len() == 1
+    assert named(spec, "S0")? == named(spec, "S5000")?
+}
+
+test "each limit is enforced" {
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"0.json\"},\"B\":{\"description\":\"${repeat("d", 5_000)}\"}}}")
+    for limits in [
+        Limits { max_file_bytes: 100 },
+        Limits { max_nodes: 10 },
+        Limits { max_output_bytes: 2_000 },
+        Limits { max_files: 1 },
+    ] {
+        let r = load_with("api.json", text, .Json, limits, { _ => .Some("{}") })
+        assert r.spec.is_none()
+        assert codes(r) == ["BD_OAS_LIMIT"]
+    }
+    // The first file counts too.
+    assert codes(load_with("api.json", wrap("3.1.0", ""), .Json, Limits { max_files: 0 }, { _ => .None })) == ["BD_OAS_LIMIT"]
+    // Asking for more than the defaults changes nothing.
+    let most: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let raised = Limits {
+        max_file_bytes: most, max_files: most, max_nodes: most,
+        max_alias_nodes: most, max_output_bytes: most, max_diagnostics: most,
+    }
+    assert clamp_limits(raised) == Limits {}
+    let fields = ""
+    for i in 0..600 { fields.push(",\"f$i\":1") }
+    let many = load_with("api.json", wrap("3.1.0", fields), .Json, raised, { _ => .None })
+    assert many.warning_count >= 600 && many.diagnostics.len() == Limits {}.max_diagnostics
+    assert clamp_limits(Limits { max_files: 3 }) == Limits { max_files: 3 }
+    let noisy = load_with("api.json", wrap("3.1.0", ",\"a\":1,\"b\":1,\"c\":1,\"info2\":1"), .Json, Limits { max_diagnostics: 2 }, { _ => .None })
+    assert noisy.warning_count == 4 && noisy.diagnostics.len() == 2 && noisy.spec.is_some()
+}

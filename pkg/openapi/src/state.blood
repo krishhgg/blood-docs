@@ -1,0 +1,654 @@
+/// Working state of one load: open files, collected diagnostics and typed field access.
+namespace bdocs.openapi
+
+/// A value in one of the open files.
+@derive(Copy, Eq, Hash)
+priv struct NodeRef { file: u32, node: u32 }
+
+priv struct SourceFile {
+    path: str,
+    text: str,
+    tree: Tree,
+    /// Present for YAML, where it is needed to find offsets.
+    yaml_doc: Option<yaml.Doc>,
+    /// Model ID already given to each value: the kind in the top three bits, then `id + 1`.
+    memo: Vec<u32>,
+    found: bool,
+    usable: bool,
+}
+
+/// Something a message mentions. Values of a document are named by their place, so a report copies
+/// no text, and two long names stay different even when the same part of both is shown.
+priv enum Name {
+    /// The key a value is stored under.
+    Key(NodeRef),
+    /// The text of a value.
+    Text(NodeRef),
+    /// The key in backquotes, or `this value` for one without a key.
+    Subject(NodeRef),
+    /// Such as `an object`.
+    Kind(NodeRef),
+    /// The path of a file.
+    File(u32),
+    /// Text of this program, or what a parser quotes from a file it cannot read.
+    Word(str),
+}
+
+/// Bytes of a name that are shown. No message needs all of a very long one.
+priv const MAX_NAME: u64 = 200
+
+@derive(Copy)
+priv struct Place {
+    file: u32,
+    /// A byte offset, or a YAML node when `in_yaml` is set.
+    at: u64,
+    in_yaml: bool,
+}
+
+/// A diagnostic that is written out at the end, when its line and column are worked out too.
+priv struct Pending {
+    severity: bdocs.core.Severity,
+    code: str,
+    place: Place,
+    /// Each `{}` stands for the next of `names`.
+    message: str,
+    names: Vec<Name>,
+    hint: Option<str>,
+}
+
+priv struct State {
+    files: Vec<SourceFile>,
+    /// Position in `files` by path.
+    file_ids: Map<str, u32>,
+    limits: Limits,
+    v31: bool,
+    nodes_left: u64,
+    alias_nodes_left: u64,
+    output_left: u64,
+    /// Set by a fatal error. Lowering then finishes early and no spec is returned.
+    stopped: bool,
+    pending: Vec<Pending>,
+    /// File, position, and hash of code, message and names of every diagnostic so far, kept or not.
+    reported: Set<(u32, u64, u64)>,
+    errors: u64,
+    warnings: u64,
+    /// Kept or not, everything that is not an error. This includes warnings.
+    others: u64,
+    /// IDs of values used as a second kind of object, by file, node and kind.
+    other_memo: Map<(u32, u32, u32), u32>,
+    schemas: Vec<Schema>,
+    /// Source of each schema, or `.None` for a placeholder that is already complete.
+    schema_nodes: Vec<Option<NodeRef>>,
+    parameters: Vec<Parameter>,
+    /// A number for the location and name of each parameter, so comparing two reads no names.
+    parameter_keys: Vec<u32>,
+    /// Where each parameter's name is written.
+    parameter_names: Vec<NodeRef>,
+    parameter_key_ids: Map<(ParameterLocation, str), u32>,
+    headers: Vec<Header>,
+    /// Source of each header.
+    header_nodes: Vec<Resolved>,
+    request_bodies: Vec<RequestBody>,
+    responses: Vec<Response>,
+    /// What each `$ref` followed so far leads to, by the object that holds it.
+    links: Map<NodeRef, Link>,
+    /// Objects with a `$ref` whose other fields were checked as those of a component.
+    siblings_checked: Set<NodeRef>,
+    /// The first operation to use each `operationId`: its method and path item.
+    operation_ids: Map<str, (HttpMethod, NodeRef)>,
+}
+
+/// Applies the rule that a caller can lower a limit but never raise one. Positions, counts and
+/// IDs are 32-bit and the time bounds assume the defaults.
+priv fn clamp_limits(wanted: Limits) -> Limits {
+    let most = Limits {}
+    Limits {
+        max_file_bytes: std.num.min<u64>(wanted.max_file_bytes, most.max_file_bytes),
+        max_files: std.num.min<u64>(wanted.max_files, most.max_files),
+        max_nodes: std.num.min<u64>(wanted.max_nodes, most.max_nodes),
+        max_alias_nodes: std.num.min<u64>(wanted.max_alias_nodes, most.max_alias_nodes),
+        max_output_bytes: std.num.min<u64>(wanted.max_output_bytes, most.max_output_bytes),
+        max_diagnostics: std.num.min<u64>(wanted.max_diagnostics, most.max_diagnostics),
+    }
+}
+
+priv fn state_new(wanted: Limits) -> State {
+    let limits = clamp_limits(wanted)
+    State {
+        files: [],
+        file_ids: Map.new(),
+        limits,
+        v31: true,
+        nodes_left: limits.max_nodes,
+        alias_nodes_left: limits.max_alias_nodes,
+        output_left: limits.max_output_bytes,
+        stopped: false,
+        pending: [],
+        reported: Set.new(),
+        errors: 0,
+        warnings: 0,
+        others: 0,
+        other_memo: Map.new(),
+        schemas: [],
+        schema_nodes: [],
+        parameters: [],
+        parameter_keys: [],
+        parameter_names: [],
+        parameter_key_ids: Map.new(),
+        headers: [],
+        header_nodes: [],
+        request_bodies: [],
+        responses: [],
+        links: Map.new(),
+        siblings_checked: Set.new(),
+        operation_ids: Map.new(),
+    }
+}
+
+// Diagnostics
+
+/// Records a diagnostic once, however often its place is read. This is the only way to make one, and
+/// it pays for all the text the diagnostic will have. One that is only counted never gets any, and
+/// pays for its entry in `reported`.
+///
+/// A limit ends the load: its error is always kept, and later ones, which would only describe the
+/// unfinished model, are dropped.
+priv fn record(
+    mut st: State,
+    severity: bdocs.core.Severity,
+    place: Place,
+    code: str,
+    message: str,
+    names: [Name],
+    move hint: Option<str>,
+) {
+    if st.stopped { return }
+    let seen = std.hash.xxh64(message, std.hash.xxh64(code, 0))
+    for name in names {
+        seen = (seen ^ name_id(st, name)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        seen = seen ^ (seen >> 32)
+    }
+    if !st.reported.insert((place.file, place.at, seen)) { return }
+    let kept = true
+    if code == "BD_OAS_LIMIT" || code == "BD_OAS_ALIAS_LIMIT" {
+        st.stopped = true
+        st.errors += 1
+    } else {
+        if severity == .Error {
+            kept = st.errors < st.limits.max_diagnostics
+        } else {
+            kept = st.others < st.limits.max_diagnostics
+        }
+        let cost: u64 = 32
+        if kept {
+            cost += 96 + message.len() + st.files[place.file.to_u64()].path.len()
+            for name in names { cost += name_len(st, name) }
+        }
+        if cost > st.output_left {
+            stop_for_output(mut st, place)
+            return
+        }
+        st.output_left -= cost
+        if severity == .Error {
+            st.errors += 1
+        } else {
+            if severity == .Warning { st.warnings += 1 }
+            st.others += 1
+        }
+    }
+    if !kept { return }
+    let kept_names = [name.clone() for name in names]
+    st.pending.push(Pending { severity, code: code.clone(), place, message: message.clone(), names: kept_names, hint })
+}
+
+/// Tells the names in a message apart. One YAML alias can stand for many values at one place, and
+/// those with equal names are one mistake to the reader, so short names count by what they say. A
+/// long name counts by where it is written, which reads nothing and keeps names with the same start
+/// apart. Every value an alias copies has the place of the original.
+priv fn name_id(st: State, name: Name) -> u64 {
+    match name {
+        .Key(n) | .Subject(n) => text_id(st, tree_key(st.files[n.file.to_u64()].tree, n.node), n),
+        .Text(n) => text_id(st, tree_text(st.files[n.file.to_u64()].tree, n.node), n),
+        .Kind(n) => std.hash.xxh64(kind_name(kind_of(st, n)), 0),
+        .File(file) => file.to_u64(),
+        .Word(text) => std.hash.xxh64(text, 0),
+    }
+}
+
+priv fn text_id(st: State, text: [u8], n: NodeRef) -> u64 {
+    if text.len() <= MAX_NAME { return std.hash.xxh64(text, 0) }
+    (n.file.to_u64() << 32) | node_of(st, n).origin.to_u64()
+}
+
+/// The most bytes [[push_name]] can add for `name`.
+priv fn name_len(st: State, name: Name) -> u64 {
+    let len = match name {
+        .Key(n) => node_of(st, n).key_len.to_u64(),
+        .Text(n) => node_of(st, n).text_len.to_u64(),
+        .Subject(n) => node_of(st, n).key_len.to_u64() + 10,
+        .Kind(_) => 9,
+        .File(file) => st.files[file.to_u64()].path.len(),
+        .Word(text) => text.len(),
+    }
+    std.num.min<u64>(len, MAX_NAME + 5)
+}
+
+priv fn push_name(st: State, name: Name, mut out: str) {
+    match name {
+        .Key(n) => push_short(tree_key(st.files[n.file.to_u64()].tree, n.node), mut out),
+        .Text(n) => push_short(tree_text(st.files[n.file.to_u64()].tree, n.node), mut out),
+        .Subject(n) => {
+            if node_of(st, n).key_len == 0 {
+                out.push("this value")
+            } else {
+                out.push("`")
+                push_short(tree_key(st.files[n.file.to_u64()].tree, n.node), mut out)
+                out.push("`")
+            }
+        },
+        .Kind(n) => out.push(kind_name(kind_of(st, n))),
+        .File(file) => push_short(st.files[file.to_u64()].path, mut out),
+        .Word(text) => push_short(text, mut out),
+    }
+}
+
+/// Adds `text`, or its start and `…` when it is longer than [[MAX_NAME]] bytes.
+priv fn push_short(text: [u8], mut out: str) {
+    if text.len() <= MAX_NAME {
+        out.push(owned(text))
+        return
+    }
+    let end = MAX_NAME
+    // Do not cut inside a character.
+    while end > 0 && (text[end] & 0xC0) == 0x80 { end -= 1 }
+    out.push(owned(text[0..end]))
+    out.push("…")
+}
+
+priv fn message_of(st: State, p: Pending) -> str {
+    let out = ""
+    let i: u64 = 0
+    for part in p.message.split("{}") {
+        if i > 0 { push_name(st, p.names[i - 1], mut out) }
+        out.push(part)
+        i += 1
+    }
+    out
+}
+
+priv fn place_of(st: State, n: NodeRef) -> Place {
+    let f = n.file.to_u64()
+    Place { file: n.file, at: node_of(st, n).origin.to_u64(), in_yaml: st.files[f].yaml_doc.is_some() }
+}
+
+priv fn report(
+    mut st: State,
+    severity: bdocs.core.Severity,
+    n: NodeRef,
+    code: str,
+    message: str,
+    names: [Name],
+    move hint: Option<str>,
+) {
+    let place = place_of(st, n)
+    record(mut st, severity, place, code, message, names, hint)
+}
+
+priv fn report_error(mut st: State, n: NodeRef, code: str, message: str, names: [Name]) {
+    report(mut st, .Error, n, code, message, names, .None)
+}
+
+priv fn warn_at(mut st: State, n: NodeRef, code: str, message: str, names: [Name]) {
+    report(mut st, .Warning, n, code, message, names, .None)
+}
+
+/// Stops the load because the budget is used up.
+priv fn stop_for_output(mut st: State, place: Place) {
+    let most = st.limits.max_output_bytes
+    record(mut st, .Error, place, "BD_OAS_LIMIT", "the expanded API description is larger than $most bytes", [], .None)
+}
+
+/// Turns pending diagnostics into located ones, ordered by file, position and then report order.
+priv fn finish_diagnostics(mut st: State) -> Vec<bdocs.core.Diagnostic> {
+    let order: Vec<(u32, u64, u64)> = []
+    // One budget for the whole load, so using many files does not buy more parsing.
+    let budget = REPARSE_BUDGET
+    for i in 0..st.pending.len() {
+        let p = st.pending.get_view(i) ?? continue
+        let f = p.place.file.to_u64()
+        let at = if p.place.in_yaml {
+            match st.files[f].yaml_doc {
+                .Some(doc) => yaml_offset(doc, st.files[f].text, p.place.at.to_u32(), mut budget),
+                .None => 0,
+            }
+        } else {
+            p.place.at
+        }
+        order.push((p.place.file, at, i))
+    }
+    order.sort_by { (a: (u32, u64, u64), b: (u32, u64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    let out: Vec<bdocs.core.Diagnostic> = []
+    let sweep = Sweep { file: std.u32.MAX, at: 0, line: 1, col: 1 }
+    for entry in order {
+        let (file, at, i) = entry
+        sweep_to(mut sweep, file, st.files[file.to_u64()].text, at)
+        let p = st.pending.get_view(i) ?? continue
+        out.push(bdocs.core.Diagnostic {
+            severity: p.severity,
+            code: p.code.clone(),
+            file: st.files[file.to_u64()].path.clone(),
+            line: sweep.line,
+            col: sweep.col,
+            message: message_of(st, p),
+            hint: p.hint.clone(),
+        })
+    }
+    out
+}
+
+/// A position that only moves forward, so locating many diagnostics reads each file once.
+@derive(Copy)
+priv struct Sweep { file: u32, at: u64, line: u64, col: u64 }
+
+/// Lines end at LF, CRLF or CR. Columns count Unicode scalars from 1, and a leading BOM is skipped.
+priv fn sweep_to(mut s: Sweep, file: u32, text: [u8], target: u64) {
+    if s.file != file {
+        let bom = text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF
+        s = Sweep { file, at: if bom { 3 } else { 0 }, line: 1, col: 1 }
+    }
+    let end = std.num.min<u64>(target, text.len())
+    while s.at < end {
+        let c = text[s.at]
+        s.at += 1
+        if c == '\n' || (c == '\r' && !(s.at < text.len() && text[s.at] == '\n')) {
+            s.line += 1
+            s.col = 1
+        } else if c != '\r' && (c & 0xC0) != 0x80 {
+            s.col += 1
+        }
+    }
+}
+
+// Reading values
+
+priv fn node_of(st: State, n: NodeRef) -> Node { st.files[n.file.to_u64()].tree.nodes[n.node.to_u64()] }
+
+priv fn kind_of(st: State, n: NodeRef) -> NodeKind { node_of(st, n).kind }
+
+priv fn child_of(st: State, n: NodeRef, key: str) -> Option<NodeRef> {
+    match tree_child(st.files[n.file.to_u64()].tree, n.node, key) {
+        .Some(node) => .Some(NodeRef { file: n.file, node }),
+        .None => .None,
+    }
+}
+
+/// Direct children in source order. Each visit is charged, so walking one large shared value from
+/// many places is bounded too.
+priv fn children_of(mut st: State, n: NodeRef) -> Vec<NodeRef> {
+    let node = node_of(st, n)
+    if !charge(mut st, n, node.count.to_u64() * 16) { return [] }
+    let out: Vec<NodeRef> = Vec.with_capacity<NodeRef>(node.count.to_u64())
+    let c = n.node + 1
+    while c < node.end {
+        out.push(NodeRef { file: n.file, node: c })
+        c = st.files[n.file.to_u64()].tree.nodes[c.to_u64()].end
+    }
+    out
+}
+
+/// Accounts for model output. Shared targets are charged on every use, which bounds inputs that
+/// reference one large value many times.
+priv fn charge(mut st: State, n: NodeRef, bytes: u64) -> bool {
+    if st.stopped { return false }
+    if bytes > st.output_left {
+        let place = place_of(st, n)
+        stop_for_output(mut st, place)
+        return false
+    }
+    st.output_left -= bytes
+    true
+}
+
+priv fn key_of(mut st: State, n: NodeRef) -> str {
+    if !charge(mut st, n, node_of(st, n).key_len.to_u64() + 16) { return "" }
+    owned(tree_key(st.files[n.file.to_u64()].tree, n.node))
+}
+
+priv fn text_of(mut st: State, n: NodeRef) -> str {
+    if !charge(mut st, n, node_of(st, n).text_len.to_u64() + 16) { return "" }
+    owned(tree_text(st.files[n.file.to_u64()].tree, n.node))
+}
+
+priv fn json_at(mut st: State, n: NodeRef) -> str {
+    let node = node_of(st, n)
+    // Cheap for scalars, and proportional to the subtree otherwise.
+    if !charge(mut st, n, (node.end - n.node).to_u64() * 16 + node.text_len.to_u64()) { return "null" }
+    let out = std.bytes.Bytes.new()
+    tree_write_json(st.files[n.file.to_u64()].tree, n.node, mut out)
+    if !charge(mut st, n, out.len()) { return "null" }
+    owned(out.view_of())
+}
+
+priv fn kind_name(kind: NodeKind) -> str {
+    match kind {
+        .Null => "null",
+        .Bool => "a boolean",
+        .Number => "a number",
+        .Str => "a string",
+        .Array => "an array",
+        .Object => "an object",
+    }
+}
+
+priv fn wrong_type(mut st: State, n: NodeRef, want: str) {
+    report_error(mut st, n, "BD_OAS_TYPE", "{} must be {}, not {}", [.Subject(n), .Word(want.clone()), .Kind(n)])
+}
+
+priv fn expect_kind(mut st: State, n: NodeRef, kind: NodeKind) -> bool {
+    if kind_of(st, n) == kind { return true }
+    wrong_type(mut st, n, kind_name(kind))
+    false
+}
+
+/// Accepts a number or boolean where text belongs, since YAML writes `version: 1.0` that way.
+priv fn as_text(mut st: State, n: NodeRef) -> Option<str> {
+    match kind_of(st, n) {
+        .Str => .Some(text_of(mut st, n)),
+        .Number | .Bool => {
+            let text = text_of(mut st, n)
+            warn_at(mut st, n, "BD_OAS_TYPE", "`{}` should be quoted, because this field is a string", [.Text(n)])
+            .Some(text)
+        },
+        _ => {
+            wrong_type(mut st, n, "a string")
+            .None
+        },
+    }
+}
+
+priv fn as_bool(mut st: State, n: NodeRef) -> Option<bool> {
+    if !expect_kind(mut st, n, .Bool) { return .None }
+    .Some(text_of(mut st, n).eq("true"))
+}
+
+priv fn as_number(mut st: State, n: NodeRef) -> Option<str> {
+    if !expect_kind(mut st, n, .Number) { return .None }
+    .Some(text_of(mut st, n))
+}
+
+priv fn as_count(mut st: State, n: NodeRef) -> Option<u64> {
+    let .Some(text) = as_number(mut st, n) else { return .None }
+    let value = whole_number(text)
+    if value.is_none() { report_error(mut st, n, "BD_OAS_VALUE", "`{}` is not a whole number from 0 to 18446744073709551615", [.Text(n)]) }
+    value
+}
+
+priv fn is_zero(number: [u8]) -> bool {
+    for c in number {
+        if c == 'e' || c == 'E' { break }
+        if c >= '1' && c <= '9' { return false }
+    }
+    true
+}
+
+/// The value of a JSON number that has no fraction. JSON Schema counts `5.00` and `1e2` as integers.
+priv fn whole_number(text: str) -> Option<u64> {
+    if is_zero(text) { return .Some(0) }
+    if text.starts_with("-") { return .None }
+    let split = text.find("e") ?? text.find("E") ?? text.len()
+    let digits = std.bytes.Bytes.new()
+    let fraction: i64 = 0
+    let after_point = false
+    let mantissa: [u8] = text[0..split]
+    for c in mantissa {
+        if c == '.' {
+            after_point = true
+        } else {
+            digits.push_byte(c)
+            if after_point { fraction += 1 }
+        }
+    }
+    let exponent: i64 = 0
+    if split < text.len() {
+        let written = text[split + 1..]
+        let .Some(value) = (try std.num.parse_i64(if written.starts_with("+") { written[1..] } else { written })).ok() else { return .None }
+        exponent = value
+    }
+    // Beyond this the value has a fraction or too many digits, and the loops below would be long.
+    let most = text.len().to_i64() + 20
+    if exponent > most || exponent < -most { return .None }
+    let shift = exponent - fraction
+    for _ in 0..shift { digits.push_byte('0') }
+    let end = digits.len()
+    while shift < 0 {
+        if end == 0 || digits.view_of()[end - 1] != '0' { return .None }
+        end -= 1
+        shift += 1
+    }
+    (try std.num.parse_u64(owned(digits.view_of()[0..end]))).ok()
+}
+
+priv fn text_field(mut st: State, n: NodeRef, key: str) -> Option<str> {
+    let .Some(c) = child_of(st, n, key) else { return .None }
+    as_text(mut st, c)
+}
+
+priv fn require(mut st: State, n: NodeRef, key: str, what: str) {
+    if child_of(st, n, key).is_none() { report_error(mut st, n, "BD_OAS_MISSING", "{} needs `{}`", [.Word(what.clone()), .Word(key.clone())]) }
+}
+
+priv fn required_text(mut st: State, n: NodeRef, key: str, what: str) -> str {
+    require(mut st, n, key, what)
+    text_field(mut st, n, key) ?? ""
+}
+
+/// A required field that also cannot be empty, because it names something.
+priv fn required_name(mut st: State, n: NodeRef, key: str, what: str) -> Option<str> {
+    let text = required_text(mut st, n, key, what)
+    if !text.is_empty() { return .Some(text) }
+    if child_of(st, n, key) is .Some(c) {
+        // Any other kind of value was reported already.
+        if kind_of(st, c) == .Str { report_error(mut st, c, "BD_OAS_VALUE", "`{}` cannot be empty", [.Key(c)]) }
+    }
+    .None
+}
+
+/// Reports `second` when it is beside `first` and the specification allows only one of them.
+priv fn check_exclusive(mut st: State, severity: bdocs.core.Severity, n: NodeRef, first: str, second: str) {
+    if child_of(st, n, first).is_none() { return }
+    let .Some(c) = child_of(st, n, second) else { return }
+    report(mut st, severity, c, "BD_OAS_CONFLICT", "`{}` cannot be used together with `{}`", [.Key(c), .Word(first.clone())], .None)
+}
+
+priv fn bool_field(mut st: State, n: NodeRef, key: str) -> Option<bool> {
+    let .Some(c) = child_of(st, n, key) else { return .None }
+    as_bool(mut st, c)
+}
+
+/// Members of an object field, or none when it is absent or not an object.
+priv fn members(mut st: State, n: NodeRef, key: str) -> Vec<NodeRef> {
+    let .Some(c) = child_of(st, n, key) else { return [] }
+    if !expect_kind(mut st, c, .Object) { return [] }
+    children_of(mut st, c)
+}
+
+priv fn elements(mut st: State, n: NodeRef, key: str) -> Vec<NodeRef> {
+    let .Some(c) = child_of(st, n, key) else { return [] }
+    if !expect_kind(mut st, c, .Array) { return [] }
+    children_of(mut st, c)
+}
+
+priv fn text_list(mut st: State, items: Vec<NodeRef>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if as_text(mut st, item) is .Some(text) { out.push(text) }
+    }
+    out
+}
+
+/// OpenAPI and JSON Schema features this model leaves as [[Extra]] values.
+priv const UNSUPPORTED: [str; 27] = [
+    "$$anchor", "$$comment", "$$defs", "$$dynamicAnchor", "$$dynamicRef", "$$id", "$$schema", "$$vocabulary",
+    "callbacks", "contains", "contentSchema", "dependentRequired", "dependentSchemas", "else", "if",
+    "jsonSchemaDialect", "links", "maxContains", "minContains", "patternProperties", "propertyNames",
+    "then", "unevaluatedItems", "unevaluatedProperties", "xml", "nullable", "definitions",
+]
+
+/// Keeps one field as JSON. Extensions are expected; anything else is reported.
+priv fn keep_extra(mut st: State, c: NodeRef, mut extras: Vec<Extra>) {
+    let name = key_of(mut st, c)
+    if !name.starts_with("x-") {
+        if one_of(name, UNSUPPORTED) {
+            warn_at(mut st, c, "BD_OAS_UNSUPPORTED", "`{}` is not modeled and is kept as JSON", [.Key(c)])
+        } else {
+            warn_at(mut st, c, "BD_OAS_UNKNOWN_FIELD", "`{}` is not a field OpenAPI defines here; it is kept as JSON", [.Key(c)])
+        }
+    }
+    extras.push(Extra { name, json: json_at(mut st, c) })
+}
+
+priv fn one_of(name: [u8], names: [str]) -> bool {
+    for candidate in names {
+        if name.eq(candidate) { return true }
+    }
+    false
+}
+
+/// Every field of an object that `known` does not name.
+priv fn extras_of(mut st: State, n: NodeRef, known: [str]) -> Vec<Extra> {
+    let out: Vec<Extra> = []
+    for c in children_of(mut st, n) {
+        if !one_of(tree_key(st.files[c.file.to_u64()].tree, c.node), known) { keep_extra(mut st, c, mut out) }
+    }
+    out
+}
+
+// IDs
+
+priv const MEMO_SCHEMA: u32 = 1
+priv const MEMO_PARAMETER: u32 = 2
+priv const MEMO_HEADER: u32 = 3
+priv const MEMO_REQUEST_BODY: u32 = 4
+priv const MEMO_RESPONSE: u32 = 5
+
+/// The ID already given to a value as this kind of object.
+priv fn memo_get(st: State, n: NodeRef, kind: u32) -> Option<u32> {
+    let packed = st.files[n.file.to_u64()].memo[n.node.to_u64()]
+    if packed == 0 { return .None }
+    if packed >> 29 == kind { return .Some((packed & 0x1FFF_FFFF) - 1) }
+    st.other_memo.lookup((n.file, n.node, kind))
+}
+
+/// Remembers a value's ID. A value used as a second kind of object is reported, and still remembered
+/// so that it is read only once as each.
+priv fn memo_set(mut st: State, n: NodeRef, kind: u32, id: u32) {
+    let f = n.file.to_u64()
+    if st.files[f].memo[n.node.to_u64()] == 0 {
+        st.files[f].memo[n.node.to_u64()] = (kind << 29) | (id + 1)
+        return
+    }
+    st.other_memo.insert((n.file, n.node, kind), id)
+    report_error(mut st, n, "BD_OAS_REF_KIND", "this object is referenced as two different kinds of component", [])
+}

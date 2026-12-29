@@ -1,0 +1,106 @@
+namespace bdocs.search
+
+priv fn compiled(src: str, raw_html: bool) -> SearchDocument {
+    let page = bdocs.compiler.compile_markdown("guide.md", src, bdocs.compiler.CompileOptions { allow_raw_html: raw_html })
+    SearchDocument.from_compiled_page(page, PageOptions { page_id: "guide.md", route: "/guide", version: "2", locale: "en" })
+}
+
+test "a compiled page splits into sections with separate code" {
+    let doc = compiled("---\ntitle: Guide\ndescription: About it\ntags: [one, two]\n---\nIntro & more.\n\n# Top\n\nUse `flag` and **bo**ld ![A cat](cat.png).\n\n```sh\nrun --fast <x>\n```\n\nAfter.\n\n## A & B `c`\n\n- first\n- second\n\n## Empty\n\n## A & B `c`\n\n| k | v |\n| - | - |\n| x | y |\n", false)
+    assert doc.title == "Guide" && doc.description == "About it" && doc.tags == ["one", "two"]
+    assert doc.version == "2" && doc.locale == "en" && !doc.hidden
+    let ids: Vec<str> = []
+    for s in doc.sections { ids.push("${s.level}:${s.heading_id}:${s.heading}") }
+    assert std.text.join(ids, "|") == "0::|1:top:Top|2:a-b-c:A & B c|2:empty:Empty|2:a-b-c-1:A & B c"
+    assert doc.sections[0].body == "Intro & more."
+    assert doc.sections[1].body == "Use flag and bold A cat . After."
+    assert doc.sections[1].code == "run --fast <x>\n"
+    assert doc.sections[2].body == "first second" && doc.sections[2].code == ""
+    assert doc.sections[3].body == ""
+    assert doc.sections[4].body == "k v x y"
+}
+
+test "titles fall back to the first heading, and drafts and hidden pages hide" {
+    assert compiled("# From heading\n", false).title == "From heading"
+    assert compiled("", false).sections.is_empty()
+    for flag in ["hidden: true", "draft: true"] {
+        let doc = compiled("---\n$flag\n---\n# Secret plans\n", false)
+        assert doc.hidden
+        let index = Index.new()
+        doc.hidden = false
+        index.put(doc)?
+        assert index.search(SearchQuery { text: "secret" }).len() == 1u64
+        doc.hidden = true
+        index.put(doc)?
+        assert index.search(SearchQuery { text: "secret" }).is_empty()
+        // Not even the vocabulary of a hidden page reaches the published files.
+        assert index.save() == Index.new().save()
+        assert !index.remove("guide.md")
+    }
+}
+
+test "raw HTML neither invents sections nor leaks markup" {
+    let doc = compiled("# Real\n\n<h2 id=\"fake\">Fake</h2>\n\n<div title=\"a > b\">shown</div>\n\n<!-- <h2 id=\"next\"> -->\n\n<script>hiddenCode()</script>\n\n## Next\n\ntext\n", true)
+    let ids: Vec<str> = []
+    for s in doc.sections { ids.push(s.heading_id.clone()) }
+    assert std.text.join(ids, " ") == "real next"
+    assert doc.sections[0].body == "Fake shown"
+}
+
+test "highlighting and line numbers don't change the sections" {
+    let src = "# Run\n\nBefore.\n\n```js {2}\nconst a = \"<b>\" && 1 // note\nstart(a)\n```\n\nAfter.\n\n## Next\n\n```sh\nexport KEY=1\n```\n"
+    let options = PageOptions { page_id: "p", route: "/p" }
+    let plain = bdocs.compiler.compile_markdown("p.md", src, bdocs.compiler.CompileOptions { syntax_highlight: false })
+    let colored = bdocs.compiler.compile_markdown("p.md", src, bdocs.compiler.CompileOptions { syntax_highlight: true, line_numbers: true })
+    assert colored.html.contains("class=\"tok-") && !plain.html.contains("class=\"tok-")
+    let doc = SearchDocument.from_compiled_page(colored, options)
+    assert doc.sections == SearchDocument.from_compiled_page(plain, options).sections
+    assert doc.sections[0].code == "const a = \"<b>\" && 1 // note\nstart(a)\n"
+    // A block's file name appears on the page as a caption, so readers can search for it.
+    let titled = bdocs.compiler.compile_markdown("p.md", "```js title=\"app.js\"\nx()\n```\n", bdocs.compiler.CompileOptions { syntax_highlight: true })
+    let sections = SearchDocument.from_compiled_page(titled, options).sections
+    assert sections.len() == 1u64 && sections[0].body == "app.js" && sections[0].code == "x()\n"
+}
+
+test "raw tags in any case and copied heading ids keep the text in place" {
+    let styled = compiled("# A\n\n<STYLE>p { color: red }</STYLE>\n\nShown.\n\n<script>if (a </scripted) {}</SCRIPT >\n\nAlso.\n", true)
+    assert styled.sections.len() == 1u64 && styled.sections[0].body == "Shown. Also."
+
+    let copied = compiled("# Real\n\n<h2 id=\"next\">Raw</h2>\n\nBetween.\n\n## Next\n\nActual.\n", true)
+    assert copied.sections.len() == 2u64
+    assert copied.sections[0].body == "Raw Between." && copied.sections[1].heading_id == "next" && copied.sections[1].body == "Actual."
+    // A heading with markup still counts as itself when a copy follows it.
+    let marked = compiled("## A *b* `c` ![d](d.png) & [e](e)\n\nOne.\n\n<h2 id=\"a-b-c-d-e\">Copy</h2>\n\nTwo.\n", true)
+    assert marked.sections[0].heading_id == "a-b-c-d-e"
+    assert marked.sections.len() == 1u64 && marked.sections[0].body == "One. Copy Two."
+}
+
+test "raw HTML around a heading keeps its text in place" {
+    // An unclosed inline tag doesn't swallow the headings after it.
+    let open = compiled("# Top\n\nText <pre>unclosed\n\n## Real\n\nBody.\n", true)
+    assert open.sections.len() == 2u64 && open.sections[1].heading_id == "real" && open.sections[1].body == "Body."
+    // An unclosed block does, because Markdown reads the rest of the page as part of it.
+    let block = compiled("# Top\n\n<pre>unclosed\n\n## Not a heading\n", true)
+    assert block.sections.len() == 1u64 && block.sections[0].code.contains("## Not a heading")
+    // A closing tag typed inside a heading belongs to the heading.
+    let stray = compiled("## Hello </h2> world\n\nBody.\n", true)
+    assert stray.sections.len() == 1u64 && stray.sections[0].body == "Body."
+    // An image inside raw `<pre>` is neither prose nor code.
+    let image = compiled("# Top\n\n<pre><img src=\"x\" alt=\"leaked\">kept</pre>\n", true)
+    assert image.sections[0].body == "" && image.sections[0].code == "kept"
+    // Links to `#next` open the first element with that id, so its text belongs to that result.
+    let twin = compiled("<h2 id=\"next\">Next</h2>\n\nBetween.\n\n## Next\n\nActual.\n", true)
+    assert twin.sections.len() == 1u64 && twin.sections[0].body == "Between. Next Actual."
+}
+
+test "unclosed copies of a heading tag take linear time" {
+    // Each copy once read all the text up to the next closing tag, which took minutes here.
+    let src = std.text.Builder.new()
+    for _ in 0u64..20_000u64 { src.push_str("<h2 id=\"target\">fake\n") }
+    src.push_str("\n${std.text.repeat("prose ", 100_000u64)}\n\n## Target\n\nActual.\n")
+    let start = std.perf.now_ns()
+    let doc = compiled(src.finish(), true)
+    assert std.perf.now_ns() - start < 20_000_000_000u64
+    let last = doc.sections[doc.sections.len() - 1u64]
+    assert last.heading_id == "target" && last.body.ends_with("Actual.")
+}

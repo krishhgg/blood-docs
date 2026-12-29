@@ -2,8 +2,11 @@ Workspace {
     members: [
         "pkg/core"
         "pkg/compiler"
+        "pkg/js"
         "pkg/site"
         "pkg/graph"
+        "pkg/search"
+        "pkg/searchtool"
         "pkg/cli"
         "pkg/bench"
         "pkg/openapi"

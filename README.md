@@ -39,9 +39,11 @@ This reads `docs/` and writes `dist/`. Give a project folder to build another on
 
 - **Configuration.** `blood-docs.toml`, `blood-docs.json` or `docs.json` in the project folder, whichever is found first. Without one, every setting has its default. `src_dir` and `out_dir` are relative to the project folder, `--out` to the current one.
 - **Content.** `.md`, `.mdx` and `.markdown` files become pages, and every other file is copied. Names that start with a dot are skipped, except `.well-known` and `.nojekyll`, and so is `node_modules`. Symbolic links must stay inside the content folder and may not lead to skipped names. A page may have 4 MiB of Markdown and 8 MiB of HTML, and an asset 1 GiB.
-- **Output folder.** It must be empty or come from an earlier build. The build lists its files in `.blood-docs-files` and stops if it finds a file that is not on the list or was edited since. It cannot be a symbolic link, hold the content folder, or sit inside it under a name that does not start with a dot.
-- **Failed builds.** The new site is written beside the old one and switched in at the end, so an error leaves the old site as it was. A file of yours that appears or changes in the output folder during a build stops it, and the message names the file. If the process is killed during the switch, the folder can hold old and new pages until the next build.
-- **Limits of that protection.** On Linux, changes go through open folders, so a folder that becomes a link cannot lead them elsewhere. On macOS and Windows, or without `/proc`, a very short time is left between the check of a folder and its use. On disks without hard links, a file that appears at the path of a new page in that moment can be replaced.
+- **Output folder.** It must be empty or come from an earlier build. The build lists its files in `.blood-docs-files` and stops if it finds a file that is not on the list or was edited since. It cannot be a symbolic link, hold the content folder, or sit inside it under a name that does not start with a dot. A path with `..` after a symbolic link is refused too.
+- **Failed builds.** The new site is written to `.blood-docs-stage` in the output folder and switched in at the end, so an error leaves the old site as it was. A file of yours that appears or changes in the output folder during a build stops it. The message names the file and says where it is. If something cannot be put back, the message says so and the next build repairs it. After a killed build, just build again.
+- **What is deleted.** Only files that the list names for exactly that path, after their contents were read again. Anything else in a `.blood-docs-stage` folder stays there with a warning, and the build goes on. That can be a file that a killed build left half written, when its source changed since. Delete it if it is not yours.
+- **Limits of that protection.** On Linux, changes go through open folders, so a folder that becomes a link cannot lead them elsewhere. On macOS and Windows, or without `/proc`, a very short time is left between the check of a folder and its use. On disks without hard links, a file that appears at the path of a new page in that moment can be replaced, and so can the file list where the system cannot swap two files. Do not save files inside `.blood-docs-stage`: one that changes in the moment in which it is deleted is lost.
+- **Folder names.** Folders whose names differ only in the case of the letters A to Z are refused, because macOS and Windows treat them as one. Names that differ in the case of other letters, or in how an accent is stored, are not noticed yet.
 - **Power loss.** Files are not synced to disk one by one. After a power loss some can be empty or cut short. Delete the output folder and build again.
 
 Later builds compile and write only what changed. What they need to know is kept in `.blood-docs/cache` inside the project, or in `cache_dir`. The folder can be deleted at any time. The next build then compiles every page and reads every file in the output folder again. It ignores itself in Git. A folder that holds other files is not used.
@@ -73,6 +75,7 @@ Open `dist/quickstart.html` directly. This guide works offline and walks through
 - `pkg/compiler` compiles Markdown and extracts headings, links and dependencies.
 - `pkg/site` plans routes, navigation and links, and renders the pages of a site.
 - `pkg/graph` works out what a change affects.
+- `pkg/js` parses JavaScript into a syntax tree with exact source ranges.
 - `pkg/cli` provides the `blood-docs` command.
 
 ## License

@@ -1,0 +1,12 @@
+Package {
+    name: "bdocs.searchtool"
+    version: "0.1.0"
+    src: "src"
+    entry: "bdocs.searchtool.main"
+    caps: [.Env, .Stdio, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "bdocs.core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "bdocs.compiler", source: .Path { path: "../compiler" }, caps: [] }
+        Dep { name: "bdocs.search", source: .Path { path: "../search" }, caps: [] }
+    ]
+}

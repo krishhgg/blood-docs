@@ -1,7 +1,7 @@
 namespace bdocs.cli
 
 /// Wall time of each stage in nanoseconds. Finding files includes reading the cache, which happens at
-/// the same time. Reading and compiling share one pass, as do rendering and writing. Such a pass is
+/// the same time. Reading and compiling share one pass, which is
 /// split by the time its workers spent on each half.
 @derive(Copy)
 priv struct Timings {
@@ -566,11 +566,18 @@ priv fn planned_files(project: Project, plan: bdocs.site.Plan) -> Vec<(str, str)
     files
 }
 
-/// Refuses names that belong to the tool, and folders whose names differ only in letter case. Those
+/// Longer paths may be written, but a system that allows 4096 bytes could not read them again.
+priv const MAX_PATH_BYTES: u64 = 4000u64
+
+/// Refuses paths that are too long, names that belong to the tool, and folders whose names differ only in letter case. Those
 /// are one folder on default macOS and Windows disks, where the next build would not find its files.
 priv fn check_names(files: Vec<(str, str)>, mut problems: Vec<bdocs.core.Diagnostic>) {
     let folders = Map.new<str, str>()
     for (path, source) in files {
+        if path.len() > MAX_PATH_BYTES {
+            problems.push(problem("BD_BUILD_OUTPUT_NAME", source, "this writes to a path of ${path.len()} bytes. The limit is $MAX_PATH_BYTES."))
+            continue
+        }
         if is_reserved(path) {
             problems.push(problem("BD_BUILD_OUTPUT_NAME", source, "this writes '$path', but names that start with '.blood-docs' are kept for Blood Docs"))
         }
@@ -588,189 +595,126 @@ priv fn check_names(files: Vec<(str, str)>, mut problems: Vec<bdocs.core.Diagnos
     }
 }
 
-priv struct WritePart {
-    files: Vec<SiteFile>,
+priv struct RenderPart {
+    files: Vec<NewFile>,
     /// What was learned about assets that had to be read.
     seen: Vec<(u64, Seen)>,
     is_bad_cache: bool,
     problems: Vec<bdocs.core.Diagnostic>,
-    render_ns: u64,
-    write_ns: u64,
 }
 
-/// Copies through a buffer rather than with the system's own copy, which would also copy the
-/// permissions of the source.
-priv fn copy_open(source: std.os.Fd, target: std.os.Fd, mut buf: std.bytes.Bytes) -> bdocs.graph.Digest
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let hash = std.hash.Blake3.new()
-    let copied = 0u64
-    loop {
-        buf.clear()
-        let got = std.sys.Fs.read_some(source, mut buf)?
-        if got == 0u64 { break }
-        copied += got
-        // It was small enough when it was opened, so it is still growing.
-        if copied > MAX_ASSET_BYTES { fail std.sys.io(.Invalid, "") }
-        hash.update(buf.view_of())
-        std.sys.Fs.write_all(target, buf.view_of())?
-    }
-    bdocs.graph.Digest { bytes: hash.finish() }
-}
-
-priv fn copy_asset(from: str, to: str, mut buf: std.bytes.Bytes) -> (Seen, Stamp) needs { std.sys.Fs, std.sys.Clock } fails { PageError, std.sys.IoError } {
-    let at = std.sys.Clock.wall().ns
-    let (source, st) = open_regular(from, MAX_ASSET_BYTES)?
-    defer { std.sys.Fs.close_quiet(move source) }
-    let target = create_file(to)?
-    let copied = try copy_open(source, target, mut buf)
-    let written = try std.sys.Fs.stat_fd(target)
-    let closed = try std.sys.Fs.close(move target)
-    let digest = copied?
-    closed?
-    (Seen { stamp: Stamp.from_source(st), at, digest }, Stamp.from_output(written?))
-}
-
-/// Puts one document in the stage, unless the file in the output folder already has these bytes.
-priv fn stage_text(stage: StagePaths, old: OldSite, path: str, text: [u8], n: u64, mut folder: str) -> SiteFile
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+/// A file with these contents. When the output folder has them already, they are not kept in memory.
+priv fn new_text(output: Output, old: OldSite, path: str, text: [u8], shown: str) -> NewFile {
     let digest = bdocs.graph.Digest.from_bytes(text)
-    if old.files.get_view(path) is .Some(was) && was.seen.digest == digest {
-        return SiteFile { path: path.clone(), digest, stamp: was.stamp, place: .Kept }
-    }
-    let (target, place) = stage_place(stage, old, path, n, mut folder)?
-    let stamp = write_file(target, text)?
-    SiteFile { path: path.clone(), digest, stamp, place }
+    if old.files.get_view(path) is .Some(was) && was.seen.digest == digest { return kept_file(output, path, digest, shown) }
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_bytes(text)
+    NewFile { path: path.clone(), digest, source: .Text(bytes), shown: shown.clone() }
 }
 
-/// The same for an asset, which is only read when `seen` does not know its digest.
-priv fn stage_asset(stage: StagePaths, old: OldSite, path: str, real: str, n: u64, mut seen: Seen, mut folder: str, mut buf: std.bytes.Bytes) -> SiteFile
-    needs { std.sys.Fs, std.sys.Clock } fails { PageError, std.sys.IoError } {
-    if old.files.get_view(path) is .Some(was) {
-        if !seen.stamp.is_telling() {
-            let at = std.sys.Clock.wall().ns
-            let (fd, st) = open_regular(real, MAX_ASSET_BYTES)?
-            let digest = try hash_open(fd, mut buf)
-            std.sys.Fs.close_quiet(move fd)
-            seen = Seen { stamp: Stamp.from_source(st), at, digest: digest? }
-        }
-        if was.seen.digest == seen.digest { return SiteFile { path: path.clone(), digest: seen.digest, stamp: was.stamp, place: .Kept } }
-    }
-    let (target, place) = stage_place(stage, old, path, n, mut folder)?
-    let (copied, stamp) = copy_asset(real, target, mut buf)?
-    seen = copied
-    SiteFile { path: path.clone(), digest: copied.digest, stamp, place }
+/// A file that the output folder already has.
+priv fn kept_file(output: Output, path: str, digest: bdocs.graph.Digest, shown: str) -> NewFile {
+    NewFile { path: path.clone(), digest, source: .File("${output.folder.at}/$path"), shown: shown.clone() }
 }
 
-/// Renders the pages in `todo` and copies the assets, both into the stage.
-priv fn write_part(project: Project, site: Site, todo: Vec<u64>, cache: Option<Cache>, stage: StagePaths, old: OldSite, next: Atomic<u64>) -> WritePart
+priv fn see_asset(path: str, mut buf: std.bytes.Bytes) -> Seen needs { std.sys.Fs, std.sys.Clock } fails { PageError } {
+    let at = std.sys.Clock.wall().ns
+    let (fd, st) = open_regular(path, MAX_ASSET_BYTES)?
+    let digest = try hash_open(fd, mut buf)
+    std.sys.Fs.close_quiet(move fd)
+    match digest {
+        .Ok(digest) => Seen { stamp: Stamp.from_stat(st), at, digest },
+        .Err(err) => fail PageError { message: "cannot read the file (${err.kind})" },
+    }
+}
+
+/// Renders the pages in `todo` and hashes the assets whose digest is not known.
+priv fn render_part(project: Project, output: Output, site: Site, todo: Vec<u64>, cache: Option<Cache>, old: OldSite, next: Atomic<u64>) -> RenderPart
     needs { std.sys.Fs, std.sys.Clock } {
-    let part = WritePart { files: [], seen: [], is_bad_cache: false, problems: [], render_ns: 0u64, write_ns: 0u64 }
+    let part = RenderPart { files: [], seen: [], is_bad_cache: false, problems: [] }
     let plan = site.plan
     let document = html.Buffer.new()
     let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
-    let folder = ""
     let limit = bdocs.compiler.CompileLimits.default().max_output_bytes
-    while claim(next, todo.len() + plan.site.assets.len() + 1u64) is .Some((from, to)) {
+    while claim(next, todo.len() + plan.site.assets.len()) is .Some((from, to)) {
         for k in from..to {
-            let t0 = std.sys.Clock.now()
-            let t1 = t0
-            let shown = ""
-            try {
-                if k < todo.len() {
-                    let i = todo[k]
-                    let .Some(at) = plan.site.pages[i].address else { continue }
-                    shown = "${project.content.shown}/${site.content.pages[i].path}"
-                    if site.pages[i].compiled is .Some(n) {
-                        plan.render_page(i, site.compiled[n], mut document)
-                    } else if read_compiled(cache, site.pages[i].packed, mut buf) is .Some(page) {
-                        plan.render_page(i, page, mut document)
-                    } else {
-                        part.is_bad_cache = true
-                        continue
-                    }
-                    t1 = std.sys.Clock.now()
-                    if document.len() > limit { fail PageError { message: "the finished page is ${document.len()} bytes. The limit is $limit." } }
-                    part.files.push(stage_text(stage, old, at.output_path, document.as_bytes(), k, mut folder)?)
-                } else if k < todo.len() + plan.site.assets.len() {
-                    let i = k - todo.len()
-                    let asset = plan.site.assets[i]
-                    shown = "${project.content.shown}/${asset.source_path}"
-                    let seen = site.assets[i]
-                    part.files.push(stage_asset(stage, old, asset.address.output_path, site.content.assets[i].real, k, mut seen, mut folder, mut buf)?)
-                    part.seen.push((i, seen))
+            if k < todo.len() {
+                let i = todo[k]
+                let .Some(at) = plan.site.pages[i].address else { continue }
+                let shown = "${project.content.shown}/${site.content.pages[i].path}"
+                if site.pages[i].compiled is .Some(n) {
+                    plan.render_page(i, site.compiled[n], mut document)
+                } else if read_compiled(cache, site.pages[i].packed, mut buf) is .Some(page) {
+                    plan.render_page(i, page, mut document)
                 } else {
-                    shown = project.out.shown.clone()
-                    part.files.push(stage_text(stage, old, plan.stylesheet.path, plan.stylesheet.contents, k, mut folder)?)
+                    part.is_bad_cache = true
+                    continue
                 }
-            } catch {
-                PageError { message } => part.problems.push(problem("BD_BUILD_PAGE", shown, message)),
-                std.sys.IoError { kind, .. } => part.problems.push(problem("BD_BUILD_WRITE", shown, "cannot write its output ($kind)")),
+                if document.len() > limit {
+                    part.problems.push(problem("BD_BUILD_PAGE", shown, "the finished page is ${document.len()} bytes. The limit is $limit."))
+                    continue
+                }
+                part.files.push(new_text(output, old, at.output_path, document.as_bytes(), shown))
+            } else {
+                let i = k - todo.len()
+                let asset = plan.site.assets[i]
+                let shown = "${project.content.shown}/${asset.source_path}"
+                let real = site.content.assets[i].real.clone()
+                let seen = site.assets[i]
+                if !seen.stamp.is_telling() {
+                    seen = try { see_asset(real, mut buf)? } catch {
+                        err => {
+                            part.problems.push(problem("BD_BUILD_READ", shown, err.message))
+                            continue
+                        },
+                    }
+                    part.seen.push((i, seen.clone()))
+                }
+                part.files.push(NewFile { path: asset.address.output_path.clone(), digest: seen.digest, source: .File(real), shown })
             }
-            part.render_ns += t1 - t0
-            part.write_ns += std.sys.Clock.now() - t1
         }
     }
     part
 }
 
-/// Brings the output folder up to date and returns its files in path order.
-priv fn write_site(project: Project, output: Output, mut site: Site, cache: Option<Cache>, old: OldSite, workers: u64, mut times: Timings) -> (Vec<SiteFile>, Published)
+/// Brings the output folder up to date and returns what the next build may believe about its files. All
+/// contents are known before the folder changes, so its file list can name them first.
+priv fn write_site(project: Project, output: Output, mut site: Site, cache: Option<Cache>, move old: OldSite, saved: Vec<SavedOutput>, workers: u64, mut problems: Vec<bdocs.core.Diagnostic>, mut times: Timings) -> (Vec<SavedOutput>, Published)
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
     let begin = std.sys.Clock.now()
     let work = try { site.graph.plan_render()? } catch { _ => fail bad_cache() }
     let has_job = Set.new<str>()
     for job in work.render { has_job.insert(job.page.clone()) }
-    let kept: Vec<SiteFile> = []
+    let sheet = site.plan.stylesheet
+    let files: Vec<NewFile> = [new_text(output, old, sheet.path, sheet.contents, project.out.shown)]
     let todo: Vec<u64> = []
-    let names: Vec<str> = []
     for i in 0u64..site.pages.len() {
         let .Some(at) = site.plan.site.pages[i].address else { continue }
         // The graph knows what the last build wrote. This is what is there now.
         if !has_job.contains(site.content.pages[i].path) && old.files.get_view(at.output_path) is .Some(was) && was.is_saved {
-            kept.push(SiteFile { path: at.output_path.clone(), digest: was.seen.digest, stamp: was.stamp, place: .Kept })
+            files.push(kept_file(output, at.output_path, was.seen.digest, "${project.content.shown}/${site.content.pages[i].path}"))
         } else {
             todo.push(i)
-            names.push(at.output_path.clone())
         }
     }
-    for asset in site.plan.site.assets { names.push(asset.address.output_path.clone()) }
-    names.push(site.plan.stylesheet.path.clone())
-    let pass = 0u64
-    let render_ns = 0u64
-    let write_ns = 0u64
-    let (files, done) = publish_site(output, old, workers, names, { stage =>
-        let next = Atomic.new(0u64)
-        let before = std.sys.Clock.now()
-        let parts = std.tasks.run_workers<WritePart>(batches(todo.len() + site.assets.len() + 1u64, workers)) { _ => write_part(project, site, todo, cache, stage, old, next) }
-        pass = std.sys.Clock.now() - before
-        let files = std.mem.take<Vec<SiteFile>>(mut kept)
-        let problems: Vec<bdocs.core.Diagnostic> = []
-        let is_bad = false
-        for part in move parts {
-            files.append_move(move part.files)
-            problems.append_move(move part.problems)
-            for (i, seen) in part.seen { site.assets[i] = seen }
-            is_bad = is_bad || part.is_bad_cache
-            render_ns += part.render_ns
-            write_ns += part.write_ns
-        }
-        if is_bad { .Err(bad_cache()) } else if problems.is_empty() { .Ok(files) } else { .Err(BuildStopped { problems }) }
-    })?
+    let next = Atomic.new(0u64)
+    let parts = std.tasks.run_workers<RenderPart>(batches(todo.len() + site.assets.len(), workers)) { _ => render_part(project, output, site, todo, cache, old, next) }
+    let wrong: Vec<bdocs.core.Diagnostic> = []
+    let is_bad = false
+    for part in move parts {
+        files.append_move(move part.files)
+        wrong.append_move(move part.problems)
+        for (i, seen) in part.seen { site.assets[i] = seen }
+        is_bad = is_bad || part.is_bad_cache
+    }
+    let t0 = std.sys.Clock.now()
+    times.render = t0 - begin
+    if is_bad { fail bad_cache() }
+    if !wrong.is_empty() { fail BuildStopped { problems: wrong } }
+    let result = publish_site(output, move old, saved, move files, workers, mut problems)?
     site.graph.commit(work)
-    let (render, _) = split_time(pass, render_ns, write_ns)
-    times.render = render
-    times.write = std.sys.Clock.now() - begin - render
-    (files, done)
-}
-
-/// What the next build may believe about `files`, which are in the output folder now.
-priv fn saved_outputs(old: OldSite, files: Vec<SiteFile>) -> Vec<SavedOutput> {
-    let saved = Vec.with_capacity<SavedOutput>(files.len())
-    for file in files {
-        let seen = if file.place == .Kept && old.files.get_view(file.path) is .Some(was) { was.seen.clone() } else { Seen { digest: file.digest } }
-        saved.push(SavedOutput { path: file.path.clone(), seen })
-    }
-    saved
+    times.write = std.sys.Clock.now() - t0
+    result
 }
 
 /// Saves what this build learned. It is all still true when the build failed later on.
@@ -836,10 +780,10 @@ priv fn update_site(project: Project, output: Output, tool: str, cache: Option<C
     problems.append_move(found)
     let has_errors = false
     for diag in problems { has_errors = has_errors || diag.severity == .Error }
-    let written: Result<(Vec<SiteFile>, Published), BuildStopped> = if has_errors {
+    let written: Result<(Vec<SavedOutput>, Published), BuildStopped> = if has_errors {
         .Err(BuildStopped { problems: [] })
     } else {
-        try write_site(project, output, mut site, cache, old, workers, mut times)
+        try write_site(project, output, mut site, cache, move old, last_outputs, workers, mut problems, mut times)
     }
     if written is .Err(stop) && stop.is_bad_cache {
         problems.truncate(before)
@@ -847,7 +791,7 @@ priv fn update_site(project: Project, output: Output, tool: str, cache: Option<C
     }
     if cache is .Some(c) {
         let outputs: Vec<SavedOutput> = if written is .Ok((files, _)) {
-            saved_outputs(old, files)
+            files.clone()
         } else {
             last_outputs
         }
@@ -952,12 +896,11 @@ priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let times = Timings {}
     match move try build_site(parsed, tool_id(), mut problems, mut times) {
         .Err(stop) => {
-            let state = if stop.is_done {
-                "The new site is in place."
-            } else if stop.is_mixed {
-                "The output folder now holds files of the old and the new site. Build again when the problems above are solved."
-            } else {
-                "The output folder was not changed."
+            let state = match stop.state {
+                .Unchanged => "The output folder was not changed.",
+                .Old => "The old site is in place.",
+                .Mixed => "Not everything in the output folder could be put back. Nothing was lost. Build again when the problems above are solved.",
+                .New => "The new site is in place.",
             }
             problems.append_move(move stop.problems)
             let (errors, warnings) = print_problems(mut problems)
@@ -969,7 +912,7 @@ priv fn site_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             let (_, warnings) = print_problems(mut problems)
             let extra = if warnings == 0u64 { "" } else { ", with ${plural(warnings, "warning")}" }
             let done = outcome.published
-            let line = "Built ${plural(outcome.pages, "page")} and ${plural(outcome.assets, "asset")} in ${plain(project.out.shown)}: ${done.written} files written, ${done.unchanged} unchanged, ${done.removed} removed$extra.\n"
+            let line = "Built ${plural(outcome.pages, "page")} and ${plural(outcome.assets, "asset")} in ${plain(project.out.shown)}: ${plural(done.written, "file")} written, ${done.unchanged} unchanged, ${done.removed} removed$extra.\n"
             write_output("$line${if parsed.timings { format_timings(times) } else { "" }}")
         },
     }

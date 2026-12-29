@@ -21,14 +21,77 @@ priv fn yaml_scalar_offset(doc: yaml.Doc, src: [u8], id: yaml.NodeId) -> Option<
 /// Largest source that is parsed again to find one position, which takes up to 25 milliseconds.
 priv const MAX_REPARSE_BYTES: u64 = 1_048_576
 
-/// Bytes one file may spend on parsing again, however many positions are asked for.
+/// Bytes one load may spend on parsing again, however many positions are asked for.
 priv const REPARSE_BUDGET: u64 = 4_194_304
+
+/// Bytes the parser may write while decoding a file. Escapes and standard tags such as `!!int`
+/// need less than eight times the source. A long `%TAG` prefix used many times needs far more. The
+/// fixed part is small, because each of the 256 files of a load has it.
+priv fn max_decoded(src: [u8]) -> u64 {
+    std.num.min<u64>(65_536 + src.len() * 8, 67_108_864)
+}
 
 /// The least one of those costs, so that a small file cannot ask for thousands.
 priv const MIN_REPARSE_COST: u64 = 65_536
 
 /// Nodes searched on each side for a nearby position.
 priv const MAX_OFFSET_STEPS: u32 = 64
+
+/// Parses `src` again with room for only the nodes before `node`, so the parser stops where that
+/// one starts. `.None` when it never gets there, or when the budget or [[MAX_REPARSE_BYTES]] is used up.
+priv fn yaml_stop(src: [u8], node: u32, mut budget: u64) -> Option<u64> {
+    let cost = std.num.max<u64>(src.len(), MIN_REPARSE_COST)
+    if src.len() > MAX_REPARSE_BYTES || cost > budget { return .None }
+    budget -= cost
+    let again = yaml.Doc.new()
+    let scratch = yaml.ParseScratch.new()
+    let options = yaml.Options { max_nodes: node.to_u64(), max_decoded_bytes: max_decoded(src) }
+    match (try yaml.Doc.parse_view_into_with(src, options, mut scratch, mut again)) {
+        .Err(e) => if e.kind == .NodeLimit { .Some(std.num.min<u64>(e.offset, src.len())) } else { .None },
+        .Ok(_) => .None,
+    }
+}
+
+/// Offset of the dash of an empty list item. The parser only notices one at the token after it,
+/// `next`, but an earlier dash is this item's if the source up to it already has the item.
+priv fn empty_item_offset(src: [u8], node: u32, next: u64, mut budget: u64) -> u64 {
+    let found = next
+    while dash_before(src, found) is .Some(dash) {
+        if yaml_stop(src[0..dash + 1], node, mut budget).is_none() { break }
+        found = dash
+    }
+    found
+}
+
+/// The last list dash before `end`. A dash in a comment or a word is not one, and each dash tried
+/// costs a parse.
+priv fn dash_before(src: [u8], end: u64) -> Option<u64> {
+    let stop = end
+    while stop > 0 {
+        let start = stop
+        while start > 0 && !(src[start - 1] is '\n' | '\r') { start -= 1 }
+        let found: Option<u64> = .None
+        for i in start..stop {
+            if i > start && !(src[i - 1] is ' ' | '\t') { continue }
+            if src[i] == '#' { break }
+            if src[i] == '-' && (i + 1 == src.len() || src[i + 1] is ' ' | '\t' | '\r' | '\n') { found = .Some(i) }
+        }
+        if found.is_some() { return found }
+        // Step over the line break.
+        stop = if start > 0 { start - 1 } else { 0 }
+    }
+    .None
+}
+
+/// Moves from a tag or anchor to the quoted text it belongs to, where an untagged value would be found.
+priv fn skip_properties(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i < src.len() && src[i] is '!' | '&' {
+        while i < src.len() && !(src[i] is ' ' | '\t' | '\r' | '\n') { i += 1 }
+        while i < src.len() && src[i] is ' ' | '\t' { i += 1 }
+    }
+    if i < src.len() && src[i] is '"' | '\'' { i } else { at }
+}
 
 /// Offset of a node. A list or map is found by the first value inside it, however it is written.
 ///
@@ -40,17 +103,11 @@ priv fn yaml_offset(doc: yaml.Doc, src: [u8], node: u32, mut budget: u64) -> u64
     let first = node
     while doc.kind(yaml.NodeId { idx: first }) is .Map | .Seq && doc.child_count(yaml.NodeId { idx: first }) > 0 { first += 1 }
     if yaml_scalar_offset(doc, src, yaml.NodeId { idx: first }) is .Some(at) { return at }
-    let cost = std.num.max<u64>(src.len(), MIN_REPARSE_COST)
-    if src.len() <= MAX_REPARSE_BYTES && cost <= budget {
-        budget -= cost
-        // With room for only the nodes before this one, the parser stops where this one starts.
-        // Long tag prefixes can decode to far more than the source, so that is limited too.
-        let again = yaml.Doc.new()
-        let scratch = yaml.ParseScratch.new()
-        let options = yaml.Options { max_nodes: node.to_u64(), max_decoded_bytes: MAX_REPARSE_BYTES }
-        if (try yaml.Doc.parse_view_into_with(src, options, mut scratch, mut again)) is .Err(e) && e.kind == .NodeLimit {
-            return std.num.min<u64>(e.offset, src.len())
-        }
+    if yaml_stop(src, node, mut budget) is .Some(at) {
+        let id = yaml.NodeId { idx: node }
+        if doc.kind(id) != .Scalar { return at }
+        let empty = doc.scalar_style(id) == .Plain && doc.as_bytes_with(src, id).len() == 0
+        return if empty { empty_item_offset(src, node, at, mut budget) } else { skip_properties(src, at) }
     }
     for step in 1..MAX_OFFSET_STEPS + 1 {
         if yaml_scalar_offset(doc, src, yaml.NodeId { idx: node + step }) is .Some(at) { return at }
@@ -81,23 +138,23 @@ priv struct YamlTree {
     tree: Tree,
     doc: yaml.Doc,
     tagged: Vec<u32>,
-    /// What [[yaml_offset]] may still spend on this file.
-    reparse_left: u64 = REPARSE_BUDGET,
 }
 
 priv fn yaml_error(e: yaml.Error) -> TreeError {
     let limit = e.kind is .DepthLimit | .NodeLimit | .DecodedLimit | .InputTooLarge
     let code = if limit { "BD_OAS_LIMIT" } else if e.kind == .AliasLimit { "BD_OAS_ALIAS_LIMIT" } else { "BD_OAS_SYNTAX" }
-    TreeError { code, at: e.offset, message: "invalid YAML: ${e.msg}" }
+    TreeError { code, at: e.offset, message: "invalid YAML: {}", name: e.msg.clone() }
 }
 
-priv fn yaml_tree(text: str, limits: Limits) -> YamlTree fails { TreeError } {
+/// Takes what aliases add from `alias_left`, also when the file turns out to be broken.
+priv fn yaml_file(text: str, limits: Limits, mut alias_left: u64) -> YamlTree fails { TreeError } {
     let src: [u8] = text
     let doc = yaml.Doc.new()
     let scratch = yaml.ParseScratch.new()
     let options = yaml.Options {
         max_nodes: limits.max_nodes.saturating_mul(2),
         max_input_bytes: limits.max_file_bytes,
+        max_decoded_bytes: max_decoded(src),
     }
     try {
         yaml.Doc.parse_view_into_with(src, options, mut scratch, mut doc)?
@@ -112,11 +169,13 @@ priv fn yaml_tree(text: str, limits: Limits) -> YamlTree fails { TreeError } {
     let b = YamlBuilder {
         tree: tree_new(src.len()),
         active: [],
-        alias_left: limits.max_alias_nodes,
+        alias_left,
         max_nodes: limits.max_nodes,
         tagged: [],
     }
-    yaml_value(mut b, doc, src, root, root.idx, (0, 0), 0, false)?
+    let done = try yaml_value(mut b, doc, src, root, root.idx, (0, 0), 0, false)
+    alias_left = b.alias_left
+    done?
     YamlTree { tree: b.tree, doc, tagged: b.tagged }
 }
 

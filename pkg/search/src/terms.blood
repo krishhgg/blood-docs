@@ -1,0 +1,160 @@
+namespace bdocs.search
+
+priv const NONE: u32 = 4_294_967_295u32
+
+@derive(Copy)
+priv struct Slot {
+    /// The term's first eight bytes. No term contains a zero byte, so a key whose last byte is
+    /// zero is the whole term, and matching it needs no look at the arena.
+    priv key: u64,
+    priv hash: u32,
+    /// Term id plus one, or zero for an empty slot.
+    priv id: u32,
+}
+
+priv const EMPTY: Slot = Slot { key: 0u64, hash: 0u32, id: 0u32 }
+
+/// Interned terms in one byte arena, found through an open-addressing table.
+priv struct Terms {
+    priv bytes: std.bytes.Bytes,
+    /// Term `t` occupies `bytes[ends[t]..ends[t + 1]]`.
+    priv ends: Vec<u32>,
+    priv hashes: Vec<u32>,
+    /// The length is a power of two.
+    priv slots: Vec<Slot>,
+}
+
+priv fn terms_new(expected: u64) -> Terms {
+    let slots: u64 = 64u64
+    while slots < expected * 2u64 { slots *= 2u64 }
+    Terms { bytes: std.bytes.Bytes.new(), ends: [0u32], hashes: [], slots: Vec.filled<Slot>(slots, EMPTY) }
+}
+
+priv fn terms_len(t: Terms) -> u64 { t.hashes.len() }
+
+@inline
+priv fn terms_get(t: Terms, id: u64) -> [u8] {
+    t.bytes.view_range(t.ends[id].to_u64(), t.ends[id + 1u64].to_u64())
+}
+
+/// Return the slot holding `term`, or the empty slot where it belongs.
+@inline
+priv fn terms_probe(t: Terms, term: [u8], hash: u32, key: u64) -> u64 {
+    let mask = t.slots.len() - 1u64
+    let at = hash.to_u64() & mask
+    while true {
+        let slot = t.slots[at]
+        if slot.id == 0u32 { break }
+        if slot.hash == hash && slot.key == key
+            && ((key >> 56u64) == 0u64 || std.bytes.eq(terms_get(t, slot.id.to_u64() - 1u64), term))
+        {
+            break
+        }
+        at = (at + 1u64) & mask
+    }
+    at
+}
+
+priv fn terms_find(t: Terms, term: [u8], hash: u32) -> Option<u64> {
+    let slot = t.slots[terms_probe(t, term, hash, load_key(term, 0u64))]
+    if slot.id == 0u32 { .None } else { .Some(slot.id.to_u64() - 1u64) }
+}
+
+@inline
+priv fn terms_intern(mut t: Terms, term: [u8], hash: u32, key: u64) -> u64 {
+    let at = terms_probe(t, term, hash, key)
+    let id = t.slots[at].id
+    if id != 0u32 { id.to_u64() - 1u64 } else { add_new_term(mut t, term, hash, key, at) }
+}
+
+@inline(never)
+priv fn add_new_term(mut t: Terms, term: [u8], hash: u32, key: u64, at: u64) -> u64 {
+    let id = t.hashes.len()
+    t.slots[at] = Slot { key, hash, id: (id + 1u64).to_u32() }
+    t.bytes.push_bytes(term)
+    t.ends.push(t.bytes.len().to_u32())
+    t.hashes.push(hash)
+    if (id + 1u64) * 2u64 > t.slots.len() {
+        let size = t.slots.len() * 2u64
+        let slots = Vec.filled<Slot>(size, EMPTY)
+        for slot in t.slots {
+            if slot.id == 0u32 { continue }
+            let to = slot.hash.to_u64() & (size - 1u64)
+            while slots[to].id != 0u32 { to = (to + 1u64) & (size - 1u64) }
+            slots[to] = slot
+        }
+        t.slots = move slots
+    }
+    id
+}
+
+/// First bytes of a term as a big-endian number, so comparing numbers compares bytes.
+priv fn sort_key(term: [u8]) -> u64 {
+    if term.len() >= 8u64 { return std.bytes.load_u64_be(term, 0u64) }
+    let key: u64 = 0u64
+    for i in 0u64..8u64 {
+        key = (key << 8u64) | (if i < term.len() { term[i].to_u64() } else { 0u64 })
+    }
+    key
+}
+
+@derive(Copy)
+priv struct SortRow {
+    priv key: u64,
+    priv id: u32,
+}
+
+/// Term ids in byte order.
+priv fn terms_sorted(t: Terms) -> Vec<u32> {
+    let rows = Vec.with_capacity<SortRow>(terms_len(t))
+    for id in 0u64..terms_len(t) {
+        rows.push(SortRow { key: sort_key(terms_get(t, id)), id: id.to_u32() })
+    }
+    rows.sort_unstable_by { a, b =>
+        if a.key != b.key { a.key.cmp(b.key) } else { std.bytes.cmp(terms_get(t, a.id.to_u64()), terms_get(t, b.id.to_u64())) }
+    }
+    let order = Vec.with_capacity<u32>(rows.len())
+    for row in rows { order.push(row.id) }
+    order
+}
+
+/// First position in `order` whose term is not less than `term`.
+priv fn terms_lower_bound(t: Terms, order: [u32], term: [u8]) -> u64 {
+    let lo: u64 = 0u64
+    let hi = order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if std.bytes.cmp(terms_get(t, order[mid].to_u64()), term) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Letters a term contains, one bit each. An edit changes at most two bits, which lets
+/// typo matching skip most of the dictionary without comparing text.
+priv fn letter_mask(term: [u8]) -> u32 {
+    let mask: u32 = 0u32
+    let at: u64 = 0u64
+    while at < term.len() {
+        let c = next_scalar(term, mut at)
+        let bit = if c >= 97u32 && c < 123u32 {
+            c - 97u32
+        } else if c < 128u32 {
+            26u32 + c % 6u32
+        } else {
+            c % 26u32
+        }
+        mask |= 1u32 << bit
+    }
+    mask
+}
+
+/// Length in characters, or zero for unspaced scripts, which typo matching leaves out.
+priv fn typo_len(term: [u8]) -> u8 {
+    let at: u64 = 0u64
+    let n: u64 = 0u64
+    while at < term.len() {
+        if is_unspaced(next_scalar(term, mut at)) { return 0u8 }
+        n += 1u64
+    }
+    n.to_u8()
+}

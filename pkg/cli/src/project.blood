@@ -29,12 +29,20 @@ priv struct Project {
 /// A build that cannot go on. Every problem is ready to print.
 priv struct BuildStopped {
     problems: Vec<bdocs.core.Diagnostic>,
-    /// The old site could not be put back.
-    is_mixed: bool = false,
+    state: SiteState = .Unchanged,
     /// The cache disagrees with itself, so build again without what it holds.
     is_bad_cache: bool = false,
-    /// The new site is in place.
-    is_done: bool = false,
+}
+
+/// What a build that stopped leaves in the output folder.
+@derive(Copy, std.Eq, std.Show)
+priv enum SiteState {
+    Unchanged,
+    /// The old site, with something left in a stage.
+    Old,
+    /// Files of both sites, or a file of the user in the stage.
+    Mixed,
+    New,
 }
 
 priv fn problem(code: str, file: str, message: str) -> bdocs.core.Diagnostic {
@@ -110,21 +118,24 @@ priv fn resolve_folder(shown: str) -> Folder needs { std.sys.Fs } fails { BuildS
 /// A link would put the site, and the folder it needs, somewhere the user may not expect. A link
 /// above the output folder is fine while it leads to a folder that exists.
 priv fn refuse_links(shown: str) needs { std.sys.Fs } fails { BuildStopped } {
-    let at = shown.clone()
-    while at.len() > 1u64 && at.ends_with("/") { at = at[0u64..at.len() - 1u64].clone() }
-    let is_output = true
-    while !at.is_empty() {
-        if (try std.sys.Fs.lstat(at)) is .Ok(st) && st.kind is .Symlink {
-            let leads_somewhere = (try std.sys.Fs.resolve(at)) is .Ok(target) && (try std.sys.Fs.lstat(target)).is_ok()
-            if is_output || !leads_somewhere {
-                fail stopped("BD_BUILD_OUTPUT", at, "this is a symbolic link${if leads_somewhere { "" } else { " to nowhere" }}, so the site would be written somewhere else. Nothing was changed. Choose the folder it should lead to with --out or out_dir.")
-            }
+    let code = "BD_BUILD_OUTPUT"
+    let advice = "Nothing was changed. Choose the folder it should lead to with --out or out_dir."
+    let at = if shown.starts_with("/") { "/" } else { "" }
+    let link = ""
+    let is_link = false
+    for name in shown.split("/") {
+        if name.is_empty() || name == "." { continue }
+        // The system goes up from where the link leads, not from where it is.
+        if name == ".." && !link.is_empty() { fail stopped(code, shown, "this path goes through the symbolic link '$link' and up again, so the site would be written somewhere else. $advice") }
+        at = std.path.join(at, name)
+        is_link = (try std.sys.Fs.lstat(at)) is .Ok(st) && st.kind is .Symlink
+        if !is_link { continue }
+        link = at.clone()
+        if !((try std.sys.Fs.resolve(at)) is .Ok(target) && (try std.sys.Fs.lstat(target)).is_ok()) {
+            fail stopped(code, at, "this is a symbolic link to nowhere, so the site would be written somewhere else. $advice")
         }
-        is_output = false
-        let up = (try std.path.parent(at)).ok() ?? ""
-        if up == at { break }
-        at = up
     }
+    if is_link { fail stopped(code, link, "this is a symbolic link, so the site would be written somewhere else. $advice") }
 }
 
 /// `path` and every folder above it, each with its identity if it exists. Identities see through

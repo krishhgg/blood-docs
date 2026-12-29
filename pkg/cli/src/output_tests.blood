@@ -15,22 +15,23 @@ priv fn is_first(count: std.sync.Shared<std.sync.Mutex<u64>>) -> bool {
 }
 
 /// Someone else changes the output folder once in the middle of a build: right before the build makes,
-/// moves or links something whose path ends in `at`. Then that step can fail.
+/// moves or links something whose path ends in `at`. Then that step can fail, and every time.
 priv layer Meddler(at: str, root: str, what: str, fails_then: bool): std.sys.Fs needs { std.sys.Fs } {
     let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
-        if path.ends_with(at) && is_first(count) { meddle(root, what)? }
+        if path.ends_with(at) { step_in(count, root, what, fails_then)? }
         std.sys.Fs.create_dir_mode(path, mode)?
     }
     fn rename(from: str, to: str) fails { std.sys.IoError } {
-        if from.ends_with(at) && is_first(count) {
-            meddle(root, what)?
-            if fails_then { fail std.sys.io_of(std.os.EIO, from) }
-        }
+        if from.ends_with(at) { step_in(count, root, what, fails_then)? }
         std.sys.Fs.rename(from, to)?
     }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if from.display_safe().ends_with(at) { step_in(count, root, what, fails_then)? }
+        std.sys.Fs.link_os(from, to)?
+    }
     fn exchange(from: str, to: str) fails { std.sys.IoError } {
-        if to.ends_with(at) && is_first(count) { meddle(root, what)? }
+        if to.ends_with(at) { step_in(count, root, what, fails_then)? }
         std.sys.Fs.exchange(from, to)?
     }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
@@ -39,6 +40,11 @@ priv layer Meddler(at: str, root: str, what: str, fails_then: bool): std.sys.Fs 
         std.sys.Fs.lock(fd, how)?
     }
     ..
+}
+
+priv fn step_in(count: std.sync.Shared<std.sync.Mutex<u64>>, root: str, what: str, fails_then: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_first(count) { meddle(root, what)? }
+    if fails_then { fail std.sys.io_of(std.os.EIO, "") }
 }
 
 /// `what` is `link PATH TARGET`, `write PATH TEXT` or `folder PATH`.
@@ -68,6 +74,9 @@ priv layer Busy: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// The first folder that a build of `small_site` makes when everything new is written.
+priv const SWITCH: str = "/old"
+
 /// Runs `check` in a new folder on disk.
 priv fn on_disk(check: str -> Result<(), std.sys.IoError>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("site_out")?
@@ -95,7 +104,7 @@ priv fn try_link(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     put("$root/victim/gone/index.html", (try std.sys.Fs.read_text("$dist/sub/gone/index.html")).ok() ?? "")?
     let before = tree(dist)?
     let victim = tree("$root/victim")?
-    let result = provide { Meddler("/$STAGE_SWITCHING", root.clone(), "link p/dist/sub ${"$root/victim"}", false) } { build(["$root/p"]) }
+    let result = provide { Meddler(SWITCH, root.clone(), "link p/dist/sub ${"$root/victim"}", false) } { build(["$root/p"]) }
     assert result.contains("$dist/sub/gone/index.html:1:1: error: BD_BUILD_OUTPUT a folder on the way to this file is now a link")
     assert tree("$root/victim")? == victim
     std.sys.Fs.remove("$dist/sub")?
@@ -111,12 +120,12 @@ priv fn try_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     let before = tree(dist)?
     let cases: Vec<(str, str)> = [
         ("a.txt", "this file changed while"), ("sub/gone/index.html", "this file changed while"),
-        ("b.txt", "this appeared while"), (LIST_NAME, "this file changed while"),
+        ("b.txt", "this appeared while"), (LIST_NAME, "this list changed while"),
     ]
     for (path, want) in cases {
         let was = (try std.sys.Fs.read_text("$dist/$path")).ok()
         // The list is replaced before anything else moves.
-        let at = if path == LIST_NAME { "/old" } else { "/$STAGE_SWITCHING" }
+        let at = if path == LIST_NAME { "/$STAGE_NAME" } else { SWITCH }
         let result = provide { Meddler(at, "$root/p/dist", "write $path mine", false) } { build(["$root/p"]) }
         assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT $want") && result.contains("Nothing was deleted")
         assert (try std.sys.Fs.read_text("$dist/$path")).ok() == .Some("mine")
@@ -124,6 +133,17 @@ priv fn try_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
         assert tree(dist)? == before
     }
     assert build(["$root/p"]) == "ok"
+}
+
+/// A file appears in the stage at the place for a file that leaves.
+priv fn try_taken(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    small_site(root)?
+    let slot = "$STAGE_NAME/old/${key_of("sub/gone/index.html")}"
+    let said = provide { Meddler(SWITCH, "$root/p/dist", "write $slot mine", false) } { build_all(["$root/p"]) }
+    assert said.result.contains("$slot:1:1: error: BD_BUILD_OUTPUT this appeared while") && said.warnings.contains("$slot:1:1")
+    assert (try std.sys.Fs.read_text("$root/p/dist/$slot")).ok() == .Some("mine")
+    assert build(["$root/p"]) == "ok"
+    assert (try std.sys.Fs.read_text("$root/p/dist/$slot")).ok() == .Some("mine")
 }
 
 /// The file is saved in the very moment in which the build moves it.
@@ -140,15 +160,15 @@ priv fn try_late_save(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
     }
 }
 
-/// The switch fails at its last step, and a file was saved where an old one has to go back.
+/// The switch fails at its last step, the new file `b.txt`, and a file was saved where an old one has to go back.
 priv fn try_put_back(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     for (path, stays) in [("sub/gone/index.html", "old/"), ("a.txt", "swap/")] {
         if std.sys.Fs.exists("$root/p")? { std.sys.Fs.remove_tree("$root/p")? }
         small_site(root)?
         let dist = "$root/p/dist"
         let old = (try std.sys.Fs.read_text("$dist/$path")).ok() ?? ""
-        let result = provide { Meddler("/list", dist.clone(), "write $path mine", true) } { build(["$root/p"]) }
-        assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT") && result.contains("stays in '$STAGE_NAME/$stays")
+        let result = provide { Meddler("/b.txt", dist.clone(), "write $path mine", true) } { build(["$root/p"]) }
+        assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT") && result.contains("is in '$STAGE_NAME/$stays")
         assert (try std.sys.Fs.read_text("$dist/$path")).ok() == .Some("mine")
         assert tree("$dist/$STAGE_NAME")?.any({ line => line.starts_with(stays) && line.ends_with(" = $old") })
         // Nothing is lost by building again either.
@@ -160,6 +180,41 @@ priv fn try_put_back(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tas
         assert build(["$root/p", "--out", "$root/clean"]) == "ok"
         assert tree(dist)? == tree("$root/clean")?
         std.sys.Fs.remove_tree("$root/clean")?
+    }
+}
+
+/// The switch fails after new files are in place. By then somebody saved one of them, or put a file next
+/// to them, also with contents that the build knows.
+priv fn try_undo_new(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dist = "$root/p/dist"
+    for is_first in [true, false] {
+        for (path, text) in [("b.txt", "mine"), ("fresh/x.txt", "mine"), ("fresh/theirs.txt", "one"), ("fresh/deep/theirs.txt", "")] {
+            for folder in ["p", "clean"] { if std.sys.Fs.exists("$root/$folder")? { std.sys.Fs.remove_tree("$root/$folder")? } }
+            write_docs(root, false)?
+            if is_first { std.sys.Fs.make_dir_all("$dist/sub")? } else { assert build(["$root/p"]) == "ok" }
+            let old = files_in(dist)?
+            write_docs(root, true)?
+            let said = provide { Meddler("/new.txt", "$root/p/dist", "write $path $text", true) } { build_all(["$root/p"]) }
+            assert said.result.contains("$dist/${if text == "mine" { path } else { parent_of(path) }}:1:1: error: BD_BUILD_OUTPUT")
+            old.push("$path = $text")
+            old.sort()
+            assert files_in(dist)? == old
+            assert (said.state is .Mixed) == (text == "mine")
+            assert build(["$root/p"]) != "ok"
+            assert files_in(dist)? == old
+            std.sys.Fs.remove("$dist/$path")?
+            assert build(["$root/p"]) == "ok"
+            assert build(["$root/p", "--out", "$root/clean"]) == "ok"
+            assert tree(dist)? == tree("$root/clean")?
+        }
+    }
+}
+
+@tag("native")
+test "what somebody saves among new files stays there when the build takes them back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try try_undo_new(root) })?
+        provide { PlainPaths } { on_disk({ root => try try_undo_new(root) })? }
     }
 }
 
@@ -187,6 +242,11 @@ test "a file saved while the build moves it is put back" {
 }
 
 @tag("native")
+test "nothing in the stage is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } { on_disk({ root => try try_taken(root) })? }
+}
+
+@tag("native")
 test "a file saved during a build stays in its place wherever the build is killed" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
         for can_swap in [true, false] {
@@ -194,14 +254,15 @@ test "a file saved during a build stays in its place wherever the build is kille
                 let saved = "/p/dist/$path"
                 let stopped = 0u64
                 for at in 10u64..45u64 {
-                    if std.sys.Fs.exists("/p")? { std.sys.Fs.remove_tree("/p")? }
+                    for folder in ["/p", "/note"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
                     small_site("")?
-                    let _ = provide { Meddler("/$STAGE_SWITCHING", "/p/dist", "write $path mine", false) } {
+                    // The note tells a build that was killed before the file was saved from one that moved it.
+                    let _ = provide { Meddler(SWITCH, "", "write note/saved yes", false), Meddler(SWITCH, "/p/dist", "write $path mine", false) } {
                         provide { Faults(at, true, can_swap) } { build(["/p"]) }
                     }
-                    // Killed before the file was saved.
-                    if (try std.sys.Fs.read_text(saved)).ok() != .Some("mine") { continue }
+                    if !std.sys.Fs.exists("/note/saved")? { continue }
                     stopped += 1u64
+                    assert (try std.sys.Fs.read_text(saved)).ok() == .Some("mine")
                     assert build(["/p"]) != "ok"
                     assert std.sys.Fs.read_text(saved)? == "mine"
                 }
@@ -249,57 +310,317 @@ test "putting an old file back replaces nothing" {
     }
 }
 
+/// Where a place is in the stage. `swap:PATH` and `old:PATH` stand for the names that it has for a file.
+priv fn stage_place(place: str) -> str { std.text.replace(real_place(place), "$STAGE_NAME/", "") }
+
 @tag("native")
-test "a stage with anything unknown in it is never touched" {
+test "anything unknown in a stage stays, and the build works" {
     provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
         let temp = std.r#test.TempDir.with_prefix("site_stage")?
         defer { temp.close_quiet() }
         let root = std.sys.Fs.resolve(temp.path())?
-        let stage = "$root/dist/$STAGE_NAME"
-        put("$root/docs/index.md", "# Home")?
-        // Without the mark, no build made it. This comes before a first build and after it.
+        let stage = "$root/p/dist/$STAGE_NAME"
+        put("$root/p/docs/index.md", "# Home")?
+        put("$root/p/docs/a/b.txt", "contents")?
+        assert build(["$root/p", "--out", "$root/clean"]) == "ok"
+        let site = files_in("$root/clean")?
+        let page = std.sys.Fs.read_text("$root/clean/index.html")?
+        // This comes before a first build and after it. An arrow makes a link.
         for has_site in [false, true] {
-            if has_site { assert build([root.clone()]) == "ok" }
-            for path in ["mine.txt", "new/index.html", "deep/er/mine.txt", STAGE_NAMES] {
-                put("$stage/$path", "mine")?
-                let before = tree("$root/dist")?
-                assert build([root.clone()]).contains("$root/dist/$STAGE_NAME:1:1: error: BD_BUILD_OUTPUT Blood Docs needs this name")
-                assert tree("$root/dist")? == before
-                std.sys.Fs.remove_tree(stage)?
-            }
-        }
-        let names = format_list([("index.html", bdocs.graph.Digest.none()), ("a/b/index.html", bdocs.graph.Digest.none())])
-        let ours = std.sys.Fs.read_text("$root/dist/index.html")?
-        for is_switching in [false, true] {
-            for (path, text) in [("mine.txt", "mine"), ("new/mine.txt", "mine"), ("swap/mine", "mine"), ("old/0", "mine"), ("new/x/", ""), ("swap/3/", ""), ("$STAGE_MARK/x", ours.clone()), ("old/link", "->"), ("before", "mine")] {
-                std.sys.Fs.make_dir_all("$stage/$STAGE_MARK")?
-                if is_switching { std.sys.Fs.make_dir_all("$stage/$STAGE_SWITCHING")? }
-                put("$stage/$STAGE_NAMES", names)?
-                put("$stage/new/a/b/index.html", if is_switching { ours } else { "half" })?
-                put("$stage/swap/12", ours)?
-                put("$stage/old/7", ours)?
+            for (place, text) in [
+                ("mine.txt", "mine"), ("deep/", ""), (BOTH, "mine"), ("${BEFORE}/", ""), ("new/index.html", "mine"), ("old:index.html", "mine"), ("swap:index.html", "mine"), ("old/index.html", page.clone()), ("new/mine.txt", ""), ("new/mine.txt", page.clone()),
+                ("new/mine/", ""), ("new/link", "->"), ("old:a/b.txt", "contentsX"), ("swap:a/b.txt", "contentsX"), ("new/a/b.txt", "contentsX"), ("old:a/b.txt", "cont"), ("swap:a/b.txt", page.clone()), ("new/index.html/", ""), ("swap/a/", ""),
+            ] {
+                let path = stage_place(place)
+                if !has_site && std.sys.Fs.exists("$root/p/dist")? { std.sys.Fs.remove_tree("$root/p/dist")? }
                 if text == "->" {
-                    std.sys.Fs.symlink("$root/docs", "$stage/$path")?
-                } else if text.is_empty() {
+                    std.sys.Fs.make_dir_all("$stage/new")?
+                    std.sys.Fs.symlink("$root/p/docs", "$stage/$path")?
+                } else if path.ends_with("/") {
                     std.sys.Fs.make_dir_all("$stage/$path")?
                 } else {
                     put("$stage/$path", text)?
                 }
-                let before = tree("$root/dist")?
-                let result = build([root.clone()])
-                assert result.contains("error: BD_BUILD_OUTPUT Blood Docs did not write this") && result.contains("Nothing was deleted")
-                assert tree("$root/dist")? == before
-                if text == "->" || path == "before" { std.sys.Fs.remove("$stage/$path")? } else { std.sys.Fs.remove_tree(std.path.normalize("$stage/$path"))? }
-                assert build([root.clone()]) == "ok"
-                assert !std.sys.Fs.exists(stage)?
+                let before = tree(stage)?
+                for _ in 0u64..2u64 {
+                    let said = build_all(["$root/p"])
+                    assert said.result == "ok" && said.warnings.contains("BD_BUILD_LEFTOVER this is not part of the site")
+                    assert tree(stage)? == before
+                    assert files_in("$root/p/dist")? == site
+                    assert !std.sys.Fs.exists("$stage-2")?
+                }
+                std.sys.Fs.remove_tree(stage)?
             }
         }
-        // Half written files are only possible before the switch.
-        std.sys.Fs.make_dir_all("$stage/$STAGE_MARK")?
-        std.sys.Fs.make_dir_all("$stage/$STAGE_SWITCHING")?
-        put("$stage/$STAGE_NAMES", names)?
-        put("$stage/new/index.html", "half")?
-        assert build([root.clone()]).contains("$STAGE_NAME/new/index.html:1:1: error: BD_BUILD_OUTPUT Blood Docs did not write this")
+        // What builds do leave there, also half written, is deleted.
+        let list = std.sys.Fs.read_text("$root/p/dist/$LIST_NAME")?
+        let all = tree("$root/clean")?
+        for (place, text) in [
+            ("new/index.html", page.clone()), ("old:index.html", page.clone()), ("swap:index.html", page.clone()), ("new/index.html", ""), ("new/index.html", page[0u64..40u64].clone()), ("swap:index.html", page[0u64..40u64].clone()),
+            ("new/a/b.txt", "contents"), ("new/a/b.txt", "cont"), (BOTH, list.clone()), (AFTER, ""), (BEFORE, list[0u64..200u64].clone()),
+        ] {
+            let path = stage_place(place)
+            put("$stage/$path", text)?
+            put("$stage-2/$path", text)?
+            let said = build_all(["$root/p"])
+            assert said.result == "ok" && said.warnings.is_empty()
+            assert tree("$root/p/dist")? == all
+        }
+        // An empty file has nothing to lose, also when its source is gone.
+        put("$root/p/docs/gone.txt", "gone")?
+        assert build(["$root/p"]) == "ok"
+        std.sys.Fs.remove("$root/p/docs/gone.txt")?
+        put("$stage/new/gone.txt", "")?
+        let said = build_all(["$root/p"])
+        assert said.result == "ok" && said.warnings.is_empty()
+        assert tree("$root/p/dist")? == all
+    }
+}
+
+/// Kills the build at every step, also in the middle of a write, changes or deletes every source and builds again.
+priv fn try_kill_and_edit(is_first: bool, from: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let half = 0u64
+    let at = from
+    loop {
+        for folder in ["/p", "/clean"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
+        write_docs("", false)?
+        if !is_first { assert build(["/p"]) == "ok" }
+        write_docs("", true)?
+        let killed = provide { Actor(Trouble { root: "", acts: [], fails_at: at, is_killed: true }) } { build(["/p"]) }
+        let is_done = killed == "ok" && !tree("/p/dist")?.any({ l => l.starts_with(STAGE_NAME) })
+        for (path, text) in [("index.md", "# Home, edited"), ("a.txt", "a, edited"), ("sub/kept.md", "# Kept, edited"), ("fresh/x.txt", "x, edited"), ("fresh/deep/é.txt", "d, edited")] {
+            put("/p/docs/$path", text)?
+        }
+        for path in ["b.txt", "sub/new.txt"] { std.sys.Fs.remove("/p/docs/$path")? }
+        let said = build_all(["/p"])
+        assert said.result == "ok"
+        assert build(["/p", "--out", "/clean"]) == "ok"
+        assert files_in("/p/dist")? == files_in("/clean")?
+        assert std.sys.Fs.read_text("/p/dist/$LIST_NAME")? == std.sys.Fs.read_text("/clean/$LIST_NAME")?
+        // Only a half written file can be left, and the build says so.
+        let left = [l.clone() for l in tree("/p/dist")? if l.starts_with(STAGE_NAME) && !l.ends_with("/")]
+        assert left.is_empty() == said.warnings.is_empty() && left.len() <= 1u64
+        // An empty file has nothing to lose.
+        assert !left.any({ l => l.ends_with(" = ") })
+        half += left.len()
+        if is_done { break }
+        at += 2u64
+    }
+    assert at > 40u64 && half > 0u64
+}
+
+@tag("native")
+test "after a kill at any step and an edit, the next build works" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        for is_first in [true, false] { for from in [1u64, 2u64] { try_kill_and_edit(is_first, from)? } }
+    }
+}
+
+/// Overwrites a file in place, as long as before and with the old time, right before `SWITCH` is made.
+priv layer EditedInPlace(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(at: str, mode: u32) fails { std.sys.IoError } {
+        if at.ends_with(SWITCH) {
+            let was = std.sys.Fs.stat(path)?
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            let written = try std.sys.Fs.write_all(fd, "me!")
+            std.sys.Fs.close(move fd)?
+            written?
+            std.sys.Fs.set_times(path, .Omit, .At(was.modified))?
+        }
+        std.sys.Fs.create_dir_mode(at, mode)?
+    }
+    ..
+}
+
+@tag("native")
+test "an edit that keeps the length and the time of a file is not lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let path = "$root/p/dist/a.txt"
+            let result = provide { EditedInPlace(path.clone()) } { build(["$root/p"]) }
+            assert result.contains("$path:1:1: error: BD_BUILD_OUTPUT this file changed while")
+            assert tree("$root/p/dist")?.contains("a.txt = me!")
+        } })?
+        // Where names cannot be swapped, the list of both sites is renamed over.
+        on_disk({ root => try {
+            small_site(root)?
+            let list = "$root/p/dist/$LIST_NAME"
+            let result = provide { EditedInPlace(list.clone()), Faults(1_000_000u64, false, false) } { build(["$root/p"]) }
+            assert result.contains("$list:1:1: error: BD_BUILD_OUTPUT this list changed while")
+            assert ((try std.sys.Fs.read_text(list)).ok() ?? "").starts_with("me!")
+        } })?
+    }
+}
+
+/// Somebody saves `sub/gone/index.html` right before the build moves it, and again right after.
+priv layer SavedTwice(dist: str): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let is_now = from.ends_with("/index.html") && is_first(count)
+        if is_now { std.sys.Fs.write_atomic("$dist/sub/gone/index.html", "first")? }
+        std.sys.Fs.rename(from, to)?
+        if is_now { std.sys.Fs.write_atomic("$dist/sub/gone/index.html", "second")? }
+    }
+    ..
+}
+
+@tag("native")
+test "a file that cannot go back stays in the stage, and the message says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            let slot = "$STAGE_NAME/old/${key_of("sub/gone/index.html")}"
+            let said = provide { SavedTwice(dist.clone()) } { build_all(["$root/p"]) }
+            assert said.result.contains("$dist/sub/gone/index.html:1:1: error: BD_BUILD_OUTPUT another version of this file is in '$slot'")
+            assert (said.state is .Mixed)
+            assert (try std.sys.Fs.read_text("$dist/$slot")).ok() == .Some("first")
+            assert (try std.sys.Fs.read_text("$dist/sub/gone/index.html")).ok() == .Some("second")
+        } })?
+    }
+}
+
+@tag("native")
+test "a new file is only used as it was written" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            let before = tree(dist)?
+            // Somebody changes the copy in the stage, or its source after it was hashed.
+            let slot = "$STAGE_NAME/swap/${key_of("a.txt")}"
+            let said = provide { Meddler(SWITCH, dist.clone(), "write $slot mine", false) } { build_all(["$root/p"]) }
+            assert said.result.contains("$dist/$slot:1:1: error: BD_BUILD_OUTPUT this file changed while") && said.warnings.contains("$slot:1:1")
+            assert (try std.sys.Fs.read_text("$dist/$slot")).ok() == .Some("mine")
+            std.sys.Fs.remove_tree("$dist/$STAGE_NAME")?
+            assert tree(dist)? == before
+            let said = provide { Meddler("/swap", "$root/p/docs", "write a.txt other", false) } { build_all(["$root/p"]) }
+            assert said.result == "$root/p/docs/a.txt:1:1: error: BD_BUILD_READ this file changed while the site was being built. Build again."
+            assert tree(dist)? == before
+        } })?
+    }
+}
+
+@tag("native")
+test "the output folder is not created behind a link that just appeared" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            std.sys.Fs.make_dir_all("$root/out")?
+            std.sys.Fs.make_dir_all("$root/victim")?
+            let result = provide { Meddler("/dist", root.clone(), "link out $root/victim", false) } { build(["$root/p", "--out", "$root/out/dist"]) }
+            assert result.contains("a folder above this one became a link")
+            assert tree("$root/victim")?.is_empty()
+        } })?
+    }
+}
+
+@tag("native")
+test "a second name in the stage and one that is not UTF-8 do not stop a build" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            // A build was killed after it gave a new page its second name. Deleting the first one touches the page.
+            std.sys.Fs.make_dir_all("$dist/$STAGE_NAME/new")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$dist/a.txt"), std.path.OsPath.from_str("$dist/$STAGE_NAME/new/a.txt"))?
+            let said = build_all(["$root/p"])
+            assert said.result == "ok" && said.warnings.is_empty()
+            std.sys.Fs.make_dir_all("$dist/$STAGE_NAME/new")?
+            let bytes: [u8; 1] = [255u8]
+            let name = std.bytes.Bytes.new()
+            name.push_bytes("$dist/$STAGE_NAME/new/")
+            name.push_bytes(bytes)
+            std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_owned_bytes(move name), .CreateNew, 438u32)?)?
+            let said = build_all(["$root/p"])
+            assert said.result == "ok" && said.warnings.contains("$dist/$STAGE_NAME/new:1:1: warning: BD_BUILD_LEFTOVER")
+        } })?
+    }
+}
+
+@tag("native")
+test "a folder whose file is gone already goes away, even after a kill" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        for at in 1u64..30u64 {
+            for folder in ["/p", "/clean"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
+            small_site("")?
+            std.sys.Fs.remove("/p/dist/sub/gone/index.html")?
+            let _ = provide { Faults(at, true, true) } { build(["/p"]) }
+            assert build(["/p"]) == "ok"
+            assert build(["/p", "--out", "/clean"]) == "ok"
+            assert tree("/p/dist")? == tree("/clean")?
+        }
+    }
+}
+
+/// Saves the file whose path ends in `slot` after it was read there, and before anything else looks at it.
+priv layer SavedAfterRead(slot: str): std.sys.Fs needs { std.sys.Fs } {
+    let reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with(slot) { let _ = is_first(reads) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with(slot) && std.sync.Shared.with_mutex<u64, bool>(reads, { mut n =>
+            let is_next = n == 1u64
+            if is_next { n = 2u64 }
+            is_next
+        }) { std.sys.Fs.write_atomic(path, "mine")? }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+@tag("native")
+test "a file saved in the stage after it was read there stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        for (folder, name) in [("$STAGE_NAME/swap", key_of("a.txt")), (STAGE_NAME.clone(), BOTH.clone())] {
+            on_disk({ root => try {
+                small_site(root)?
+                let slot = "$folder/$name"
+                let said = provide { SavedAfterRead("/$name") } { build_all(["$root/p"]) }
+                assert said.result == "ok" && said.warnings.contains("$slot:1:1: warning: BD_BUILD_LEFTOVER")
+                assert (try std.sys.Fs.read_text("$root/p/dist/$slot")).ok() == .Some("mine")
+            } })?
+        }
+    }
+}
+
+@tag("native")
+test "only an empty folder is ever removed as one" {
+    provide { std.sys.Host } {
+        on_disk({ root => try {
+            put("$root/file", "mine")?
+            put("$root/full/file", "mine")?
+            std.sys.Fs.make_dir_all("$root/empty")?
+            std.sys.Fs.symlink("$root/empty", "$root/link")?
+            let before = tree(root)?
+            for name in ["file", "full", "link"] { assert (try remove_folder("$root/$name")).is_err() }
+            assert tree(root)? == before
+            remove_folder("$root/empty")?
+            assert !std.sys.Fs.exists("$root/empty")?
+        } })?
+    }
+}
+
+@tag("native")
+test "a list that is cut off anywhere never locks the folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/docs/index.md", "# Home")?
+        put("/p/docs/\u{e9}\u{20ac}.txt", "x")?
+        assert build(["/p"]) == "ok"
+        let list = std.sys.Fs.read("/p/dist/$LIST_NAME")?
+        let site = tree("/p/dist")?
+        for cut in 0u64..list.len() + 1u64 {
+            std.sys.Fs.make_dir_all("/p/dist/$STAGE_NAME")?
+            std.sys.Fs.write_atomic("/p/dist/$STAGE_NAME/$BOTH", list[0u64..cut])?
+            assert build(["/p"]) == "ok"
+            assert tree("/p/dist")? == site
+        }
+        for text in ["blood-docs files 1\nmine", "blood-docs files 1\n${std.text.repeat("a", 64u64)}\nmine", "${std.sys.Fs.read_text("/p/dist/$LIST_NAME")?}mine", "mine"] {
+            assert !is_list_start(text)
+        }
     }
 }
 
@@ -308,7 +629,7 @@ test "a leftover stage stays while the output folder is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
         put("/p/docs/index.md", "# Home")?
         assert build(["/p"]) == "ok"
-        std.sys.Fs.make_dir_all("/p/dist/$STAGE_NAME/$STAGE_MARK")?
+        std.sys.Fs.make_dir_all("/p/dist/$STAGE_NAME/new")?
         put("/p/dist/mine.txt", "mine")?
         let before = tree("/p/dist")?
         assert build(["/p"]).contains("Blood Docs did not write this file")
@@ -370,12 +691,13 @@ test "the output folder may not be a link, or below one to nowhere" {
         defer { temp.close_quiet() }
         let root = std.sys.Fs.resolve(temp.path())?
         put("$root/p/docs/index.md", "# Home")?
-        std.sys.Fs.make_dir_all("$root/empty")?
+        std.sys.Fs.make_dir_all("$root/empty/sub")?
         std.sys.Fs.symlink("$root/nowhere", "$root/p/dangling")?
         std.sys.Fs.symlink("$root/empty", "$root/p/linked")?
-        for out in ["dangling", "dangling/", "dangling/site", "linked", "linked/", "./linked"] {
-            assert build(["$root/p", "--out", "$root/p/$out"]).contains("error: BD_BUILD_OUTPUT this is a symbolic link")
-            assert !std.sys.Fs.exists("$root/nowhere")? && tree("$root/empty")?.is_empty()
+        for out in ["dangling", "dangling/", "dangling/site", "linked", "linked/", "./linked", "linked/.", "linked/./", "linked/sub/..", "linked/sub/../.", "linked/..", "../p/linked/."] {
+            let result = build(["$root/p", "--out", "$root/p/$out"])
+            assert result.contains("error: BD_BUILD_OUTPUT this is a symbolic link") || result.contains("error: BD_BUILD_OUTPUT this path goes through the symbolic link")
+            assert !std.sys.Fs.exists("$root/nowhere")? && tree("$root/empty")? == ["sub/"]
         }
         assert build(["$root/p", "--out", "$root/p/linked/site"]) == "ok"
         assert std.sys.Fs.exists("$root/empty/site/index.html")?
@@ -482,7 +804,7 @@ test "a folder that takes the place of an output during a build is not replaced"
 
 priv fn try_folder(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     small_site(root)?
-    let result = provide { Meddler("/$STAGE_SWITCHING", root.clone(), "folder p/dist/a.txt", false) } { build(["$root/p"]) }
+    let result = provide { Meddler(SWITCH, root.clone(), "folder p/dist/a.txt", false) } { build(["$root/p"]) }
     assert result.contains("dist/a.txt:1:1: error: BD_BUILD_OUTPUT this file changed while")
     assert (try std.sys.Fs.read_text("$root/p/dist/a.txt/mine.txt")).ok() == .Some("mine")
 }

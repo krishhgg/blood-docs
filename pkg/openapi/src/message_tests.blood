@@ -1,0 +1,274 @@
+/// Tests that a diagnostic stays small, whatever the document it is about says.
+namespace bdocs.openapi
+
+/// More than any message needs: three names, a mark after each, and the fixed text around them.
+priv const LONGEST: u64 = 900
+
+/// Codes whose messages show text of the document, all of them written out by the next test.
+priv const NAMING: [str; 14] = [
+    "BD_OAS_TYPE", "BD_OAS_VALUE", "BD_OAS_VERSION", "BD_OAS_UNKNOWN_FIELD", "BD_OAS_UNSUPPORTED",
+    "BD_OAS_DUPLICATE_PATH", "BD_OAS_DUPLICATE_OPERATION", "BD_OAS_DUPLICATE_PARAMETER",
+    "BD_OAS_REF_SIBLING", "BD_OAS_REF_MISSING", "BD_OAS_REF_REMOTE", "BD_OAS_REF_SYNTAX",
+    "BD_OAS_REF_OUTSIDE", "BD_OAS_FILE_MISSING",
+]
+
+test "no message shows all of a very long name" {
+    let long = repeat("n", 20_000)
+    // Twelve of each, every one with a different end.
+    let schemas = ""
+    let parameters = ""
+    let paths = ""
+    let schemes = ""
+    let sibling = ""
+    let again = ""
+    let responses = ""
+    for i in 0..12 {
+        let name = "$long$i"
+        for (key, value) in [
+            ("Type", "{\"type\":\"$name\"}"),
+            ("Count", "{\"minLength\":-1${repeat("0", 20_000)}$i}"),
+            ("Number", "{\"title\":1${repeat("0", 20_000)}$i}"),
+            ("Field", "{\"$name\":1}"),
+            ("Kind", "{\"properties\":{\"$name\":1}}"),
+            ("Missing", "{\"$$ref\":\"#/$name\"}"),
+            ("Remote", "{\"$$ref\":\"https://$name\"}"),
+            ("Anchor", "{\"$$ref\":\"#$name\"}"),
+            ("Syntax", "{\"$$ref\":\"%$name\"}"),
+            ("Outside", "{\"$$ref\":\"../$name\"}"),
+            ("File", "{\"$$ref\":\"$name.json\"}"),
+            ("Mapping", "{\"discriminator\":{\"propertyName\":\"p\",\"mapping\":{\"m\":\"$name\"}}}"),
+        ] {
+            schemas.push("\"$key$i\":$value,")
+        }
+        parameters.push("{\"name\":\"$name\",\"in\":\"$name\",\"schema\":true},{\"name\":\"$name\",\"in\":\"path\",\"schema\":true,\"style\":\"$name\"},")
+        again.push("{\"$$ref\":\"#/components/parameters/Long\"},")
+        responses.push("\"$name\":{\"description\":\"d\"},")
+        schemes.push("\"s$i\":{\"type\":\"$name\"},")
+        sibling.push("\"r$i\":{\"$$ref\":\"#/components/responses/R\",\"$name\":1},")
+        paths.push("\"$name\":{},\"/{$name}\":{\"$$ref\":\"#/components/pathItems/I\",\"get\":{\"operationId\":\"$long\",\"security\":[{\"$name\":[]}]}},")
+    }
+    let text = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{$paths\"/p\":{\"get\":{\"parameters\":[$parameters$again{\"name\":\"q\",\"in\":\"query\",\"schema\":true}],\"responses\":{$responses\"200\":{\"description\":\"d\"}}}}},\"components\":{\"schemas\":{$schemas\"Z\":true},\"securitySchemes\":{$schemes\"z\":{\"type\":\"http\",\"scheme\":\"basic\"}},\"responses\":{$sibling\"R\":{\"description\":\"r\"}},\"parameters\":{\"Long\":{\"name\":\"$long\",\"in\":\"query\",\"schema\":true}},\"pathItems\":{\"I\":{\"get\":{}}}}}"
+    let found: Set<str> = Set.new()
+    let total: u64 = 0
+    for source in [text, "{\"openapi\":\"$long\"}"] {
+        let r = load_text(source)
+        for d in r.diagnostics {
+            assert d.message.len() < LONGEST
+            total += d.message.len()
+            if d.message.contains("…") { found.insert(d.code.clone()) }
+        }
+        // Twelve different mistakes stay twelve, although the start that is shown is the same.
+        for code in NAMING {
+            let n = [d.message.clone() for d in r.diagnostics if d.code.eq(code)].len()
+            assert n == 0 || n >= 11 || code.eq("BD_OAS_VERSION")
+        }
+    }
+    // The document has millions of bytes of names.
+    assert total < 200_000
+    assert [code.clone() for code in NAMING if !found.contains(code)].is_empty()
+    // A file that cannot be read has one message, which can quote it.
+    for source in ["{\"$long\":1,\"$long\":2}", "$long: 1\n$long: 2\n", "{\"$long\" 1}", "{\"a\": $long}"] {
+        for format in [Format.Json, Format.Yaml] {
+            for d in load("a", source, format, { _ => .None }).diagnostics { assert d.message.len() < LONGEST }
+        }
+    }
+}
+
+test "a repeated key is quoted whole up to the limit and closed after it" {
+    for n in [184u64, 185, MAX_NAME, MAX_NAME + 1] {
+        let key = repeat("k", n)
+        let shown = if n > MAX_NAME { "${repeat("k", MAX_NAME)}…" } else { key.clone() }
+        for (text, format) in [("{\"$key\":1,\"$key\":2}", Format.Json), ("$key: 1\n$key: 2\n", Format.Yaml)] {
+            let r = load("a", text, format, { _ => .None })
+            assert [d.message.clone() for d in r.diagnostics] == ["duplicate key \"$shown\""]
+        }
+    }
+}
+
+test "a mistake behind a YAML anchor counts once, however long its name is" {
+    for n in [MAX_NAME, MAX_NAME + 1] {
+        let name = repeat("k", n)
+        let uses = ""
+        for i in 0..50 { uses.push("    C$i: *b\n") }
+        // Two fields and two types that differ only in the last byte stay two mistakes each.
+        let r = load_rest("3.1.0", "components:\n  schemas:\n    Base: &b {${name}1: 1, ${name}2: 1, type: [${name}1, ${name}2]}\n$uses")
+        assert r.warning_count == 2 && r.error_count == 2
+    }
+}
+
+/// The text after `from` up to its closing quote, or `.None` when no text starts there.
+priv fn literal_at(source: str, from: u64) -> Option<str> {
+    let b: [u8] = source
+    let i = from
+    while i < b.len() && b[i] is ',' | ' ' | '\n' { i += 1 }
+    if i >= b.len() || b[i] != '"' { return .None }
+    let start = i + 1
+    i = start
+    while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2u64 } else { 1u64 } }
+    .Some(source[start..i].clone())
+}
+
+/// What the source may write into a string: limits, a folder, and a word that was compared with a list.
+priv const WRITTEN_IN: [str; 8] = [
+    "$$most ", "$${limits.max_file_bytes}", "$${limits.max_nodes}", "$${b.max_nodes}", "$$MAX_DEPTH",
+    "$$MAX_RADIX_DIGITS", "$$dir/", "`$$kind`",
+]
+
+/// Every use of `.Word`. All are words of this program except the name in a parser's error.
+priv const WORDS: [str; 7] = [
+    "[.Subject(n), .Word(want.clone()), .Kind(n)]", "[.Word(what.clone()), .Word(key.clone())]",
+    "[.Key(c), .Word(first.clone())]", "[.Text(at), .Word(why.clone())]", "[.Word(e.name.clone())]",
+    "[.Text(at), .Word(op.method.label()), .Key(path), .Word(first.0.label()), .Key(first.1)]", ".Word(text) =>",
+]
+
+priv fn without(line: str, known: [str]) -> str {
+    let rest = line.clone()
+    for piece in known { rest = rest.replace(piece, "") }
+    rest
+}
+
+// The types cannot do this: a fixed text and one with a name written into it are both a `str`.
+// Not caught: a text put together with `push` or `join` before it is reported, and document text
+// handed to a function such as `require` or `wrong_type` that expects a word of this program.
+test "every message in the source leaves names to the one place that shortens them" {
+    provide { std.sys.SystemFs } {
+        let checked: u64 = 0
+        let built: u64 = 0
+        for entry in std.sys.Fs.list("pkg/openapi/src")? {
+            let file = entry.name.clone()
+            if !file.ends_with(".blood") || file.ends_with("_tests.blood") { continue }
+            let source = std.sys.Fs.read_text("pkg/openapi/src/$file")?
+            for line in source.lines() {
+                if line.trim().starts_with("//") { continue }
+                assert !without(line.replace("$$$$", ""), WRITTEN_IN).contains("$$")
+                assert !without(line, WORDS).contains(".Word(")
+                // Only `record` makes a diagnostic, and only `finish_diagnostics` writes one out.
+                for piece in ["Pending {", "pending.push(", "Diagnostic {"] {
+                    if line.contains(piece) && !line.contains("struct Pending {") { built += 1 }
+                }
+            }
+            let at: u64 = 0
+            loop {
+                at += (try source[at..].find("\"BD_OAS_")).ok() ?? break
+                let .Some(code) = literal_at(source, at) else { fail NotFound {} }
+                at += code.len() + 2
+                let .Some(message) = literal_at(source, at) else { continue }
+                checked += 1
+                // Messages with only names of this program need no long-name test.
+                if message.contains("{}") && !one_of(code, ["BD_OAS_CONFLICT", "BD_OAS_MISSING"]) {
+                    assert one_of(code, NAMING)
+                }
+            }
+        }
+        // `record` has two of them on one line.
+        assert checked > 50 && built == 3
+    }
+}
+
+test "a long first use is not copied into every later message" {
+    let long = repeat("a", 200_000)
+    let ids = ""
+    let shapes = ""
+    let hooks = ""
+    for i in 0..2_000 {
+        ids.push(",\"/p$i\":{\"$$ref\":\"#/components/pathItems/S\"}")
+        shapes.push(",\"/{b$i}\":{}")
+        hooks.push(",\"w$i\":{\"get\":{\"operationId\":\"x\"}}")
+    }
+    let shared = "\"components\":{\"pathItems\":{\"S\":{\"get\":{\"operationId\":\"x\"}}}}"
+    for (body, code) in [
+        ("\"paths\":{\"/$long\":{\"$$ref\":\"#/components/pathItems/S\"}$ids},$shared", "BD_OAS_DUPLICATE_OPERATION"),
+        ("\"paths\":{\"/{$long}\":{}$shapes}", "BD_OAS_DUPLICATE_PATH"),
+        ("\"webhooks\":{\"$long\":{\"get\":{\"operationId\":\"x\"}}$hooks}", "BD_OAS_DUPLICATE_OPERATION"),
+    ] {
+        let text = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},$body}"
+        let r = load_text(text)
+        assert r.error_count + r.warning_count == 2_000
+        assert codes(r).contains(code)
+        // One message with the whole name would add 200 KB, and 500 are kept.
+        assert allocated(text) < 15_000_000
+    }
+}
+
+test "names are cut between characters and told apart by what is not shown" {
+    let start = "x${repeat("é", 200)}"
+    let r = load_schemas("\"A\":{\"${start}1\":1,\"${start}2\":1},\"B\":{\"short\":1}")
+    let shown = "x${repeat("é", 99)}…"
+    assert shown.len() == MAX_NAME - 1 + 3
+    assert [d.message.clone() for d in r.diagnostics] == [
+        "`$shown` is not a field OpenAPI defines here; it is kept as JSON",
+        "`$shown` is not a field OpenAPI defines here; it is kept as JSON",
+        "`short` is not a field OpenAPI defines here; it is kept as JSON",
+    ]
+    // Two paths report the shared `operationId` at the same place.
+    let item = "{\"$$ref\":\"#/components/pathItems/S\"}"
+    let paths = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/\":$item,\"/${start}1\":$item,\"/${start}2\":$item},\"components\":{\"pathItems\":{\"S\":{\"get\":{\"operationId\":\"x\"}}}}}"
+    assert load_text(paths).error_count == 2
+    // Names of exactly the limit are shown whole.
+    let whole = repeat("w", MAX_NAME)
+    assert load_schemas("\"A\":{\"$whole\":1}").diagnostics[0].message.starts_with("`$whole`")
+}
+
+test "a diagnostic pays for its text once and costs almost nothing when it is only counted" {
+    let folder = repeat("f", 5_000)
+    let word = repeat("w", 100)
+    let st = state_new(Limits { max_diagnostics: 1 })
+    let _ = add_file(mut st, "$folder/a.json", .Some("{\"a\":[${repeat("\"$word\",", 9_999)}\"$word\"]}"), .Some(.Json))
+    let before = st.output_left
+    report_error(mut st, ROOT, "X", "kept", [])
+    // The path of the file is part of every diagnostic.
+    assert before - st.output_left >= 5_000 && before - st.output_left < 5_500
+    before = st.output_left
+    let items = children_of(mut st, NodeRef { file: 0, node: 1 })
+    let after_items = st.output_left
+    let start = std.perf.heap_bytes()
+    for n in items { report_error(mut st, n, "X", "`{}` is only counted", [.Text(n)]) }
+    assert st.errors == 10_001 && st.pending.len() == 1
+    assert (std.perf.heap_bytes() - start) / 10_000 < 200
+    // Its names are not kept, so they cost nothing.
+    assert after_items - st.output_left == 10_000 * 32
+    // So are the fixed text and the part of each name that is shown.
+    let short = state_new(Limits {})
+    let _ = add_file(mut short, "a.json", .Some("{\"${repeat("k", 10_000)}\":1}"), .Some(.Json))
+    before = short.output_left
+    report_error(mut short, NodeRef { file: 0, node: 1 }, "X", "`{}`${repeat("m", 100)}", [.Key(NodeRef { file: 0, node: 1 })])
+    let message = finish_diagnostics(mut short)[0].message.clone()
+    assert message.len() == 100 + 2 + MAX_NAME + 3
+    assert before - short.output_left >= message.len() + 96 && before - short.output_left < message.len() + 150
+    // A message that is too expensive ends the load instead.
+    let poor = state_new(Limits { max_output_bytes: 1_000 })
+    let _ = add_file(mut poor, "$folder/a.json", .Some("{}"), .Some(.Json))
+    report_error(mut poor, ROOT, "X", "kept", [])
+    assert poor.stopped && [p.code.clone() for p in poor.pending] == ["BD_OAS_LIMIT"]
+    // The budget holds for messages as for everything else.
+    let bad = ""
+    for i in 0..100 { bad.push("\"A$i\":{\"type\":1},") }
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{$bad\"Z\":true}}")
+    let r = load_with("$folder/a.json", text, .Json, Limits { max_output_bytes: 300_000 }, { _ => .None })
+    assert r.spec.is_none() && codes(r).contains("BD_OAS_LIMIT")
+    assert !codes(load_with("a.json", text, .Json, Limits { max_output_bytes: 300_000 }, { _ => .None })).contains("BD_OAS_LIMIT")
+}
+
+test "references in a deep folder pay for the folder" {
+    let folder = repeat("f", 10_000)
+    let refs = ""
+    for i in 0..200 { refs.push("\"r$i\":{\"$$ref\":\"b.json\"},") }
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"properties\":{$refs\"z\":true}}}}")
+    let limits = Limits { max_output_bytes: 1_000_000 }
+    assert codes(load_with("$folder/a.json", text, .Json, limits, { _ => .Some("{}") })) == ["BD_OAS_LIMIT"]
+    assert load_with("a.json", text, .Json, limits, { _ => .Some("{}") }).diagnostics.is_empty()
+}
+
+test "fields beside a reference in a loop are checked from every way in" {
+    for entry in ["RingA", "RingB"] {
+        let r = load_rest("3.1.0", """
+components:
+  responses:
+    Entry: {$$ref: '#/x-parts/$entry'}
+x-parts:
+  RingA: {$$ref: '#/x-parts/RingB'}
+  RingB: {$$ref: '#/x-parts/RingA', x-b: 1}
+""")
+        assert codes(r) == ["BD_OAS_REF_CYCLE", "BD_OAS_REF_CYCLE", "BD_OAS_REF_SIBLING"]
+    }
+}

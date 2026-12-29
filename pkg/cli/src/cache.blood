@@ -21,18 +21,14 @@ priv const SPARE_BYTES: u64 = 67_108_864u64
 pub struct Stamp {
     len: u64 = 0u64,
     modified: i64 = 0i64,
-    /// Zero where files are compared before and after a move, which is a change too.
+    /// Nobody can set this time, but moving a file changes it.
     changed: i64 = 0i64,
     inode: u64 = 0u64,
     inode_high: u64 = 0u64,
 }
 
-pub fn Stamp.from_source(st: std.sys.Stat) -> Stamp {
+pub fn Stamp.from_stat(st: std.sys.Stat) -> Stamp {
     Stamp { len: st.len, modified: st.modified.ns, changed: st.changed.ns, inode: st.inode, inode_high: st.inode_hi }
-}
-
-pub fn Stamp.from_output(st: std.sys.Stat) -> Stamp {
-    Stamp { changed: 0i64, ..Stamp.from_source(st) }
 }
 
 /// Whether a file that changed always looks different. That takes the time of the last change, which
@@ -269,7 +265,7 @@ priv fn tool_id() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let path = (try std.sys.Fs.resolve("/proc/self/exe")).ok() ?? std.sys.which(started_as, .BinaryOnly) ?? ""
     let file = (try std.sys.Fs.resolve(path)).ok() ?? ""
     if (try std.sys.Fs.lstat(file)) is .Ok(st) && st.kind is .File {
-        return .Some("${bdocs.core.version_banner()} ${Stamp.from_source(st)}")
+        return .Some("${bdocs.core.version_banner()} ${Stamp.from_stat(st)}")
     }
     .None
 }

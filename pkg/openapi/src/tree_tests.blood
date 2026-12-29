@@ -12,6 +12,11 @@ priv fn repeat(piece: str, times: u64) -> str {
     out.to_str() ?? ""
 }
 
+priv fn yaml_tree(text: str, limits: Limits) -> YamlTree fails { TreeError } {
+    let alias_left = limits.max_alias_nodes
+    yaml_file(text, limits, mut alias_left)?
+}
+
 /// The error code for `text`, or `ok`. Every error must point inside the source.
 priv fn tree_code(text: str, format: Format, limits: Limits) -> str {
     let error: Option<TreeError> = .None
@@ -53,6 +58,8 @@ test "YAML keys become JSON text before they are compared" {
     for text in ["true: 1\nTrue: 2\n", "null: 1\n~: 2\n", "0x10: 1\n16: 2\n", "'16': 1\n16: 2\n", "+1: 1\n1: 2\n"] {
         assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_DUPLICATE_KEY"
     }
+    // Decimal spellings are kept, so these are different keys, as they are in JSON.
+    assert json_from_yaml("{1.0: a, 1.00: b, 1: c, 10e-1: d}")? == "{\"1.0\":\"a\",\"1.00\":\"b\",\"1\":\"c\",\"10e-1\":\"d\"}"
 }
 
 test "only tags outside the core schema are noted, on keys too" {
@@ -65,8 +72,9 @@ test "only tags outside the core schema are noted, on keys too" {
 priv fn yaml_marks(text: str, n: u64) -> Vec<str> fails { TreeError } {
     let y = yaml_tree(text, Limits {})?
     let src: [u8] = text
+    let left = REPARSE_BUDGET
     [{
-        let at = yaml_offset(y.doc, text, node.origin, mut y.reparse_left)
+        let at = yaml_offset(y.doc, text, node.origin, mut left)
         owned(src[at..std.num.min<u64>(at + n, src.len())])
     } for node in y.tree.nodes]
 }
@@ -99,27 +107,67 @@ test "blank space inside a list costs nothing to look past" {
     let text = "a: &x [[${repeat(" \n", 2_000_000)} 1]]\nb: [${repeat("*x, ", 500)}*x]\n"
     let y = yaml_tree(text, Limits {})?
     let src: [u8] = text
+    let left = REPARSE_BUDGET
     for node in y.tree.nodes {
-        assert src[yaml_offset(y.doc, text, node.origin, mut y.reparse_left)] is 'a' | 'b' | '1' | '*'
+        assert src[yaml_offset(y.doc, text, node.origin, mut left)] is 'a' | 'b' | '1' | '*'
     }
-    assert y.reparse_left == REPARSE_BUDGET
+    assert left == REPARSE_BUDGET
 }
 
 test "asking for many positions costs no more than the budget" {
     // Each of these is decoded or empty, so none has a span, and the tag prefix makes every parse
-    // of this 57 KB file decode 60 MB.
-    let tags = "%TAG !e! ${repeat("a", 10_000)}\n---\n[${repeat("!e!x a, ", 5_000)}${repeat("!e!x {}, ", 1_000)}{}]\n"
+    // of this 58 KB file decode 430 KB.
+    let tags = "%TAG !e! ${repeat("a", 70)}\n---\n[${repeat("!e!x a, ", 5_000)}${repeat("!e!x {}, ", 1_000)}{}]\n"
     for text in [tags, "[${repeat("{},", 40_000)}{}]\n", "[${repeat("\"\\n\",", 40_000)}1]\n"] {
         let y = yaml_tree(text, Limits {})?
         let src: [u8] = text
+        let left = REPARSE_BUDGET
         let spent: u64 = 0
         for back in 0..1_000 {
-            let left = y.reparse_left
-            let at = yaml_offset(y.doc, text, y.tree.nodes[y.tree.nodes.len() - 1 - back].origin, mut y.reparse_left)
-            if y.reparse_left < left { spent += 1 }
+            let before = left
+            let at = yaml_offset(y.doc, text, y.tree.nodes[y.tree.nodes.len() - 1 - back].origin, mut left)
+            if left < before { spent += 1 }
             assert at < src.len()
         }
         assert spent > 0 && spent * MIN_REPARSE_COST <= REPARSE_BUDGET
+    }
+}
+
+test "empty list items and tagged quoted values are found where they are written" {
+    let items = "l:\n  - 1\n  -\n  - # a-b\n\n  - !!str\n  - &y\n  - a-b\n  -"
+    assert yaml_marks(items, 7)? == ["l:\n  - ", "l:\n  - ", "1\n  -\n ", "-\n  - #", "- # a-b", "- !!str", "- &y\n  ", "a-b\n  -", "-"]
+    let tagged = "!!str \"\\x61\": 1\nb: [!!str '', &z !!str \"\\x62\", !!seq []]\n"
+    assert yaml_marks(tagged, 3)? == ["\"\\x", "\"\\x", "b: ", "'',", "\"\\x", "[]]"]
+}
+
+test "dashes in comments and words are not list items" {
+    // Trying each of these dashes would use up the budget and end inside the comment.
+    let rule = "# ${repeat("- ", 100)}${repeat("-", 80)}"
+    let text = "a-b:\n  -\n  $rule\n  # -\n  - 1\n  - !x-y\n  $rule\nz: 1\n"
+    let y = yaml_tree(text, Limits {})?
+    let left = REPARSE_BUDGET
+    let at = [yaml_offset(y.doc, text, node.origin, mut left) for node in y.tree.nodes]
+    assert at[2] == text.find("-\n")? && at[4] == text.find("- !x")?
+    // At most three parses for each of the two empty items.
+    assert REPARSE_BUDGET - left <= 6 * MIN_REPARSE_COST
+    // Cut at the dash of `-5`, the source would hold an empty item too.
+    assert yaml_marks("- -5\n-\n- 1\n", 3)?[2] == "-\n-"
+}
+
+test "a small file cannot decode to far more than its size" {
+    // A load can have 256 files like the second one, so what a file gets regardless of size is small.
+    for uses in [5_000u64, 50] {
+        let text = "%TAG !e! ${repeat("a", 10_000)}\n---\n[${repeat("!e!x a, ", uses)}{}]\n"
+        assert tree_code(text, .Yaml, Limits {}) == "BD_OAS_LIMIT"
+    }
+    // Standard tags and escapes stay far below the limit at any size.
+    assert tree_code("[${repeat("!!int 1,!!str \"\\L\",", 200_000)}1]", .Yaml, Limits {}) == "ok"
+}
+
+test "a nearby position is searched for 64 values each way" {
+    let far = "z: \"${repeat("z", MAX_REPARSE_BYTES)}\"\nl: ["
+    for (empty, mark) in [(64u64, "q"), (65, "l")] {
+        assert yaml_marks("$far${repeat("{},", empty)}q]\n", 1)?[3].eq(mark)
     }
 }
 
@@ -222,15 +270,30 @@ test "a YAML alias bomb stops at the alias limit" {
     assert tree_code(inside, .Yaml, Limits { max_alias_nodes: 20 * 103 - 1 }) == "BD_OAS_ALIAS_LIMIT"
 }
 
+test "all files of a load share one alias limit" {
+    // Each file spends 11: the list and ten values.
+    let bomb = "ok: true\na: &a [${repeat("x, ", 9)}x]\nb: *a\n"
+    let text = wrap("3.1.0", ",\"components\":{\"schemas\":{\"A\":{\"$$ref\":\"1.yaml#/ok\"},\"B\":{\"$$ref\":\"2.yaml#/ok\"},\"C\":{\"$$ref\":\"3.yaml#/ok\"}}}")
+    // Aliases in a file that turns out to be broken were expanded too.
+    for (end, broken) in [("", "ok"), ("ok: 1\n", "BD_OAS_DUPLICATE_KEY")] {
+        let enough = load_with("a.json", text, .Json, Limits { max_alias_nodes: 33 }, { p => .Some(if p.starts_with("3") { bomb.clone() } else { "$bomb$end" }) })
+        assert enough.spec.is_some() && codes(enough).contains(broken) == !end.is_empty()
+        let short = load_with("a.json", text, .Json, Limits { max_alias_nodes: 32 }, { p => .Some(if p.starts_with("3") { bomb.clone() } else { "$bomb$end" }) })
+        assert short.spec.is_none() && codes(short).contains("BD_OAS_ALIAS_LIMIT")
+    }
+}
+
 @timeout(ms: 5000)
 test "nesting stops at the same depth in both formats" {
     for n in [1u64, MAX_DEPTH] {
         assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Json, Limits {}) == "ok"
         assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Yaml, Limits {}) == "ok"
+        assert tree_code("${repeat("{a: ", n - 1)}{}${repeat("}", n - 1)}", .Yaml, Limits {}) == "ok"
     }
     for n in [MAX_DEPTH + 1, 200_000] {
         assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Json, Limits {}) == "BD_OAS_LIMIT"
         assert tree_code("${repeat("[", n)}${repeat("]", n)}", .Yaml, Limits {}) == "BD_OAS_LIMIT"
+        assert tree_code("${repeat("{a: ", n - 1)}{}${repeat("}", n - 1)}", .Yaml, Limits {}) == "BD_OAS_LIMIT"
         assert tree_code(repeat("{\"a\":", n), .Json, Limits {}) == "BD_OAS_LIMIT"
     }
     let steps = std.bytes.Bytes.new()
@@ -245,6 +308,8 @@ test "value and size limits apply to both formats" {
     for format in [Format.Json, .Yaml] {
         assert tree_code("[1,2,3]", format, Limits { max_nodes: 4 }) == "ok"
         assert tree_code("[1,2,3]", format, Limits { max_nodes: 3 }) == "BD_OAS_LIMIT"
+        assert tree_code("{\"a\": 1, \"b\": {\"c\": 2}}", format, Limits { max_nodes: 4 }) == "ok"
+        assert tree_code("{\"a\": 1, \"b\": {\"c\": 2}}", format, Limits { max_nodes: 3 }) == "BD_OAS_LIMIT"
         assert tree_code("[1,2,3]", format, Limits { max_file_bytes: 7 }) == "ok"
         assert tree_code("[1,2,3]", format, Limits { max_file_bytes: 6 }) == "BD_OAS_LIMIT"
     }

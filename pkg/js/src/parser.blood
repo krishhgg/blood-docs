@@ -1,0 +1,348 @@
+namespace bdocs.js
+
+/// Bounds checked before or during parsing. Reaching one reports `BD_JS_LIMIT`.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    pub max_input_bytes: u64 = 4_194_304u64,
+    /// Nested statements, functions, brackets and right-associative operators.
+    pub max_depth: u64 = 512u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Modules are strict and allow import, export and top-level await.
+    pub module: bool = true,
+    pub limits: ParseLimits = ParseLimits {},
+}
+
+/// `tree` is empty when `diagnostics` holds an error.
+@derive(Eq, Show)
+pub struct ParseResult {
+    pub tree: Tree = Tree {},
+    pub diagnostics: Vec<bdocs.core.Diagnostic> = [],
+}
+
+priv const NO_POS: u64 = 18_446_744_073_709_551_615u64
+
+/// Grammar parameters and early-error state that a function or class changes for its own code.
+@derive(Copy)
+priv struct Context {
+    priv strict: bool = false,
+    priv in_function: bool = false,
+    priv generator: bool = false,
+    priv is_async: bool = false,
+    priv await_expression: bool = false,
+    priv new_target: bool = false,
+    priv super_property: bool = false,
+    priv super_call: bool = false,
+    /// Class field initializers and static blocks refuse `arguments`.
+    priv no_arguments: bool = false,
+    priv static_block: bool = false,
+    /// The head of a `for` leaves `in` to the loop.
+    priv no_in: bool = false,
+    priv using_allowed: bool = false,
+    /// Labels before this index belong to an outer function.
+    priv labels_from: u64 = 0u64,
+}
+
+/// First positions of syntax that is wrong only if the surrounding brackets turn out to be one
+/// thing rather than the other.
+@derive(Copy)
+priv struct Pending {
+    /// `{ a = 1 }` or a second `__proto__:`. Only a pattern allows either.
+    priv object_error: u64 = NO_POS,
+    /// Parameters allow none of these.
+    priv yield_at: u64 = NO_POS,
+    priv await_at: u64 = NO_POS,
+    priv await_name_at: u64 = NO_POS,
+}
+
+priv struct Label {
+    priv name: str,
+    priv is_loop: bool,
+}
+
+priv struct NameEntry {
+    priv name: str,
+    priv at: u64,
+}
+
+/// A private name. A declaration covers its class body from `at` to `end`. A use has no `end`.
+priv struct PrivateName {
+    priv name: str,
+    priv at: u64,
+    priv end: u64 = 0u64,
+}
+
+priv struct Parser {
+    priv src: str,
+    priv token: Token = Token {},
+    priv last_end: u64 = 0u64,
+    priv nodes: Vec<Node>,
+    priv module: bool,
+    priv max_depth: u64,
+    priv depth: u64 = 0u64,
+    priv ctx: Context = Context {},
+    priv pending: Pending = Pending {},
+    /// An arrow function can only begin here, at the start of an assignment expression.
+    priv arrow_at: u64 = NO_POS,
+    priv labels: Vec<Label> = [],
+    /// Labels from `label_run_from` on all belong to the statement at `label_run_end`.
+    priv label_run_from: u64 = 0u64,
+    priv label_run_end: u64 = NO_POS,
+    priv class_depth: u64 = 0u64,
+    priv private_names: Vec<PrivateName> = [],
+}
+
+/// The children of a node under construction.
+@derive(Copy)
+priv struct Children {
+    priv first: u64 = 0u64,
+    priv last: u64 = 0u64,
+    priv count: u64 = 0u64,
+}
+
+priv fn syntax_error(at: u64, message: str) -> SyntaxError { SyntaxError { at, message: message.clone() } }
+
+priv fn unexpected(p: Parser) -> SyntaxError {
+    let t = p.token
+    if t.kind == .Eof { return syntax_error(t.start, "Unexpected end of input") }
+    if t.kind == .At { return syntax_error(t.start, "Decorators are not supported") }
+    let end = std.num.min(t.end, t.start + 40u64)
+    let text = std.text.from_utf8_lossy(p.src[t.start..std.num.min(end, line_end(p.src, t.start))])
+    syntax_error(t.start, "Unexpected `$text`")
+}
+
+priv fn expected(p: Parser, what: str) -> SyntaxError {
+    if p.token.kind == .At { unexpected(p) } else { syntax_error(p.token.start, "Expected $what") }
+}
+
+// Tokens.
+
+priv fn scan_after(p: Parser, at: u64) -> Token fails { SyntaxError } { scan_token(p.src, at, !p.module)? }
+
+priv fn peek(p: Parser) -> Token fails { SyntaxError } { scan_after(p, p.token.end)? }
+
+priv fn advance(mut p: Parser) fails { SyntaxError } {
+    p.last_end = p.token.end
+    p.token = scan_after(p, p.last_end)?
+}
+
+priv fn eat(mut p: Parser, kind: TokenKind) -> bool fails { SyntaxError } {
+    if p.token.kind != kind { return false }
+    advance(mut p)?
+    true
+}
+
+priv fn expect(mut p: Parser, kind: TokenKind, text: str) fails { SyntaxError } {
+    if p.token.kind != kind { fail expected(p, "`$text`") }
+    advance(mut p)?
+}
+
+/// True at a reserved or contextual word spelled without escapes.
+priv fn at_word(p: Parser, word: Word) -> bool { p.token.word == word && !p.token.escaped }
+
+priv fn eat_word(mut p: Parser, word: Word) -> bool fails { SyntaxError } {
+    if !at_word(p, word) { return false }
+    advance(mut p)?
+    true
+}
+
+priv fn is_name(t: Token) -> bool { t.kind == .Ident || t.word != .None }
+
+priv fn can_end_statement(p: Parser) -> bool { p.token.kind is .Eof | .RBrace || p.token.newline }
+
+/// Ends a statement or field. Returns the flag that says the semicolon was left out.
+priv fn end_statement(mut p: Parser) -> u16 fails { SyntaxError } {
+    if eat(mut p, .Semicolon)? { return 0u16 }
+    if !can_end_statement(p) { fail unexpected(p) }
+    FLAG_NO_SEMICOLON
+}
+
+/// Counts one level of nesting. Every cycle of calls passes through here, which is what bounds the
+/// native stack.
+priv fn enter(mut p: Parser) fails { SyntaxError } {
+    p.depth += 1u64
+    if p.depth > p.max_depth {
+        fail SyntaxError { at: p.token.start, message: "Code is nested too deeply", code: "BD_JS_LIMIT" }
+    }
+}
+
+// Nodes.
+
+priv fn add(mut p: Parser, mut list: Children, id: u64) {
+    if list.first == 0u64 { list.first = id } else { p.nodes[list.last].next = id.to_u32() }
+    list.last = id
+    list.count += 1u64
+}
+
+/// Adds a node that ends with the last token read.
+priv fn finish(mut p: Parser, kind: NodeKind, start: u64, list: Children, flags: u16) -> u64 {
+    p.nodes.push(Node {
+        kind, flags, start: start.to_u32(), end: std.num.max(p.last_end, start).to_u32(), first: list.first.to_u32(),
+    })
+    p.nodes.len() - 1u64
+}
+
+priv fn finish_op(mut p: Parser, kind: NodeKind, op: TokenKind, start: u64, list: Children, flags: u16) -> u64 {
+    let id = finish(mut p, kind, start, list, flags)
+    p.nodes[id].op = op
+    id
+}
+
+priv fn leaf(mut p: Parser, kind: NodeKind) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    finish(mut p, kind, start, Children {}, 0u16)
+}
+
+priv fn absent_at(mut p: Parser, at: u64) -> u64 {
+    p.nodes.push(Node { kind: .Absent, start: at.to_u32(), end: at.to_u32() })
+    p.nodes.len() - 1u64
+}
+
+priv fn absent(mut p: Parser) -> u64 { absent_at(mut p, p.token.start) }
+
+priv fn node_start(p: Parser, id: u64) -> u64 { p.nodes[id].start.to_u64() }
+
+priv fn first_child(p: Parser, id: u64) -> u64 { p.nodes[id].first.to_u64() }
+
+priv fn next_sibling(p: Parser, id: u64) -> u64 { p.nodes[id].next.to_u64() }
+
+priv fn node_text(p: Parser, id: u64) -> [u8] {
+    let node = p.nodes[id]
+    let b: [u8] = p.src
+    b[node.start.to_u64()..node.end.to_u64()]
+}
+
+/// The name a non-computed key spells, or "" for keys that are not names or plain strings.
+priv fn key_name(p: Parser, key: u64) -> str {
+    let raw = node_text(p, key)
+    match p.nodes[key].kind {
+        .Ident | .PrivateName => decode_name(raw),
+        .String => string_value(raw[1u64..raw.len() - 1u64]),
+        _ => "",
+    }
+}
+
+/// Finds a name that occurs twice, in `n log n` time whatever the names are.
+priv fn repeated_name(move names: Vec<NameEntry>) -> Option<u64> {
+    names.sort_by { a, b => a.name.cmp(b.name) }
+    for i in 1u64..std.num.max(names.len(), 1u64) {
+        if names[i].name == names[i - 1u64].name { return .Some(std.num.max(names[i].at, names[i - 1u64].at)) }
+    }
+    .None
+}
+
+// Names.
+
+/// Refuses an identifier that is reserved where it stands.
+priv fn check_name(p: Parser, t: Token) fails { SyntaxError } {
+    if t.kind != .Ident {
+        if t.word != .None {
+            let text = std.text.from_utf8_lossy(p.src[t.start..t.end])
+            fail syntax_error(t.start, "`$text` is a reserved word")
+        }
+        fail unexpected(p)
+    }
+    let reserved = match t.word {
+        .None => false,
+        .Yield => p.ctx.strict || p.ctx.generator,
+        .Await => p.module || p.ctx.is_async || p.ctx.static_block,
+        .Arguments => p.ctx.no_arguments,
+        w => p.ctx.strict && is_strict_reserved(w),
+    }
+    if reserved {
+        let text = std.text.from_utf8_lossy(p.src[t.start..t.end])
+        fail syntax_error(t.start, "`$text` cannot be used as a name here")
+    }
+}
+
+/// Reads an identifier that is a reference, binding or label.
+priv fn parse_name(mut p: Parser) -> u64 fails { SyntaxError } {
+    check_name(p, p.token)?
+    if p.token.word == .Await && p.pending.await_name_at == NO_POS { p.pending.await_name_at = p.token.start }
+    leaf(mut p, .Ident)?
+}
+
+/// Reads any identifier name, reserved or not, as after a dot.
+priv fn parse_property_name(mut p: Parser) -> u64 fails { SyntaxError } {
+    if !is_name(p.token) { fail expected(p, "a name") }
+    leaf(mut p, .Ident)?
+}
+
+/// Checks one bound or assigned name. Strict code protects `eval` and `arguments`, and `let` can
+/// never be a lexical binding.
+priv fn check_target_name(p: Parser, id: u64, lexical: bool) fails { SyntaxError } {
+    let raw = node_text(p, id)
+    let word = word_of(raw)
+    let refused = match word {
+        .Eval | .Arguments => p.ctx.strict,
+        .Let => p.ctx.strict || lexical,
+        w => p.ctx.strict && is_strict_reserved(w),
+    }
+    if refused { fail syntax_error(node_start(p, id), "This name cannot be bound or assigned here") }
+}
+
+/// Adds the names a pattern binds, in order.
+priv fn collect_names(p: Parser, pattern: u64, mut names: Vec<NameEntry>) {
+    // `true` goes on with the next sibling.
+    let todo: Vec<(u64, bool)> = [(pattern, false)]
+    while (try todo.pop()) is .Ok((id, siblings)) {
+        if siblings && next_sibling(p, id) != 0u64 { todo.push((next_sibling(p, id), true)) }
+        let child = first_child(p, id)
+        match p.nodes[id].kind {
+            .Ident => names.push(NameEntry { name: decode_name(node_text(p, id)), at: node_start(p, id) }),
+            .AssignPattern | .Rest => todo.push((child, false)),
+            .Property => todo.push((if next_sibling(p, child) == 0u64 { child } else { next_sibling(p, child) }, false)),
+            .ArrayPattern | .ObjectPattern | .Params => if child != 0u64 { todo.push((child, true)) },
+            _ => {},
+        }
+    }
+}
+
+/// 1-based line and scalar column, as editors count them: U+2028 and U+2029 do not begin a line. A
+/// leading byte order mark takes no column.
+priv fn line_col(src: [u8], at: u64) -> (u64, u64) {
+    let line = 1u64
+    let col = 1u64
+    let i = if std.bytes.starts_with(src, b"\xEF\xBB\xBF") { 3u64 } else { 0u64 }
+    while i < std.num.min(at, src.len()) {
+        if src[i] == '\n' || (src[i] == '\r' && byte_at(src, i + 1u64) != '\n') {
+            line += 1u64
+            col = 1u64
+        } else if src[i] < 0x80u8 || src[i] >= 0xC0u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Diagnostic {
+    let (line, col) = line_col(src, error.at)
+    bdocs.core.Diagnostic.error(error.code, error.message).with_location(path, line, col)
+}
+
+/// Parses a JavaScript module or script. `path` only labels the diagnostics.
+///
+/// Bindings and regular expression patterns are not checked, so a program that declares a name
+/// twice or writes `/(/` still produces a tree. Decorators and `import.source` are refused.
+pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
+    let b: [u8] = src
+    // Node IDs have 32 bits, and no byte leads to more than four nodes.
+    if b.len() > options.limits.max_input_bytes || b.len() >= 0x4000_0000u64 {
+        let error = SyntaxError { at: 0u64, message: "Input exceeds the byte limit", code: "BD_JS_LIMIT" }
+        return ParseResult { diagnostics: [to_diagnostic(path, b, error)] }
+    }
+    let p = Parser {
+        src: src.clone(),
+        nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
+        module: options.module,
+        max_depth: options.limits.max_depth,
+    }
+    match try parse_program(mut p) {
+        .Ok(root) => ParseResult { tree: Tree { nodes: move p.nodes, root } },
+        .Err(error) => ParseResult { diagnostics: [to_diagnostic(path, b, error)] },
+    }
+}

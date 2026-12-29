@@ -1,0 +1,331 @@
+namespace bdocs.search
+
+priv fn sample(id: str, title: str, heading: str, body: str) -> SearchDocument {
+    SearchDocument {
+        page_id: id.clone(), route: "/$id", title: title.clone(),
+        sections: [SearchSection {
+            heading_id: std.text.ascii_lower_str(heading).replace(" ", "-"), heading: heading.clone(), level: 2u32, body: body.clone(),
+        }],
+    }
+}
+
+priv fn found(index: Index, text: str) -> str {
+    let out: Vec<str> = []
+    for r in index.search(SearchQuery { text: text.clone() }) { out.push("${r.page_id}#${r.heading_id}") }
+    std.text.join(out, " ")
+}
+
+test "exact, inflected, prefix and misspelled words find their section" {
+    let index = Index.build([
+        sample("config", "Settings", "Configuration file", "Every option lives in one file."),
+        sample("deploy", "Shipping", "Deploy a site", "Upload the output to any static host."),
+        sample("cache", "Speed", "Build cache", "Unchanged pages are reused."),
+    ])?
+    for text in ["configuration", "Configuration", "confgiuration", "configuraton", "cnofigurtaion", "config", "configured"] {
+        assert found(index, text) == "config#configuration-file"
+    }
+    for text in ["deploy", "deploying", "depoly", "deploy site"] { assert found(index, text) == "deploy#deploy-a-site" }
+    assert found(index, "cached") == "cache#build-cache"
+    for text in ["", "  ", "!?", "zeppelin", "giraffe site", "the"] { assert found(index, text) == "" }
+}
+
+test "a heading outranks a mention, and equal scores order by page id" {
+    let index = Index.build([
+        sample("b", "Two", "Redirects", "Send readers to a new address."),
+        sample("a", "One", "Routing", "Redirects are covered elsewhere."),
+        sample("d", "Same", "Webhooks", "Receive events."),
+        sample("c", "Same", "Webhooks", "Receive events."),
+    ])?
+    assert found(index, "redirects") == "b#redirects a#routing"
+    assert found(index, "webhooks") == "c#webhooks d#webhooks"
+}
+
+test "compounds, accents and unspaced scripts" {
+    let index = Index.build([
+        sample("rate", "Limits", "Rate limits", "Set `max_connections` or call getUserById()."),
+        sample("fr", "Déploiement", "Clé d'accès", "Créez une clé pour l'hébergeur."),
+        sample("ja", "設定", "環境変数の設定方法", "データベースに接続する前に設定します。"),
+        sample("ko", "배포", "사이트 배포하기", "정적 파일을 업로드합니다."),
+        sample("zh", "部署", "自动部署网站", "推送代码后会自动构建。"),
+    ])?
+    for text in ["max_connections", "maxConnections", "max connections", "maxconnections", "getuserbyid", "userById"] {
+        assert found(index, text) == "rate#rate-limits"
+    }
+    for text in ["cle d'acces", "CLÉ", "hebergeur", "cle\u{301} acce\u{300}s"] { assert found(index, text) == "fr#clé-d'accès" }
+    assert found(index, "環境変数") == "ja#環境変数の設定方法"
+    assert found(index, "データベース 接続") == "ja#環境変数の設定方法"
+    assert found(index, "배포").starts_with("ko#")
+    assert found(index, "自动构建") == "zh#自动部署网站"
+    assert found(index, "量子力学") == ""
+}
+
+priv fn scoped(id: str, version: str, locale: str, body: str) -> SearchDocument {
+    SearchDocument { version: version.clone(), locale: locale.clone(), ..sample(id, "Page", "Heading", body) }
+}
+
+priv fn pages_in(index: Index, text: str, version: Option<str>, locale: Option<str>) -> str {
+    let ids: Vec<str> = []
+    for r in index.search(SearchQuery { text: text.clone(), version: version.clone(), locale: locale.clone() }) {
+        ids.push(r.page_id.clone())
+    }
+    ids.sort()
+    std.text.join(ids, " ")
+}
+
+test "a scope behaves as if other versions and locales didn't exist" {
+    let index = Index.build([
+        scoped("one", "1", "en", "legacy handler"),
+        scoped("two", "2", "en", "modern handler"),
+        scoped("zwei", "2", "de", "moderner handle"),
+        scoped("free", "", "", "handler everywhere"),
+    ])?
+    assert pages_in(index, "handler", .None, .None) == "free one two"
+    assert pages_in(index, "handler", .Some("1"), .None) == "one"
+    assert pages_in(index, "handler", .Some("2"), .Some("en")) == "two"
+    assert pages_in(index, "handler", .Some(""), .Some("")) == "free"
+    assert pages_in(index, "handler", .Some("3"), .None) == ""
+    assert pages_in(index, "legacy", .Some("2"), .None) == ""
+    // `handle` exists only in German, so an English reader still gets the nearest English word.
+    assert pages_in(index, "handel", .Some("2"), .Some("en")) == "two"
+}
+
+test "a long pasted run and a long question stay bounded" {
+    let index = Index.build([sample("ja", "設定", "設定", "設定方法")])?
+    let run = ""
+    let question = ""
+    for _ in 0u64..400u64 {
+        run.push("設定")
+        question.push("設定 word ")
+    }
+    assert index.search(SearchQuery { text: run }).len() <= 2u64
+    assert index.search(SearchQuery { text: question }).len() <= 2u64
+}
+
+test "a compound with many parts stays within the plan" {
+    let index = Index.build([sample("a", "Cache", "Cache", "cache")])?
+    let compound = "cache"
+    for _ in 0u64..40u64 { compound.push("_cache") }
+    assert index.search(SearchQuery { text: compound }).len() == 2u64
+}
+
+test "another locale's pages don't switch off a correction" {
+    let docs: Vec<SearchDocument> = [scoped("rare", "", "en", "handlr")]
+    for i in 0u64..64u64 { docs.push(scoped("en-$i", "", "en", "handler")) }
+    let en = Index.build(docs.view_of())?
+    for i in 0u64..8u64 { docs.push(scoped("de-$i", "", "de", "handlr")) }
+    let both = Index.build(docs.view_of())?
+    let query = SearchQuery { text: "handlr", locale: .Some("en") }
+    assert en.search(query).len() == 10u64
+    assert show(both.search(query).view_of()) == show(en.search(query).view_of())
+}
+
+test "a page that covers a topic outranks a short entry with the same title" {
+    let entry = SearchDocument { page_id: "a-glossary", route: "/a", title: "Quota", description: "A quota limits use." }
+    let guide = SearchDocument {
+        page_id: "b-guide", route: "/b", title: "Quota",
+        description: "Administrators set limits so that teams sharing one cluster each get a fair part of its memory, storage and processors, and can see what remains.",
+    }
+    for (id, body) in [("set", "Create a quota for each team."), ("view", "List every quota in use."),
+        ("scope", "A quota may cover some jobs only."), ("change", "Raise a quota at any time.")]
+    {
+        guide.sections.push(SearchSection { heading_id: id.clone(), heading: id.clone(), level: 2u32, body: body.clone() })
+    }
+    let index = Index.build([entry, guide])?
+    assert index.search(SearchQuery { text: "quota" })[0].page_id == "b-guide"
+}
+
+test "the guesses of a query fit their budget and every word keeps its best term" {
+    let docs: Vec<SearchDocument> = []
+    for word in ["alpha", "bravo", "carbon"] {
+        for i in 0u64..40u64 { docs.push(sample("$word-$i", "Page", "Heading", "$word${std.text.repeat("x", i % 20u64)}y$i")) }
+    }
+    let index = Index.build(docs.view_of())?
+    let c = index.core
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "alpha bravo carbon", QUERY_BUDGET, no_sizes(), 5u64).groups
+    let spent: u64 = 0u64
+    let kept: u64 = 0u64
+    assert groups.len() == 3u64
+    for group in groups {
+        assert group.parts[0].words.len() > 1u64 && group.parts[0].words[0].weight == group.parts[0].top
+        for guess in group.parts[0].words {
+            spent += guess_cost(c, guess)
+            kept += 1u64
+        }
+    }
+    // Unlimited, the three words would take 24 terms each.
+    assert spent <= QUERY_BUDGET && kept < 40u64 && spent + 2u64 * FILE_COST > QUERY_BUDGET
+}
+
+test "a long query fits the budget and leaves out its most common words" {
+    let docs: Vec<SearchDocument> = []
+    let body = ""
+    for w in 0u64..40u64 { body.push("common${std.text.repeat("q", w)}z ") }
+    for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "$body rare unusual" } else { body.clone() })) }
+    let index = Index.build(docs.view_of())?
+    let c = index.core
+    let v = scoped_view(c, SearchQuery { text: "" })
+    for text in ["$body rare unusual", "rare $body", std.text.repeat("$body rare ", 3u64)] {
+        let groups = plan(c, v, text, QUERY_BUDGET, no_sizes(), 5u64).groups
+        let spent: u64 = 0u64
+        let terms: Vec<u32> = []
+        for group in groups {
+            for part in group.parts {
+                for set in [part.words.view_of(), part.names.view_of()] {
+                    for guess in set {
+                        if terms.contains(guess.term) { continue }
+                        terms.push(guess.term)
+                        spent += guess_cost(c, guess)
+                    }
+                }
+            }
+        }
+        assert spent <= QUERY_BUDGET && terms.len() > 10u64
+        if text.starts_with("rare") {
+            // The rare word is worth more than any of the common ones it competes with.
+            let rare = terms_find(c.terms, "rare", hash_term("rare")) ?? 0u64
+            assert terms.contains(rare.to_u32())
+        }
+    }
+    assert index.search(SearchQuery { text: "rare $body" })[0].page_id == "p7"
+}
+
+test "stopwords don't push out the words that matter" {
+    let index = Index.build([sample("p1", "Coverage", "Reports", "x"), sample("p3", "Alpha", "Beta", "y")])?
+    let filler = "a an and are as at be but by can do does for from has have how i if in into is it its"
+    assert found(index, "$filler coverage").starts_with("p1#")
+    assert !found(index, "$filler coverage").contains("p3")
+}
+
+test "inflections share a stem without inventing words" {
+    for (a, b, same) in [
+        ("cookies", "cookie", true), ("cookie", "cookies", true), ("caches", "cache", true), ("cores", "core", true),
+        ("queries", "query", true), ("running", "runs", true), ("cors", "core", false), ("core", "cors", false),
+        ("cors", "cores", false), ("acces", "access", false), ("cookies", "cook", false), ("registeries", "register", false), ("studied", "study", true), ("deployed", "deploys", true),
+    ] {
+        assert is_inflection(a, b) == same
+    }
+    // Two equal bytes in the middle of a character aren't a doubled letter.
+    assert stem_len("a\u{924}s") == 4u64
+}
+
+test "a weak guess stays weak beside a certain word" {
+    let index = Index.build([sample("a", "Alpha", "Configuration", "x"), sample("b", "Beta", "Reports", "report")])?
+    let c = index.core
+    // Two edits away from the only candidate, so its weight is 0.35, not 1.
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "confgurtion reports", QUERY_BUDGET, no_sizes(), 5u64).groups
+    assert groups[0].parts[0].words[0].weight < 0.4 && groups[0].parts[0].top < 0.4
+    assert groups[1].parts[0].words[0].weight == 1.0 && groups[1].parts[0].words[1].weight == 0.95
+}
+
+test "a page's title beats the same words in a short heading elsewhere" {
+    let index = Index.build([
+        sample("guide", "Locators and queries", "Overview", "Find elements on a page."),
+        sample("plugin", "Framework plugin", "Locators", "This plugin adds locators."),
+        sample("empty", "Mocking modules", "Define one", "Replace a file."),
+        sample("lesson", "Learn mocks", "Mocking modules", "Mocking modules is easy, as this lesson on mocking modules shows."),
+    ])?
+    for text in ["locators", "locater", "locat"] { assert found(index, text).starts_with("guide#") }
+    assert found(index, "mocking modules").starts_with("empty#")
+}
+
+test "a name keeps its own rarity" {
+    let docs: Vec<SearchDocument> = [
+        sample("hooks", "Hooks", "onTestFailed", "Runs after onTestFailed fires."),
+        sample("api", "Test", "test.fails", "A test that fails. The test failed, so test fails passes."),
+    ]
+    for i in 0u64..20u64 { docs.push(sample("t$i", "Page $i", "Section $i", "The test failed when this test ran.")) }
+    let index = Index.build(docs.view_of())?
+    for text in ["onTestFailed", "ontestfailed", "on_test_failed", "onTestFai"] { assert found(index, text).starts_with("hooks#ontestfailed") }
+}
+
+test "a section inherits from its page, a full match beats a partial one, and long headings count less" {
+    // Two equal sections. Only their pages differ.
+    let mention = sample("a", "Notes", "Install", "run it")
+    mention.description = "postgres"
+    let pages = Index.build([mention, sample("b", "Postgres", "Install", "run it")])?
+    let installs: Vec<str> = []
+    for r in pages.search(SearchQuery { text: "postgres install" }) { if r.heading == "Install" { installs.push(r.page_id.clone()) } }
+    assert installs == ["b", "a"]
+
+    // A heading that is the query beats a longer one over a text full of the word.
+    let full = Index.build([
+        sample("a", "One", "Proxy settings", "proxy proxy proxy proxy proxy proxy"), sample("b", "Two", "Proxy", "see below"),
+    ])?
+    assert full.search(SearchQuery { text: "proxy" })[0].page_id == "b"
+
+    // It doesn't beat a page about the word, though.
+    let titled = Index.build([sample("a", "One", "Proxy", "see below"), sample("b", "Proxy servers and certificates", "Proxy servers and certificates", "x")])?
+    assert titled.search(SearchQuery { text: "proxy" })[0].page_id == "b"
+
+    let long = "Proxy alpha bravo carbon delta echo foxtrot golf hotel india juliet kilo lima mike november"
+    let lengths = Index.build([sample("a", "One", long, "proxy"), sample("b", "Two", "Proxy server settings", "see")])?
+    assert lengths.search(SearchQuery { text: "proxy" })[0].page_id == "b"
+
+    // The title bonus is for words in the title, not for anything at the top of a page.
+    let aside = sample("a", "Notes", "Other", "none")
+    aside.description = "walrus"
+    let bonus = Index.build([aside, sample("b", "Animals", "Keeping walrus herds warm", "none")])?
+    assert bonus.search(SearchQuery { text: "walrus" })[0].page_id == "b"
+}
+
+test "only the first eight unknown words of a query are corrected" {
+    let words: Vec<str> = ["elephant", "crocodile", "hedgehog", "butterfly", "kangaroo", "porcupine", "squirrel", "tortoise", "dolphin", "leopard"]
+    let index = Index.build([sample("a", "Zoo", "Animals", std.text.join(words, " "))])?
+    let c = index.core
+    let typed: Vec<str> = []
+    for word in words { typed.push("${word}q") }
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), std.text.join(typed, " "), QUERY_BUDGET, no_sizes(), 5u64).groups
+    assert groups.len() == 10u64
+    for i in 0u64..10u64 { assert groups[i].parts[0].words.is_empty() == (i >= 8u64) }
+}
+
+test "a small budget keeps the rarest words" {
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..300u64 { docs.push(sample("p$i", "Page", "Heading", if i == 7u64 { "amber birch cedar walrus" } else { "amber birch cedar" })) }
+    let index = Index.build(docs.view_of())?
+    let c = index.core
+    let groups = plan(c, scoped_view(c, SearchQuery { text: "" }), "amber birch cedar walrus", 2u64 * FILE_COST + 800u64, no_sizes(), 5u64).groups
+    assert groups.len() == 2u64
+    assert std.bytes.eq(terms_get(c.terms, groups[0].parts[0].words[0].term.to_u64()), "amber")
+    assert std.bytes.eq(terms_get(c.terms, groups[1].parts[0].words[0].term.to_u64()), "walrus")
+}
+
+test "one page shows at most three sections" {
+    let doc = sample("many", "Page", "Page", "walrus")
+    for i in 0u64..6u64 { doc.sections.push(SearchSection { heading: "Part $i", heading_id: "part-$i", level: 2u32, body: "walrus" }) }
+    let index = Index.build([doc, sample("one", "Other", "Other", "walrus")])?
+    let shown = index.search(SearchQuery { text: "walrus", limit: 10u64 })
+    assert shown.len() == 4u64
+}
+
+test "a wrong letter is no typo in a word too short to tell" {
+    let index = Index.build([sample("a", "Cat", "Cat", "cat"), sample("b", "Book", "Book", "book"), sample("c", "Water", "Water", "water")])?
+    // Three letters: only two swapped ones count.
+    assert found(index, "cap").is_empty() && found(index, "cut").is_empty() && found(index, "cta").starts_with("a#")
+    // A lone word of four letters: the same. A neighbor that fits makes the guess likelier.
+    assert found(index, "bork").is_empty() && found(index, "boko").starts_with("b#")
+    let pair = Index.build([sample("b", "Book", "Shelf", "book shelf")])?
+    assert found(pair, "bork shelf").starts_with("b#")
+    // Five letters are enough.
+    assert found(index, "waxer").starts_with("c#")
+}
+
+test "only Korean runs need just half of their pairs" {
+    // Four characters give three pairs: Korean, half-width kana, compatibility and rare ideographs.
+    let runs: Vec<str> = ["배포하기", "ｱｲｳｴ", "\u{F900}\u{F901}\u{F902}\u{F903}", "\u{20000}\u{20001}\u{20002}\u{20003}"]
+    let index = Index.build([sample("a", "Page", "Runs", std.text.join(runs, " "))])?
+    let v = scoped_view(index.core, SearchQuery { text: "" })
+    for i in 0u64..runs.len() {
+        let groups = plan(index.core, v, runs[i], QUERY_BUDGET, no_sizes(), 5u64).groups
+        assert groups.len() == 1u64 && groups[0].parts.len() == 3u64
+        assert groups[0].need == (if i == 0u64 { 1u64 } else { 2u64 })
+    }
+}
+
+test "the only scope counts nothing for a query that excludes it" {
+    let index = Index.build([sample("a", "Walrus", "Walrus", "walrus")])?
+    let term = terms_find(index.core.terms, "walrus", hash_term("walrus")) ?? 0u64
+    let query = SearchQuery { text: "walrus", version: .Some("2") }
+    assert scoped_count(index.core, scoped_view(index.core, query), term, 9u32) == 0u32
+    assert scoped_count(index.core, scoped_view(index.core, SearchQuery { text: "walrus" }), term, 9u32) == 1u32
+}
