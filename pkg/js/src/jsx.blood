@@ -30,10 +30,8 @@ priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
 priv fn jsx_name_end(b: [u8], start: u64) -> u64 {
     let end = name_end(b, start)
     while end > start && byte_at(b, end) == '-' {
-        end += 1u64
         // Later parts may begin with a digit.
-        while std.text.is_ascii_digit(byte_at(b, end)) { end += 1u64 }
-        end = name_end(b, end)
+        end = name_part_end(b, end + 1u64)
     }
     end
 }
@@ -51,6 +49,12 @@ priv fn parse_jsx(mut p: Parser) -> u64 fails { SyntaxError } {
         let id = parse_jsx_name(mut p)?
         name = jsx_name_text(p, from, id)
         add(mut p, mut list, id)
+        if p.typescript && p.token.kind == .Lt {
+            add(mut p, mut list, parse_type_args(mut p)?)
+            // What follows is read again as part of the tag.
+            p.token.end = p.last_end
+            advance_tag(mut p)?
+        }
         add(mut p, mut list, parse_jsx_attributes(mut p)?)
         if p.token.kind == .Slash {
             advance_tag(mut p)?

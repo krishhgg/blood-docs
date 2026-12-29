@@ -18,6 +18,12 @@ const NESTED = {
   try: ['try {', '', '} finally {}'], spread: ['[...', 'a', ']'], computed: ['({[', 'a', ']: 1})'], opens: ['([{a:', '', ''],
   jsx: ['<a>', '', '</a>'], jsxFragment: ['<>', '', '</>'], jsxAttribute: ['<a b={', '1', '}/>'], jsxChild: ['<a>{', '1', '}</a>'],
   jsxValue: ['<a b=', '<c/>', '/>'], jsxOpens: ['<a b={(', '', ''],
+  tsParenType: ['(', 'b', ')'], tsTypeArgs: ['b<', 'c', '>'], tsObjectType: ['{ a: ', 'b', ' }'],
+  tsFunctionType: ['(a: ', 'b', ') => c'], tsReturnType: ['(a) => ', 'b', ''], tsConditional: ['a extends b ? c : ', 'd', ''],
+  tsInfer: ['a extends (infer B extends ', 'c', ') ? d : e'], tsTuple: ['[a: ', 'b', ']'], tsPatternType: ['({ a }: ', 'b', ') => c'],
+  tsKeyof: ['keyof ', 'a', ''], tsTemplate: ['`${', 'a', '}`'], tsGuess: ['a ? (b) : ', 'c', ' => d'], tsArrows: ['a ? (b): c => ', 'd', ' : e'],
+  tsGeneric: ['<T>(a = ', '1', ') => b'], tsAssertion: ['<A>', 'b', ''], tsCalls: ['f<A>(', '1', ')'], tsAs: ['(', 'a', ' as B)'],
+  tsAsync: ['async <T>(a = ', '1', ') => b'], tsOpens: ['a ? (', '', ''], tsParams: ['(a: ', '', ''],
 };
 const LONG = {
   statements: n => 'a = b + 1;\n'.repeat(n), binary: n => 'a + '.repeat(n) + '1', members: n => 'a' + '.b'.repeat(n * 2),
@@ -34,11 +40,15 @@ const LONG = {
   slashes: n => 'a\n' + '/a'.repeat(n), parens: n => '() '.repeat(n), async: n => 'async '.repeat(n), lets: n => 'let\n'.repeat(n),
   jsxSiblings: n => `<>${'<a/>b'.repeat(n)}</>`, jsxText: n => `<a>${'b\n'.repeat(n * 2)}</a>`, jsxAttributes: n => `<a ${'b="c" '.repeat(n)}/>`,
   jsxMember: n => `<a${'.b'.repeat(n)}></a${'.b'.repeat(n)}>`, jsxUnclosed: n => `<a>${'<b/>{}'.repeat(n)}`,
+  tsUnion: n => `type A = ${'| b '.repeat(n)}`, tsMembers: n => `interface A { ${'b: c; d(): e;'.repeat(n)} }`, tsArrays: n => `type A = b${'[]'.repeat(n)}`,
+  tsCast: n => `a${' as b'.repeat(n)}`, tsNonNull: n => `a${'!'.repeat(n)}`, tsComparisons: n => 'a < b, '.repeat(n) + 'c', tsChevrons: n => 'a < '.repeat(n) + 'b',
+  tsShifts: n => 'a << '.repeat(n) + 'b', tsQuestions: n => 'a ? (b) : '.repeat(n) + 'c', tsGenerics: n => 'a<b>(c);'.repeat(n), tsParens: n => '(a) ? (b) : c;'.repeat(n / 2),
+  tsTypes: n => 'type A = b;'.repeat(n), tsArguments: n => `a<${'b, '.repeat(n)}`,
   exports: n => `export { ${'a as b, '.repeat(n)} } from "a"`, classMembers: n => `class A { ${'a(){}b;'.repeat(n)} }`,
 };
 
-// JSX cases need the JSX grammar. Everything else runs without it.
-const modeOf = name => (name.startsWith('jsx') ? 'mx' : 'm');
+// JSX and TypeScript cases need their grammar. Everything else runs without either.
+const modeOf = name => (name.startsWith('jsx') ? 'mx' : name.startsWith('ts') ? 'tm' : 'm');
 
 function parse(mode, src, extra = []) {
   const input = Buffer.from(`${mode} ${Buffer.byteLength(src)}\n${src}\n`);
@@ -54,9 +64,10 @@ const fail = message => { failed++; console.log(`FAIL ${message}`); };
 
 for (const [name, [open, middle, close]] of Object.entries(NESTED)) {
   const accepted = [];
+  const before = /Type|Conditional|Infer|Tuple|Keyof|Template$/.test(name) && name.startsWith('ts') ? 'type A = ' : '';
   for (const depth of [10, 100, 250, 1000, 100_000]) {
     const parts = name === 'label' ? [Array.from({ length: depth }, (_, i) => `a${i}: `).join(''), ';', ''] : [open.repeat(depth), middle, close.repeat(depth)];
-    const { answer } = parse(modeOf(name), parts.join(''), ['pool']);
+    const { answer } = parse(modeOf(name), before + parts.join(''), ['pool']);
     if (!answer.startsWith('!')) accepted.push(depth);
     if (depth === 100_000 && !answer.startsWith('!')) fail(`${name}: accepted ${depth} levels`);
     if (depth === 100_000 && !answer.startsWith('!BD_JS_LIMIT')) fail(`${name}: ${answer}`);

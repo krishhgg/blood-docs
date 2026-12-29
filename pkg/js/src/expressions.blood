@@ -71,6 +71,7 @@ priv fn refuse_object_error(p: Parser) fails { SyntaxError } {
 priv fn parse_maybe_pattern(mut p: Parser) -> u64 fails { SyntaxError } {
     enter(mut p)?
     let start = p.token.start
+    // `declare` does not reach into the code of a function or class in an expression.
     let id = if at_word(p, .Yield) && p.ctx.generator {
         parse_yield(mut p)?
     } else {
@@ -84,6 +85,7 @@ priv fn parse_maybe_pattern(mut p: Parser) -> u64 fails { SyntaxError } {
         let op = p.token.kind
         let result = left
         if kind != .Arrow && is_assignment(op) {
+            if kind is .As | .Satisfies | .TypeAssertion { fail invalid_target(p, left) }
             if op == .Eq && !is_call_target(p, left) {
                 to_pattern(mut p, left, false)?
                 p.pending.object_error = NO_POS
@@ -124,14 +126,19 @@ priv fn parse_conditional(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
     let condition = parse_binary(mut p, 0u64)?
     if p.token.kind != .Question || p.nodes[condition].kind == .Arrow { return condition }
+    // `(a?: T) => b` and `(a?, b) => c` mark a parameter here.
+    if p.typescript && peek(p)?.kind is .Colon | .Comma | .RParen | .Eq { return condition }
     refuse_object_error(p)?
     advance(mut p)?
+    let is_consequent = p.consequent_at == start
+    p.consequent_at = p.token.start
     let list = Children {}
     add(mut p, mut list, condition)
     let no_in = allow_in(mut p)
     add(mut p, mut list, parse_assign(mut p)?)
     p.ctx.no_in = no_in
     expect(mut p, .Colon, ":")?
+    if is_consequent { p.consequent_at = p.token.start }
     add(mut p, mut list, parse_assign(mut p)?)
     finish(mut p, .Conditional, start, list, 0u16)
 }
@@ -142,6 +149,16 @@ priv fn parse_binary(mut p: Parser, floor: u64) -> u64 fails { SyntaxError } {
     let left = parse_unary(mut p)?
     loop {
         if p.nodes[left].kind == .Arrow { return left }
+        if p.typescript && !p.token.newline && floor < precedence(.Lt) && (at_word(p, .As) || at_word(p, .Satisfies)) {
+            refuse_object_error(p)?
+            let kind: NodeKind = if at_word(p, .As) { .As } else { .Satisfies }
+            advance(mut p)?
+            let list = Children {}
+            add(mut p, mut list, left)
+            add(mut p, mut list, if kind == .As { parse_asserted_type(mut p)? } else { parse_type(mut p)? })
+            left = finish(mut p, kind, start, list, 0u16)
+            continue
+        }
         join_operator(mut p)
         let op = p.token.kind
         let strength = precedence(op)
@@ -151,7 +168,7 @@ priv fn parse_binary(mut p: Parser, floor: u64) -> u64 fails { SyntaxError } {
         }
         refuse_object_error(p)?
         if op != .In && p.nodes[left].kind == .PrivateName { fail unexpected(p) }
-        if op == .StarStar && p.nodes[left].kind is .Unary | .Await {
+        if op == .StarStar && p.nodes[left].kind is .Unary | .Await | .TypeAssertion {
             fail syntax_error(node_start(p, left), "Wrap the left side of `**` in parentheses")
         }
         advance(mut p)?
@@ -185,6 +202,13 @@ priv fn parse_unary(mut p: Parser) -> u64 fails { SyntaxError } {
 priv fn parse_unary_inner(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
     let op = p.token.kind
+    if p.typescript && op == .Lt {
+        if p.arrow_at == start {
+            let id = try_generic_arrow(mut p, start, false)?
+            if id != 0u64 { return id }
+        }
+        if !p.jsx { return parse_type_assertion(mut p)? }
+    }
     if at_word(p, .Await) && p.ctx.await_expression {
         if p.pending.await_at == NO_POS { p.pending.await_at = start }
         advance(mut p)?
@@ -260,6 +284,25 @@ priv fn parse_links(mut p: Parser, start: u64, base: u64, calls: bool) -> u64 fa
     loop {
         let kind = p.token.kind
         let flags = chain
+        if p.typescript && (kind is .Lt | .Shl || kind == .Bang && !p.token.newline) {
+            let list = Children {}
+            add(mut p, mut list, id)
+            if eat(mut p, .Bang)? {
+                refuse_object_error(p)?
+                id = finish(mut p, .NonNull, start, list, chain)
+                continue
+            }
+            let args = try_type_args(mut p)?
+            if args == 0u64 { return id }
+            refuse_object_error(p)?
+            add(mut p, mut list, args)
+            id = finish(mut p, .Instantiation, start, list, chain)
+            if p.token.kind == .Dot || (p.token.kind == .QuestionDot && is_name(peek(p)?)) { fail syntax_error(p.token.start, "Wrap `f<T>` in parentheses before reading a member") }
+            if !calls && p.token.kind == .QuestionDot { fail syntax_error(p.token.start, "`new` cannot call through an optional chain") }
+            // `new f<T>()` leaves the call to `new`.
+            if !calls && p.token.kind != .Backtick { return id }
+            continue
+        }
         if !(kind is .Dot | .QuestionDot | .LBracket | .Backtick) && !(kind == .LParen && calls) { return id }
         refuse_object_error(p)?
         if kind == .QuestionDot {
@@ -271,6 +314,10 @@ priv fn parse_links(mut p: Parser, start: u64, base: u64, calls: bool) -> u64 fa
         }
         let list = Children {}
         add(mut p, mut list, id)
+        if p.typescript && kind == .QuestionDot && at_angle(mut p) {
+            add(mut p, mut list, parse_type_args(mut p)?)
+            if p.token.kind != .LParen { fail expected(p, "`(`") }
+        }
         if p.token.kind == .Backtick {
             if chain != 0u16 { fail syntax_error(p.token.start, "An optional chain cannot tag a template") }
             add(mut p, mut list, parse_template(mut p, true)?)
@@ -328,21 +375,53 @@ priv fn parse_element(mut p: Parser, pattern: bool) -> u64 fails { SyntaxError }
 
 /// `async (...)`, which is either a call or the head of an async arrow function.
 priv fn parse_async_call(mut p: Parser, start: u64, callee: u64) -> u64 fails { SyntaxError } {
+    guess_arrow(mut p, start, callee)?
+}
+
+/// Reads a list in parentheses that may be the parameters of an arrow function. `callee` is the
+/// word `async` before it, or 0.
+///
+/// In `a ? (b) : c => d` the colon can begin a return type or belong to the condition. As in
+/// TypeScript, it is a return type only when another colon follows the arrow function. If none
+/// does, the list is read again without return types. `began` says that an `=>` came after one.
+priv fn guess_arrow(mut p: Parser, start: u64, callee: u64) -> u64 fails { SyntaxError } {
+    let began = false
+    if !p.typescript || p.consequent_at != start { return parse_list_or_arrow(mut p, start, callee, true, mut began)? }
+    let c = checkpoint(p)
+    match try parse_list_or_arrow(mut p, start, callee, true, mut began) {
+        .Ok(id) => if !began || p.token.kind == .Colon { return id },
+        .Err(error) => if !began || error.code == "BD_JS_LIMIT" { fail error },
+    }
+    rewind(mut p, c)?
+    p.consequent_at = start
+    parse_list_or_arrow(mut p, start, callee, false, mut began)?
+}
+
+priv fn parse_list_or_arrow(
+    mut p: Parser, start: u64, callee: u64, returns: bool, mut began: bool,
+) -> u64 fails { SyntaxError } {
+    if callee == 0u64 { parse_group(mut p, returns, mut began)? } else { parse_async_group(mut p, start, callee, returns, mut began)? }
+}
+
+priv fn parse_async_group(
+    mut p: Parser, start: u64, callee: u64, returns: bool, mut began: bool,
+) -> u64 fails { SyntaxError } {
     let before = p.pending
     p.pending = Pending {}
     let no_in = allow_in(mut p)
     let open = p.token.start
     advance(mut p)?
     let list = Children {}
+    let arrow_only = NO_POS
     while p.token.kind != .RParen {
-        add(mut p, mut list, parse_element(mut p, true)?)
+        add(mut p, mut list, parse_parameter_or_element(mut p, mut arrow_only)?)
         if p.token.kind != .RParen { expect(mut p, .Comma, ",` or `)")? }
     }
     p.ctx.no_in = no_in
     advance(mut p)?
-    if p.token.kind == .Arrow && !p.token.newline {
-        return parse_arrow(mut p, start, open, list, move before, true)?
-    }
+    let id = try_arrow(mut p, start, open, list, before, true, returns, mut began)?
+    if id != 0u64 { return id }
+    if arrow_only != NO_POS { fail syntax_error(arrow_only, "Only arrow function parameters allow this") }
     refuse_object_error(p)?
     p.pending = earliest(before, p.pending)
     let args = Children {}
@@ -360,46 +439,112 @@ priv fn earliest(a: Pending, b: Pending) -> Pending {
     }
 }
 
-/// Parses `=> body` once the parameters in `list` are known. `before` is the state to return to.
+/// One entry of a list in parentheses. A type or `?` after it means the list must be parameters,
+/// so the first such position goes to `arrow_only`.
+priv fn parse_parameter_or_element(mut p: Parser, mut arrow_only: u64) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let list = Children {}
+    if p.typescript && eat(mut p, .Ellipsis)? {
+        let target = parse_maybe_pattern(mut p)?
+        if p.token.kind == .Colon { arrow_only = std.num.min(arrow_only, p.token.start) }
+        add(mut p, mut list, parse_typed(mut p, target, .None)?)
+        return finish(mut p, .Spread, start, list, if p.token.kind == .Comma { FLAG_TRAILING_COMMA } else { 0u16 })
+    }
+    let id = parse_element(mut p, true)?
+    if !p.typescript || !(p.token.kind is .Question | .Colon) { return id }
+    arrow_only = std.num.min(arrow_only, p.token.start)
+    parse_default(mut p, parse_typed(mut p, id, .Question)?)?
+}
+
+/// Reads `= value` after a parameter.
+priv fn parse_default(mut p: Parser, target: u64) -> u64 fails { SyntaxError } {
+    if p.token.kind != .Eq { return target }
+    let mark = next_sibling(p, first_child(p, target))
+    if p.nodes[target].kind == .Typed && mark != 0u64 && p.nodes[mark].kind == .Modifier {
+        fail syntax_error(node_start(p, mark), "A parameter with a default is already optional")
+    }
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, target)
+    add(mut p, mut list, parse_assign(mut p)?)
+    finish(mut p, .AssignPattern, node_start(p, target), list, 0u16)
+}
+
+/// Finishes the arrow function whose parameters are in `list`, or returns 0 when no `=>` or, if
+/// `returns` allows it, return type and `=>` comes next.
+priv fn try_arrow(
+    mut p: Parser, start: u64, params_at: u64, list: Children, before: Pending, is_async: bool, returns: bool, mut began: bool,
+) -> u64 fails { SyntaxError } {
+    if p.token.kind == .Arrow && !p.token.newline {
+        let params = finish(mut p, .Params, params_at, list, 0u16)
+        return parse_arrow(mut p, start, params, 0u64, before, is_async)?
+    }
+    if !p.typescript || !returns || p.token.kind != .Colon { return 0u64 }
+    let c = checkpoint(p)
+    let params = finish(mut p, .Params, params_at, list, 0u16)
+    let result = try {
+        let annotation = parse_annotation(mut p, true)?
+        if p.token.kind != .Arrow || p.token.newline { fail expected(p, "`=>`") }
+        annotation
+    }
+    let .Some(annotation) = settle(mut p, c, move result)? else { return 0u64 }
+    began = true
+    p.nodes[params].next = annotation.to_u32()
+    parse_arrow(mut p, start, params, 0u64, before, is_async)?
+}
+
+/// Parses `=> body`. A return type is the sibling after `params`. `before` is the state to return
+/// to.
 priv fn parse_arrow(
-    mut p: Parser, start: u64, params_at: u64, list: Children, move before: Pending, is_async: bool,
+    mut p: Parser, start: u64, params: u64, type_params: u64, before: Pending, is_async: bool,
 ) -> u64 fails { SyntaxError } {
     let bad = std.num.min(p.pending.yield_at, p.pending.await_at)
     if is_async { bad = std.num.min(bad, p.pending.await_name_at) }
     if bad != NO_POS { fail syntax_error(bad, "Parameters cannot use `yield` or `await`") }
     // An `await` name in here still counts against an async arrow further out.
-    before.await_name_at = std.num.min(before.await_name_at, p.pending.await_name_at)
-    let params = finish(mut p, .Params, params_at, list, 0u16)
-    let child = list.first
+    let after = Pending { await_name_at: std.num.min(before.await_name_at, p.pending.await_name_at), ..before }
+    let child = first_child(p, params)
     while child != 0u64 {
         to_pattern(mut p, child, true)?
         child = next_sibling(p, child)
     }
     let outer = p.ctx
-    p.ctx = Context {
-        in_function: true, generator: false, static_block: false, is_async, await_expression: is_async, using_allowed: true,
-        labels_from: p.labels.len(), ..outer
-    }
+    p.ctx = arrow_context(p, is_async)
     advance(mut p)?
     let head = Children {}
     add(mut p, mut head, absent_at(mut p, start))
+    if type_params != 0u64 { add(mut p, mut head, type_params) }
     add(mut p, mut head, params)
+    let annotation = next_sibling(p, params)
+    if annotation != 0u64 { add(mut p, mut head, annotation) }
     if p.token.kind == .LBrace {
         p.ctx.no_in = false
         add(mut p, mut head, parse_function_body(mut p, params, 0u64, true)?)
     } else {
         check_params(p, params, 0u64, true)?
         p.pending = Pending {}
+        if p.consequent_at == start { p.consequent_at = p.token.start }
         add(mut p, mut head, parse_assign(mut p)?)
     }
     p.ctx = outer
-    p.pending = before
+    p.pending = after
     finish(mut p, .Arrow, start, head, if is_async { FLAG_ASYNC } else { 0u16 })
+}
+
+priv fn arrow_context(p: Parser, is_async: bool) -> Context {
+    Context {
+        in_function: true, generator: false, static_block: false, is_async, await_expression: is_async, using_allowed: true,
+        labels_from: p.labels.len(), ..p.ctx
+    }
 }
 
 /// `(a, b)` as a grouping or as arrow parameters. The contents are read once, as the grammar
 /// both can share, and the token after `)` decides.
 priv fn parse_paren(mut p: Parser) -> u64 fails { SyntaxError } {
+    guess_arrow(mut p, p.token.start, 0u64)?
+}
+
+priv fn parse_group(mut p: Parser, returns: bool, mut began: bool) -> u64 fails { SyntaxError } {
     let start = p.token.start
     let can_arrow = p.arrow_at == start
     let before = p.pending
@@ -412,7 +557,7 @@ priv fn parse_paren(mut p: Parser) -> u64 fails { SyntaxError } {
     let arrow_only = NO_POS
     while p.token.kind != .RParen {
         if p.token.kind == .Ellipsis { arrow_only = std.num.min(arrow_only, p.token.start) }
-        add(mut p, mut list, parse_element(mut p, true)?)
+        add(mut p, mut list, parse_parameter_or_element(mut p, mut arrow_only)?)
         if p.token.kind == .RParen { break }
         let comma = p.token.start
         expect(mut p, .Comma, ",` or `)")?
@@ -421,8 +566,9 @@ priv fn parse_paren(mut p: Parser) -> u64 fails { SyntaxError } {
     let inner_end = p.last_end
     p.ctx.no_in = no_in
     advance(mut p)?
-    if can_arrow && p.token.kind == .Arrow && !p.token.newline {
-        return parse_arrow(mut p, start, start, list, move before, false)?
+    if can_arrow {
+        let id = try_arrow(mut p, start, start, list, before, false, returns, mut began)?
+        if id != 0u64 { return id }
     }
     if list.count == 0u64 { fail expected(p, "`=>`") }
     if arrow_only != NO_POS { fail syntax_error(arrow_only, "Only arrow function parameters allow this") }
@@ -452,6 +598,10 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { SyntaxError } {
             let id = parse_jsx(mut p)?
             advance(mut p)?
             if p.token.kind == .Lt { fail syntax_error(p.token.start, "Wrap neighboring JSX elements in a parent or `<>`") }
+            // TypeScript ends the expression here, but in JavaScript it goes on.
+            if p.typescript && p.token.kind is .LParen | .LBracket | .Dot | .QuestionDot | .Backtick {
+                fail syntax_error(p.token.start, "Put `;` before this or parentheses around the JSX element")
+            }
             id
         },
         .Slash | .SlashEq => {
@@ -494,21 +644,30 @@ priv fn parse_name_atom(mut p: Parser) -> u64 fails { SyntaxError } {
             p.pending = before
             return parse_function_expression(mut p, start, true)?
         }
-        if can_arrow && p.token.kind == .Ident {
+        if can_arrow && p.typescript && p.token.kind is .Lt | .Shl {
+            let arrow = try_generic_arrow(mut p, start, true)?
+            if arrow != 0u64 { return arrow }
+        }
+        // `async as T` can be a cast of a variable named `async`.
+        let casts = p.typescript && (at_word(p, .As) || at_word(p, .Satisfies)) && peek(p)?.kind != .Arrow
+        if can_arrow && p.token.kind == .Ident && !casts {
             id = parse_name(mut p)?
             if p.token.kind != .Arrow || p.token.newline { fail expected(p, "`=>`") }
-            let list = Children {}
-            add(mut p, mut list, id)
-            return parse_arrow(mut p, start, node_start(p, id), list, move before, true)?
+            return parse_arrow(mut p, start, params_of(mut p, id), 0u64, before, true)?
         }
     }
     if can_arrow && p.token.kind == .Arrow && !p.token.newline {
-        let list = Children {}
-        add(mut p, mut list, id)
-        return parse_arrow(mut p, start, start, list, move before, false)?
+        return parse_arrow(mut p, start, params_of(mut p, id), 0u64, before, false)?
     }
     p.pending = earliest(before, p.pending)
     id
+}
+
+/// The parameters of an arrow function that begins with one bare name.
+priv fn params_of(mut p: Parser, name: u64) -> u64 {
+    let list = Children {}
+    add(mut p, mut list, name)
+    finish(mut p, .Params, node_start(p, name), list, 0u16)
 }
 
 priv fn parse_array(mut p: Parser) -> u64 fails { SyntaxError } {
@@ -642,9 +801,7 @@ priv fn parse_key(mut p: Parser) -> u64 fails { SyntaxError } {
 }
 
 /// True where the token could begin another key, so the word before it was a modifier.
-priv fn at_key(p: Parser) -> bool {
-    is_name(p.token) || p.token.kind is .String | .Number | .BigInt | .LBracket | .PrivateName
-}
+priv fn at_key(p: Parser) -> bool { p.token.kind != .Star && precedes_key(p.token) }
 
 /// Reads `async`, `*`, `get` and `set` before a key. When the word turns out to be the key itself,
 /// returns its node instead of 0.
@@ -691,7 +848,7 @@ priv fn parse_property(mut p: Parser, mut has_proto: bool) -> u64 fails { Syntax
         key = parse_key(mut p)?
     }
     add(mut p, mut list, key)
-    if p.token.kind == .LParen || flags != 0u16 {
+    if p.token.kind == .LParen || flags != 0u16 || (p.typescript && p.token.kind is .Lt | .Shl) {
         add(mut p, mut list, parse_method(mut p, flags, false)?)
         return finish(mut p, .Method, start, list, flags)
     }
@@ -737,7 +894,14 @@ priv fn is_call_target(p: Parser, target: u64) -> bool {
 /// Checks the target of `+=`, `++` and similar: a name or member, possibly in parentheses.
 priv fn check_simple_target(p: Parser, target: u64) fails { SyntaxError } {
     let id = target
-    while p.nodes[id].kind == .Paren { id = first_child(p, id) }
+    // Types do not change what `(a as T)`, `(<T>a)` and `a!` refer to.
+    loop {
+        id = match p.nodes[id].kind {
+            .Paren | .As | .Satisfies | .NonNull => first_child(p, id),
+            .TypeAssertion => next_sibling(p, first_child(p, id)),
+            _ => break,
+        }
+    }
     match p.nodes[id].kind {
         .Ident => check_target_name(p, id, false)?,
         .Member | .Index => if p.nodes[id].has(FLAG_CHAIN) { fail invalid_target(p, id) },
@@ -752,7 +916,8 @@ priv fn to_pattern(mut p: Parser, id: u64, binding: bool) fails { SyntaxError } 
     let child = first_child(p, id)
     match node.kind {
         .Ident => check_target_name(p, id, false)?,
-        .Member | .Index | .Paren => {
+        .Typed => to_pattern(mut p, child, binding)?,
+        .Member | .Index | .Paren | .As | .Satisfies | .NonNull | .TypeAssertion => {
             if binding { fail invalid_target(p, id) }
             check_simple_target(p, id)?
         },

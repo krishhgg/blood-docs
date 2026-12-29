@@ -120,7 +120,9 @@ priv fn parse_member(mut p: Parser, derived: bool) -> u64 fails { SyntaxError } 
         if constructs && flags != 0u16 {
             fail syntax_error(node_start(p, key), "A constructor cannot be async, a generator or an accessor")
         }
-        add(mut p, mut list, parse_method(mut p, flags, constructs && derived)?)
+        let id = parse_method(mut p, flags, constructs && derived)?
+        if constructs { check_untyped(p, id, true)? }
+        add(mut p, mut list, id)
         return finish(mut p, .Method, start, list, flags)
     }
     if name == "constructor" { fail syntax_error(node_start(p, key), "A field cannot be named `constructor`") }

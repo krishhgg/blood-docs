@@ -23,7 +23,7 @@ priv fn parse_function_expression(mut p: Parser, start: u64, is_async: bool) -> 
     p.ctx = Context { generator, is_async, static_block: false, no_arguments: false, ..outer }
     // The function's own name does not count against parameters it stands in.
     let before = p.pending
-    let name = if p.token.kind == .LParen { absent(mut p) } else { parse_name(mut p)? }
+    let name = if p.token.kind == .LParen || (p.typescript && p.token.kind == .Lt) { absent(mut p) } else { parse_name(mut p)? }
     if p.nodes[name].kind == .Ident { check_target_name(p, name, false)? }
     p.pending = before
     p.ctx = outer
@@ -47,8 +47,10 @@ priv fn parse_function(mut p: Parser, start: u64, name: u64, flags: u16, method:
     p.pending = Pending {}
     let list = Children {}
     add(mut p, mut list, name)
+    add_type_params(mut p, mut list)?
     let params = parse_params(mut p)?
     add(mut p, mut list, params)
+    if p.typescript && p.token.kind == .Colon { add(mut p, mut list, parse_annotation(mut p, true)?) }
     add(mut p, mut list, parse_function_body(mut p, params, name, method)?)
     p.ctx = outer
     p.pending = before
@@ -62,11 +64,33 @@ priv fn parse_method(mut p: Parser, flags: u16, super_call: bool) -> u64 fails {
     p.ctx.super_call = super_call
     let id = parse_function(mut p, start, absent(mut p), flags & (FLAG_ASYNC | FLAG_GENERATOR), true)?
     p.ctx.super_call = outer
-    let first = first_child(p, next_sibling(p, first_child(p, id)))
+    check_accessor_params(p, start, params_in(p, id), flags)?
+    if flags & (FLAG_GET | FLAG_SET) != 0u16 { check_untyped(p, id, flags & FLAG_SET != 0u16)? }
+    id
+}
+
+/// Refuses type parameters on the function `id`, and a return type when `no_result`.
+priv fn check_untyped(p: Parser, id: u64, no_result: bool) fails { SyntaxError } {
+    let child = first_child(p, id)
+    while child != 0u64 {
+        let kind = p.nodes[child].kind
+        if kind == .TypeParams { fail syntax_error(node_start(p, child), "This method takes no type parameters") }
+        if no_result && kind == .TypeAnnotation { fail syntax_error(node_start(p, child), "This method takes no return type") }
+        child = next_sibling(p, child)
+    }
+}
+
+priv fn check_accessor_params(p: Parser, start: u64, params: u64, flags: u16) fails { SyntaxError } {
+    let first = first_child(p, params)
     if flags & FLAG_GET != 0u16 && first != 0u64 { fail syntax_error(start, "A getter takes no parameters") }
-    if flags & FLAG_SET != 0u16 && (first == 0u64 || next_sibling(p, first) != 0u64 || p.nodes[first].kind == .Rest) {
+    if flags & FLAG_SET != 0u16 && (first == 0u64 || next_sibling(p, first) != 0u64 || p.nodes[first].kind == .Rest || p.nodes[first].has(FLAG_TYPE_ONLY)) {
         fail syntax_error(start, "A setter takes exactly one parameter")
     }
+}
+
+priv fn params_in(p: Parser, function: u64) -> u64 {
+    let id = first_child(p, function)
+    while p.nodes[id].kind != .Params { id = next_sibling(p, id) }
     id
 }
 
@@ -76,20 +100,25 @@ priv fn parse_params(mut p: Parser) -> u64 fails { SyntaxError } {
     let list = Children {}
     while p.token.kind != .RParen {
         let at = p.token.start
-        let parts = Children {}
+        if p.typescript && at_word(p, .This) && list.count == 0u64 {
+            let this = parse_typed(mut p, leaf(mut p, .This)?, .None)?
+            p.nodes[this].flags = FLAG_TYPE_ONLY
+            add(mut p, mut list, this)
+            if p.token.kind != .RParen { expect(mut p, .Comma, ",` or `)")? }
+            continue
+        }
+        if p.typescript && is_access_word(p.token.word) && is_name(peek(p)?) {
+            fail syntax_error(at, "Parameter properties are not supported. Declare a field and assign it in the constructor")
+        }
         let rest = eat(mut p, .Ellipsis)?
-        let target = parse_binding(mut p, false)?
-        add(mut p, mut parts, target)
+        let target = parse_typed(mut p, parse_binding(mut p, false)?, if rest { .None } else { .Question })?
         if rest {
+            let parts = Children {}
+            add(mut p, mut parts, target)
             add(mut p, mut list, finish(mut p, .Rest, at, parts, 0u16))
             break
         }
-        if eat(mut p, .Eq)? {
-            add(mut p, mut parts, parse_assign(mut p)?)
-            add(mut p, mut list, finish(mut p, .AssignPattern, at, parts, 0u16))
-        } else {
-            add(mut p, mut list, target)
-        }
+        add(mut p, mut list, parse_default(mut p, target)?)
         if p.token.kind != .RParen { expect(mut p, .Comma, ",` or `)")? }
     }
     expect(mut p, .RParen, ")")?
@@ -104,7 +133,7 @@ priv fn parse_function_body(mut p: Parser, params: u64, name: u64, unique: bool)
     let simple = true
     let child = first_child(p, params)
     while child != 0u64 {
-        if p.nodes[child].kind != .Ident { simple = false }
+        if !(p.nodes[untyped(p, child)].kind is .Ident | .This) { simple = false }
         child = next_sibling(p, child)
     }
     p.pending = Pending {}

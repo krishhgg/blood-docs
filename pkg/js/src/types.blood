@@ -1,0 +1,721 @@
+namespace bdocs.js
+
+// The one parser for TypeScript types, wherever they stand.
+
+// Rewinding.
+
+/// Everything a failed guess has to put back.
+priv struct Checkpoint {
+    priv token: Token,
+    priv last_end: u64,
+    priv nodes: u64,
+    priv depth: u64,
+    priv ctx: Context,
+    priv pending: Pending,
+    priv labels: u64,
+    priv class_depth: u64,
+    priv private_names: u64,
+    priv no_conditional: bool,
+}
+
+priv fn checkpoint(p: Parser) -> Checkpoint {
+    Checkpoint {
+        token: p.token, last_end: p.last_end, nodes: p.nodes.len(), depth: p.depth, ctx: p.ctx, pending: p.pending,
+        labels: p.labels.len(), class_depth: p.class_depth, private_names: p.private_names.len(),
+        no_conditional: p.no_conditional,
+    }
+}
+
+/// Goes back to `c`. The total distance is bounded, so nested guesses cannot take exponential time.
+priv fn rewind(mut p: Parser, c: Checkpoint) fails { SyntaxError } {
+    p.rewound += p.token.end - std.num.min(c.token.end, p.token.end)
+    if p.rewound > p.src.len() * 16u64 + 1_048_576u64 {
+        fail SyntaxError { at: c.token.start, message: "Code is too ambiguous to parse", code: "BD_JS_LIMIT" }
+    }
+    p.token = c.token
+    p.last_end = c.last_end
+    p.nodes.truncate(c.nodes)
+    p.depth = c.depth
+    p.ctx = c.ctx
+    p.pending = c.pending
+    p.labels.truncate(c.labels)
+    p.class_depth = c.class_depth
+    p.private_names.truncate(c.private_names)
+    p.no_conditional = c.no_conditional
+}
+
+/// The result of a guess, or `None` after rewinding. Reaching a limit is final.
+priv fn settle(mut p: Parser, c: Checkpoint, move result: Result<u64, SyntaxError>) -> Option<u64> fails { SyntaxError } {
+    match result {
+        .Ok(id) if id != 0u64 => .Some(id),
+        .Err(error) if error.code == "BD_JS_LIMIT" => fail error,
+        _ => {
+            rewind(mut p, c)?
+            .None
+        },
+    }
+}
+
+// Names, arguments and parameters.
+
+/// True at a `<`. Splits `<<`, which `f<<T>() => T>()` begins with.
+priv fn at_angle(mut p: Parser) -> bool {
+    if p.token.kind == .Shl {
+        p.token.kind = .Lt
+        p.token.end = p.token.start + 1u64
+    }
+    p.token.kind == .Lt
+}
+
+priv fn parse_modifier(mut p: Parser) -> u64 fails { SyntaxError } { leaf(mut p, .Modifier)? }
+
+/// `a` or `a.b.c`. Words after a dot can be reserved.
+priv fn parse_entity_name(mut p: Parser, private: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let id = parse_property_name(mut p)?
+    while p.token.kind == .Dot {
+        advance(mut p)?
+        let list = Children {}
+        add(mut p, mut list, id)
+        add(mut p, mut list, if private && p.token.kind == .PrivateName { leaf(mut p, .PrivateName)? } else { parse_property_name(mut p)? })
+        id = finish(mut p, .QualifiedName, start, list, 0u16)
+    }
+    id
+}
+
+/// `<A, B>`
+priv fn parse_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    if !at_angle(mut p) { fail expected(p, "`<`") }
+    advance(mut p)?
+    let list = Children {}
+    loop {
+        add(mut p, mut list, parse_type(mut p)?)
+        if !eat(mut p, .Comma)? { break }
+    }
+    expect(mut p, .Gt, ",` or `>")?
+    finish(mut p, .TypeArgs, start, list, 0u16)
+}
+
+/// Adds type arguments to `list` when they follow on the same line.
+priv fn add_type_args(mut p: Parser, mut list: Children) fails { SyntaxError } {
+    if !p.token.newline && at_angle(mut p) { add(mut p, mut list, parse_type_args(mut p)?) }
+}
+
+/// `<const T extends A = B, in out U>`
+priv fn parse_type_params(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    if !at_angle(mut p) { fail expected(p, "`<`") }
+    advance(mut p)?
+    let list = Children {}
+    while p.token.kind != .Gt || list.count == 0u64 {
+        let at = p.token.start
+        let parts = Children {}
+        while at_word(p, .Const) || p.token.kind == .In || (at_word(p, .Out) && is_name(peek(p)?)) {
+            add(mut p, mut parts, parse_modifier(mut p)?)
+        }
+        add(mut p, mut parts, parse_type_name(mut p)?)
+        add(mut p, mut parts, if eat_word(mut p, .Extends)? { parse_type(mut p)? } else { absent_at(mut p, p.last_end) })
+        add(mut p, mut parts, if eat(mut p, .Eq)? { parse_type(mut p)? } else { absent_at(mut p, p.last_end) })
+        add(mut p, mut list, finish(mut p, .TypeParam, at, parts, 0u16))
+        if p.token.kind != .Gt { expect(mut p, .Comma, ",` or `>")? }
+    }
+    advance(mut p)?
+    finish(mut p, .TypeParams, start, list, 0u16)
+}
+
+/// The name a type declaration or type parameter gives.
+priv fn parse_type_name(mut p: Parser) -> u64 fails { SyntaxError } {
+    if p.token.kind != .Ident { fail expected(p, "a type name") }
+    leaf(mut p, .Ident)?
+}
+
+priv fn add_type_params(mut p: Parser, mut list: Children) fails { SyntaxError } {
+    if p.typescript && at_angle(mut p) { add(mut p, mut list, parse_type_params(mut p)?) }
+}
+
+/// `: T`, when it is there.
+priv fn add_annotation(mut p: Parser, mut list: Children) fails { SyntaxError } {
+    if p.typescript && p.token.kind == .Colon { add(mut p, mut list, parse_annotation(mut p, false)?) }
+}
+
+/// `: T` from its colon. `returns` also allows `x is T` and `asserts x`.
+priv fn parse_annotation(mut p: Parser, returns: bool) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let no_in = allow_in(mut p)
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, if returns { parse_return_type(mut p)? } else { parse_type(mut p)? })
+    p.ctx.no_in = no_in
+    finish(mut p, .TypeAnnotation, start, list, 0u16)
+}
+
+/// Wraps a binding in `Typed` when a type or `mark` follows it. `mark` is `?`, `!` or `.None`.
+priv fn parse_typed(mut p: Parser, target: u64, mark: TokenKind) -> u64 fails { SyntaxError } {
+    let marked = p.token.kind == mark && !(mark == .Bang && p.token.newline)
+    if !p.typescript || !(marked || p.token.kind == .Colon) { return target }
+    let list = Children {}
+    add(mut p, mut list, target)
+    if marked {
+        add(mut p, mut list, parse_modifier(mut p)?)
+        if mark == .Bang && p.token.kind != .Colon { fail expected(p, "`:`") }
+    }
+    add_annotation(mut p, mut list)?
+    finish(mut p, .Typed, node_start(p, target), list, 0u16)
+}
+
+/// The binding inside `Typed`, or the node itself.
+priv fn untyped(p: Parser, id: u64) -> u64 { if p.nodes[id].kind == .Typed { first_child(p, id) } else { id } }
+
+// Types.
+
+priv fn parse_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let outer = p.no_conditional
+    p.no_conditional = false
+    let id = parse_conditional_type(mut p)?
+    p.no_conditional = outer
+    id
+}
+
+priv fn parse_conditional_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    enter(mut p)?
+    let start = p.token.start
+    let id = if at_function_type(mut p)? { parse_function_type(mut p)? } else { parse_type_list(mut p, .Pipe)? }
+    if !p.no_conditional && !p.token.newline && at_word(p, .Extends) {
+        advance(mut p)?
+        let list = Children {}
+        add(mut p, mut list, id)
+        p.no_conditional = true
+        add(mut p, mut list, parse_conditional_type(mut p)?)
+        p.no_conditional = false
+        expect(mut p, .Question, "?")?
+        add(mut p, mut list, parse_type(mut p)?)
+        expect(mut p, .Colon, ":")?
+        add(mut p, mut list, parse_type(mut p)?)
+        id = finish(mut p, .ConditionalType, start, list, 0u16)
+    }
+    p.depth -= 1u64
+    id
+}
+
+/// A type, `x is T`, `asserts x` or `asserts x is T`.
+priv fn parse_return_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let list = Children {}
+    let next = if p.token.kind == .Ident || at_word(p, .This) { peek(p)? } else { Token {} }
+    let asserts = at_word(p, .Asserts) && !next.newline && (next.kind == .Ident || next.word == .This) && next.word != .Is
+    if asserts {
+        add(mut p, mut list, parse_modifier(mut p)?)
+        next = peek(p)?
+    }
+    let tests = next.word == .Is && !next.escaped && !next.newline
+    if !asserts && !tests { return parse_type(mut p)? }
+    add(mut p, mut list, if at_word(p, .This) { leaf(mut p, .This)? } else { leaf(mut p, .Ident)? })
+    if tests {
+        advance(mut p)?
+        add(mut p, mut list, parse_type(mut p)?)
+    } else {
+        add(mut p, mut list, absent_at(mut p, p.last_end))
+    }
+    finish(mut p, .TypePredicate, start, list, 0u16)
+}
+
+/// `A | B` for `.Pipe`, whose members are `A & B` lists.
+priv fn parse_type_list(mut p: Parser, op: TokenKind) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let leading = eat(mut p, op)?
+    let list = Children {}
+    loop {
+        if list.count > 0u64 || leading {
+            if at_function_type(mut p)? { fail syntax_error(p.token.start, "Wrap this function type in parentheses") }
+        }
+        add(mut p, mut list, if op == .Pipe { parse_type_list(mut p, .Amp)? } else { parse_type_operator(mut p)? })
+        if !eat(mut p, op)? { break }
+    }
+    if list.count == 1u64 && !leading { return list.first }
+    finish(mut p, if op == .Pipe { .UnionType } else { .IntersectionType }, start, list, 0u16)
+}
+
+/// `keyof T`, `unique T`, `readonly T` and `infer T`, then array and indexed types.
+priv fn parse_type_operator(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let list = Children {}
+    let is_operator = at_word(p, .Keyof) || at_word(p, .Unique) || at_word(p, .Readonly)
+    if is_operator || at_word(p, .Infer) {
+        let next = peek(p)?
+        enter(mut p)?
+        if is_operator {
+            if at_word(p, .Unique) {
+                let after = scan_after(p, next.end)?
+                if p.src[next.start..next.end] != "symbol" || after.kind is .LBracket | .Dot && !after.newline { fail syntax_error(next.start, "Expected `symbol` alone after `unique`") }
+            }
+            add(mut p, mut list, parse_modifier(mut p)?)
+            add(mut p, mut list, parse_type_operator(mut p)?)
+        } else {
+            advance(mut p)?
+            add(mut p, mut list, parse_type_name(mut p)?)
+            add(mut p, mut list, parse_infer_constraint(mut p)?)
+        }
+        p.depth -= 1u64
+        return finish(mut p, if is_operator { .TypeOperator } else { .InferType }, start, list, 0u16)
+    }
+    let outer = p.no_conditional
+    p.no_conditional = false
+    let id = parse_postfix_type(mut p)?
+    p.no_conditional = outer
+    id
+}
+
+/// In `infer T extends U ? X : Y`, the `extends` belongs to the conditional type around it.
+priv fn parse_infer_constraint(mut p: Parser) -> u64 fails { SyntaxError } {
+    if !at_word(p, .Extends) { return absent_at(mut p, p.last_end) }
+    let c = checkpoint(p)
+    let outer = p.no_conditional
+    let result = try {
+        advance(mut p)?
+        p.no_conditional = true
+        let id = parse_conditional_type(mut p)?
+        if !outer && p.token.kind == .Question { 0u64 } else { id }
+    }
+    p.no_conditional = outer
+    match settle(mut p, c, move result)? {
+        .Some(id) => id,
+        .None => absent_at(mut p, p.last_end),
+    }
+}
+
+priv fn parse_postfix_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let id = parse_simple_type(mut p)?
+    while p.token.kind == .LBracket && !p.token.newline {
+        advance(mut p)?
+        let list = Children {}
+        add(mut p, mut list, id)
+        let kind = NodeKind.ArrayType
+        if p.token.kind != .RBracket {
+            kind = .IndexedType
+            add(mut p, mut list, parse_type(mut p)?)
+        }
+        expect(mut p, .RBracket, "]")?
+        id = finish(mut p, kind, start, list, 0u16)
+    }
+    id
+}
+
+priv fn parse_simple_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let t = p.token
+    let list = Children {}
+    match t.kind {
+        .String | .Number | .BigInt => return parse_literal(mut p, match t.kind { .String => .String, .Number => .Number, _ => .BigInt })?,
+        .Minus => {
+            advance(mut p)?
+            if !(p.token.kind is .Number | .BigInt) { fail expected(p, "a number") }
+            add(mut p, mut list, parse_literal(mut p, if p.token.kind == .Number { .Number } else { .BigInt })?)
+            return finish_op(mut p, .Unary, .Minus, t.start, list, 0u16)
+        },
+        .Backtick => return parse_template_type(mut p)?,
+        .LBrace => return if at_mapped_type(p)? { parse_mapped_type(mut p)? } else { parse_object_type(mut p)? },
+        .LBracket => return parse_tuple_type(mut p)?,
+        .LParen => {
+            advance(mut p)?
+            add(mut p, mut list, parse_type(mut p)?)
+            expect(mut p, .RParen, ")")?
+            return finish(mut p, .ParenType, t.start, list, 0u16)
+        },
+        .Typeof => {
+            advance(mut p)?
+            add(mut p, mut list, if at_word(p, .Import) { parse_import_type(mut p)? } else { parse_entity_name(mut p, true)? })
+            add_type_args(mut p, mut list)?
+            return finish(mut p, .TypeQuery, t.start, list, 0u16)
+        },
+        .Keyword => match t.word {
+            .This => return leaf(mut p, .This)?,
+            .Null => return leaf(mut p, .Null)?,
+            .True => return leaf(mut p, .True)?,
+            .False => return leaf(mut p, .False)?,
+            .Import => return parse_import_type(mut p)?,
+            _ => fail expected(p, "a type"),
+        },
+        .Ident | .Void => {},
+        _ => fail expected(p, "a type"),
+    }
+    // `x as any < y` compares: the built-in types take no arguments.
+    let built_in = t.kind == .Void || is_built_in(p.src[t.start..t.end]) && peek(p)?.kind != .Dot
+    add(mut p, mut list, if built_in { leaf(mut p, .Ident)? } else { parse_entity_name(mut p, false)? })
+    if !built_in { add_type_args(mut p, mut list)? }
+    finish(mut p, .TypeRef, t.start, list, 0u16)
+}
+
+priv fn is_built_in(name: str) -> bool {
+    name == "any" || name == "unknown" || name == "never" || name == "string" || name == "number" || name == "bigint"
+        || name == "symbol" || name == "boolean" || name == "undefined" || name == "object"
+}
+
+/// True for a word that can begin a type.
+priv fn begins_type(t: Token) -> bool {
+    t.kind is .Ident | .Void | .Typeof || t.word is .New | .This | .Null | .True | .False | .Import | .Function
+}
+
+/// `const` after `as` or in `<const>`, or a type.
+priv fn parse_asserted_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    if !at_word(p, .Const) { return parse_type(mut p)? }
+    let start = p.token.start
+    let list = Children {}
+    add(mut p, mut list, leaf(mut p, .Ident)?)
+    if !p.token.newline && p.token.kind is .Lt | .Shl { fail unexpected(p) }
+    // TypeScript reads `as const | 0` as a union type and `const.a` as a name, which is never what it looks like.
+    if p.token.kind is .Pipe | .Amp | .Dot { fail syntax_error(p.token.start, "Put parentheses around the `as const` expression before this operator") }
+    finish(mut p, .TypeRef, start, list, 0u16)
+}
+
+priv fn parse_template_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let list = Children {}
+    while add_template_chunk(mut p, mut list, false)? {
+        add(mut p, mut list, parse_type(mut p)?)
+        if p.token.kind != .RBrace { fail expected(p, "`}`") }
+    }
+    finish(mut p, .TemplateType, start, list, 0u16)
+}
+
+/// `import("module", { with: { … } }).A.B<T>`
+priv fn parse_import_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    expect(mut p, .LParen, "(")?
+    if p.token.kind != .String { fail expected(p, "a module name in quotes") }
+    let list = Children {}
+    add(mut p, mut list, parse_literal(mut p, .String)?)
+    if eat(mut p, .Comma)? && p.token.kind != .RParen {
+        if p.token.kind != .LBrace { fail expected(p, "`{`") }
+        let before = p.pending
+        p.pending = Pending {}
+        let options = parse_object(mut p)?
+        refuse_object_error(p)?
+        p.pending = before
+        let key = first_child(p, first_child(p, options))
+        if !(key_name(p, key) == "with" || key_name(p, key) == "assert") { fail syntax_error(node_start(p, options), "Expected `with` in the import options") }
+        add(mut p, mut list, options)
+        let _ = eat(mut p, .Comma)?
+    }
+    expect(mut p, .RParen, ")")?
+    if eat(mut p, .Dot)? { add(mut p, mut list, parse_entity_name(mut p, false)?) }
+    add_type_args(mut p, mut list)?
+    finish(mut p, .ImportType, start, list, 0u16)
+}
+
+/// `[A, B?, ...C]` or `[a: A, b?: B, ...c: C]`
+priv fn parse_tuple_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    while p.token.kind != .RBracket {
+        let at = p.token.start
+        let rest = eat(mut p, .Ellipsis)?
+        let item_at = p.token.start
+        let named = false
+        if is_name(p.token) {
+            let next = peek(p)?
+            named = next.kind == .Colon || next.kind == .Question && scan_after(p, next.end)?.kind == .Colon
+            // TypeScript takes any word after `...`, but otherwise only words that could begin a type.
+            if named && !rest && !begins_type(p.token) { fail expected(p, "a type") }
+        }
+        let item = Children {}
+        let id = 0u64
+        if named {
+            add(mut p, mut item, parse_property_name(mut p)?)
+            if p.token.kind == .Question { add(mut p, mut item, parse_modifier(mut p)?) }
+            advance(mut p)?
+            add(mut p, mut item, parse_type(mut p)?)
+            id = finish(mut p, .TupleMember, item_at, item, 0u16)
+        } else {
+            id = parse_type(mut p)?
+            if p.token.kind == .Question {
+                add(mut p, mut item, id)
+                add(mut p, mut item, parse_modifier(mut p)?)
+                id = finish(mut p, .OptionalType, item_at, item, 0u16)
+            }
+        }
+        if rest {
+            let parts = Children {}
+            add(mut p, mut parts, id)
+            id = finish(mut p, .RestType, at, parts, 0u16)
+        }
+        add(mut p, mut list, id)
+        if p.token.kind != .RBracket { expect(mut p, .Comma, ",` or `]")? }
+    }
+    advance(mut p)?
+    finish(mut p, .TupleType, start, list, 0u16)
+}
+
+// Function types.
+
+/// True at `<`, `new`, `abstract new`, or a `(` that begins parameters rather than a group.
+priv fn at_function_type(mut p: Parser) -> bool fails { SyntaxError } {
+    if at_word(p, .New) || at_angle(mut p) { return true }
+    if at_word(p, .Abstract) { return peek(p)?.word == .New }
+    if p.token.kind != .LParen { return false }
+    let first = peek(p)?
+    if first.kind is .RParen | .Ellipsis { return true }
+    if first.kind is .LBrace | .LBracket {
+        let c = checkpoint(p)
+        let result = try {
+            advance(mut p)?
+            let id = parse_binding(mut p, false)?
+            if ends_parameter(p, p.token)? { id } else { 0u64 }
+        }
+        let found = settle(mut p, c, move result)?
+        if found is .None { return false }
+        rewind(mut p, c)?
+        return true
+    }
+    if !(first.kind == .Ident || first.word == .This) { return false }
+    let next = scan_after(p, first.end)?
+    // A modifier can only stand before another name.
+    if next.kind is .Ident | .LBrace | .LBracket && !(first.word is .Keyof | .Unique | .Readonly | .Infer | .Asserts | .This) { return is_access_word(first.word) }
+    ends_parameter(p, next)?
+}
+
+priv fn is_access_word(w: Word) -> bool { w is .Public | .Private | .Protected | .Readonly | .Override }
+
+priv fn ends_parameter(p: Parser, t: Token) -> bool fails { SyntaxError } {
+    t.kind is .Colon | .Comma | .Question | .Eq || t.kind == .RParen && scan_after(p, t.end)?.kind == .Arrow
+}
+
+priv fn parse_function_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let list = Children {}
+    if at_word(p, .Abstract) { add(mut p, mut list, parse_modifier(mut p)?) }
+    let constructs = eat_word(mut p, .New)?
+    add_type_params(mut p, mut list)?
+    add(mut p, mut list, parse_signature_params(mut p)?)
+    expect(mut p, .Arrow, "=>")?
+    add(mut p, mut list, if constructs { parse_type(mut p)? } else { parse_return_type(mut p)? })
+    finish(mut p, if constructs { .ConstructorType } else { .FunctionType }, start, list, 0u16)
+}
+
+/// Parameters of a signature, which has no body and takes no defaults.
+priv fn parse_signature_params(mut p: Parser) -> u64 fails { SyntaxError } {
+    let outer = p.ctx
+    let before = p.pending
+    p.pending = Pending {}
+    p.ctx = Context { strict: outer.strict, is_async: outer.is_async, generator: outer.generator, await_expression: outer.await_expression }
+    let id = parse_params(mut p)?
+    let child = first_child(p, id)
+    while child != 0u64 {
+        if p.nodes[child].kind == .AssignPattern { fail syntax_error(node_start(p, child), "A signature cannot give a parameter a default") }
+        child = next_sibling(p, child)
+    }
+    p.ctx = outer
+    p.pending = before
+    id
+}
+
+// Object types.
+
+/// `{ [K in T]: V }`, possibly after `readonly`, `+readonly` or `-readonly`.
+priv fn at_mapped_type(p: Parser) -> bool fails { SyntaxError } {
+    let t = peek(p)?
+    if t.kind is .Plus | .Minus { return scan_after(p, t.end)?.word == .Readonly }
+    if t.word == .Readonly { t = scan_after(p, t.end)? }
+    if t.kind != .LBracket { return false }
+    let name = scan_after(p, t.end)?
+    is_name(name) && scan_after(p, name.end)?.kind == .In
+}
+
+/// Adds `readonly` or `?`, either of which `+` or `-` can precede, as one modifier.
+priv fn add_mapped_modifier(mut p: Parser, mut list: Children, kind: TokenKind) fails { SyntaxError } {
+    let start = p.token.start
+    let signed = p.token.kind is .Plus | .Minus
+    if signed { advance(mut p)? }
+    let found = if kind == .Question { p.token.kind == .Question } else { at_word(p, .Readonly) }
+    if found {
+        add(mut p, mut list, leaf_from(mut p, .Modifier, start)?)
+    } else if signed {
+        fail expected(p, if kind == .Question { "`?`" } else { "`readonly`" })
+    }
+}
+
+priv fn parse_mapped_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    add_mapped_modifier(mut p, mut list, .Ident)?
+    expect(mut p, .LBracket, "[")?
+    add(mut p, mut list, parse_type_name(mut p)?)
+    expect(mut p, .In, "in")?
+    add(mut p, mut list, parse_type(mut p)?)
+    add(mut p, mut list, if eat_word(mut p, .As)? { parse_type(mut p)? } else { absent_at(mut p, p.last_end) })
+    expect(mut p, .RBracket, "]")?
+    add_mapped_modifier(mut p, mut list, .Question)?
+    add_annotation(mut p, mut list)?
+    let _ = eat(mut p, .Semicolon)?
+    expect(mut p, .RBrace, "}")?
+    finish(mut p, .MappedType, start, list, 0u16)
+}
+
+priv fn parse_object_type(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    expect(mut p, .LBrace, "{")?
+    let list = Children {}
+    while p.token.kind != .RBrace {
+        add(mut p, mut list, parse_type_member(mut p)?)
+        if !(p.token.kind is .Semicolon | .Comma) {
+            if !can_end_statement(p) { fail expected(p, "`;`") }
+        } else {
+            advance(mut p)?
+        }
+    }
+    advance(mut p)?
+    finish(mut p, .ObjectType, start, list, 0u16)
+}
+
+/// `[key: string]: T`, looking ahead from the bracket.
+priv fn at_index_signature(p: Parser) -> bool fails { SyntaxError } {
+    if p.token.kind != .LBracket { return false }
+    let name = peek(p)?
+    name.kind == .Ident && scan_after(p, name.end)?.kind == .Colon
+}
+
+/// Finishes an index signature that began at `start` with the modifiers in `list`.
+priv fn parse_index_signature(mut p: Parser, start: u64, move list: Children) -> u64 fails { SyntaxError } {
+    advance(mut p)?
+    let name = leaf(mut p, .Ident)?
+    add(mut p, mut list, parse_typed(mut p, name, .None)?)
+    expect(mut p, .RBracket, "]")?
+    if p.token.kind != .Colon { fail expected(p, "`:`") }
+    add_annotation(mut p, mut list)?
+    finish(mut p, .IndexSignature, start, list, 0u16)
+}
+
+priv fn parse_type_member(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let list = Children {}
+    if p.token.kind is .LParen | .Lt | .Shl { return parse_signature(mut p, .CallSignature, start, list, 0u16)? }
+    if at_word(p, .New) && peek(p)?.kind is .LParen | .Lt | .Shl {
+        advance(mut p)?
+        return parse_signature(mut p, .ConstructSignature, start, list, 0u16)?
+    }
+    let flags = 0u16
+    if at_word(p, .Readonly) && follows_modifier(peek(p)?) { add(mut p, mut list, parse_modifier(mut p)?) }
+    if (at_word(p, .Get) || at_word(p, .Set)) && follows_modifier(peek(p)?) {
+        flags = if at_word(p, .Get) { FLAG_GET } else { FLAG_SET }
+        advance(mut p)?
+    }
+    if flags == 0u16 && at_index_signature(p)? { return parse_index_signature(mut p, start, list)? }
+    add(mut p, mut list, parse_key(mut p)?)
+    if p.token.kind == .Question { add(mut p, mut list, parse_modifier(mut p)?) }
+    if flags != 0u16 || p.token.kind is .LParen | .Lt | .Shl { return parse_signature(mut p, .MethodSignature, start, list, flags)? }
+    add_annotation(mut p, mut list)?
+    finish(mut p, .PropertySignature, start, list, 0u16)
+}
+
+/// True when the word before `t` is a modifier rather than a member's name.
+priv fn follows_modifier(t: Token) -> bool { !t.newline && precedes_key(t) }
+
+/// True where a key or `*` begins.
+priv fn precedes_key(t: Token) -> bool { is_name(t) || t.kind is .String | .Number | .BigInt | .LBracket | .PrivateName | .Star }
+
+priv fn parse_signature(mut p: Parser, kind: NodeKind, start: u64, move list: Children, flags: u16) -> u64 fails { SyntaxError } {
+    add_type_params(mut p, mut list)?
+    let at = p.token.start
+    let params = parse_signature_params(mut p)?
+    check_accessor_params(p, at, params, flags)?
+    add(mut p, mut list, params)
+    if p.token.kind == .Colon { add(mut p, mut list, parse_annotation(mut p, true)?) }
+    finish(mut p, kind, start, list, flags)
+}
+
+// Types inside expressions.
+
+/// Reads `<T>` after an expression, or returns 0 where the `<` compares or shifts.
+priv fn try_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
+    if p.token.start < p.compares_until { return 0u64 }
+    let c = checkpoint(p)
+    let result = try {
+        let id = parse_type_args(mut p)?
+        // `a<b>>c` and `a<b>=c` hold longer operators.
+        let (kind, _) = join_gt(p.src, p.last_end - 1u64)
+        if kind == .Gt && can_follow_type_args(p) { id } else { 0u64 }
+    }
+    // A long list such as `a < b, a < b` looks nested to the guess, but is not. Guessing again from
+    // each `<` inside it would end the same way.
+    if result is .Err(error) && error.message == TOO_DEEP {
+        p.compares_until = error.at
+        rewind(mut p, c)?
+        return 0u64
+    }
+    match settle(mut p, c, move result)? {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+}
+
+/// TypeScript's own rule: `f<T>` is a call, a template tag, or ends the expression.
+priv fn can_follow_type_args(p: Parser) -> bool {
+    let t = p.token
+    if t.kind is .LParen | .Backtick { return true }
+    if t.kind is .Lt | .Gt | .Plus | .Minus | .Shl { return false }
+    if t.newline || at_word(p, .As) || at_word(p, .Satisfies) || (precedence(t.kind) > 0u64 && !(t.kind == .In && p.ctx.no_in)) { return true }
+    match t.kind {
+        .Ident | .PrivateName | .String | .Number | .BigInt | .LBrace | .LBracket | .SlashEq | .PlusPlus | .MinusMinus | .Bang | .Tilde
+        | .Typeof | .Void | .Delete | .At => false,
+        .Keyword => !(t.word is .Function | .Class | .New | .This | .Super | .Null | .True | .False | .Import),
+        _ => true,
+    }
+}
+
+/// `<T>value`, which only files without JSX allow.
+priv fn parse_type_assertion(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, parse_asserted_type(mut p)?)
+    expect(mut p, .Gt, ">")?
+    add(mut p, mut list, parse_operand(mut p)?)
+    finish(mut p, .TypeAssertion, start, list, 0u16)
+}
+
+/// Tries `<T>(a: T): T => a`, from the `<`. Returns 0 when this is no arrow function.
+priv fn try_generic_arrow(mut p: Parser, start: u64, is_async: bool) -> u64 fails { SyntaxError } {
+    if p.jsx {
+        // A tag can begin the same way, though not with `<T,`, `<T =` or `<T extends U`. TypeScript asks for
+        // those after `async` too, where `async<T>() : x => y` is a call.
+        let name = peek(p)?
+        if at_word_token(name, .Const) { name = scan_after(p, name.end)? }
+        if name.kind != .Ident { return 0u64 }
+        let next = scan_after(p, name.end)?
+        let after = if next.word == .Extends { scan_after(p, next.end)? } else { Token {} }
+        let generic = next.kind is .Comma | .Eq || next.word == .Extends && !(after.kind is .Eq | .Gt | .Slash)
+        if !generic { return 0u64 }
+    }
+    let c = checkpoint(p)
+    let type_params = 0u64
+    let result = try {
+        type_params = parse_type_params(mut p)?
+        let outer = p.ctx
+        p.pending = Pending {}
+        p.ctx = arrow_context(p, is_async)
+        let params = parse_params(mut p)?
+        p.ctx = outer
+        let returns = if p.token.kind == .Colon { parse_annotation(mut p, true)? } else { 0u64 }
+        if p.token.kind != .Arrow || p.token.newline || p.nodes[first_child(p, params)].has(FLAG_TYPE_ONLY) { fail expected(p, "`=>`") }
+        if returns != 0u64 { p.nodes[params].next = returns.to_u32() }
+        params
+    }
+    let .Some(params) = settle(mut p, c, move result)? else { return 0u64 }
+    if p.jsx || p.consequent_at != start || next_sibling(p, params) == 0u64 {
+        return parse_arrow(mut p, start, params, type_params, c.pending, is_async)?
+    }
+    // As in `guess_arrow`, `a ? <T>(b) : c => d` has no return type.
+    match try parse_arrow(mut p, start, params, type_params, c.pending, is_async) {
+        .Ok(id) if p.token.kind == .Colon => return id,
+        .Err(error) if error.code == "BD_JS_LIMIT" => fail error,
+        _ => {},
+    }
+    rewind(mut p, c)?
+    p.consequent_at = start
+    0u64
+}
+
+priv fn at_word_token(t: Token, word: Word) -> bool { t.word == word && !t.escaped }

@@ -50,7 +50,7 @@ Open `dist/quickstart.html` directly. This guide works offline and walks through
 
 - `pkg/core`: Shared metadata, configuration, and domain types.
 - `pkg/compiler` compiles Markdown and extracts headings, links and dependencies.
-- `pkg/js` parses JavaScript and JSX into a syntax tree with exact source ranges.
+- `pkg/js` parses JavaScript, JSX and TypeScript types into a syntax tree with exact source ranges.
 - `pkg/cli` provides the pure page renderer and the `blood-docs` command.
 
 ## License

@@ -61,6 +61,10 @@ priv fn parse_statement(mut p: Parser, position: Position, top: bool) -> u64 fai
 priv fn parse_statement_inner(mut p: Parser, position: Position, top: bool) -> u64 fails { SyntaxError } {
     let t = p.token
     let start = t.start
+    if p.typescript {
+        let id = parse_type_declaration(mut p, position)?
+        if id != 0u64 { return id }
+    }
     if t.kind == .LBrace { return parse_block(mut p)? }
     if t.kind == .Semicolon { return leaf(mut p, .EmptyStatement)? }
     if t.kind == .Keyword {
@@ -165,8 +169,11 @@ priv fn parse_declarators(mut p: Parser, in_for: bool) -> u64 fails { SyntaxErro
         if using != .None && p.token.kind is .LBrace | .LBracket { fail expected(p, "a name") }
         let parts = Children {}
         let target = parse_binding(mut p, op != .Var)?
-        add(mut p, mut parts, target)
-        if eat(mut p, .Eq)? {
+        let typed = parse_typed(mut p, target, .Bang)?
+        add(mut p, mut parts, typed)
+        if p.token.kind == .Eq {
+            if is_definite(p, typed) { fail expected(p, "no initializer after `!`") }
+            advance(mut p)?
             add(mut p, mut parts, parse_assign(mut p)?)
         } else {
             let looped = in_for && (p.token.kind == .In || at_word(p, .Of))
@@ -179,6 +186,11 @@ priv fn parse_declarators(mut p: Parser, in_for: bool) -> u64 fails { SyntaxErro
         if !eat(mut p, .Comma)? { break }
     }
     finish_op(mut p, .VariableDeclaration, op, start, list, 0u16)
+}
+
+/// True for `x!: T`, which promises an assignment later on.
+priv fn is_definite(p: Parser, typed: u64) -> bool {
+    p.nodes[typed].kind == .Typed && byte_at(p.src, node_start(p, next_sibling(p, first_child(p, typed)))) == '!'
 }
 
 priv fn parse_variables(mut p: Parser, position: Position) -> u64 fails { SyntaxError } {
@@ -420,7 +432,7 @@ priv fn parse_try(mut p: Parser) -> u64 fails { SyntaxError } {
     if caught {
         let parts = Children {}
         if eat(mut p, .LParen)? {
-            add(mut p, mut parts, parse_binding(mut p, false)?)
+            add(mut p, mut parts, parse_typed(mut p, parse_binding(mut p, false)?, .None)?)
             expect(mut p, .RParen, ")")?
         } else {
             add(mut p, mut parts, absent(mut p))

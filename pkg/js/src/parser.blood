@@ -13,6 +13,8 @@ pub struct ParseOptions {
     /// Modules are strict and allow import, export and top-level await.
     pub module: bool = true,
     pub jsx: bool = false,
+    /// Allows TypeScript syntax that can be erased. The rest is refused.
+    pub typescript: bool = false,
     pub limits: ParseLimits = ParseLimits {},
 }
 
@@ -82,6 +84,7 @@ priv struct Parser {
     priv nodes: Vec<Node>,
     priv module: bool,
     priv jsx: bool,
+    priv typescript: bool,
     priv max_depth: u64,
     priv depth: u64 = 0u64,
     priv ctx: Context = Context {},
@@ -89,6 +92,14 @@ priv struct Parser {
     /// An arrow function can only begin here, at the start of an assignment expression.
     priv arrow_at: u64 = NO_POS,
     priv labels: Vec<Label> = [],
+    /// The branch after `?` that starts here needs its `:`, which no arrow function may take.
+    priv consequent_at: u64 = NO_POS,
+    /// Inside `extends` of a conditional type, a further `extends` belongs to the outer one.
+    priv no_conditional: bool = false,
+    /// How far failed guesses have gone back in total.
+    priv rewound: u64 = 0u64,
+    /// Each `<` before this offset compares, as a guess has shown.
+    priv compares_until: u64 = 0u64,
     /// Labels from `label_run_from` on all belong to the statement at `label_run_end`.
     priv label_run_from: u64 = 0u64,
     priv label_run_end: u64 = NO_POS,
@@ -161,11 +172,13 @@ priv fn end_statement(mut p: Parser) -> u16 fails { SyntaxError } {
     FLAG_NO_SEMICOLON
 }
 
+const TOO_DEEP: str = "Code is nested too deeply"
+
 /// Every recursive production passes through here, which is what bounds the native stack.
 priv fn enter(mut p: Parser) fails { SyntaxError } {
     p.depth += 1u64
     if p.depth > p.max_depth {
-        fail SyntaxError { at: p.token.start, message: "Code is nested too deeply", code: "BD_JS_LIMIT" }
+        fail SyntaxError { at: p.token.start, message: TOO_DEEP, code: "BD_JS_LIMIT" }
     }
 }
 
@@ -289,7 +302,7 @@ priv fn check_target_name(p: Parser, id: u64, lexical: bool) fails { SyntaxError
 priv fn collect_names(p: Parser, id: u64, mut names: Vec<NameEntry>) {
     match p.nodes[id].kind {
         .Ident => names.push(NameEntry { name: decode_name(node_text(p, id)), at: node_start(p, id) }),
-        .AssignPattern | .Rest => collect_names(p, first_child(p, id), mut names),
+        .AssignPattern | .Rest | .Typed => collect_names(p, first_child(p, id), mut names),
         .Property => {
             let key = first_child(p, id)
             let value = next_sibling(p, key)
@@ -344,6 +357,7 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
         module: options.module,
         jsx: options.jsx,
+        typescript: options.typescript,
         max_depth: options.limits.max_depth,
     }
     match try parse_program(mut p) {

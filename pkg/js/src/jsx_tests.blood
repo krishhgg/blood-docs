@@ -51,3 +51,17 @@ test "JSX errors have a position" {
     }
     assert show("a = <b/>") == "1:5 Unexpected `<`"
 }
+
+test "TypeScript ends an expression at a JSX element" {
+    let options = ParseOptions { jsx: true, typescript: true }
+    for src in ["<a/>\n(b)", "<a/>\n[b]", "<a/>\n`b`", "<a/>.b"] {
+        assert show_options(src, options).contains("Put `;` before this or parentheses around the JSX element")
+    }
+    // `<T>` alone would be a tag, so TypeScript wants more there, even after `async`.
+    assert show_options("a ? async<b>() : c => d", options).contains("(Call (Instantiation async")
+    assert show_options("async <T>(a) => b", options) == "1:14 Unexpected `=>`"
+    for src in ["<T,>(a) => b", "<T = c>(a) => b", "async <T extends c>(a) => b", "async <const T,>(a) => b"] {
+        assert show_options(src, options).contains("(TypeParams (TypeParam")
+    }
+    assert show_options("(<a/>).b < <c/>", options) == show_options("(<a/>).b < <c/>", ParseOptions { jsx: true })
+}

@@ -1,0 +1,162 @@
+namespace bdocs.js
+
+priv fn show_ts(src: str) -> str { show_options(src, ParseOptions { typescript: true }) }
+
+/// The tree of one type.
+priv fn show_type(src: str) -> str {
+    let text = show_ts("type A = $src")
+    let head = "(Program (TypeAlias!16384 A "
+    if !text.starts_with(head) { return text }
+    text[head.len()..text.len() - 2u64].clone()
+}
+
+/// The tree of one expression with types in it.
+priv fn show_typed(src: str) -> str {
+    let text = show_ts("($src)")
+    let head = "(Program (ExpressionStatement (Paren "
+    if !text.starts_with(head) { return text }
+    text[head.len()..text.len() - 3u64].clone()
+}
+
+test "types become trees" {
+    for (src, expected) in [
+        ("B", "(TypeRef B)"),
+        ("| b | c & d", "(UnionType (TypeRef b) (IntersectionType (TypeRef c) (TypeRef d)))"),
+        ("(a: B, c?, ...d: E[]) => F",
+            "(FunctionType (Params (Typed a (TypeAnnotation (TypeRef B))) (Typed c ?) (Rest (Typed d (TypeAnnotation (ArrayType (TypeRef E)))))) (TypeRef F))"),
+        ("<T>(this: B) => asserts this is T",
+            "(FunctionType (TypeParams (TypeParam T _ _)) (Params (Typed!16384 this (TypeAnnotation (TypeRef B)))) (TypePredicate asserts this (TypeRef T)))"),
+        ("abstract new () => (a)", "(ConstructorType abstract (Params) (ParenType (TypeRef a)))"),
+        ("B extends (infer C extends D) ? C : () => E",
+            "(ConditionalType (TypeRef B) (ParenType (InferType C (TypeRef D))) (TypeRef C) (FunctionType (Params) (TypeRef E)))"),
+        ("B extends (infer C extends D ? E : F) ? C : D",
+            "(ConditionalType (TypeRef B) (ParenType (ConditionalType (InferType C _) (TypeRef D) (TypeRef E) (TypeRef F))) (TypeRef C) (TypeRef D))"),
+        ("keyof B[] | readonly C[d][] | unique symbol",
+            "(UnionType (TypeOperator keyof (ArrayType (TypeRef B))) (TypeOperator readonly (ArrayType (IndexedType (TypeRef C) (TypeRef d)))) (TypeOperator unique (TypeRef symbol)))"),
+        ("[B, c?: D, ...e: F, G?, ...H]",
+            "(TupleType (TypeRef B) (TupleMember c ? (TypeRef D)) (RestType (TupleMember e (TypeRef F))) (OptionalType (TypeRef G) ?) (RestType (TypeRef H)))"),
+        ("{ b: C; readonly d?: E, f(): void; get g(): H; <T>(): I; new (): J; [k: string]: L }",
+            "(ObjectType (PropertySignature b (TypeAnnotation (TypeRef C))) (PropertySignature readonly d ? (TypeAnnotation (TypeRef E))) (MethodSignature f (Params) (TypeAnnotation (TypeRef void))) (MethodSignature!8 g (Params) (TypeAnnotation (TypeRef H))) (CallSignature (TypeParams (TypeParam T _ _)) (Params) (TypeAnnotation (TypeRef I))) (ConstructSignature (Params) (TypeAnnotation (TypeRef J))) (IndexSignature (Typed k (TypeAnnotation (TypeRef string))) (TypeAnnotation (TypeRef L))))"),
+        ("{ -readonly [K in B as C]+?: D }", "(MappedType -readonly K (TypeRef B) (TypeRef C) +? (TypeAnnotation (TypeRef D)))"),
+        ("typeof b.c<D> | import(\"e\", { with: { f: \"g\" } }).H.I<J>",
+            "(UnionType (TypeQuery (QualifiedName b c) (TypeArgs (TypeRef D))) (ImportType \"e\" (Object (Property with (Object (Property f \"g\")))) (QualifiedName H I) (TypeArgs (TypeRef J))))"),
+        ("`b$${C}d` | -1 | \"e\" | null | void | this | asserts",
+            "(UnionType (TemplateType b (TypeRef C) d) (Unary:Minus 1) \"e\" null (TypeRef void) this (TypeRef asserts))"),
+    ] {
+        assert show_type(src) == expected
+    }
+}
+
+test "typed expressions become trees" {
+    for (src, expected) in [
+        ("a as B as const satisfies C[]", "(Satisfies (As (As a (TypeRef B)) (TypeRef const)) (ArrayType (TypeRef C)))"),
+        ("a + b as T * c", "(Binary:Star (As (Binary:Plus a b) (TypeRef T)) c)"),
+        ("a! + b![c]!.d!()", "(Binary:Plus (NonNull a) (Call (NonNull (Member (NonNull (Index (NonNull b) c)) d))))"),
+        ("(a as B) = c, d! = e", "(Sequence (Assign:Eq (Paren (As a (TypeRef B))) c) (Assign:Eq (NonNull d) e))"),
+        ("a<B>(c), new a<B, C>(d), new a<B>, a<B>`c`, a?.<B>(c), a?.b<C>(d)",
+            "(Sequence (Call (Instantiation a (TypeArgs (TypeRef B))) c) (New (Instantiation a (TypeArgs (TypeRef B) (TypeRef C))) d) (New (Instantiation a (TypeArgs (TypeRef B)))) (TaggedTemplate (Instantiation a (TypeArgs (TypeRef B))) (Template c)) (Call!96 a (TypeArgs (TypeRef B)) c) (Call!64 (Instantiation!64 (Member!96 a b) (TypeArgs (TypeRef C))) d))"),
+        ("a<b>c, a<b>>c, a < b, c > d",
+            "(Sequence (Binary:Gt (Binary:Lt a b) c) (Binary:Lt a (Binary:Shr b c)) (Binary:Lt a b) (Binary:Gt c d))"),
+        ("a << b, a<<T>() => T>(b)",
+            "(Sequence (Binary:Shl a b) (Call (Instantiation a (TypeArgs (FunctionType (TypeParams (TypeParam T _ _)) (Params) (TypeRef T)))) b))"),
+        ("<T>(a: T, b?: C): D => e",
+            "(Arrow _ (TypeParams (TypeParam T _ _)) (Params (Typed a (TypeAnnotation (TypeRef T))) (Typed b ? (TypeAnnotation (TypeRef C)))) (TypeAnnotation (TypeRef D)) e)"),
+        ("<T>a", "(TypeAssertion (TypeRef T) a)"),
+        ("async <T>(a: B): Promise<C> => d",
+            "(Arrow!1 _ (TypeParams (TypeParam T _ _)) (Params (Typed a (TypeAnnotation (TypeRef B)))) (TypeAnnotation (TypeRef Promise (TypeArgs (TypeRef C)))) d)"),
+        ("async (a?: B): a is C => d",
+            "(Arrow!1 _ (Params (Typed a ? (TypeAnnotation (TypeRef B)))) (TypeAnnotation (TypePredicate a (TypeRef C))) d)"),
+        ("async as B", "(As async (TypeRef B))"),
+        ("a ? (b) : c => d", "(Conditional a (Paren b) (Arrow _ (Params c) d))"),
+        ("a ? (b): c => d : e", "(Conditional a (Arrow _ (Params b) (TypeAnnotation (TypeRef c)) d) e)"),
+        ("a ? (b, c?: D) => e : f", "(Conditional a (Arrow _ (Params b (Typed c ? (TypeAnnotation (TypeRef D)))) e) f)"),
+        ("a ? async<b>(c) : d => e", "(Conditional a (Call (Instantiation async (TypeArgs (TypeRef b))) c) (Arrow _ (Params d) e))"),
+        ("a ? <b>(c) : d => e", "(Conditional a (TypeAssertion (TypeRef b) (Paren c)) (Arrow _ (Params d) e))"),
+        ("a ? <b>(c): d => e : f",
+            "(Conditional a (Arrow _ (TypeParams (TypeParam b _ _)) (Params c) (TypeAnnotation (TypeRef d)) e) f)"),
+        ("(a, b): c => d", "(Arrow _ (Params a b) (TypeAnnotation (TypeRef c)) d)"),
+        ("({ a<T>(b: C): D {}, get e(): F { return g } })",
+            "(Paren (Object (Method a (Function _ (TypeParams (TypeParam T _ _)) (Params (Typed b (TypeAnnotation (TypeRef C)))) (TypeAnnotation (TypeRef D)) (Block))) (Method!8 e (Function _ (Params) (TypeAnnotation (TypeRef F)) (Block (Return g))))))"),
+        ("function <T>(this: A, b: B): asserts b { }",
+            "(Function _ (TypeParams (TypeParam T _ _)) (Params (Typed!16384 this (TypeAnnotation (TypeRef A))) (Typed b (TypeAnnotation (TypeRef B)))) (TypeAnnotation (TypePredicate asserts b _)) (Block))"),
+        ("class {} as A", "(As (Class _ _ {}) (TypeRef A))"),
+        ("f(a<b, c>(d))", "(Call f (Call (Instantiation a (TypeArgs (TypeRef b) (TypeRef c))) d))"),
+        ("[a as b, ...c!] = d", "(Assign:Eq (ArrayPattern (As a (TypeRef b)) (Rest (NonNull c))) d)"),
+        ("a as any < b", "(Binary:Lt (As a (TypeRef any)) b)"),
+        ("a<b>=c", "(Binary:GtEq (Binary:Lt a b) c)"),
+        ("a<b>>=c", "1:2 Invalid assignment or binding target"),
+        ("new a<B>`c`(d)", "(New (TaggedTemplate (Instantiation a (TypeArgs (TypeRef B))) (Template c)) d)"),
+        ("({ a = b }: import(\"c\", { with: {} })) => d",
+            "(Arrow _ (Params (Typed (ObjectPattern (Property!128 (AssignPattern a b))) (TypeAnnotation (ImportType \"c\" (Object (Property with (Object))))))) d)"),
+        ("<T>(this: a) => b", "1:10 Only arrow function parameters allow this"),
+    ] {
+        assert show_typed(src) == expected
+    }
+}
+
+test "type errors have a position" {
+    for (src, expected) in [
+        ("type A", "1:7 Expected `=`"),
+        ("type A =", "1:9 Expected a type"),
+        ("type A = {b c}", "1:13 Expected `;`"),
+        ("type A = new B", "1:14 Expected `(`"),
+        ("type A = B | () => C", "1:14 Wrap this function type in parentheses"),
+        ("type A = [a: B, if?: C]", "1:17 Expected a type"),
+        ("type A = unique symbol[]", "1:17 Expected `symbol` alone after `unique`"),
+        ("type A = import(b)", "1:17 Expected a module name in quotes"),
+        ("type A = import(\"a\", { b: c })", "1:22 Expected `with` in the import options"),
+        ("type A = (a = 1) => B", "1:11 A signature cannot give a parameter a default"),
+        ("type A = { get b(c) }", "1:17 A getter takes no parameters"),
+        ("type A<> = B", "1:8 Expected a type name"),
+        ("a as any = b", "1:1 Invalid assignment or binding target"),
+        ("a as const<b>", "1:11 Unexpected `<`"),
+        ("a as const | b", "1:12 Put parentheses around the `as const` expression before this operator"),
+        ("a?.<B>", "1:7 Expected `(`"),
+        ("new a?.<B>()", "1:6 `new` cannot call through an optional chain"),
+        ("a<B>.c", "1:5 Wrap `f<T>` in parentheses before reading a member"),
+        ("a<B>?.c", "1:5 Wrap `f<T>` in parentheses before reading a member"),
+        ("new a<B>?.[c]", "1:9 `new` cannot call through an optional chain"),
+        ("a = function ();", "1:16 Expected `{`"),
+        ("let a?: B", "1:6 Unexpected `?`"),
+        ("let a!", "1:7 Expected `:`"),
+        ("type string.a = b", "1:12 Expected `=`"),
+    ] {
+        assert show_ts(src) == expected
+    }
+}
+
+test "a long list of comparisons is not nested" {
+    let src = "a < b, ".repeat(600u64)
+    assert show_ts("${src}c")[0u64..72u64].clone() == "(Program (ExpressionStatement (Sequence (Binary:Lt a b) (Binary:Lt a b) "
+}
+
+test "types that are not read yet are refused" {
+    for (src, expected) in [
+        ("class A { b: C }", "1:12 Unexpected `:`"),
+        ("class A<T> {}", "1:8 Expected `{`"),
+        ("function a(): b;", "1:16 Expected `{`"),
+        ("declare let a: b", "1:9 Unexpected `let`"),
+        ("import type { a } from 'b'", "1:13 Expected `from`"),
+    ] {
+        assert show_ts(src) == expected
+    }
+}
+
+test "accessors and constructors take no type parameters, setters no return type" {
+    for (src, expected) in [
+        ("({ get a<T>() { return 1 } })", "1:9 This method takes no type parameters"),
+        ("({ set a(b): c {} })", "1:12 This method takes no return type"),
+        ("class A { get a<T>() { return 1 } }", "1:16 This method takes no type parameters"),
+        ("class A { constructor(): b {} }", "1:24 This method takes no return type"),
+    ] {
+        assert show_ts(src) == expected
+    }
+}
+
+test "types are only read when asked" {
+    assert show("a as b") == "1:3 Unexpected `as`"
+    assert show("(a: b) => c") == "1:3 Expected `,` or `)`"
+    assert show("let a: b") == "1:6 Unexpected `:`"
+    assert show("type A = B") == "1:6 Unexpected `A`"
+    assert show("a<b>(c)") == "(Program (ExpressionStatement (Binary:Gt (Binary:Lt a b) (Paren c))))"
+}
