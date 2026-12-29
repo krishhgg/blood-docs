@@ -260,7 +260,7 @@ priv fn check_shared_keys(corpus: Corpus, build: Build, hashes: [bdocs.core.Cont
             let changed = 0u64
             let new_keys = 0u64
             for page in looked_at {
-                let new_key = plan.page_key(page) != build.keys[page]
+                let new_key = page_key(plan, build.pages[page].source_hash) != build.keys[page]
                 if new_key { new_keys += 1u64 }
                 plan.render_page(page, build.pages[page], mut out)
                 if bdocs.core.ContentHash.from_str(out.to_str()) == hashes[page] { continue }
