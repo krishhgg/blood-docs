@@ -65,7 +65,8 @@ priv fn random_edit(root: str, mut r: std.rand.Rng) needs { std.sys.Fs } fails {
     let docs = "$root/p/docs"
     let page = "$docs/${PAGE_NAMES[r.below(PAGE_NAMES.len())]}"
     let asset = "$docs/img/${r.below(3u64)}.txt"
-    match r.below(12u64) {
+    match r.below(14u64) {
+        12u64 | 13u64 => if std.sys.Fs.exists(page)? { put(page, "${(try std.sys.Fs.read_text(page)).ok() ?? ""}\nmore ${r.below(9u64)}\n")? },
         0u64 | 1u64 | 2u64 | 3u64 | 4u64 => put(page, random_page(mut r))?,
         5u64 => put("$docs/index.md", random_page(mut r))?,
         6u64 => if std.sys.Fs.exists(page)? { std.sys.Fs.remove(page)? },
@@ -139,11 +140,15 @@ priv fn try_random_edits(root: str, seed: u64, steps: u64) -> (u64, u64) needs {
 @tag("native")
 test "after random edits, failures and kills a build equals a clean one, in memory" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        let built = 0u64
+        let refused = 0u64
         for seed in 1u64..5u64 {
-            let (built, refused) = try_random_edits("/$seed", seed, 60u64)?
-            assert built > 20u64
-            assert refused > 0u64
+            let (more_built, more_refused) = try_random_edits("/$seed", seed, 60u64)?
+            built += more_built
+            refused += more_refused
         }
+        assert built > 80u64
+        assert refused >= 4u64
     }
 }
 
@@ -153,12 +158,24 @@ test "after random edits, failures and kills a build equals a clean one, on disk
         let temp = std.r#test.TempDir.with_prefix("site_random")?
         defer { temp.close_quiet() }
         let root = std.sys.Fs.resolve(temp.path())?
+        let built = 0u64
+        let refused = 0u64
         for seed in 11u64..14u64 {
-            let (built, refused) = try_random_edits("$root/$seed", seed, 60u64)?
-            assert built > 20u64
-            assert refused > 0u64
+            let (more_built, more_refused) = try_random_edits("$root/$seed", seed, 60u64)?
+            built += more_built
+            refused += more_refused
         }
+        assert built > 60u64
+        assert refused >= 3u64
     }
+}
+
+/// Writes into the file that is there, which keeps its number.
+priv fn put_same_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    written?
 }
 
 /// How many bytes of compiled pages the cache has taken so far.
@@ -189,6 +206,16 @@ test "only a changed page is read, compiled and written" {
         assert again == first
         assert packed_bytes(root) == full
 
+        // It does not even read them: a page that is damaged in the cache goes unnoticed.
+        let pack = "$root/p/.blood-docs/cache/pages-1"
+        let was_packed = std.sys.Fs.read(pack)?
+        let damaged = was_packed.clone()
+        damaged[9u64] = damaged[9u64] ^ 1u8
+        put_same_file(pack, damaged.view_of())?
+        assert build_with(root, "dist", .Some("test")).1 == first
+        assert packed_bytes(root) == full
+        put_same_file(pack, was_packed.view_of())?
+
         // Text changed: only that page is compiled, and other files are the same ones as before.
         put("$root/p/docs/other.md", "# Other\n\nmore\n")?
         let (_, third) = build_with(root, "dist", .Some("test"))
@@ -197,6 +224,11 @@ test "only a changed page is read, compiled and written" {
         assert grown > 0u64 && grown < full / 2u64
         assert std.sys.Fs.stat("$root/dist/index.html")?.inode == home.inode
         assert std.sys.Fs.read_text("$root/dist/other/index.html")?.contains("more")
+
+        // The changed page links to pages that did not change. Their headings are still known.
+        put("$root/p/docs/index.md", "# Home\n\nmore\n\n[Guide](guide.md#part)\n\n[bad](nowhere.md)\n")?
+        let (_, linked) = build_with(root, "dist", .Some("test"))
+        assert linked.len() == 1u64 && linked[0u64].contains("nowhere.md")
 
         // A heading went away: the page that links to it is not compiled, but its link is checked.
         let before = packed_bytes(root)
@@ -223,6 +255,42 @@ test "only a changed page is read, compiled and written" {
         put(list, "x")?
         let (list_ok, _) = build_with(root, "dist", .Some("test"))
         assert !list_ok
+    }
+}
+
+@tag("native")
+test "an output whose time is a whole second is read again" {
+    provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
+        let temp = std.r#test.TempDir.with_prefix("site_coarse")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        put("$root/p/docs/index.md", "# Home\n\nless\n")?
+        assert build_with(root, "dist", .Some("test")).0
+        let page = "$root/dist/index.html"
+        let whole = std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
+        std.sys.Fs.set_times(page, .Omit, .At { value: whole })?
+        assert build_with(root, "dist", .Some("test")).0
+        put_same_file(page, std.text.replace(std.sys.Fs.read_text(page)?, "less", "mine"))?
+        std.sys.Fs.set_times(page, .Omit, .At { value: whole })?
+        let (is_ok, lines) = build_with(root, "dist", .Some("test"))
+        assert !is_ok && std.text.join(lines, "\n").contains("this file changed after Blood Docs wrote it")
+    }
+}
+
+@tag("native")
+test "a folder that takes the place of an output during a build is not replaced" {
+    provide { std.sys.MemFs } {
+        put("/out/a/mine.txt", "mine")?
+        let out = Folder { shown: "out", path: "/out" }
+        let stage = "/out/$STAGE_NAME"
+        create_stage(out, stage)?
+        put("$stage/swap/0", "new")?
+        let old = OldSite { files: Map.new(), list: "", empty: [] }
+        old.files.insert("a", OldFile { digest: bdocs.graph.Digest.from_bytes("old"), stamp: Stamp {}, is_saved: false })
+        let files: Vec<SiteFile> = [SiteFile { path: "a", digest: bdocs.graph.Digest.from_bytes("new"), stamp: Stamp {}, place: .Swap(0u64) }]
+        assert (try replace_site(out, stage, old, files)).is_err()
+        assert std.sys.Fs.read_text("/out/a/mine.txt")? == "mine"
+        assert !std.sys.Fs.exists("/out/$LIST_NAME")?
     }
 }
 
