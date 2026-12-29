@@ -21,14 +21,34 @@ priv fn link_path(target: str) -> str {
     path
 }
 
-/// Whether the last segment of a [[link_path]] means a folder. Routes drop blank segments.
-priv fn is_folder_name(last: str) -> bool {
-    let bytes: [u8] = last
-    if is_plain(bytes) { return last.is_empty() || last == "." || last == ".." }
+/// A segment of a [[link_path]] as routes read it. They drop blank segments.
+priv fn segment_name(segment: str) -> str {
+    let bytes: [u8] = segment
+    if is_plain(bytes) { return segment.clone() }
     let name = ""
-    if (try std.url.decode_segment(last, mut name)) is .Err(_) { name = last.clone() }
-    name = name.trim()
+    if (try std.url.decode_segment(segment, mut name)) is .Err(_) { name = segment.clone() }
+    name.trim()
+}
+
+/// Whether the last segment of a [[link_path]] means a folder.
+priv fn is_folder_name(last: str) -> bool {
+    let name = segment_name(last)
     name.is_empty() || name == "." || name == ".."
+}
+
+/// Whether a relative link climbs above the content folder from the folder of its file.
+priv fn leaves_content(from: str, target: str) -> bool {
+    let depth = from.split("/").len() - 1u64
+    for segment in link_path(target).split("/") {
+        let name = segment_name(segment)
+        if name == ".." {
+            if depth == 0u64 { return true }
+            depth -= 1u64
+        } else if !name.is_empty() && name != "." {
+            depth += 1u64
+        }
+    }
+    false
 }
 
 /// Whether a target names no file: it is only a query or a fragment, or a folder. An asset can have
@@ -55,26 +75,18 @@ priv fn route_from_address(site: Site, lookup: Lookup, from: str, target: str) -
 /// What a relative link that ends in a slash points at, given its route from the folder of its file.
 /// The page's own version and language come first, and in each case the folder before the address.
 priv fn resolve_folder_link(site: Site, lookup: Lookup, from: str, target: str, route: str) -> Option<Target> {
-    let near = wanted_link(from, target, route)
-    let far: Option<Wanted> = if route_from_address(site, lookup, from, target) is .Some(other) {
-        .Some(Wanted { route: other, landing: true })
-    } else {
-        .None
-    }
+    let address = route_from_address(site, lookup, from, target)
+    // No file lies above the content folder, so then only the address can be meant.
+    let near: Option<Wanted> = if address.is_some() && leaves_content(from, target) { .None } else { .Some(wanted_link(from, target, route)) }
     if lookup.all.files.get_cloned(file_route(from)) is .Some(i) {
         let scope = site.pages[i].scope
-        let found = find_in_scope(lookup, site, scope, near, false)
+        let found: Option<Target> = if near is .Some(want) { find_in_scope(lookup, site, scope, want) } else { .None }
+        if found.is_none() && address is .Some(far) { found = find_address(lookup, site, .Some(scope), far) }
         if found.is_some() { return found }
-        if far is .Some(want) {
-            found = find_in_scope(lookup, site, scope, want, true)
-            if found.is_some() { return found }
-        }
     }
-    let found = find_wanted(lookup, site, near)
-    if found.is_some() { return found }
-    let .Some(want) = far else { return .None }
-    found = find_wanted(lookup, site, want)
-    if found.is_some() { found } else { find_any_file_at(lookup, site, want) }
+    let found: Option<Target> = if near is .Some(want) { find_wanted(lookup, site, want) } else { .None }
+    if found.is_none() && address is .Some(far) { found = find_address(lookup, site, .None, far) }
+    found
 }
 
 /// What a link in the page `from` points at. An image only ever points at an asset. A relative link
