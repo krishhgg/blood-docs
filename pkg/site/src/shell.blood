@@ -163,6 +163,8 @@ priv fn scope_shell(
         out.raw_trusted(links.to_str())
         out.raw_trusted("</ul></nav>")
     }
+    let masthead = out.to_str()
+    out.clear()
     if has_menu {
         out.raw_trusted("<button class=\"bdocs-menu\" type=\"button\" popovertarget=\"$SIDEBAR_ID\">Menu</button>")
     }
@@ -175,7 +177,7 @@ priv fn scope_shell(
             out.raw_trusted("</ul>")
         }
     }
-    let masthead = out.to_str()
+    let menu = out.to_str()
 
     if config.nav.edit_link_base is .Some(base) && !is_web_address(base) {
         report(mut issues, "BD_SITE_NAV_LINK", .Error, "nav.edit_link_base is '$base', but it must start with https:// or http://")
@@ -188,7 +190,7 @@ priv fn scope_shell(
         out.raw_trusted(footer.to_str())
         out.raw_trusted("</ul>")
     }
-    ScopeShell { opening, masthead, has_sidebar: has_menu, footer: out.to_str(), sidebar: build_sidebar(tree, nav.places.view_of()) }
+    ScopeShell { opening, masthead, menu, has_sidebar: has_menu, footer: out.to_str(), sidebar: build_sidebar(tree, nav.places.view_of()) }
 }
 
 priv fn put_outline(mut out: html.Buffer, entries: [bdocs.compiler.TocEntry]) {
@@ -272,8 +274,18 @@ pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, m
         out.raw_trusted("<meta name=\"robots\" content=\"noindex\">")
     }
     out.raw_trusted(shell.masthead)
+    let switchers = ""
+    if plan.site.scopes.len() > 1u64 {
+        let both = html.Buffer.new()
+        put_switcher(mut both, plan, i, true)
+        put_switcher(mut both, plan, i, false)
+        if !both.is_empty() { switchers = "<div class=\"bdocs-switches\">${both.to_str()}</div>" }
+    }
+    out.raw_trusted(switchers)
+    out.raw_trusted(shell.menu)
     let tree = plan.nav.trees[entry.scope]
     if shell.has_sidebar {
+        out.raw_trusted(switchers)
         put_sidebar(mut out, shell.sidebar, tree, place.node)
         out.raw_trusted("</nav>\n")
     }
@@ -286,6 +298,7 @@ pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, m
     }
 
     out.raw_trusted("<main id=\"$CONTENT_ID\" tabindex=\"-1\">")
+    put_banner(mut out, plan, i)
     put_breadcrumbs(mut out, plan.nav.breadcrumbs(plan.site, plan.summaries.view_of(), plan.lookup, i).view_of())
     out.raw_trusted("<article>")
     let has_title = false

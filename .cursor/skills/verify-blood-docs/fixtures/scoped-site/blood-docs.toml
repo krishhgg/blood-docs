@@ -1,0 +1,54 @@
+title = "Kestrel Documentation Platform"
+base_path = "/kestrel"
+
+[nav]
+repo_url = "https://git.example.test/kestrel"
+
+[[nav.header_links]]
+label = "Guides"
+href = "/guides/producers.md"
+
+[[nav.header_links]]
+label = "Changelog"
+href = "https://git.example.test/kestrel/releases"
+external = true
+
+[[nav.header_links]]
+label = "Community"
+href = "https://git.example.test/kestrel/discussions"
+external = true
+
+[[nav.header_links]]
+label = "Support"
+href = "https://git.example.test/kestrel/issues"
+external = true
+
+[versions]
+enabled = true
+default_version = "v2"
+
+[[versions.versions]]
+id = "v2"
+label = "2.0"
+
+[[versions.versions]]
+id = "v1"
+label = "1.0 (long-term support)"
+deprecated = true
+banner = "Kestrel 1.0 gets no fixes after June, not even for <security>."
+
+[i18n]
+default_locale = "en"
+
+[[i18n.locales]]
+code = "en"
+label = "English"
+
+[[i18n.locales]]
+code = "ar"
+label = "العربية"
+dir = "rtl"
+
+[[i18n.locales]]
+code = "pt-BR"
+label = "Português (Brasil)"

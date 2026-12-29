@@ -1,0 +1,224 @@
+namespace bdocs.site
+
+/// Which pages are the same page in another version or language: those with the same path below the
+/// folders of their scope, whatever their slugs are. Empty for a site with one scope.
+@derive(bind.Pack)
+priv struct Twins {
+    /// Each page's row in `table`. Parallel to [[Site.pages]].
+    priv rows: Vec<u64>,
+    /// The published page of each row in each scope, row by row.
+    priv table: Vec<Option<u64>>,
+    /// Where readers enter each scope: its home page, or else its first page.
+    priv starts: Vec<Option<u64>>,
+}
+
+priv fn find_twins(site: Site, nav: Navigation) -> Twins {
+    let twins = Twins { rows: [], table: [], starts: [] }
+    let width = site.scopes.len()
+    if width < 2u64 { return twins }
+    let ids = Map.new<str, u64>()
+    for i in 0u64..site.pages.len() {
+        let page = site.pages[i]
+        let row = ids.ensure_str(bdocs.core.source_path_to_route(page.scoped_path, bdocs.core.RouteOptions.default()).path, 0u64)
+        twins.rows.push(row)
+        while twins.table.len() < ids.len() * width { twins.table.push(.None) }
+        if page.address.is_none() { continue }
+        let at = row * width + page.scope
+        // `a.md` and `a/index.md` can both be there. A page that anyone may see comes first.
+        let is_better = if twins.table[at] is .Some(j) { site.pages[j].hidden && !page.hidden } else { true }
+        if is_better { twins.table[at] = .Some(i) }
+    }
+    twins.starts = Vec.filled<Option<u64>>(width, .None)
+    for rank in 0u64..3u64 {
+        for i in 0u64..site.pages.len() {
+            let page = site.pages[i]
+            if twins.starts[page.scope].is_some() || !in_navigation(site, i) { continue }
+            let place = nav.places[i]
+            let fits = match rank {
+                0u64 => is_index_name(page.scoped_path),
+                1u64 => place.node.is_some() && place.prev.is_none(),
+                _ => true,
+            }
+            if fits { twins.starts[page.scope] = .Some(i) }
+        }
+    }
+    twins
+}
+
+/// Page `i` in another scope. Only a hidden page leads to a hidden one, because its reader already
+/// knows that there is such a page.
+priv fn Plan.twin(plan: Plan, i: u64, scope: u64) -> Option<u64> {
+    let page = plan.site.pages[i]
+    if page.scope == scope { return .Some(i) }
+    let j = plan.twins.table[plan.twins.rows[i] * plan.site.scopes.len() + scope]?
+    if plan.site.pages[j].hidden && !page.hidden { .None } else { .Some(j) }
+}
+
+/// How many versions each language has.
+priv fn version_count(config: bdocs.core.SiteConfig) -> u64 {
+    if config.versions.enabled { std.num.max<u64>(config.versions.versions.len(), 1u64) } else { 1u64 }
+}
+
+/// Where a reader of page `i` enters the scope `direct`, or else `other`, and whether that is the
+/// same page and not the scope's start page.
+priv fn Plan.entrance(plan: Plan, i: u64, direct: u64, other: u64) -> Option<(u64, bool)> {
+    for scope in [direct, other] {
+        if plan.twin(i, scope) is .Some(page) { return .Some((page, true)) }
+        if plan.twins.starts[scope] is .Some(page) { return .Some((page, false)) }
+    }
+    .None
+}
+
+/// Writes one switcher, or nothing when there is nowhere else to go. A version that lacks this
+/// language is entered in the default language, and a language that lacks this version in the default
+/// version. The entry then says so, and also when it leads to the start page and not to this page.
+priv fn put_switcher(mut out: html.Buffer, plan: Plan, i: u64, by_version: bool) {
+    let config = plan.config
+    let width = version_count(config)
+    let choices = if by_version { width } else { plan.site.scopes.len() / width }
+    if choices < 2u64 { return }
+    let here = plan.site.pages[i].scope
+    let (locale, version) = (here / width, here % width)
+    let entries = html.Buffer.new()
+    let count = 0u64
+    for k in 0u64..choices {
+        let direct = if by_version { locale * width + k } else { k * width + version }
+        let other = if by_version { (default_locale(config) ?? 0u64) * width + k } else { k * width + (default_version(config) ?? 0u64) }
+        let .Some((page, is_same)) = plan.entrance(i, direct, other) else { continue }
+        let .Some(href) = plan.site.href(.Page { index: page }) else { continue }
+        let scope = plan.site.pages[page].scope
+        count += 1u64
+        entries.raw_trusted("<li><a href=\"")
+        put(mut entries, href)
+        if scope / width != locale || !by_version {
+            entries.raw_trusted("\" hreflang=\"")
+            put(mut entries, config.i18n.locales[scope / width].code)
+        }
+        entries.raw_trusted(if page == i { "\" aria-current=\"true\">" } else { "\">" })
+        put_scope_name(mut entries, config, k, by_version)
+        if scope != direct {
+            entries.raw_trusted(" <small>")
+            put_scope_name(mut entries, config, if by_version { scope / width } else { scope % width }, !by_version)
+            entries.raw_trusted("</small>")
+        }
+        if !is_same { entries.raw_trusted(" <small>Start page</small>") }
+        entries.raw_trusted("</a></li>")
+    }
+    if count < 2u64 { return }
+    let title = if by_version { "Version" } else { "Language" }
+    // Browsers keep only one of the lists with the same name open.
+    out.raw_trusted("<nav class=\"bdocs-switch\" aria-label=\"$title\"><details name=\"bdocs-switch\"><summary>$title ")
+    put_scope_name(mut out, config, if by_version { version } else { locale }, by_version)
+    out.raw_trusted("</summary><ul>")
+    out.raw_trusted(entries.to_str())
+    out.raw_trusted("</ul></details></nav>")
+}
+
+/// The label of a version or language, or its id or code when the label is blank.
+priv fn scope_label(config: bdocs.core.SiteConfig, k: u64, is_version: bool) -> str {
+    if is_version {
+        let entry = config.versions.versions[k]
+        non_blank(.Some(entry.label.clone())) ?? entry.id.clone()
+    } else {
+        let entry = config.i18n.locales[k]
+        non_blank(.Some(entry.label.clone())) ?? entry.code.clone()
+    }
+}
+
+/// A label, which may run in another direction than the page.
+priv fn put_scope_name(mut out: html.Buffer, config: bdocs.core.SiteConfig, k: u64, is_version: bool) {
+    if is_version {
+        out.raw_trusted("<bdi>")
+    } else {
+        out.raw_trusted("<bdi lang=\"")
+        put(mut out, config.i18n.locales[k].code)
+        out.raw_trusted("\">")
+    }
+    put(mut out, scope_label(config, k, is_version))
+    out.raw_trusted("</bdi>")
+}
+
+/// Whether the pages of a scope have a banner.
+priv fn has_banner(config: bdocs.core.SiteConfig, scope: Scope) -> bool {
+    let .Some(v) = scope.version else { return false }
+    config.versions.versions[v].deprecated || non_blank(config.versions.versions[v].banner).is_some()
+}
+
+/// Appends what the version of page `i` says on top of its pages, and a link to the same page in the
+/// default version, or else to where that starts. The author's text may run in any direction, and the
+/// sentences from here are English on every page.
+priv fn put_banner(mut out: html.Buffer, plan: Plan, i: u64) {
+    let config = plan.config
+    let here = plan.site.pages[i].scope
+    if !has_banner(config, plan.site.scopes[here]) { return }
+    let width = version_count(config)
+    let (locale, version) = (here / width, here % width)
+    out.raw_trusted("<p class=\"bdocs-banner\">")
+    if non_blank(config.versions.versions[version].banner) is .Some(text) {
+        out.raw_trusted("<bdi>")
+        put(mut out, text)
+        out.raw_trusted("</bdi>")
+    } else {
+        out.raw_trusted("<span lang=\"en\" dir=\"ltr\">This is the documentation for ")
+        put_scope_name(mut out, config, version, true)
+        out.raw_trusted(", which is deprecated.</span>")
+    }
+    let current = default_version(config) ?? 0u64
+    if version != current && plan.entrance(i, locale * width + current, (default_locale(config) ?? 0u64) * width + current) is .Some((page, is_same)) {
+        if plan.site.href(.Page { index: page }) is .Some(href) {
+            let found = plan.site.pages[page].scope / width
+            out.raw_trusted(" <a href=\"")
+            put(mut out, href)
+            if found != locale {
+                out.raw_trusted("\" hreflang=\"")
+                put(mut out, config.i18n.locales[found].code)
+            }
+            out.raw_trusted("\" lang=\"en\" dir=\"ltr\">")
+            out.raw_trusted(if is_same { "Read this page in " } else { "Go to the start page of " })
+            put_scope_name(mut out, config, current, true)
+            if found != locale {
+                out.raw_trusted(" in ")
+                put_scope_name(mut out, config, found, false)
+            }
+            out.raw_trusted("</a>")
+        }
+    }
+    out.raw_trusted("</p>\n")
+}
+
+/// The styles of what this file writes, or nothing for a site that has none of it.
+priv fn switcher_css(config: bdocs.core.SiteConfig, site: Site) -> str {
+    if site.scopes.len() < 2u64 && !has_banner(config, site.scopes[0u64]) { return "" }
+    r##"
+.bdocs-switch { font-size: .9375rem; overflow-wrap: anywhere }
+.bdocs-switch summary { color: var(--bdocs-soft); cursor: pointer }
+.bdocs-switch summary bdi { color: var(--bdocs-ink); font-weight: 650 }
+.bdocs-switch ul { display: block }
+.bdocs-switch a { display: block; padding: .4rem 0 }
+.bdocs-switch a[aria-current] { color: var(--bdocs-accent); font-weight: 650 }
+.bdocs-switch small { font-size: .875em; font-weight: 400; color: var(--bdocs-soft) }
+.bdocs-switch small::before { content: "\B7\A0" }
+.bdocs-banner { margin: 0 0 1.5rem; padding: .75rem 1rem; border: 1px solid var(--bdocs-rule); border-radius: 6px; background: var(--bdocs-wash); font-size: .9375rem; overflow-wrap: anywhere }
+/* On a line of its own, so that text in two directions cannot tear the link apart. */
+.bdocs-banner a { display: block; width: fit-content }
+.bdocs-switches { display: flex; flex-wrap: wrap; gap: .25rem 2rem }
+/* Both lists open from the end of the group, which is the end of the header however it wraps. */
+@media (width >= 60rem) {
+  .bdocs-sidebar > .bdocs-switches { display: none }
+  .bdocs-switches { position: relative; justify-content: flex-end; margin-inline-start: auto }
+  .bdocs-switch ul {
+    position: absolute; inset-block-start: calc(100% + .5rem); inset-inline-end: 0; z-index: 2;
+    width: max-content; min-width: min(100%, 20rem); max-width: 20rem; max-height: min(24rem, 70vh); overflow-y: auto;
+    padding: .5rem 1rem; border: 1px solid var(--bdocs-rule); border-radius: 6px; background: var(--bdocs-page);
+  }
+}
+/* On a small screen they are in the menu, where the lists open in place. */
+@media (width < 60rem) {
+  .bdocs-top:has(.bdocs-menu) .bdocs-switches { display: none }
+  .bdocs-sidebar .bdocs-switches { display: block }
+  .bdocs-sidebar .bdocs-switch { margin-block-end: .75rem; padding-block-end: .75rem; border-block-end: 1px solid var(--bdocs-rule) }
+  .bdocs-switch :is(summary, a) { padding-block: .55rem }
+  .bdocs-switch ul { padding-inline-start: .9rem }
+}
+"##
+}
