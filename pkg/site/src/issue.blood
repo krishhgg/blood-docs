@@ -2,12 +2,14 @@ namespace bdocs.site
 
 /// Where in a page's source an issue belongs. Positions stay symbolic until
 /// [[Issue.locate]] so that planning never needs every source in memory.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum IssueAnchor {
     /// The whole file, reported at 1:1.
     Page,
     /// The frontmatter `slug` entry.
     Slug,
+    /// The link to `target` inside the block at `span`, skipping `earlier` identical ones.
+    Link { target: str, span: bdocs.compiler.SourceSpan, earlier: u64 },
 }
 
 /// A problem found while assembling the site.
@@ -31,12 +33,13 @@ priv fn slug_offset(src: str) -> u64 {
     while pos < bytes.len() {
         let end = std.bytes.find_byte(bytes, pos, bytes.len(), '\n')
         let line = src[pos..end].trim()
-        if line == "---" || line == "+++" || line == "\u{FEFF}---" || line == "\u{FEFF}+++" {
+        if line == "---" || line == "+++" || line == "\u{FEFF}---" || line == "\u{FEFF}+++" || line == "..." {
             fences += 1u64
             if fences == 2u64 {
                 return 0u64
             }
-        } else {
+        } else if pos < end && bytes[pos] != ' ' && bytes[pos] != '\t' {
+            // An indented line belongs to another entry, such as a multi-line description.
             let key = line.replace("\"", "").replace("'", "")
             if key.starts_with("slug") {
                 let rest = key[4u64..key.len()].trim()
@@ -50,15 +53,113 @@ priv fn slug_offset(src: str) -> u64 {
     0u64
 }
 
-/// Completes the diagnostic with a line and column. `src` is the source of `issue.page`.
-pub fn Issue.locate(issue: Issue, src: str) -> bdocs.core.Diagnostic {
+/// Whether a destination can start after `before`: `](x`, `]( <x` or `<x`.
+priv fn starts_destination(before: view str) -> bool {
+    let bytes: [u8] = before
+    let end = bytes.len()
+    while end > 0u64 && is_blank(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    let opened = before[0u64..end]
+    opened.ends_with("](") || opened.ends_with("<") && end == bytes.len()
+}
+
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// How far the search for one destination has come in the current block.
+@derive(Copy)
+priv struct Search {
+    priv from: u64,
+    priv matches: u64 = 0u64,
+    priv last: u64 = 0u64,
+}
+
+/// Turns symbolic positions into lines and columns for one page. It continues from the last
+/// position, so locating a page's issues in the order they were reported reads the source once.
+pub struct Locator {
+    priv line_start: u64,
+    priv line: u64,
+    priv block: u64,
+    priv searches: Map<str, Search>,
+}
+
+pub fn Locator.new() -> Locator {
+    Locator { line_start: 0u64, line: 1u64, block: 0u64, searches: Map.new<str, Search>() }
+}
+
+/// Offset of a link destination. The compiler only records the enclosing block, so look for the
+/// destination in the block's text. A reference link, or a destination written with escapes,
+/// falls back to the start of the block.
+priv fn link_offset(mut loc: Locator, src: str, target: str, span: bdocs.compiler.SourceSpan, earlier: u64) -> u64 {
+    let bytes: [u8] = src
+    let end = std.num.min<u64>(span.end, bytes.len())
+    if target.is_empty() || span.start >= end {
+        return span.start
+    }
+    if loc.block != span.start {
+        loc.searches.clear()
+        loc.block = span.start
+    }
+    let search = loc.searches.get_cloned(target) ?? Search { from: span.start }
+    if search.matches > earlier + 1u64 {
+        search = Search { from: span.start }
+    }
+    while search.matches <= earlier && search.from < end {
+        let at = std.bytes.find(bytes, search.from, end, target)
+        if at >= end {
+            search.from = end
+            break
+        }
+        let after = at + target.len()
+        search.from = after
+        let closed = after == end || bytes[after] == ')' || bytes[after] == '>' || is_blank(bytes[after])
+        if closed && starts_destination(src[span.start..at]) {
+            search.matches += 1u64
+            search.last = at
+        }
+    }
+    loc.searches.insert(target.clone(), search)
+    if search.matches == earlier + 1u64 { search.last } else { span.start }
+}
+
+priv fn line_col(mut loc: Locator, src: str, offset: u64) -> bdocs.compiler.LineCol {
+    if offset < loc.line_start {
+        loc.line_start = 0u64
+        loc.line = 1u64
+    }
+    let bytes: [u8] = src
+    if offset > loc.line_start && offset <= bytes.len() {
+        if std.bytes.rfind_byte(bytes[loc.line_start..offset], '\n') is .Some(newline) {
+            let from = loc.line_start
+            let passed = bdocs.compiler.line_col_at(src[from..bytes.len()], newline + 1u64).line
+            loc.line += passed - 1u64
+            loc.line_start = from + newline + 1u64
+        }
+    }
+    let at = bdocs.compiler.line_col_at(src[loc.line_start..bytes.len()], offset - loc.line_start)
+    at.line += loc.line - 1u64
+    at
+}
+
+/// Completes the diagnostic with a line and column. `src` is the source of `issue.page`, and one
+/// locator serves only one page.
+pub fn Locator.locate(mut loc: Locator, issue: Issue, src: str) -> bdocs.core.Diagnostic {
     if issue.page.is_none() {
         return issue.diagnostic.clone()
     }
     let offset = match issue.anchor {
         .Page => 0u64,
         .Slug => slug_offset(src),
+        .Link { target, span, earlier } => link_offset(mut loc, src, target, span, earlier),
     }
-    let at = bdocs.compiler.line_col_at(src, offset)
+    let at = line_col(mut loc, src, offset)
     issue.diagnostic.clone().with_location(issue.diagnostic.file, at.line, at.column)
+}
+
+/// [[Locator.locate]] for a single issue.
+pub fn Issue.locate(issue: Issue, src: str) -> bdocs.core.Diagnostic {
+    let loc = Locator.new()
+    loc.locate(issue, src)
 }

@@ -8,7 +8,7 @@ pub struct SearchSection {
     /// Anchor within the page. Empty for text above the first heading.
     pub heading_id: str = "",
     pub heading: str = "",
-    pub level: u64 = 0u64,
+    pub level: u32 = 0u32,
     pub body: str = "",
     pub code: str = "",
 }
@@ -47,7 +47,7 @@ pub struct SearchResult {
     pub title: str,
     pub heading_id: str,
     pub heading: str,
-    pub level: u64,
+    pub level: u32,
     pub version: str,
     pub locale: str,
     pub score: f32,

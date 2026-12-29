@@ -4,14 +4,17 @@ namespace bdocs.search
 // before saturating, so a word in the heading outranks the same word repeated in the body.
 priv const K1: f32 = 1.2
 priv const HEADING_WEIGHT: f32 = 5.0
+/// How much a longer heading counts less for each of its words.
+priv const HEADING_SLOPE: f32 = 0.25
 priv const BODY_WEIGHT: f32 = 1.0
 priv const CODE_WEIGHT: f32 = 0.7
 /// How much of its page's own score a section inherits: `Install` under `Postgres`.
 priv const PAGE_SHARE: f32 = 0.35
-/// A title describes a whole page, so it outranks the same words in one of its headings.
-priv const TITLE_BOOST: f32 = 1.2
-/// Bonus for a heading that says what the query says and nothing else.
-priv const FIT_WEIGHT: f32 = 0.6
+/// Bonus for a page title that holds the query's words, in proportion to how many of them it holds.
+/// A title names its page, so it beats a short heading elsewhere even when it says more.
+priv const TITLE_WEIGHT: f32 = 0.6
+/// Bonus for a heading or title that says what the query says and nothing else.
+priv const FIT_WEIGHT: f32 = 0.3
 /// Bonus for a page that covers the query in several sections, so it outranks a glossary entry
 /// with the same title. Grows with the logarithm of the sections, up to a cap.
 priv const DEPTH_WEIGHT: f32 = 0.1
@@ -28,9 +31,11 @@ priv const MAX_CANDIDATES: u64 = 24u64
 /// The same for one or two letters, which begin too many words for the later ones to help. In
 /// a saved index each is another download.
 priv const MAX_SHORT_CANDIDATES: u64 = 8u64
-/// What all guesses of one query may cost to download from a saved index, in estimated bytes: one
-/// file each, plus more for a frequent term.
-priv const GUESS_BUDGET: u64 = 74_000u64
+/// Unknown words of one query that are corrected. Each correction reads the whole dictionary.
+priv const MAX_CORRECTED: u64 = 8u64
+/// What one query may cost to download from a saved index, in estimated bytes: one file for each
+/// term, plus more for a frequent one.
+priv const QUERY_BUDGET: u64 = 74_000u64
 priv const FILE_COST: u64 = 2_500u64
 
 /// A dictionary term standing in for a query word, and how closely it matches.
@@ -40,10 +45,23 @@ priv struct Candidate {
     priv weight: f32,
 }
 
+/// The terms that may stand for one word. A section counts its best one.
+priv struct Part {
+    priv words: Vec<Candidate>,
+    /// For a word of a compound, the terms for the compound as a whole. They keep their own rarity:
+    /// `onTestFailed` is one rare name, however common `test` is.
+    priv names: Vec<Candidate>,
+    /// Weights count relative to this, the best weight of the part. The reader meant one of these
+    /// terms, so an unknown word counts as much as a known one.
+    priv top: f32,
+}
+
+priv fn Part.of(move words: Vec<Candidate>) -> Part { Part { words, names: [], top: 1.0 } }
+
 /// One thing the reader asked for. A word has one part. A run of unspaced text has a part for
 /// each character pair and matches once `need` of them occur in the same section.
 priv struct Group {
-    priv parts: Vec<Vec<Candidate>>,
+    priv parts: Vec<Part>,
     priv need: u64,
     priv optional: bool,
 }
@@ -85,15 +103,7 @@ priv fn is_loaded(core: Core, term: u64) -> bool { core.starts[term] != NONE || 
 /// Whether a term occurs in scope. A word found only in other versions counts as unknown here,
 /// so spelling correction works as if they didn't exist.
 priv fn in_scope(core: Core, v: View, term: u64) -> bool {
-    if v.all { return core.counts[term] > 0u32 }
-    if !is_loaded(core, term) {
-        for scope in core.scope_sets[core.term_scopes[term].to_u64()] { if v.allowed[scope.to_u64()] { return true } }
-        return false
-    }
-    for posting in core_postings(core, term) {
-        if v.admits(core, posting) { return true }
-    }
-    false
+    if v.all { core.counts[term] > 0u32 } else { scoped_count(core, v, term, 1u32) > 0u32 }
 }
 
 /// How many sections hold a term, to a power of two. Planning uses only this, so a saved index
@@ -108,17 +118,29 @@ priv const MAX_COUNT_STEP: u8 = 22u8
 
 priv fn rough_count(core: Core, term: u64) -> u32 { count_floor(count_step(core.counts[term])) }
 
-/// The rough count within the query's scope, or `.None` until a reader loads the postings. Stops
-/// counting once the answer reaches `enough`.
-priv fn scoped_count(core: Core, v: View, term: u64, enough: u32) -> Option<u32> {
-    if v.all { return .Some(rough_count(core, term)) }
-    if !is_loaded(core, term) { return .None }
-    let count: u32 = 0u32
-    for posting in core_postings(core, term) {
-        if v.admits(core, posting) { count += 1u32 }
-        if count >= 2u32 * enough { break }
+/// In how many sections of the query's scope a term occurs: the sum of its rough counts in each
+/// version and locale, or `enough` if that is less. A plan depends on nothing else about a scope.
+/// A root file holds these counts, so its reader plans exactly like the index in memory.
+priv fn scoped_count(core: Core, v: View, term: u64, enough: u32) -> u32 {
+    if core.by_page_id {
+        let sum: u32 = 0u32
+        for (scope, count) in core.scope_sets[core.term_scopes[term].to_u64()] {
+            if v.allowed[scope.to_u64()] { sum += count }
+        }
+        return std.num.min<u32>(sum, enough)
     }
-    .Some(count_floor(count_step(count)))
+    if core.scopes.len() == 1u64 { return std.num.min<u32>(rough_count(core, term), enough) }
+    let counts = Vec.filled<u32>(core.scopes.len(), 0u32)
+    let sum: u32 = 0u32
+    for posting in core_postings(core, term) {
+        let scope = core.section_scope[(posting >> SECTION_SHIFT).to_u64()].to_u64()
+        if !v.allowed[scope] { continue }
+        counts[scope] += 1u32
+        // A rough count grows only when the count reaches a power of two.
+        if counts[scope].popcount() == 1u32 { sum += std.num.max<u32>(counts[scope] / 2u32, 1u32) }
+        if sum >= enough { return enough }
+    }
+    sum
 }
 
 /// Keep the best candidates. Equal weights prefer the term more frequent in the whole index, then
@@ -155,7 +177,7 @@ priv fn offer_known(mut best: Vec<Candidate>, core: Core, v: View, word: [u8], l
         at += 1u64
         if core.counts[id] == 0u32 { continue }
         let exact = term.len() == word.len() && std.bytes.eq(term, word)
-        let inflected = !exact && word.len() > 2u64 && stem_len(term) == stem
+        let inflected = !exact && word.len() > 2u64 && is_inflection(word, term)
         let begins = !exact && std.bytes.starts_with(term, word)
         if !exact && !inflected && !begins { continue }
         let weight: f32 = if exact { 1.0 } else if inflected { if is_plural_pair(term, word) { 0.95 } else { 0.8 } } else {
@@ -172,6 +194,20 @@ priv fn offer_known(mut best: Vec<Candidate>, core: Core, v: View, word: [u8], l
     }
     known
 }
+
+/// Whether two different words share a stem, or one is the other's plural.
+priv fn is_inflection(a: [u8], b: [u8]) -> bool {
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) }
+    if is_plural_pair(a, b) && short.len() > 2u64 && short[short.len() - 1u64] != 's' { return true }
+    let stem = stem_len(a)
+    if stem_len(b) != stem || !std.bytes.starts_with(b, a[0u64..stem]) { return false }
+    // `cors` could be the plural of `cor`, but never of `core`.
+    !(adds_s(a, stem) && ends_in_e(b, stem) || adds_s(b, stem) && ends_in_e(a, stem))
+}
+
+priv fn adds_s(word: [u8], stem: u64) -> bool { word.len() == stem + 1u64 && word[stem] == 's' }
+
+priv fn ends_in_e(word: [u8], stem: u64) -> bool { word.len() > stem && word.len() <= stem + 2u64 && word[stem] == 'e' && word[word.len() - 1u64] != 'd' }
 
 priv fn is_plural_pair(a: [u8], b: [u8]) -> bool {
     let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) }
@@ -192,7 +228,7 @@ priv fn stem_len(word: [u8]) -> u64 {
         if suffix == "y" && std.bytes.find_byte("aeou", 0u64, 4u64, word[n - 2u64]) < 4u64 { continue }
         let stem = n - suffix.len()
         // `running` drops to `run`, but `installing` keeps both letters.
-        let doubled = word[stem - 1u64] == word[stem - 2u64] && stem > 3u64
+        let doubled = word[stem - 1u64] == word[stem - 2u64] && stem > 3u64 && word[stem - 1u64] < 128u8
         let kept = word[stem - 1u64] == 'l' || word[stem - 1u64] == 's'
         return if doubled && !kept { stem - 1u64 } else { stem }
     }
@@ -266,7 +302,7 @@ priv fn offer_typos(
         let extra = (core.masks[id] & (mask ^ NONE)).popcount().to_u64()
         let near = n <= len + limit && missing + extra <= 2u64 * limit && extra <= limit
         if !near && !(completes && n > len && missing <= 1u64) { continue }
-        if core.counts[id] == 0u32 || rough_count(core, id) < floor { continue }
+        if core.counts[id] == 0u32 || 2u32 * rough_count(core, id) <= floor { continue }
         letters_of(terms_get(core.terms, id), mut b)
         let first = a[0] == b[0]
         let swapped = !first && b.len() > 1u64 && a[0] == b[1] && a[1] == b[0]
@@ -288,7 +324,7 @@ priv fn offer_typos(
         } else {
             continue
         }
-        if floor > 0u32 && scoped_count(core, v, id, floor) is .Some(count) && count < floor { continue }
+        if floor > 0u32 && scoped_count(core, v, id, floor) < floor { continue }
         if in_scope(core, v, id) {
             offer(mut best, core, id, scale * (if first { weight } else { weight * 0.8 }))
         }
@@ -314,17 +350,18 @@ priv fn split_word(core: Core, v: View, word: [u8]) -> Option<(u64, u64)> {
     best
 }
 
-/// Candidates for one word. Correction starts only when the word isn't known in scope.
+/// Terms for one word. Correction starts only when the word isn't known in scope. `names` stand for
+/// the compound it belongs to, `glued` for the word joined with a neighbor.
 priv fn word_group(
-    core: Core, v: View, word: [u8], extras: [Candidate], last: bool, alone: bool, optional: bool,
+    core: Core, v: View, word: [u8], names: [Candidate], glued: [Candidate], last: bool, alone: bool,
+    optional: bool, mut corrected: u64,
 ) -> Group {
     let best: Vec<Candidate> = []
     let known = offer_known(mut best, core, v, word, last)
-    for extra in extras {
-        known = true
-        offer(mut best, core, extra.term.to_u64(), extra.weight)
-    }
-    if !known && !optional {
+    known = known || names.len() > 0u64 || glued.len() > 0u64
+    for c in glued { offer(mut best, core, c.term.to_u64(), c.weight) }
+    if !known && !optional && corrected < MAX_CORRECTED {
+        corrected += 1u64
         // A longer word may begin this way, so corrections rank below completions then.
         let scale: f32 = if best.is_empty() { 1.0 } else { 0.6 }
         offer_typos(mut best, core, v, word, last, alone, scale, 0u32)
@@ -332,7 +369,10 @@ priv fn word_group(
         for c in best { close = close || c.weight > 0.4 }
         if !close && split_word(core, v, word) is .Some((left, right)) {
             return Group {
-                parts: [[Candidate { term: left.to_u32(), weight: 0.9 }], [Candidate { term: right.to_u32(), weight: 0.9 }]],
+                parts: [
+                    Part.of([Candidate { term: left.to_u32(), weight: 0.9 }]),
+                    Part.of([Candidate { term: right.to_u32(), weight: 0.9 }]),
+                ],
                 need: 2u64, optional,
             }
         }
@@ -340,24 +380,18 @@ priv fn word_group(
     if known && !optional {
         // Pages contain typos too. One must not hide the common word next to it.
         let sections: u32 = 0u32
-        let certain = true
-        for c in best {
-            match scoped_count(core, v, c.term.to_u64(), 5u32) {
-                .Some(count) => { sections += count },
-                // A reader loads these postings anyway and then plans again.
-                .None => { certain = false },
-            }
+        for c in best { sections += scoped_count(core, v, c.term.to_u64(), 5u32) }
+        for c in names { sections += scoped_count(core, v, c.term.to_u64(), 5u32) }
+        if sections <= 4u32 && corrected < MAX_CORRECTED {
+            corrected += 1u64
+            offer_typos(mut best, core, v, word, last, alone, 0.8, sections * 30u32)
         }
-        if certain && sections <= 4u32 { offer_typos(mut best, core, v, word, last, alone, 0.8, sections * 30u32) }
     }
     if word.len() <= 2u64 { best.truncate(MAX_SHORT_CANDIDATES) }
-    // The reader meant one of these words, so an unknown word counts as much as a known one.
-    // The candidates still compete with each other.
-    if !best.is_empty() {
-        let top = best[0].weight
-        for c in mut best { c.weight = c.weight / top }
-    }
-    Group { parts: [move best], need: 1u64, optional }
+    let top: f32 = 0.0
+    if best.len() > 0u64 { top = best[0].weight }
+    if names.len() > 0u64 && !optional { top = std.num.max<f32>(top, names[0].weight) }
+    Group { parts: [Part { words: move best, names: if optional { [] } else { names.to_vec() }, top }], need: 1u64, optional }
 }
 
 priv fn exact_candidate(core: Core, v: View, word: [u8], weight: f32) -> Option<Candidate> {
@@ -370,8 +404,8 @@ priv fn is_hiragana(c: u32) -> bool { c >= 0x3041u32 && c <= 0x309Fu32 }
 /// A run of unspaced text. Pairs holding hiragana are mostly grammar, so they count only when
 /// nothing else is left. Korean words end in particles, so fewer of their pairs must match.
 priv fn unspaced_group(core: Core, v: View, tokens: Tokens, from: u64, to: u64) -> Group {
-    let content: Vec<Vec<Candidate>> = []
-    let grammar: Vec<Vec<Candidate>> = []
+    let content: Vec<Part> = []
+    let grammar: Vec<Part> = []
     let hangul = true
     for i in from..to {
         let word = tokens_term(tokens, i)
@@ -386,7 +420,7 @@ priv fn unspaced_group(core: Core, v: View, tokens: Tokens, from: u64, to: u64) 
         } else if exact_candidate(core, v, word, 1.0) is .Some(c) {
             part.push(c)
         }
-        if is_hiragana(a) || is_hiragana(b) { grammar.push(move part) } else { content.push(move part) }
+        if is_hiragana(a) || is_hiragana(b) { grammar.push(Part.of(move part)) } else { content.push(Part.of(move part)) }
     }
     let parts = if content.is_empty() { move grammar } else { move content }
     let n = parts.len()
@@ -394,21 +428,19 @@ priv fn unspaced_group(core: Core, v: View, tokens: Tokens, from: u64, to: u64) 
     Group { parts, need, optional: false }
 }
 
-/// Words a page may lack: stopwords, and stray letters such as the `d` of `d'accès`.
-priv fn is_minor(word: [u8]) -> bool {
-    is_stopword(word) || word.len() == 1u64 && word[0] >= 'a'
-}
-
-priv fn plan(core: Core, v: View, text: str) -> Vec<Group> {
+priv fn plan(core: Core, v: View, text: str, budget: u64) -> Vec<Group> {
     let tokens = tokens_new()
     tokens_add(mut tokens, text)
     let n = tokens.list.len()
     let content: u64 = 0u64
+    let minor: u64 = 0u64
     for i in 0u64..n {
-        if tokens.list[i].kind == .Pair || tokens.list[i].kind != .Joined && !is_minor(tokens_term(tokens, i)) {
-            content += 1u64
-        }
+        if tokens.list[i].kind == .Joined { continue }
+        if tokens.list[i].kind == .Pair || !is_minor(tokens_term(tokens, i)) { content += 1u64 } else { minor += 1u64 }
     }
+    // Words that a page may lack don't take the place of those it must hold.
+    let skip_minor = content > 0u64 && content + minor > MAX_GROUPS
+    let corrected: u64 = 0u64
     let groups: Vec<Group> = []
     let glued = std.bytes.Bytes.new()
     let i: u64 = 0u64
@@ -421,79 +453,120 @@ priv fn plan(core: Core, v: View, text: str) -> Vec<Group> {
             i = end
             continue
         }
-        let extras: Vec<Candidate> = []
+        let names: Vec<Candidate> = []
+        let joined: Vec<Candidate> = []
         let words = end
         if tokens.list[end - 1u64].kind == .Joined {
             words = end - 1u64
             if exact_candidate(core, v, tokens_term(tokens, words), 1.0) is .Some(c) {
-                extras.push(c)
+                names.push(c)
             } else {
-                let _ = offer_known(mut extras, core, v, tokens_term(tokens, words), end == n)
+                let _ = offer_known(mut names, core, v, tokens_term(tokens, words), end == n)
             }
         }
         // `web hook` also finds `webhook`. Spaces are as easy to misplace as letters.
         if words == i + 1u64 {
             if i > 0u64 && tokens.list[i - 1u64].kind == .Word {
                 glue(mut glued, tokens_term(tokens, i - 1u64), tokens_term(tokens, i))
-                offer_glued(mut extras, core, v, glued.view_of())
+                offer_glued(mut joined, core, v, glued.view_of())
             }
             if end < n && tokens.list[end].kind == .Word {
                 glue(mut glued, tokens_term(tokens, i), tokens_term(tokens, end))
-                offer_glued(mut extras, core, v, glued.view_of())
+                offer_glued(mut joined, core, v, glued.view_of())
             }
         }
         for w in i..words {
             if groups.len() == MAX_GROUPS { break }
             let optional = content > 0u64 && is_minor(tokens_term(tokens, w))
-            groups.push(word_group(core, v, tokens_term(tokens, w), extras.view_of(), end == n && w + 1u64 == words, content <= 1u64, optional))
+            if optional && skip_minor { continue }
+            groups.push(word_group(
+                core, v, tokens_term(tokens, w), names.view_of(), joined.view_of(), end == n && w + 1u64 == words,
+                content <= 1u64, optional, mut corrected,
+            ))
         }
         i = end
     }
-    limit_guesses(core, mut groups)
+    limit_cost(core, mut groups, budget)
     groups
 }
 
 /// Where a candidate sits in the plan, and what it is worth.
 @derive(Copy)
 priv struct Guess {
+    /// 0 for the best term of a word, 1 for that of an optional word, 2 for all others.
+    priv class: u8,
     priv weight: f32,
+    priv cost: u64,
+    priv term: u32,
     priv group: u32,
     priv part: u32,
-    priv at: u32,
 }
 
-/// Keep the best term for every part, then the likeliest others until the budget is spent. An
-/// index in memory follows the same rule, so it answers like its saved files.
-priv fn limit_guesses(core: Core, mut groups: Vec<Group>) {
+/// Keep what fits the budget: first the best term of each word, rarest first, then the likeliest
+/// others. A word whose best term doesn't fit leaves the query, so a long question drops its most
+/// common words, which tell pages apart least. A term used twice costs once, and the cheapest one
+/// always stays.
+///
+/// Costs come from rough counts in the whole index, because that is what a file holds. An index in
+/// memory follows the same rule, so it answers like its saved files.
+priv fn limit_cost(core: Core, mut groups: Vec<Group>, budget: u64) {
     let guesses: Vec<Guess> = []
-    let spent: u64 = 0u64
     for g in 0u64..groups.len() {
+        let optional = groups[g].optional
         for p in 0u64..groups[g].parts.len() {
-            if groups[g].optional { groups[g].parts[p].truncate(1u64) }
-            for at in 0u64..groups[g].parts[p].len() {
-                let c = groups[g].parts[p][at]
-                if at == 0u64 {
-                    spent += guess_cost(core, c)
-                } else {
-                    guesses.push(Guess { weight: c.weight, group: g.to_u32(), part: p.to_u32(), at: at.to_u32() })
+            if optional { groups[g].parts[p].words.truncate(1u64) }
+            for set in [groups[g].parts[p].words.view_of(), groups[g].parts[p].names.view_of()] {
+                for at in 0u64..set.len() {
+                    let class: u8 = if at > 0u64 { 2u8 } else if optional { 1u8 } else { 0u8 }
+                    guesses.push(Guess {
+                        class, weight: set[at].weight, cost: guess_cost(core, set[at]), term: set[at].term, group: g.to_u32(), part: p.to_u32(),
+                    })
                 }
             }
         }
     }
-    // Stable, so equal weights stay in the order of the query.
+    // Stable, so equal ones stay in the order of the query.
     guesses.sort_by { a, b =>
-        if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { .Equal }
+        if a.class != b.class {
+            a.class.cmp(b.class)
+        } else if a.class < 2u8 {
+            a.cost.cmp(b.cost)
+        } else if a.weight != b.weight {
+            if a.weight > b.weight { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
     }
-    let dropped: Vec<Guess> = []
+    let spent: u64 = 0u64
+    let kept: Vec<u32> = []
+    let left_out: Vec<u32> = []
     for guess in guesses {
-        let cost = guess_cost(core, groups[guess.group.to_u64()].parts[guess.part.to_u64()][guess.at.to_u64()])
-        if spent + cost > GUESS_BUDGET { dropped.push(guess) } else { spent += cost }
+        if kept.contains(guess.term) || left_out.contains(guess.term) { continue }
+        if spent + guess.cost > budget && !kept.is_empty() {
+            left_out.push(guess.term)
+        } else {
+            spent += guess.cost
+            kept.push(guess.term)
+        }
     }
-    // From the back of each part, so earlier positions stay valid.
-    dropped.sort_by { a, b => b.at.cmp(a.at) }
-    for guess in dropped {
-        assert (try groups[guess.group.to_u64()].parts[guess.part.to_u64()].remove_copy(guess.at.to_u64())) is .Ok(_)
+    if left_out.is_empty() { return }
+    for group in mut groups {
+        let before = group.parts.len()
+        for part in mut group.parts {
+            // A word without terms stays, because pages must know that it is missing. One whose
+            // best terms are left out goes.
+            let had = part.words.len() + part.names.len() > 0u64
+            let best = part.words.len() > 0u64 && kept.contains(part.words[0].term)
+                || part.names.len() > 0u64 && kept.contains(part.names[0].term)
+            if had && !best { part.top = 0.0 } else if !had { part.top = 1.0 }
+            part.words.retain { c => kept.contains(c.term) }
+            part.names.retain { c => kept.contains(c.term) }
+        }
+        group.parts.retain { p => p.top > 0.0 }
+        // A run keeps asking for the same share of its pairs.
+        group.need = std.num.min<u64>((group.need * group.parts.len() + before - 1u64) / before, group.parts.len())
     }
+    groups.retain { g => !g.parts.is_empty() }
 }
 
 priv fn guess_cost(core: Core, c: Candidate) -> u64 { FILE_COST + rough_count(core, c.term.to_u64()).to_u64() }
@@ -516,6 +589,7 @@ priv struct Scores {
     priv total: Vec<f32>,
     /// Groups each section matched, one bit each.
     priv matched: Vec<u32>,
+    priv set: Vec<f32>,
     priv part: Vec<f32>,
     /// Whether the part, and then how many parts, occur in the section's heading.
     priv part_heading: Vec<bool>,
@@ -537,9 +611,9 @@ priv fn norms(v: View) -> Norms {
     let out = Norms { heading: [0.0; 64], body: [0.0; 512], code: [0.0; 128] }
     let average = std.num.max<u64>(v.length, 1u64).to_f32() / std.num.max<u64>(v.sections, 1u64).to_f32()
     for step in 0u64..16u64 {
-        // Headings compare with a fixed three words: `Caching` answers `caching` better than
-        // `Caching strategies for remote builds`.
-        let heading = 0.5 + 0.5 * step.to_f32() / 3.0
+        // Headings compare with a fixed three words: `Caching` answers `caching` a little better
+        // than `Caching strategies for remote builds`.
+        let heading = 1.0 - HEADING_SLOPE + HEADING_SLOPE * step.to_f32() / 3.0
         for n in 0u64..4u64 { out.heading[step * 4u64 + n] = HEADING_WEIGHT * n.to_f32() / heading }
         let body = 0.4 + 0.6 * LENGTH_STEPS[step].to_f32() / average
         for n in 0u64..32u64 { out.body[step * 32u64 + n] = BODY_WEIGHT * n.to_f32() / body }
@@ -548,10 +622,10 @@ priv fn norms(v: View) -> Norms {
     out
 }
 
-/// Score every posting of a part. A section keeps its best candidate, so rare misspellings
-/// and inflections of one word don't add up. Returns the sections touched.
-priv fn score_part(core: Core, v: View, table: Norms, part: [Candidate], mut s: Scores, mut touched: Vec<u32>) {
-    for c in part {
+/// Score every posting of some terms. A section keeps its best term, so rare misspellings and
+/// inflections of one word don't add up. Returns the sections touched.
+priv fn score_set(core: Core, v: View, table: Norms, set: [Candidate], top: f32, mut s: Scores, mut touched: Vec<u32>) {
+    for c in set {
         for posting in core_postings(core, c.term.to_u64()) {
             if !v.admits(core, posting) { continue }
             let at = (posting >> SECTION_SHIFT).to_u64()
@@ -560,10 +634,27 @@ priv fn score_part(core: Core, v: View, table: Norms, part: [Candidate], mut s: 
             let step = norm & 15u64
             let tf = table.heading[(norm >> 4u64) * 4u64 + (p >> 8u64 & 3u64)]
                 + table.body[step * 32u64 + (p >> 3u64 & 31u64)] + table.code[step * 8u64 + (p & 7u64)]
-            let score = c.weight * tf / (K1 + tf)
-            if s.part[at] == 0.0 { touched.push(at.to_u32()) }
-            if score > s.part[at] { s.part[at] = score }
+            let score = c.weight / top * tf / (K1 + tf)
+            if s.set[at] == 0.0 { touched.push(at.to_u32()) }
+            if score > s.set[at] { s.set[at] = score }
             if (p >> 8u64 & 3u64) != 0u64 && c.weight >= 0.35 { s.part_heading[at] = true }
+        }
+    }
+}
+
+/// Score a part: its words, or the names they belong to, whichever says more about a section.
+priv fn score_part(core: Core, v: View, table: Norms, part: Part, mut s: Scores, mut found: Vec<u32>, mut touched: Vec<u32>) {
+    touched.clear()
+    for set in [part.words.view_of(), part.names.view_of()] {
+        if set.len() == 0u64 { continue }
+        found.clear()
+        score_set(core, v, table, set, part.top, mut s, mut found)
+        let idf = rarity(v.sections, found.len())
+        for section in found {
+            let at = section.to_u64()
+            if s.part[at] == 0.0 { touched.push(section) }
+            s.part[at] = std.num.max<f32>(s.part[at], idf * s.set[at])
+            s.set[at] = 0.0
         }
     }
 }
@@ -609,12 +700,13 @@ priv fn rank(core: Core, v: View, groups: [Group], limit: u64) -> Vec<Hit> {
     let table = norms(v)
     let s = Scores {
         total: Vec.filled<f32>(sections, 0.0), matched: Vec.filled<u32>(sections, 0u32),
-        part: Vec.filled<f32>(sections, 0.0), part_heading: Vec.filled<bool>(sections, false),
+        set: Vec.filled<f32>(sections, 0.0), part: Vec.filled<f32>(sections, 0.0), part_heading: Vec.filled<bool>(sections, false),
         heading: Vec.filled<u16>(sections, 0u16), group: [], hits: [],
         doc_matched: Vec.filled<u32>(core.docs.len(), 0u32), doc_order: [],
     }
     let content: u32 = 0u32
     let parts: u64 = 0u64
+    let found: Vec<u32> = []
     let touched: Vec<u32> = []
     let group_touched: Vec<u32> = []
     for g in 0u64..groups.len() {
@@ -629,12 +721,11 @@ priv fn rank(core: Core, v: View, groups: [Group], limit: u64) -> Vec<Hit> {
             s.hits = Vec.filled<u8>(sections, 0u8)
         }
         for part in groups[g].parts {
-            touched.clear()
-            score_part(core, v, table, part.view_of(), mut s, mut touched)
-            let idf = rarity(v.sections, touched.len()) * (if groups[g].optional { OPTIONAL_WEIGHT } else { 1.0 })
+            score_part(core, v, table, part, mut s, mut found, mut touched)
+            let share: f32 = if groups[g].optional { OPTIONAL_WEIGHT } else { 1.0 }
             for section in touched {
                 let at = section.to_u64()
-                let score = idf * s.part[at]
+                let score = share * s.part[at]
                 s.part[at] = 0.0
                 if s.part_heading[at] {
                     if !groups[g].optional { s.heading[at] += 1u16 }
@@ -684,7 +775,7 @@ priv fn rank(core: Core, v: View, groups: [Group], limit: u64) -> Vec<Hit> {
             let score = s.total[at]
             let covered = s.matched[at]
             if at == base {
-                score *= TITLE_BOOST
+                score *= 1.0 + TITLE_WEIGHT * s.heading[at].to_f32() / std.num.max<u64>(parts, 1u64).to_f32()
             } else {
                 score += PAGE_SHARE * s.total[base]
                 covered |= s.matched[base]
@@ -721,11 +812,11 @@ priv fn describe(core: Core, hit: Hit) -> Option<SearchResult> {
     let page_id = read_text(mut r)?
     let route = read_text(mut r)?
     let title = read_text(mut r)?
-    let level: u64 = 0u64
+    let level: u32 = 0u32
     let heading_id = ""
     let heading = ""
     for _ in doc.base..hit.section {
-        level = read_varint(mut r)?
+        level = read_varint(mut r)?.to_u32()
         heading_id = read_text(mut r)?
         heading = read_text(mut r)?
     }
@@ -742,14 +833,15 @@ priv enum Found {
     Terms { terms: Vec<u32> },
 }
 
-priv fn find(core: Core, query: SearchQuery) -> Found {
+priv fn find(core: Core, query: SearchQuery, budget: u64) -> Found {
     let v = scoped_view(core, query)
     if v.sections == 0u64 || query.limit == 0u64 { return .Hits { hits: [] } }
-    let groups = plan(core, v, query.text)
+    let groups = plan(core, v, query.text, budget)
     let unloaded: Vec<u32> = []
     for group in groups {
         for part in group.parts {
-            for c in part { if !is_loaded(core, c.term.to_u64()) { unloaded.push(c.term) } }
+            for c in part.words { if !is_loaded(core, c.term.to_u64()) { unloaded.push(c.term) } }
+            for c in part.names { if !is_loaded(core, c.term.to_u64()) { unloaded.push(c.term) } }
         }
     }
     if !unloaded.is_empty() { return .Terms { terms: move unloaded } }
@@ -765,7 +857,11 @@ priv fn describe_all(core: Core, hits: [Hit]) -> Vec<SearchResult> {
 /// Rank the sections that answer `query`, best first. Equal scores order by page id and then
 /// position in the page. A query without letters or digits returns nothing.
 pub fn Index.search(index: Index, query: SearchQuery) -> Vec<SearchResult> {
-    match find(index.core, query) {
+    search_within(index, query, QUERY_BUDGET)
+}
+
+priv fn search_within(index: Index, query: SearchQuery, budget: u64) -> Vec<SearchResult> {
+    match find(index.core, query, budget) {
         .Hits { hits } => describe_all(index.core, hits.view_of()),
         // Every posting of an index in memory is loaded.
         .Terms { .. } => [],
