@@ -306,39 +306,41 @@ test "pages without clean URLs link to files, in any render order" {
     assert site.documents[2u64].contains("<li><a href=\"/g/index.html\">G</a></li>") && site.documents[4u64].contains("href=\"/fr/index.html\">")
 }
 
-priv fn keys(config: bdocs.core.SiteConfig, home: str, other: str) -> Vec<u64> {
-    let plan = render(config, [("index.md", home.clone()), ("b.md", other.clone()), ("c.md", "# C")], []).plan
-    [plan.page_key(i).value for i in 0u64..3u64]
+priv fn shared(config: bdocs.core.SiteConfig, home: str, other: str) -> [u8; 32] {
+    render(config, [("index.md", home.clone()), ("b.md", other.clone()), ("c.md", "# C")], []).plan.shared
 }
 
-priv fn changed(before: [u64], after: [u64]) -> Vec<bool> {
-    [before[i] != after[i] for i in 0u64..before.len()]
-}
-
-test "editing text changes one page key and editing a title changes them all" {
+test "editing text keeps the shared digest, and editing a title or a setting changes it" {
     let config = bdocs.core.SiteConfig.default()
-    let before = keys(config, "# A\n\nold", "# B")
-    assert before == keys(config, "# A\n\nold", "# B")
-    assert changed(before, keys(config, "# A\n\nnew", "# B")) == [true, false, false]
-    assert changed(before, keys(config, "---\ntoc_depth: 2\n---\n# A\n\nold", "# B")) == [true, false, false]
-    assert changed(before, keys(config, "# A\n\nold", "# Bee")) == [true, true, true]
-    assert changed(before, keys(config, "# A\n\nold", "---\nslug: x\n---\n# B")) == [true, true, true]
+    let before = shared(config, "# A\n\nold", "# B")
+    assert before == shared(config, "# A\n\nold", "# B")
+    assert before == shared(config, "---\ntoc_depth: 2\n---\n# A\n\nnew [b](b.md)\n\n## More", "# B")
+    assert before != shared(config, "# A\n\nold", "# Bee")
+    assert before != shared(config, "# A\n\nold", "---\nslug: x\n---\n# B")
     config.theme.accent_light = "teal"
-    assert changed(before, keys(config, "# A\n\nold", "# B")) == [true, true, true]
+    assert before != shared(config, "# A\n\nold", "# B")
 }
 
-/// The key of page 0, and its finished HTML.
-priv fn page_zero(files: [(str, str)], assets: [str]) -> (u64, str) {
-    let options = bdocs.compiler.CompileOptions.default()
-    options.allow_raw_html = true
-    let pages = [bdocs.compiler.compile_markdown(f.0, f.1, options) for f in files]
+test "configurations that print the same still have different digests" {
+    let one = bdocs.core.SiteConfig.default()
+    let two = bdocs.core.SiteConfig.default()
+    // Neither field is shown by a page, so only the configuration itself can tell the two apart.
+    one.openapi.specs = ["a, b"]
+    two.openapi.specs = ["a", "b"]
+    assert one != two && "$one" == "$two"
+    assert shared(one, "# A", "# B") != shared(two, "# A", "# B")
+}
+
+/// The shared digest and the finished HTML of page 0.
+priv fn page_zero(files: [(str, str)], assets: [str]) -> ([u8; 32], str) {
+    let pages = [bdocs.compiler.compile_markdown(f.0, f.1, bdocs.compiler.CompileOptions.default()) for f in files]
     let plan = Plan.new(bdocs.core.SiteConfig.default(), [PageSummary.from_page(p) for p in pages], assets)
     let out = html.Buffer.new()
     plan.render_page(0u64, pages[0u64], mut out)
-    (plan.page_key(0u64).value, out.to_str())
+    (plan.shared, out.to_str())
 }
 
-test "a page whose HTML changes always gets another key" {
+test "whatever else changes a page's HTML changes the shared digest" {
     let slug = "---\nslug: /x\n---\n"
     let cases: Vec<(Vec<(str, str)>, Vec<str>, Vec<(str, str)>, Vec<str>)> = [
         // Files renamed behind their slugs, so that a link now finds nothing.
@@ -348,25 +350,56 @@ test "a page whose HTML changes always gets another key" {
         // A hidden folder page changes its label, which only breadcrumbs show.
         ([("h/p.md", "---\nhidden: true\n---\n"), ("h/index.md", "---\nhidden: true\nsidebar_label: One\n---\n")], [],
             [("h/p.md", "---\nhidden: true\n---\n"), ("h/index.md", "---\nhidden: true\nsidebar_label: Two\n---\n")], []),
-        // The same HTML, but only a Markdown heading is in the outline.
-        ([("p.md", "## Intro")], [], [("p.md", "<h2 id=\"intro\">Intro</h2>")], []),
         ([("p.md", "![x](a.png)")], ["a.png"], [("p.md", "![x](a.png)")], ["b.png"]),
     ]
     for (before, assets, after, new_assets) in cases {
-        let (old_key, old_html) = page_zero(before.view_of(), assets.view_of())
-        let (new_key, new_html) = page_zero(after.view_of(), new_assets.view_of())
-        assert old_html != new_html && old_key != new_key
+        let (old_digest, old_html) = page_zero(before.view_of(), assets.view_of())
+        let (new_digest, new_html) = page_zero(after.view_of(), new_assets.view_of())
+        assert old_html != new_html && old_digest != new_digest
     }
 }
 
-test "an asset behind the same URL gets another key when it moves" {
+test "an asset behind the same URL changes the shared digest when it moves" {
     // The default version's folder adds nothing to the URL, but links find the file by its path.
     let config = versioned()
     let page = page_at("v2/a.md", "![p](pic.png)")
     let before = Plan.new(config, [page.clone()], ["pic.png"])
     let after = Plan.new(config, [page.clone()], ["v2/pic.png"])
     assert before.site.assets[0u64].address.href == after.site.assets[0u64].address.href
-    assert before.page_key(0u64) != after.page_key(0u64)
+    assert before.shared != after.shared
+}
+
+priv fn two_pages(text: str) -> Vec<PageSummary> {
+    [page_at("index.md", "[one](one.md#part)"), page_at("one.md", text)]
+}
+
+test "a plan accepts a new version of a page only when it would plan the same site" {
+    let config = bdocs.core.SiteConfig.default()
+    let old = "---\nsidebar_label: One\nslug: one\n---\n# One\n\n## Part\n"
+    let plan = Plan.new(config, two_pages(old), [])
+    let edits: Vec<(str, bool)> = [
+        ("---\nsidebar_label: One\nslug: one\n---\n# One\n\nnew text [home](index.md)\n\n## Other\n", true),
+        ("---\nsidebar_label: One\nslug: one\n---\n# Two\n", false),
+        ("---\nsidebar_label: Two\nslug: one\n---\n# One\n", false),
+        ("---\nsidebar_label: One\nslug: two\n---\n# One\n", false),
+        ("---\nsidebar_label: One\nslug: one\nsidebar_position: 1\n---\n# One\n", false),
+        ("---\nsidebar_label: One\nslug: one\nbadge: New\n---\n# One\n", false),
+        ("---\nsidebar_label: One\nslug: one\nhidden: true\n---\n# One\n", false),
+        ("---\nsidebar_label: One\nslug: one\ndraft: true\n---\n# One\n", false),
+    ]
+    for (text, keeps) in edits {
+        let fresh = Plan.new(config, two_pages(text), [])
+        let reused = Plan.new(config, two_pages(old), [])
+        assert reused.replace_page(1u64, page_at("one.md", text)) == keeps
+        if keeps {
+            assert reused.shared == fresh.shared
+            assert reused.summaries == fresh.summaries && reused.issues == fresh.issues
+            for i in 0u64..2u64 { assert reused.link_issues(i) == fresh.link_issues(i) }
+            assert reused.link_issues(0u64) != plan.link_issues(0u64)
+        } else {
+            assert reused.summaries == plan.summaries
+        }
+    }
 }
 
 test "nothing can take the place of the stylesheet or its folder" {

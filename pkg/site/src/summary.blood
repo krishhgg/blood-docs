@@ -1,7 +1,7 @@
 namespace bdocs.site
 
 /// A link that has to be checked against the rest of the site.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct PageLink {
     /// The destination as the compiler wrote it.
     pub target: str,
@@ -16,7 +16,7 @@ pub struct PageLink {
 
 /// What the site needs to know about one page after its HTML has been dropped.
 /// Build one per compiled page, then release the page: planning reads only summaries.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct PageSummary {
     /// Path relative to the content root, with `/` separators.
     pub source_path: str,
@@ -31,8 +31,6 @@ pub struct PageSummary {
     pub heading_ids: Vec<str> = [],
     /// Internal links and assets in document order. Web and mail links are left out.
     pub links: Vec<PageLink> = [],
-    /// Changes with the page's source or its compiled HTML.
-    pub fingerprint: bdocs.core.ContentHash = bdocs.core.ContentHash { value: 0u64 },
     /// Why this page cannot be published, when compilation left it incomplete.
     pub blocker: Option<str> = .None,
 }
@@ -187,8 +185,6 @@ pub fn PageSummary.from_page(page: bdocs.compiler.CompiledPage) -> PageSummary {
         blocker: page_blocker(page),
         heading_ids: move ids,
         links: page_links(page),
-        // The source counts too: an outline or a link can change while the HTML stays the same.
-        fingerprint: bdocs.core.ContentHash.combine(page.source_hash, page.output_hash),
         source_path: path,
     }
 }

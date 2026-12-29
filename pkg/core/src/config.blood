@@ -1,7 +1,7 @@
 namespace bdocs.core
 
 /// Top-level Blood Docs site configuration.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct SiteConfig {
     pub title: str = "Documentation",
     pub description: str = "",
@@ -30,7 +30,7 @@ pub fn SiteConfig.default() -> SiteConfig {
 }
 
 /// Visual theme, typography, logo, and reading-mode settings.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct ThemeConfig {
     pub preset: str = "default",
     pub accent_light: str = "#2563eb",
@@ -50,7 +50,7 @@ pub fn ThemeConfig.default() -> ThemeConfig {
 }
 
 /// A header or footer navigation link.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct NavLink {
     pub label: str,
     pub href: str,
@@ -58,7 +58,7 @@ pub struct NavLink {
 }
 
 /// One entry inside a sidebar navigation group.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub enum NavItem {
     Page {
         path: str,
@@ -76,7 +76,7 @@ pub enum NavItem {
 }
 
 /// A titled group of sidebar entries (may contain nested groups).
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct NavGroup {
     pub title: str,
     pub collapsed: bool = false,
@@ -85,7 +85,7 @@ pub struct NavGroup {
 }
 
 /// Sidebar, header, footer, and repository edit-link configuration.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct NavConfig {
     pub auto_sidebar: bool = true,
     pub sidebar: Vec<NavGroup> = [],
@@ -100,7 +100,7 @@ pub fn NavConfig.default() -> NavConfig {
 }
 
 /// Search retrieval strategy.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum SearchMode {
     Lexical,
     Semantic,
@@ -108,14 +108,14 @@ pub enum SearchMode {
 }
 
 /// Presentation style for the documentation search modal.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum SearchModalMode {
     Dedicated,
     Inline,
 }
 
 /// Built-in search index and query behavior settings.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct SearchConfig {
     pub enabled: bool = true,
     pub mode: SearchMode = .Lexical,
@@ -130,7 +130,7 @@ pub fn SearchConfig.default() -> SearchConfig {
 }
 
 /// A single documented version entry.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct VersionEntry {
     pub id: str,
     pub label: str,
@@ -142,7 +142,7 @@ pub struct VersionEntry {
 }
 
 /// Multi-version documentation settings.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct VersionsConfig {
     pub enabled: bool = false,
     pub current_label: str = "Latest",
@@ -155,14 +155,14 @@ pub fn VersionsConfig.default() -> VersionsConfig {
 }
 
 /// Text writing direction for a locale.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum TextDir {
     Ltr,
     Rtl,
 }
 
 /// One configured locale entry.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct LocaleEntry {
     pub code: str,
     pub label: str,
@@ -173,7 +173,7 @@ pub struct LocaleEntry {
 }
 
 /// Internationalization and locale routing configuration.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct I18nConfig {
     pub default_locale: str = "en",
     pub locales: Vec<LocaleEntry> = [],
@@ -184,7 +184,7 @@ pub fn I18nConfig.default() -> I18nConfig {
 }
 
 /// OpenAPI reference generation and interactive playground settings.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct OpenApiConfig {
     pub specs: Vec<str> = [],
     pub route_prefix: str = "/api",
@@ -198,7 +198,7 @@ pub fn OpenApiConfig.default() -> OpenApiConfig {
 }
 
 /// Search engine optimization, sitemap, robots, and social card settings.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct SeoConfig {
     pub sitemap: bool = true,
     pub robots: bool = true,
@@ -213,7 +213,7 @@ pub fn SeoConfig.default() -> SeoConfig {
 }
 
 /// RSS and changelog feed generation settings.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct RssConfig {
     pub enabled: bool = false,
     pub changelog_dir: Option<str> = .None,
@@ -226,7 +226,7 @@ pub fn RssConfig.default() -> RssConfig {
 }
 
 /// LLM-friendly output (`llms.txt`, `llms-full.txt`, and raw `.md` mirrors).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct LlmsConfig {
     pub enabled: bool = true,
     pub full_text: bool = true,
@@ -238,7 +238,7 @@ pub fn LlmsConfig.default() -> LlmsConfig {
 }
 
 /// Model Context Protocol documentation server settings.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct McpConfig {
     pub enabled: bool = false,
     pub transport: str = "stdio",
@@ -251,7 +251,7 @@ pub fn McpConfig.default() -> McpConfig {
 }
 
 /// Markdown, MDX, math, diagram, syntax highlighting, and TOC settings.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct MarkdownConfig {
     pub gfm: bool = true,
     pub math: bool = false,
@@ -268,7 +268,7 @@ pub fn MarkdownConfig.default() -> MarkdownConfig {
 }
 
 /// External or built-in plugin entry with serialized JSON options payload.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct PluginConfig {
     pub name: str,
     pub command: Option<str> = .None,

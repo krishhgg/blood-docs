@@ -15,7 +15,7 @@ pub fn PageId.from_route(route: RoutePath) -> PageId {
 }
 
 /// Normalized URL route path for a documentation page (always starts with `/`).
-@derive(Eq, Hash, Ord, Show)
+@derive(Eq, Hash, Ord, Show, bind.Pack)
 pub struct RoutePath {
     pub path: str,
 }
@@ -443,7 +443,7 @@ pub fn detect_output_path_collisions(routes: [RoutePath], clean_urls: bool) -> V
 }
 
 /// Severity level for a compiler or config diagnostic.
-@derive(Copy, Eq, Ord, Show)
+@derive(Copy, Eq, Ord, Show, bind.Pack)
 pub enum Severity {
     Error,
     Warning,
@@ -459,7 +459,7 @@ pub fn Severity.label(severity: Severity) -> str {
 }
 
 /// Structured diagnostic emitted during config validation, frontmatter parsing, or compilation.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: str,
@@ -535,7 +535,7 @@ pub fn format_diagnostic(diag: Diagnostic) -> str {
 }
 
 /// Deterministic 64-bit FNV-1a content hash for incremental cache keys and change detection.
-@derive(Copy, Eq, Ord, Hash, Show)
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
 pub struct ContentHash {
     pub value: u64,
 }

@@ -136,14 +136,28 @@ priv fn below_prefix(route: str, prefix: str) -> str {
     if rest.is_empty() { "/" } else { rest }
 }
 
+/// Whether every path and route in the only scope is also the site-wide one.
+priv fn is_flat(site: Site) -> bool {
+    if site.scopes.len() != 1u64 || !site.prefixes[0u64].is_empty() { return false }
+    for page in site.pages {
+        if page.scoped_path.len() != page.source_path.len() { return false }
+    }
+    for asset in site.assets {
+        if asset.scoped_path.len() != asset.source_path.len() { return false }
+    }
+    true
+}
+
 pub fn Lookup.new(site: Site) -> Lookup {
     let found = Lookup { all: Names.new(), scoped: [Names.new() for _ in site.scopes] }
+    let flat = is_flat(site)
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
         found.all.add_source(site, page.source_path, i)
+        if page.address is .Some(address) { found.all.add_route(address.route, i) }
+        if flat { continue }
         found.scoped[page.scope].add_source(site, page.scoped_path, i)
         if page.address is .Some(address) {
-            found.all.add_route(address.route, i)
             found.scoped[page.scope].add_route(below_prefix(address.route, site.prefixes[page.scope]), i)
         }
     }
@@ -151,6 +165,10 @@ pub fn Lookup.new(site: Site) -> Lookup {
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
         let .Some(address) = page.address else { continue }
+        if flat {
+            found.all.add_aliases(address, address.route, i)
+            continue
+        }
         let below = below_prefix(address.route, site.prefixes[page.scope])
         found.all.add_aliases(address, address.route, i)
         found.scoped[page.scope].add_aliases(address, below, i)
@@ -167,8 +185,9 @@ pub fn Lookup.new(site: Site) -> Lookup {
     for i in 0u64..site.assets.len() {
         let asset = site.assets[i]
         found.all.assets.insert(file_route(asset.source_path), i)
-        found.scoped[asset.scope].assets.insert(file_route(asset.scoped_path), i)
+        if !flat { found.scoped[asset.scope].assets.insert(file_route(asset.scoped_path), i) }
     }
+    if flat { found.scoped[0u64] = found.all.clone() }
     for i in 0u64..site.assets.len() {
         let route = site.assets[i].address.route
         if !found.all.assets.contains(route) {
