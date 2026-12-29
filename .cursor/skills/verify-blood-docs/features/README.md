@@ -40,6 +40,7 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 - [CLI Basics](cli-basics.md) — `blood-docs` version banner, help output, and unknown command handling.
 - [Benchmark CLI](benchmark-cli.md) — `bdocs-bench` default parser baseline and opt-in retained `MarkdownCompiler` benchmark, multi-worker checksum determinism, zero-warmup summary clarity, and strict argument bounds.
 - [Markdown Extraction](markdown-extraction.md) — compiler API output, rendered link targets, route resolution, dependency completeness, page error and cache checks, compiler reuse, MDX candidate locations, opt-in component registry matching and fenced code inventories.
+- [OpenAPI Model](openapi.md) — schemas from OpenAPI 3.0 and 3.1 in JSON and YAML, references across files, dependency lists, links that lead outside the folder and located diagnostics.
 - [Standalone Markdown Page](build-page.md) — render the Quickstart, check offline navigation and verify safe file replacement and recovery.
 - [Syntax Highlighting](syntax-highlighting.md) — build-time token classes, titles, highlighted lines and line numbers, exact code text and zero JavaScript.
 - [Site Builder](site.md) — page routes, prefixes, drafts, hidden pages, output collisions, sidebars, breadcrumbs, outlines, link checking, finished pages that work without JavaScript, and a checked 10,000-page benchmark.
