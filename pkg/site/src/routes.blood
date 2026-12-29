@@ -233,6 +233,15 @@ priv fn path_issue(file: str, message: str, page: Option<u64>) -> Issue {
     }
 }
 
+/// Reports an output path that some system could not write, or would write somewhere else.
+priv fn check_output(mut site: Site, source: str, path: str, page: Option<u64>, has_slug: bool) {
+    let .Some(problem) = output_problem(path) else { return }
+    let issue = path_issue(source, "'$source' writes '$path', which $problem", page)
+    issue.diagnostic.code = "BD_SITE_OUTPUT_PATH"
+    if has_slug { issue.anchor = .Slug }
+    site.issues.push(issue)
+}
+
 /// Assigns every page and asset its URL and output file, and reports outputs that would
 /// overwrite each other. `assets` holds paths relative to the content root.
 pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [str]) -> Site {
@@ -255,6 +264,9 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
             .None
         } else {
             .Some(page_address(base, scoped, page.slug, config.clean_urls))
+        }
+        if address is .Some(at) {
+            check_output(mut site, page.source_path, at.output_path, .Some(i), page.slug.is_some())
         }
         if page.blocker is .Some(reason) && !page.draft {
             site.issues.push(Issue {
@@ -280,6 +292,7 @@ pub fn plan_site(config: bdocs.core.SiteConfig, pages: [PageSummary], assets: [s
         }
         let scoped = scope_path(config, path)
         let address = asset_address(base, scoped)
+        check_output(mut site, path, address.output_path, .None, false)
         site.assets.push(Asset { source_path: path, scope: scoped.scope, scoped_path: move scoped.rest, address })
     }
     find_collisions(mut site, pages)

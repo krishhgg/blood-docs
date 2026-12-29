@@ -67,7 +67,7 @@ def build(status, source=src, target=dst):
 
 src.write_bytes(b"# First")
 for args, reason in [
-    ([], b"missing --page"),
+    (["--page"], b"--page needs a path"),
     (["--page", src], b"missing --out"),
     (["--page", src, "--out"], b"--out needs a path"),
     (["--page", src, "--page", src], b"--page was given more than once"),

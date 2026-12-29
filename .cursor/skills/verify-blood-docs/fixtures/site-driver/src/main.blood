@@ -146,7 +146,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, bdocs.core.ConfigErr
         }
         let input = read_input(args[1u64])?
         let compiler = bdocs.compiler.MarkdownCompiler.new()
-        let options = bdocs.compiler.CompileOptions.default()
+        let options = bdocs.compiler.CompileOptions.from_markdown_config(input.config.markdown, .Markdown)
         let compiled: Vec<bdocs.compiler.CompiledPage> = []
         for i in 0u64..input.paths.len() {
             compiled.push(compiler.compile_page(input.paths[i], input.sources[i], options))
