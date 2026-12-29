@@ -127,18 +127,88 @@ test "the decoders read every key that is known" {
     check_decoder(true, "docs_group", "{\"navigation\": [{", "}]}", "navigation[0]", 0u64)
 }
 
-/// Fails when a field of the printed struct is missing from `shape`. `S { a: 1, b: T { c: 2 } }` has `a` and `b`.
-priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+/// The kinds of tables whose keys a function of config_parse.blood reads, or none.
+priv fn shapes_read_by(function: str) -> str {
+    if !function.starts_with("toml_parse_") && !function.starts_with("json_parse_") {
+        return match function {
+            "parse_toml_config" | "parse_json_config" => "root",
+            "json_collect_mintlify_tabs" => "docs_tab",
+            "json_collect_mintlify_anchors" => "docs_anchor",
+            "json_apply_mintlify_compat" => "root pair colors appearance fonts font navbar footer footer_link api playground",
+            _ => "",
+        }
+    }
+    let name = function["toml_parse_".len()..function.len()]
+    match name {
+        "nav_link" => "link",
+        "nav_item" | "nav_item_with" => "group item_link item_page",
+        "nav_group" => "group",
+        "nav_group_with" => "group docs_group",
+        "version_entry" => "version",
+        "locale_entry" => "locale",
+        "openapi_obj" => "openapi",
+        "mintlify_navigation" => "navigation docs_version docs_language",
+        _ => name.clone(),
+    }
+}
+
+// A decoder cannot be asked for its keys, so this reads them in its source. A key that works and is
+// missing in the table would get a warning that it changes nothing.
+test "the table knows every key that a decoder reads" {
+    // Reading these is an error.
+    let refused: Vec<str> = ["tabs", "anchors", "versions", "languages", "dropdowns", "products", "menu", "global"]
+    let count = 0u64
+    provide { std.sys.SystemFs } {
+        let function = ""
+        for line in std.sys.Fs.read_text("pkg/core/src/config_parse.blood")?.split("\n") {
+            if line.starts_with("priv fn ") || line.starts_with("pub fn ") {
+                let start = std.bytes.find(line, 0u64, line.len(), "fn ") + 3u64
+                function = line[start..std.bytes.find_byte(line, start, line.len(), '(')].clone()
+            }
+            // The name inside an icon is not a setting of its own.
+            if function == "json_parse_icon" { continue }
+            for mark in ["entry.key == \"", "k == \"", ".get_view(\""] {
+                let parts = line.split(mark)
+                for part in parts[1u64..parts.len()] {
+                    let name = part[0u64..std.bytes.find_byte(part, 0u64, part.len(), '"')]
+                    let is_json = !function.starts_with("toml_") && function != "parse_toml_config"
+                    let is_known = is_json && refused.contains(name)
+                    for shape in shapes_read_by(function).split(" ") { is_known = is_known || find_key(known_keys(shape), name, is_json).is_some() }
+                    if !is_known { std.test.fail_msg("$function reads '$name'") }
+                    count += 1u64
+                }
+            }
+        }
+    }
+    assert count > 300u64
+}
+
+/// The names of the fields of a printed struct. `S { a: 1, b: T { c: 2 } }` has `a` and `b`. Text is
+/// printed without quotes, so a default with a comma or a bracket in it fails here.
+priv fn field_names(shown: str) -> Vec<str> needs { std.test.Asserts } {
     let depth = 0u64
     let own = std.text.Builder.new()
+    let before = 32u32
     for c: u32 in shown.chars() {
-        if c == 125u32 || c == 93u32 { depth -= 1u64 }
+        if (c == 125u32 || c == 93u32) && depth > 0u64 { depth -= 1u64 }
         if depth == 1u64 { let _ = own.push_scalar(c) }
-        if c == 123u32 || c == 91u32 { depth += 1u64 }
+        if c == 123u32 || c == 91u32 {
+            if before != 32u32 && before != 91u32 { std.test.fail_msg("a bracket in a text: $shown") }
+            depth += 1u64
+        }
+        before = c
     }
+    assert depth == 0u64
     let fields = own.finish()
-    for field in fields.split(", ") {
-        let name = field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim()
+    let names = [field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim().clone() for field in fields.split(", ")]
+    for name in names {
+        for c: u32 in name.chars() { if c != 95u32 && !(c >= 97u32 && c <= 122u32) && !(c >= 48u32 && c <= 57u32) { std.test.fail_msg("'$name' is not a field: $shown") } }
+    }
+    names
+}
+
+priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+    for name in field_names(shown) {
         if find_key(known_keys(shape), name, false).is_none() { std.test.fail_msg("$shape does not know '$name'") }
     }
 }
@@ -224,6 +294,17 @@ test "a hint names a key that is really close and works" {
     assert hint("docs.json", "{\"redirect\": []}")? == "none"
     assert hint("docs.json", "{\"verson\": 2}")? == "did you mean 'versions'?"
     assert hint("a.toml", "[[site]]\ntitle = \"T\"\n")? == "'title' belongs above the first [section] of the file"
+    // `version` is no setting of ours, only a part of docs.json that may stand there.
+    assert hint("docs.json", "{\"site\": {\"version\": 2}}")? == "none"
+    assert hint("a.toml", "[a.b]\nx = 1\n[a.b.c]\nout_dir = \"o\"\ntitle = \"T\"\n")? == "'out_dir' belongs above the first [section] of the file"
     // The section says it already.
     expect("docs.json", "{\"seo\": {\"indexing\": \"all\"}}", ["1:2 BD_CFG_NO_EFFECT seo has no effect yet"])?
+}
+
+// Slow again if every warning reads the file or the list of keys from the start.
+test "thirty thousand warnings keep their places" {
+    let src = std.text.Builder.new()
+    for i in 0u64..30_000u64 { src.push_str("zz_$i = 1\n") }
+    let found = problems("a.toml", src.finish())?
+    assert found.len() == 30_000u64 && found[29_999u64].starts_with("30000:1 ")
 }
