@@ -39,6 +39,10 @@ priv fn file_checksum(name: str, payload: [u8]) -> u32 {
 /// Encode the index. Documents are ordered by page id and terms by their bytes, so equal
 /// contents always save to equal bytes, whatever edits led there.
 pub fn Index.save(index: Index) -> Vec<SavedFile> {
+    save_with(index, POSTINGS_PER_FILE)
+}
+
+priv fn save_with(index: Index, postings_per_file: u64) -> Vec<SavedFile> {
     let c = index.core
     let slots: Vec<u32> = []
     index.slots.for_each { _, slot => slots.push(slot) }
@@ -102,7 +106,7 @@ pub fn Index.save(index: Index) -> Vec<SavedFile> {
             }
         }
         push_postings(mut out, list.view_of(), heading_words.view_of())
-        if out.len() >= POSTINGS_PER_FILE || i + 1u64 == terms.len() {
+        if out.len() >= postings_per_file || i + 1u64 == terms.len() {
             postings.push(out.view_of().to_vec())
             ends.push(i + 1u64)
             out.clear()
@@ -185,33 +189,31 @@ priv fn push_dictionary(mut root: std.bytes.Bytes, c: Core, terms: [u32]) {
     root.push_byte(0u8)
 }
 
-/// Which scopes each term occurs in, so a query limited to one version can plan without any
-/// postings. Few combinations occur, so each is listed once and terms refer to them.
+/// In which scopes each term occurs, and how often to a power of two, so a query limited to one
+/// version plans without any postings. Few combinations occur, so each is listed once and terms
+/// refer to them. With one scope the count steps already say it all, and the table is left out.
 priv fn push_scope_sets(mut root: std.bytes.Bytes, c: Core, terms: [u32], scopes: [u32]) {
+    if scopes.len() == 1u64 { return }
     let renumbered = Vec.filled<u32>(c.scopes.len(), NONE)
     for i in 0u64..scopes.len() { renumbered[scopes[i].to_u64()] = i.to_u32() }
     let ids = Map.new<Vec<u32>, u64>()
     let sets = std.bytes.Bytes.new()
     let column = std.bytes.Bytes.new()
-    let seen = Vec.filled<bool>(scopes.len(), false)
+    let counts = Vec.filled<u32>(scopes.len(), 0u32)
     for term in terms {
-        let left = scopes.len()
         for posting in core_postings(c, term.to_u64()) {
-            let scope = renumbered[c.section_scope[(posting >> SECTION_SHIFT).to_u64()].to_u64()].to_u64()
-            if seen[scope] { continue }
-            seen[scope] = true
-            left -= 1u64
-            if left == 0u64 { break }
+            counts[renumbered[c.section_scope[(posting >> SECTION_SHIFT).to_u64()].to_u64()].to_u64()] += 1u32
         }
+        // A scope and its step as one number, for the scopes that hold the term.
         let set: Vec<u32> = []
-        for i in 0u64..seen.len() {
-            if seen[i] { set.push(i.to_u32()) }
-            seen[i] = false
+        for i in 0u64..counts.len() {
+            if counts[i] > 0u32 { set.push(i.to_u32() * STEPS + count_step(counts[i]).to_u32()) }
+            counts[i] = 0u32
         }
         let id = ids.get(set) ?? ids.len()
         if id == ids.len() {
             push_varint(mut sets, set.len())
-            for scope in set { push_varint(mut sets, scope.to_u64()) }
+            for entry in set { push_varint(mut sets, entry.to_u64()) }
             let _ = ids.insert(move set, id)
         }
         push_varint(mut column, id)
@@ -221,23 +223,51 @@ priv fn push_scope_sets(mut root: std.bytes.Bytes, c: Core, terms: [u32], scopes
     root.push_bytes(column.view_of())
 }
 
+/// Count steps run from 1 to 22, so a scope and a step share a number: `scope * 32 + step`.
+priv const STEPS: u32 = 32u32
+
 priv fn read_scope_sets(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
+    if c.scopes.len() == 1u64 {
+        for step in 1u8..=MAX_COUNT_STEP { c.scope_sets.push([(0u32, count_floor(step))]) }
+        for t in 0u64..terms_len(c.terms) { c.term_scopes.push(count_step(c.counts[t]).to_u32() - 1u32) }
+        return .Some(())
+    }
+    // The least and the most sections that the steps of a set can mean together.
+    let ranges: Vec<(u64, u64)> = []
     for _ in 0u64..read_count(mut r)? {
-        let set: Vec<u32> = []
+        let set: Vec<(u32, u32)> = []
+        let least: u64 = 0u64
+        let most: u64 = 0u64
         for _ in 0u64..read_count(mut r)? {
-            let scope = read_varint(mut r)?.to_u32()
-            if scope.to_u64() >= c.scopes.len() || !set.is_empty() && scope <= set[set.len() - 1u64] { return .None }
-            set.push(scope)
+            let entry = read_varint(mut r)?.to_u32()
+            let scope = entry / STEPS
+            let step = (entry % STEPS).to_u8()
+            if scope.to_u64() >= c.scopes.len() || !set.is_empty() && scope <= set[set.len() - 1u64].0 { return .None }
+            if !is_possible(step, c.scopes[scope.to_u64()].sections) { return .None }
+            let count = count_floor(step)
+            set.push((scope, count))
+            least += count.to_u64()
+            most += 2u64 * count.to_u64() - 1u64
         }
         if set.is_empty() { return .None }
         c.scope_sets.push(move set)
+        ranges.push((least, most))
     }
-    for _ in 0u64..terms_len(c.terms) {
+    for t in 0u64..terms_len(c.terms) {
         let id = read_varint(mut r)?
         if id >= c.scope_sets.len() { return .None }
+        // The word's own step has to allow the sum of its scopes.
+        let count = c.counts[t].to_u64()
+        let (least, most) = ranges[id]
+        if least > 2u64 * count - 1u64 || most < count { return .None }
         c.term_scopes.push(id.to_u32())
     }
     .Some(())
+}
+
+/// Whether some count with this step fits among so many sections.
+priv fn is_possible(step: u8, sections: u64) -> bool {
+    step > 0u8 && step <= MAX_COUNT_STEP && count_floor(step).to_u64() <= sections
 }
 
 /// The number of postings, then each as `gap * 2 + more`. Most say "once, in the body", and
@@ -300,7 +330,7 @@ priv fn read_count(mut r: std.bytes.Reader) -> Option<u64> {
 
 priv fn read_root(mut r: std.bytes.Reader) -> Option<SearchReader> {
     let build = r.u32_le()?
-    let c = empty_index().core
+    let c = empty_core()
     c.by_page_id = true
     for _ in 0u64..read_count(mut r)? {
         c.scopes.push(Scope { version: read_text(mut r)?, locale: read_text(mut r)?, sections: 0u64, length: 0u64 })
@@ -310,7 +340,7 @@ priv fn read_root(mut r: std.bytes.Reader) -> Option<SearchReader> {
         let scope = read_varint(mut r)?
         if scope >= c.scopes.len() { return .None }
         c.docs.push(DocRow {
-            base: 0u32, count: 0u32, room: 0u32, scope: scope.to_u32(), meta: [], part: NONE, from: 0u32, to: 0u32, terms: [],
+            base: 0u32, count: 0u32, scope: scope.to_u32(), meta: [], part: NONE, from: 0u32, to: 0u32, terms: [],
         })
     }
     let sections: u64 = 0u64
@@ -333,6 +363,7 @@ priv fn read_root(mut r: std.bytes.Reader) -> Option<SearchReader> {
         c.scopes[scope].length += LENGTH_STEPS[(norm & 15u8).to_u64()]
         c.norms.push(norm)
     }
+    for scope in c.scopes { if scope.sections == 0u64 { return .None } }
     read_dictionary(mut r, mut c)?
     read_scope_sets(mut r, mut c)?
 
@@ -353,7 +384,7 @@ priv fn read_dictionary(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
     let n = read_count(mut r)?
     for _ in 0u64..n {
         let step = r.u8()?
-        if step == 0u8 || step > MAX_COUNT_STEP { return .None }
+        if !is_possible(step, c.norms.len()) { return .None }
         // Stands in for the exact count until the postings arrive.
         c.counts.push(count_floor(step))
     }
@@ -396,30 +427,37 @@ priv fn read_dictionary(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
 
 /// Hand over a file that `search` asked for. Supplying one twice does nothing.
 pub fn SearchReader.supply(mut reader: SearchReader, name: str, bytes: [u8]) fails { DamagedIndex } {
-    for i in 0u64..reader.firsts.len() {
-        if !name.starts_with("p") || name != file_name("p", i, reader.build) { continue }
-        let payload = checked_payload(name, bytes)?
+    let kind = if name.starts_with("p") { "p" } else { "d" }
+    let count = if kind == "p" { reader.firsts.len() } else { reader.pages.len() }
+    let i = file_number(name)
+    if i >= count || name != file_name(kind, i, reader.build) {
+        fail DamagedIndex { file: name.clone(), reason: "not part of this index" }
+    }
+    let payload = checked_payload(name, bytes)?
+    let read = if kind == "p" {
         let first = reader.firsts[i].to_u64()
         if reader.core.starts[first] != NONE { return }
-        let end = if i + 1u64 < reader.firsts.len() { reader.firsts[i + 1u64].to_u64() } else { terms_len(reader.core.terms) }
-        if !read_postings(mut reader.core, payload, first, end) {
-            fail DamagedIndex { file: name.clone(), reason: "malformed contents" }
-        }
-        return
-    }
-    for i in 0u64..reader.pages.len() {
-        if !name.starts_with("d") || name != file_name("d", i, reader.build) { continue }
-        let payload = checked_payload(name, bytes)?
+        let end = if i + 1u64 < count { reader.firsts[i + 1u64].to_u64() } else { terms_len(reader.core.terms) }
+        read_postings(mut reader.core, payload, first, end)
+    } else {
         if reader.pages[i] { return }
         let first = i * PAGES_PER_FILE
         let end = std.num.min<u64>(first + PAGES_PER_FILE, reader.core.docs.len())
-        if !read_pages(mut reader.core, payload, first, end) {
-            fail DamagedIndex { file: name.clone(), reason: "malformed contents" }
-        }
-        reader.pages[i] = true
-        return
+        reader.pages[i] = read_pages(mut reader.core, payload, first, end)
+        reader.pages[i]
     }
-    fail DamagedIndex { file: name.clone(), reason: "not part of this index" }
+    if !read { fail DamagedIndex { file: name.clone(), reason: "malformed contents" } }
+}
+
+/// The digits after a name's first letter. The caller compares the whole name afterwards.
+priv fn file_number(name: str) -> u64 {
+    let bytes: [u8] = name
+    let i: u64 = 0u64
+    for at in 1u64..std.num.min<u64>(bytes.len(), 12u64) {
+        if bytes[at] < '0' || bytes[at] > '9' { break }
+        i = i * 10u64 + (bytes[at] - '0').to_u64()
+    }
+    i
 }
 
 priv fn checked_payload(name: str, bytes: [u8]) -> [u8] fails { DamagedIndex } {
@@ -505,12 +543,20 @@ priv fn file_holding(firsts: [u32], term: u32) -> u64 {
     lo
 }
 
-/// Search as `Index.search` does, or list the files that must be supplied first. A query needs
-/// at most a few rounds: its words, sometimes their corrections, then the pages to show.
+/// `search` answers by its third call at the latest, if each file it asked for was supplied. The
+/// root file alone settles which words a query stands for, so the first call names every postings
+/// file, the second every page file, and the third has them all.
+pub const SEARCH_ROUNDS: u64 = 3u64
+
+/// Search as `Index.search` does, or list the files that must be supplied first. See `SEARCH_ROUNDS`.
 pub fn SearchReader.search(reader: SearchReader, query: SearchQuery) -> SearchOutcome {
+    answer_within(reader, query, QUERY_BUDGET)
+}
+
+priv fn answer_within(reader: SearchReader, query: SearchQuery, budget: u64) -> SearchOutcome {
     let c = reader.core
     let missing: Vec<str> = []
-    match find(c, query) {
+    match find(c, query, budget) {
         .Terms { terms } => {
             for term in terms {
                 let name = file_name("p", file_holding(reader.firsts.view_of(), term), reader.build)

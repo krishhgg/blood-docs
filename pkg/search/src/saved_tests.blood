@@ -1,9 +1,15 @@
 namespace bdocs.search
 
-/// Search through the saved files, supplying only what the reader asks for.
+/// Search through the saved files, supplying only what the reader asks for, within the promised rounds.
 priv fn search_saved(files: [SavedFile], mut reader: SearchReader, query: SearchQuery) -> Vec<SearchResult> fails { DamagedIndex } {
-    for _ in 0u64..5u64 {
-        match reader.search(query) {
+    search_saved_within(files, mut reader, query, QUERY_BUDGET)?
+}
+
+priv fn search_saved_within(
+    files: [SavedFile], mut reader: SearchReader, query: SearchQuery, budget: u64,
+) -> Vec<SearchResult> fails { DamagedIndex } {
+    for _ in 0u64..SEARCH_ROUNDS {
+        match answer_within(reader, query, budget) {
             .Ready { results } => return results.clone(),
             .Missing { files: wanted } => {
                 assert !wanted.is_empty()
@@ -14,6 +20,107 @@ priv fn search_saved(files: [SavedFile], mut reader: SearchReader, query: Search
         }
     }
     fail DamagedIndex { file: "", reason: "the reader kept asking for files" }
+}
+
+/// Words that are prefixes, typos and inflections of each other, some rare and some common.
+priv const NEAR_WORDS: str = "handler handlr handlers handle handled handlraa handlrzz handles handly candle server serve sever servers serverless surver servr route router routes roter rout rooter webhook web hook webhooks the of maxRetries max_retries max retries maxretry 設定 設定方法 定数 配置 배포 배포하기"
+
+test "a new reader answers every scoped query like memory, however little it may fetch" {
+    let words = NEAR_WORDS.split(" ")
+    verify.property(seed: 31u64, trials: 250u64) { mut t =>
+        let docs: Vec<SearchDocument> = []
+        let rare = words[t.pick(words.len())].clone()
+        for i in 0u64..1u64 + t.pick(60u64) {
+            // Low numbers come up more often, so some words reach typo floors and others stay rare.
+            let body: Vec<str> = []
+            for _ in 0u64..t.pick(12u64) { body.push(words[t.pick(1u64 + t.pick(words.len()))].clone()) }
+            if t.pick(20u64) == 0u64 { body.push(rare.clone()) }
+            docs.push(SearchDocument {
+                version: (["1", "2", "3"])[t.pick(3u64)].clone(), locale: (["en", "de"])[t.pick(2u64)].clone(),
+                ..sample("p$i", pick_words(mut t, words.view_of(), t.pick(3u64)), pick_words(mut t, words.view_of(), t.pick(3u64)), std.text.join(body, " "))
+            })
+        }
+        let index = Index.build(docs.view_of()) ?? return false
+        // A few bytes of postings each, so nothing arrives by chance.
+        let files = save_with(index, 1u64 + t.pick(60u64))
+        for _ in 0u64..6u64 {
+            let query = random_query(mut t, words.view_of())
+            query.text = "${query.text} ${pick_words(mut t, words.view_of(), t.pick(4u64))}"
+            query.version = if t.pick(4u64) == 0u64 { .None } else { .Some("2") }
+            query.locale = if t.pick(2u64) == 0u64 { .None } else { .Some("en") }
+            let budget = 2_500u64 * t.pick(12u64) + t.pick(200u64)
+            let reader = SearchReader.open(files[0].bytes.view_of()) ?? return false
+            let saved = search_saved_within(files.view_of(), mut reader, query, budget) ?? return false
+            if show(saved.view_of()) != show(search_within(index, query, budget).view_of()) { return false }
+        }
+        true
+    }
+}
+
+test "neighbors that are common only elsewhere cost no extra rounds" {
+    let decoys: Vec<str> = []
+    for c in 0u64..26u64 {
+        let ch = std.text.from_utf8_lossy([97u8 + c.to_u8()])
+        for word in ["h${ch}ndlr", "ha${ch}dlr", "han${ch}lr", "hand${ch}r", "handl$ch"] {
+            if word != "handlr" { decoys.push(word.clone()) }
+        }
+    }
+    let all = std.text.join(decoys, " ")
+    let docs: Vec<SearchDocument> = [scoped("target", "", "en", "handlr"), scoped("en", "", "en", all)]
+    for i in 0u64..64u64 { docs.push(scoped("good-$i", "", "en", "handl9")) }
+    for i in 0u64..130u64 { docs.push(scoped("de-$i", "", "de", all)) }
+    let index = Index.build(docs.view_of())?
+    let files = save_with(index, 64u64)
+    let query = SearchQuery { text: "handlr", locale: .Some("en"), limit: 20u64 }
+    let want = index.search(query)
+    let reader = SearchReader.open(files[0].bytes.view_of())?
+    let got = search_saved(files.view_of(), mut reader, query)?
+    assert want.len() == 20u64 && show(got.view_of()) == show(want.view_of())
+}
+
+test "every heading level survives saving" {
+    let doc = sample("p", "Title", "Heading", "word")
+    doc.sections[0].level = std.u32.MAX
+    let index = Index.build([doc])?
+    let files = index.save()
+    let reader = SearchReader.open(files[0].bytes.view_of())?
+    let query = SearchQuery { text: "word" }
+    assert index.search(query)[0].level == std.u32.MAX
+    assert show(search_saved(files.view_of(), mut reader, query)?.view_of()) == show(index.search(query).view_of())
+}
+
+/// A root file with this payload behind a valid checksum.
+priv fn forged_root(payload: [u8]) -> Vec<u8> { frame_root(7u32, payload) }
+
+test "a root file that contradicts itself is refused" {
+    // One scope "", "", one page of one section, length step 0, one word "a", one postings file.
+    let sound: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8]
+    assert (try SearchReader.open(forged_root(sound).view_of())) is .Ok(_)
+    let no_pages: [u8] = [1u8, 0u8, 0u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8]
+    let unused_scope: [u8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let too_common: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 22u8, 16u8, 97u8, 0u8, 1u8, 1u8]
+    let longer: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 1u8, 0u8]
+    // The last number spelled in two bytes instead of one.
+    let padded: [u8] = [1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 1u8, 16u8, 97u8, 0u8, 1u8, 0x81u8, 0u8]
+    for bad in [no_pages, unused_scope, too_common, longer, padded] {
+        assert (try SearchReader.open(forged_root(bad).view_of())) is .Err(_)
+    }
+    // Two scopes with one section each. The word's own step must agree with its scopes.
+    for (step, set, ok) in [(1u8, 1u8, true), (2u8, 1u8, false), (1u8, 2u8, false), (1u8, 0u8, false)] {
+        let two: [u8] = [2u8, 0u8, 0u8, 1u8, 97u8, 0u8, 2u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, step, 16u8, 97u8, 0u8, 1u8, 1u8, set, 0u8, 1u8, 1u8]
+        assert ((try SearchReader.open(forged_root(two).view_of())) is .Ok(_)) == ok
+    }
+}
+
+test "numbers have one spelling" {
+    for (bytes, want) in [([5u8, 9u8, 9u8, 9u8, 9u8, 9u8], 5u64), ([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8, 0u8], 0xFFFF_FFFFu64)] {
+        let r = std.bytes.Reader.new(bytes)
+        assert read_varint(mut r) == .Some(want)
+    }
+    for bytes in [[0x85u8, 0u8, 0u8, 0u8, 0u8, 0u8], [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x1Fu8, 0u8], [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 1u8]] {
+        let r = std.bytes.Reader.new(bytes)
+        assert read_varint(mut r) is .None
+    }
 }
 
 test "edited and rebuilt indexes save equal files, which answer like memory" {
