@@ -15,8 +15,8 @@ const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT || "p
 const failures = [];
 const fail = (where, message) => failures.push(`${where}: ${message}`);
 
-const files = (await readdir(site, { recursive: true })).filter((f) => f.endsWith("index.html")).sort();
-const pages = files.map((f) => `${base}/${encodeURI(f.slice(0, -"index.html".length))}`);
+const files = (await readdir(site, { recursive: true })).filter((f) => f.endsWith(".html")).sort();
+const pages = files.map((f) => `${base}/${encodeURI(f.replace(/(^|\/)index\.html$/, "$1"))}`);
 // Shows the highlighted code contract in the real shell and stylesheet.
 const sample = await readFile(new URL("../fixtures/highlighted.html", import.meta.url), "utf8");
 const samplePath = `${base}/highlighted/`;
@@ -42,7 +42,7 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
 await mkdir(shots, { recursive: true });
 
-// Runs in the page: overflow, landmarks, link targets and the contrast of every piece of text.
+// Runs in the page: overflow, landmarks, link targets and the contrast of every visible piece of text.
 function inspect() {
   const problems = [];
   const root = document.documentElement;
@@ -69,8 +69,13 @@ function inspect() {
     if (!walker.currentNode.data.trim() || !element.checkVisibility()) continue;
     let surface = element;
     while (surface && rgb(getComputedStyle(surface).backgroundColor)[3] < 255) surface = surface.parentElement;
-    const a = luminance(rgb(getComputedStyle(element).color));
-    const b = luminance(rgb(getComputedStyle(surface ?? document.body).backgroundColor));
+    const back = rgb(getComputedStyle(surface ?? document.body).backgroundColor);
+    // Paint the text over its surface, counting its own alpha and the opacity of everything around it.
+    const text = rgb(getComputedStyle(element).color);
+    let alpha = text[3] / 255;
+    for (let e = element; e && e !== surface; e = e.parentElement) alpha *= Number(getComputedStyle(e).opacity);
+    const a = luminance([0, 1, 2].map((i) => text[i] * alpha + back[i] * (1 - alpha)));
+    const b = luminance(back);
     const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
     lowest = Math.min(lowest, contrast);
     if (contrast < 4.5) problems.push(`contrast ${contrast.toFixed(2)} on ${element.className || element.tagName}`);
@@ -132,6 +137,9 @@ async function view(width, scheme) {
     await page.locator(".bdocs-menu").focus();
     await page.keyboard.press("Enter");
     if (!(await sidebar.isVisible())) fail(label(), "the menu does not open from the keyboard");
+    const opened = await page.evaluate(inspect);
+    opened.problems.forEach((p) => fail(`${label()} with the menu open`, p));
+    lowest = Math.min(lowest, opened.lowest);
     await page.screenshot({ path: path.join(shots, `menu-${width}-${scheme}.png`) });
     await page.keyboard.press("Tab");
     if ((await active()) !== "Close") fail(label(), `Tab after opening the menu reaches '${await active()}'`);

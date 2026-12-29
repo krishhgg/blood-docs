@@ -37,9 +37,9 @@ pub fn Plan.new(
     let stylesheet = build_stylesheet(config.theme, mut issues)
     let shells: Vec<ScopeShell> = []
     for s in 0u64..site.scopes.len() {
-        shells.push(scope_shell(config, site, lookup, nav.trees[s], s, stylesheet, mut issues))
+        shells.push(scope_shell(config, site, lookup, nav, s, stylesheet, mut issues))
     }
-    let shared = shared_hash(config, site, nav, stylesheet)
+    let shared = shared_hash(config, summaries.view_of(), site, nav, shells.view_of())
     Plan { config: config.clone(), summaries, site, lookup, nav, stylesheet, issues, shells, shared }
 }
 
@@ -48,41 +48,64 @@ pub fn Plan.link_issues(plan: Plan, i: u64) -> Vec<Issue> {
     check_page_links(plan.config, plan.site, plan.lookup, plan.summaries.view_of(), i)
 }
 
-/// Covers everything a page shows that does not come from the page itself.
+priv fn hash_text(mut buf: std.bytes.Bytes, text: str) {
+    buf.push_u64_le(text.len())
+    buf.push_str(text)
+}
+
+/// A missing text differs from an empty one.
+priv fn hash_option(mut buf: std.bytes.Bytes, text: Option<str>) {
+    buf.push_byte(if text.is_some() { 1u8 } else { 0u8 })
+    hash_text(mut buf, text ?? "")
+}
+
+/// Covers every input of [[Plan.render_page]] except the page itself. Links resolve through source
+/// paths and scopes, so those count even where no page shows them.
 priv fn shared_hash(
-    config: bdocs.core.SiteConfig, site: Site, nav: Navigation, stylesheet: OutputFile,
+    config: bdocs.core.SiteConfig, pages: [PageSummary], site: Site, nav: Navigation, shells: [ScopeShell],
 ) -> bdocs.core.ContentHash {
     let buf = std.bytes.Bytes.new()
     // Bump the version when the markup in shell.blood changes.
-    buf.push_str("bdocs.site.shell.v1 ${stylesheet.path} $config")
-    for page in site.pages {
-        buf.push_byte(if page.hidden { 1u8 } else { 0u8 })
-        buf.push_str(page.title)
-        buf.push_byte(0u8)
-        if page.address is .Some(at) { buf.push_str(at.href) }
-        buf.push_byte(0u8)
+    hash_text(mut buf, "bdocs.site.shell.v2")
+    hash_text(mut buf, "$config")
+    for shell in shells {
+        hash_text(mut buf, shell.opening)
+        hash_text(mut buf, shell.masthead)
+        hash_text(mut buf, shell.footer)
     }
+    buf.push_u64_le(site.pages.len())
+    for i in 0u64..site.pages.len() {
+        let page = site.pages[i]
+        buf.push_u64_le(page.scope)
+        buf.push_byte(if page.hidden { 1u8 } else { 0u8 })
+        hash_text(mut buf, page.source_path)
+        hash_text(mut buf, page.title)
+        // Breadcrumbs show it even for a page outside the sidebar.
+        hash_option(mut buf, pages[i].sidebar_label)
+        hash_option(mut buf, if page.address is .Some(at) { .Some(at.href.clone()) } else { .None })
+    }
+    buf.push_u64_le(site.assets.len())
     for asset in site.assets {
-        buf.push_str(asset.address.href)
-        buf.push_byte(0u8)
+        buf.push_u64_le(asset.scope)
+        hash_text(mut buf, asset.source_path)
+        hash_text(mut buf, asset.address.href)
     }
     for tree in nav.trees {
+        buf.push_u64_le(tree.nodes.len())
         for node in tree.nodes {
             buf.push_u64_le(node.parent)
-            buf.push_str(node.label)
-            buf.push_byte(0u8)
-            if node.href is .Some(href) { buf.push_str(href) }
-            buf.push_byte(0u8)
-            if node.badge is .Some(badge) { buf.push_str(badge) }
-            buf.push_byte(0u8)
+            buf.push_byte((if node.is_group { 1u8 } else { 0u8 }) + (if node.collapsed { 2u8 } else { 0u8 }))
+            hash_text(mut buf, node.label)
+            hash_option(mut buf, node.href)
+            hash_option(mut buf, node.badge)
         }
     }
     bdocs.core.ContentHash.from_bytes(buf.view_of())
 }
 
 /// Identifies the exact output of page `i`. When it matches the key from the last build, the
-/// file on disk is still right. Editing text changes one key. Changing a title, a route, the
-/// sidebar order or the configuration changes every key, because every page shows them.
+/// file on disk is still right. Editing text changes one key. Changing a title, a route, a file
+/// name, the sidebar order or the configuration changes every key.
 pub fn Plan.page_key(plan: Plan, i: u64) -> bdocs.core.ContentHash {
     let path = bdocs.core.ContentHash.from_str(plan.site.pages[i].source_path)
     bdocs.core.ContentHash.combine(

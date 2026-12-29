@@ -31,7 +31,7 @@ pub struct PageSummary {
     pub heading_ids: Vec<str> = [],
     /// Internal links and assets in document order. Web and mail links are left out.
     pub links: Vec<PageLink> = [],
-    /// Changes whenever something only this page shows changes: its text, description or outline.
+    /// Changes with the page's source or its compiled HTML.
     pub fingerprint: bdocs.core.ContentHash = bdocs.core.ContentHash { value: 0u64 },
     /// Why this page cannot be published, when compilation left it incomplete.
     pub blocker: Option<str> = .None,
@@ -187,8 +187,8 @@ pub fn PageSummary.from_page(page: bdocs.compiler.CompiledPage) -> PageSummary {
         blocker: page_blocker(page),
         heading_ids: move ids,
         links: page_links(page),
-        fingerprint: bdocs.core.ContentHash.combine(page.output_hash, bdocs.core.ContentHash.from_str(
-            "${fm.toc} ${fm.toc_depth} ${fm.description}")),
+        // The source counts too: an outline or a link can change while the HTML stays the same.
+        fingerprint: bdocs.core.ContentHash.combine(page.source_hash, page.output_hash),
         source_path: path,
     }
 }

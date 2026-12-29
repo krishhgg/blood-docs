@@ -106,13 +106,46 @@ test "theme files and links resolve under the base path or are reported" {
     config.nav.footer_links = [bdocs.core.NavLink { label: "Gone", href: "/gone.md" }]
     let broken = render(config, files, ["logo.svg"])
     assert messages(broken.plan) == [
-        "theme.custom_css is 'brand.css', but there is no such file",
-        "theme.favicon is 'icon.svg', but there is no such file",
-        "theme.logo_dark is 'logo-dark.svg', but there is no such file",
+        "theme.custom_css is 'brand.css', which is not a file here or a web address",
+        "theme.favicon is 'icon.svg', which is not a file here or a web address",
+        "theme.logo_dark is 'logo-dark.svg', which is not a file here or a web address",
         "nav.edit_link_base is 'javascript:alert(1)', but it must start with https:// or http://",
         "the link 'Gone' goes to '/gone.md', which is not a page, an asset or a web address",
     ]
-    assert !broken.documents[0u64].contains("javascript:")
+    assert !broken.documents[0u64].contains("javascript:") && !broken.documents[0u64].contains("bdocs-foot")
+    assert broken.plan.issues[4u64].diagnostic.code == "BD_SITE_NAV_LINK" && broken.plan.issues[4u64].is_error()
+    config.markdown.strict_links = false
+    assert !render(config, files, ["logo.svg"]).plan.issues[4u64].is_error()
+}
+
+/// The brand link's contents for these logos.
+priv fn brand(light: Option<str>, dark: Option<str>, mode: str) -> (str, Vec<str>) {
+    let config = bdocs.core.SiteConfig.default()
+    config.title = "T"
+    config.theme.logo_light = light.clone()
+    config.theme.logo_dark = dark.clone()
+    config.theme.dark_mode = mode.clone()
+    let site = render(config, [("index.md", "")], ["l.svg", "d.svg"])
+    let open = "<a class=\"bdocs-brand\" href=\"/\">"
+    let text = part(site.documents[0u64], open, "</a>")
+    (text[open.len()..text.len()].clone(), messages(site.plan))
+}
+
+test "either logo stands in for the other, and every bad one is reported" {
+    let l: Option<str> = .Some("l.svg")
+    let d: Option<str> = .Some("d.svg")
+    let img: fn(str) -> str = { src => "<picture><img src=\"/$src\" alt=\"T\"></picture>" }
+    let both = "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/d.svg\"><img src=\"/l.svg\" alt=\"T\"></picture>"
+    assert brand(l, d, "auto").0 == both
+    assert brand(l, d, "dark").0 == img("d.svg") && brand(l, d, "light").0 == img("l.svg")
+    for mode in ["auto", "dark", "light"] {
+        assert brand(l, .None, mode).0 == img("l.svg") && brand(.Some(" "), d, mode) == (img("d.svg"), [])
+        assert brand(.Some(""), .None, mode) == ("T", [])
+        for bad in ["gone.svg", "tel:123", "?v=1"] {
+            assert brand(.Some(bad.clone()), d, mode) == (img("d.svg"), ["theme.logo_light is '$bad', which is not a file here or a web address"])
+            assert brand(l, .Some(bad.clone()), mode) == (img("l.svg"), ["theme.logo_dark is '$bad', which is not a file here or a web address"])
+        }
+    }
 }
 
 test "each locale sets its language, direction and links" {
@@ -134,7 +167,7 @@ test "each scope's own links and theme files are checked, and each problem is to
     config.theme.custom_css = ["https://x.test/a.css"]
     let site = render(config, [("index.md", "# A"), ("setup.md", "# S"), ("fr/index.md", "# B"), ("fr/setup.md", "# T")], ["icon.svg", "fr/icon.svg"])
     assert messages(site.plan) == [
-        "theme.logo is 'setup.md', but there is no such file",
+        "theme.logo_light is 'setup.md', which is not a file here or a web address",
         "the link 'Gone' goes to '/gone.md', which is not a page, an asset or a web address",
         "the link 'Aide' goes to '/perdu.md', which is not a page, an asset or a web address",
     ]
@@ -188,6 +221,91 @@ test "a very long section shows a window around the current page" {
     assert windows[2u64].contains("<a href=\"/s0/p159/\">160 earlier</a>") && !windows[2u64].contains(" later")
 }
 
+/// The sidebar on page `i` when the whole of it is configured.
+priv fn configured_bar(move items: Vec<bdocs.core.NavItem>, files: [(str, str)], i: u64) -> str {
+    let config = bdocs.core.SiteConfig.default()
+    config.nav.auto_sidebar = false
+    config.nav.sidebar = [bdocs.core.NavGroup { title: "", items }]
+    let site = render(config, files, [])
+    assert messages(site.plan).is_empty()
+    part(site.documents[i], "<nav class=\"bdocs-sidebar\"", "</nav>")
+}
+
+priv fn group(title: str, collapsed: bool, move items: Vec<bdocs.core.NavItem>) -> bdocs.core.NavItem {
+    .Group { group: bdocs.core.NavGroup { title: title.clone(), collapsed, items } }
+}
+
+priv fn outside(n: u64) -> bdocs.core.NavItem {
+    .Link { label: "Out $n", href: "https://x.test/$n", external: true }
+}
+
+test "a closed section leads to a page of this site, and stays open when it has none" {
+    let files = [("index.md", "# Home"), ("a.md", "# A"), ("b.md", "# B")]
+    let bar = configured_bar([
+        .Page { path: "index" }, .Page { path: "a" },
+        group("Mixed", true, [outside(1u64), .Page { path: "b" }]),
+        group("Again", true, [.Page { path: "a" }, outside(2u64)]),
+    ], files, 0u64)
+    assert bar.contains("<li class=\"bdocs-more\"><a href=\"/b/\">Mixed</a></li>")
+    // Page A is marked at its first entry, so nothing would open this section again.
+    assert bar.contains("<li class=\"bdocs-open\"><span class=\"bdocs-group\">Again</span><ul><li><a href=\"/a/\">A</a></li><li><a href=\"https://x.test/2\">Out 2</a></li></ul>")
+}
+
+test "long configured sections never hide a link to another site" {
+    let files: Vec<(str, str)> = [("index.md", "# Home")]
+    let items: Vec<bdocs.core.NavItem> = [.Page { path: "index" }]
+    for i in 0u64..200u64 {
+        files.push(("p$i.md", "Text"))
+        items.push(.Page { path: "p$i" })
+        if i == 39u64 || i == 78u64 || i == 79u64 { items.push(outside(i)) }
+    }
+    items.push(group("Links", false, [outside(1_000u64)]))
+    // Every page shows an outside link or can walk to it: follow the edges from the home page.
+    let config = bdocs.core.SiteConfig.default()
+    config.nav.auto_sidebar = false
+    config.nav.sidebar = [bdocs.core.NavGroup { title: "", items }]
+    let site = render(config, files.view_of(), [])
+    let seen = ""
+    let href = "/"
+    for _ in 0u64..12u64 {
+        for i in 0u64..files.len() {
+            if site.plan.site.pages[i].address is .Some(at) && at.href == href {
+                let bar = part(site.documents[i], "<nav class=\"bdocs-sidebar\"", "</nav>")
+                seen.push(bar)
+                if bar.contains(" later</a>") {
+                    let before = part(bar, "<nav", " later</a>")
+                    let start = std.text.rfind(before, "href=\"")? + 6u64
+                    href = before[start..std.bytes.find_byte(before, start, before.len(), '"')].clone()
+                }
+                break
+            }
+        }
+    }
+    for n in [39u64, 78u64, 79u64, 1_000u64] { assert seen.contains("https://x.test/$n\"") }
+}
+
+test "tables have checked and rewritten links and images" {
+    let src = "| a |\n|---|\n| [b](b.md) ![p](p.png) |\n"
+    let site = render(bdocs.core.SiteConfig.default(), [("a.md", src), ("b.md", "---\nslug: /c\n---\n")], ["p.png"])
+    assert site.plan.link_issues(0u64).is_empty()
+    assert site.documents[0u64].contains("<a href=\"/c/\">b</a> <img src=\"/p.png\" alt=\"p\">")
+}
+
+test "pages without clean URLs link to files, in any render order" {
+    let config = versioned()
+    config.clean_urls = false
+    let files = [("index.md", "# A"), ("g/index.md", "# G"), ("g/b.md", "[a](../index.md)"), ("fr/index.md", "# F"), ("fr/x.md", "# X")]
+    let pages = [bdocs.compiler.compile_markdown(f.0, f.1, bdocs.compiler.CompileOptions.default()) for f in files]
+    let site = render(config, files, [])
+    let out = html.Buffer.new()
+    for i in [4u64, 0u64, 3u64, 2u64, 1u64, 0u64] {
+        site.plan.render_page(i, pages[i], mut out)
+        assert out.to_str() == site.documents[i]
+    }
+    assert site.documents[2u64].contains("<a class=\"bdocs-brand\" href=\"/index.html\">") && site.documents[2u64].contains("<a href=\"/index.html\">a</a>")
+    assert site.documents[2u64].contains("<li><a href=\"/g/index.html\">G</a></li>") && site.documents[4u64].contains("href=\"/fr/index.html\">")
+}
+
 priv fn keys(config: bdocs.core.SiteConfig, home: str, other: str) -> Vec<u64> {
     let plan = render(config, [("index.md", home.clone()), ("b.md", other.clone()), ("c.md", "# C")], []).plan
     [plan.page_key(i).value for i in 0u64..3u64]
@@ -207,4 +325,46 @@ test "editing text changes one page key and editing a title changes them all" {
     assert changed(before, keys(config, "# A\n\nold", "---\nslug: x\n---\n# B")) == [true, true, true]
     config.theme.accent_light = "teal"
     assert changed(before, keys(config, "# A\n\nold", "# B")) == [true, true, true]
+}
+
+/// The key of page 0, and its finished HTML.
+priv fn page_zero(files: [(str, str)], assets: [str]) -> (u64, str) {
+    let options = bdocs.compiler.CompileOptions.default()
+    options.allow_raw_html = true
+    let pages = [bdocs.compiler.compile_markdown(f.0, f.1, options) for f in files]
+    let plan = Plan.new(bdocs.core.SiteConfig.default(), [PageSummary.from_page(p) for p in pages], assets)
+    let out = html.Buffer.new()
+    plan.render_page(0u64, pages[0u64], mut out)
+    (plan.page_key(0u64).value, out.to_str())
+}
+
+test "a page whose HTML changes always gets another key" {
+    let slug = "---\nslug: /x\n---\n"
+    let cases: Vec<(Vec<(str, str)>, Vec<str>, Vec<(str, str)>, Vec<str>)> = [
+        // Files renamed behind their slugs, so that a link now finds nothing.
+        ([("p.md", "[a](a.md)"), ("a.md", slug.clone())], [], [("p.md", "[a](a.md)"), ("c.md", slug.clone())], []),
+        // Another page becomes the home page.
+        ([("p.md", ""), ("a.md", "---\nslug: /home\ntitle: H\n---\n")], [], [("p.md", ""), ("index.md", "---\nslug: /home\ntitle: H\n---\n")], []),
+        // A hidden folder page changes its label, which only breadcrumbs show.
+        ([("h/p.md", "---\nhidden: true\n---\n"), ("h/index.md", "---\nhidden: true\nsidebar_label: One\n---\n")], [],
+            [("h/p.md", "---\nhidden: true\n---\n"), ("h/index.md", "---\nhidden: true\nsidebar_label: Two\n---\n")], []),
+        // The same HTML, but only a Markdown heading is in the outline.
+        ([("p.md", "## Intro")], [], [("p.md", "<h2 id=\"intro\">Intro</h2>")], []),
+        ([("p.md", "![x](a.png)")], ["a.png"], [("p.md", "![x](a.png)")], ["b.png"]),
+    ]
+    for (before, assets, after, new_assets) in cases {
+        let (old_key, old_html) = page_zero(before.view_of(), assets.view_of())
+        let (new_key, new_html) = page_zero(after.view_of(), new_assets.view_of())
+        assert old_html != new_html && old_key != new_key
+    }
+}
+
+test "an asset behind the same URL gets another key when it moves" {
+    // The default version's folder adds nothing to the URL, but links find the file by its path.
+    let config = versioned()
+    let page = page_at("v2/a.md", "![p](pic.png)")
+    let before = Plan.new(config, [page.clone()], ["pic.png"])
+    let after = Plan.new(config, [page.clone()], ["v2/pic.png"])
+    assert before.site.assets[0u64].address.href == after.site.assets[0u64].address.href
+    assert before.page_key(0u64) != after.page_key(0u64)
 }

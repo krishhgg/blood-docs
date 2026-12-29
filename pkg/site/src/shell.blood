@@ -4,7 +4,8 @@ namespace bdocs.site
 priv const CONTENT_ID: str = "bdocs:content"
 priv const SIDEBAR_ID: str = "bdocs:pages"
 
-priv fn put_config_links(mut out: html.Buffer, site: Site, lookup: Lookup, scope: u64, links: [bdocs.core.NavLink], mut issues: Vec<Issue>) {
+priv fn put_config_links(mut out: html.Buffer, site: Site, lookup: Lookup, scope: u64, links: [bdocs.core.NavLink], strict: bool, mut issues: Vec<Issue>) {
+    let severity: bdocs.core.Severity = if strict { .Error } else { .Warning }
     for link in links {
         match config_href(site, lookup, scope, link.href, link.external) {
             .Ok(target) => {
@@ -14,34 +15,63 @@ priv fn put_config_links(mut out: html.Buffer, site: Site, lookup: Lookup, scope
                 put(mut out, link.label)
                 out.raw_trusted("</a></li>")
             },
-            .Err(why) => report(mut issues, "the link '${link.label}' goes to '${link.href}', which $why"),
+            .Err(why) => report(mut issues, "BD_SITE_NAV_LINK", severity, "the link '${link.label}' goes to '${link.href}', which $why"),
         }
     }
 }
 
 /// Every scope has its own header and footer, so the same problem can turn up in each. Say it once.
-priv fn report(mut issues: Vec<Issue>, message: str) {
+priv fn report(mut issues: Vec<Issue>, code: str, severity: bdocs.core.Severity, message: str) {
     for issue in issues {
         if issue.diagnostic.message == message { return }
     }
-    issues.push(theme_issue(.Error, message))
+    issues.push(Issue {
+        diagnostic: bdocs.core.Diagnostic { severity, code: code.clone(), file: "", message: message.clone() },
+    })
 }
 
 /// Finds a file named in the theme settings, or reports it. A web address is allowed, and a page is not.
 priv fn theme_file(site: Site, lookup: Lookup, scope: u64, name: str, path: str, mut issues: Vec<Issue>) -> Option<str> {
     let link = bdocs.compiler.classify_and_resolve_link("index.md", path, true)
-    if link.kind is .External {
+    if is_web_address(link.target) || link.target.starts_with("//") {
         return .Some(link.target.clone())
     }
-    if link.resolved_route is .Some(route) {
+    if link.resolved_route is .Some(route) && !names_no_file(link.target) {
         let own = lookup.scoped_assets[scope].get_cloned(route.path)
         let found = if own.is_some() { own } else { lookup.find_asset(route.path) }
         if found is .Some(i) {
             return .Some("${site.assets[i].address.href}${url_suffix(path)}")
         }
     }
-    report(mut issues, "theme.$name is '$path', but there is no such file")
+    report(mut issues, "BD_SITE_THEME", .Error, "theme.$name is '$path', which is not a file here or a web address")
     .None
+}
+
+/// The logo for one color scheme, or nothing when it is not set.
+priv fn logo_file(site: Site, lookup: Lookup, scope: u64, name: str, path: Option<str>, mut issues: Vec<Issue>) -> Option<str> {
+    if non_blank(path) is .Some(file) { theme_file(site, lookup, scope, name, file, mut issues) } else { .None }
+}
+
+/// Shows the site's logo or, without one, its title. Either logo stands in for a missing other.
+priv fn put_brand(mut out: html.Buffer, config: bdocs.core.SiteConfig, site: Site, lookup: Lookup, scope: u64, mut issues: Vec<Issue>) {
+    let light = logo_file(site, lookup, scope, "logo_light", config.theme.logo_light, mut issues)
+    let dark = logo_file(site, lookup, scope, "logo_dark", config.theme.logo_dark, mut issues)
+    let (shown, other) = if config.theme.dark_mode == "dark" { (dark.clone(), light) } else { (light, dark.clone()) }
+    let .Some(src) = (if shown.is_some() { shown } else { other }) else {
+        put(mut out, config.title)
+        return
+    }
+    out.raw_trusted("<picture>")
+    if dark is .Some(dark_src) && dark_src != src && config.theme.dark_mode != "light" {
+        out.raw_trusted("<source media=\"(prefers-color-scheme: dark)\" srcset=\"")
+        put(mut out, dark_src)
+        out.raw_trusted("\">")
+    }
+    out.raw_trusted("<img src=\"")
+    put(mut out, src)
+    out.raw_trusted("\" alt=\"")
+    put(mut out, config.title)
+    out.raw_trusted("\"></picture>")
 }
 
 /// The home page of a scope, or the site root when it has none.
@@ -61,10 +91,12 @@ priv fn has_sidebar(tree: NavTree) -> bool {
 }
 
 priv fn scope_shell(
-    config: bdocs.core.SiteConfig, site: Site, lookup: Lookup, tree: NavTree, s: u64,
+    config: bdocs.core.SiteConfig, site: Site, lookup: Lookup, nav: Navigation, s: u64,
     stylesheet: OutputFile, mut issues: Vec<Issue>,
 ) -> ScopeShell {
     let scope = site.scopes[s]
+    let tree = nav.trees[s]
+    let strict = config.markdown.strict_links
     let lang = config.i18n.default_locale.clone()
     let rtl = false
     let header_links = config.nav.header_links.clone()
@@ -107,31 +139,13 @@ priv fn scope_shell(
     out.raw_trusted("</head>\n<body><a class=\"bdocs-skip\" href=\"#$CONTENT_ID\">Skip to content</a>\n<header class=\"bdocs-top\"><a class=\"bdocs-brand\" href=\"")
     put(mut out, home_href(config, site, s))
     out.raw_trusted("\">")
-    let light = config.theme.logo_light.clone() ?? config.theme.logo_dark.clone() ?? ""
-    let logo: Option<str> = if light.is_empty() { .None } else { theme_file(site, lookup, s, "logo", light, mut issues) }
-    if logo is .Some(src) {
-        out.raw_trusted("<picture>")
-        if config.theme.logo_dark is .Some(dark) && dark != light && config.theme.dark_mode != "light" {
-            if theme_file(site, lookup, s, "logo_dark", dark, mut issues) is .Some(dark_src) {
-                out.raw_trusted(if config.theme.dark_mode == "dark" { "<source srcset=\"" } else { "<source media=\"(prefers-color-scheme: dark)\" srcset=\"" })
-                put(mut out, dark_src)
-                out.raw_trusted("\">")
-            }
-        }
-        out.raw_trusted("<img src=\"")
-        put(mut out, src)
-        out.raw_trusted("\" alt=\"")
-        put(mut out, config.title)
-        out.raw_trusted("\"></picture>")
-    } else {
-        put(mut out, config.title)
-    }
+    put_brand(mut out, config, site, lookup, s, mut issues)
     out.raw_trusted("</a>")
     if config.nav.repo_url is .Some(repo) {
         header_links.push(bdocs.core.NavLink { label: "Source", href: repo.clone(), external: true })
     }
     let links = html.Buffer.new()
-    put_config_links(mut links, site, lookup, s, header_links.view_of(), mut issues)
+    put_config_links(mut links, site, lookup, s, header_links.view_of(), strict, mut issues)
     let has_menu = has_sidebar(tree)
     if !links.is_empty() {
         // On a small screen these move into the menu, unless there is no menu to hold them.
@@ -154,15 +168,17 @@ priv fn scope_shell(
     let masthead = out.to_str()
 
     if config.nav.edit_link_base is .Some(base) && !is_web_address(base) {
-        report(mut issues, "nav.edit_link_base is '$base', but it must start with https:// or http://")
+        report(mut issues, "BD_SITE_THEME", .Error, "nav.edit_link_base is '$base', but it must start with https:// or http://")
     }
     out.clear()
-    if !config.nav.footer_links.is_empty() {
+    let footer = html.Buffer.new()
+    put_config_links(mut footer, site, lookup, s, config.nav.footer_links.view_of(), strict, mut issues)
+    if !footer.is_empty() {
         out.raw_trusted("<ul>")
-        put_config_links(mut out, site, lookup, s, config.nav.footer_links.view_of(), mut issues)
+        out.raw_trusted(footer.to_str())
         out.raw_trusted("</ul>")
     }
-    ScopeShell { opening, masthead, footer: out.to_str(), sidebar: build_sidebar(tree) }
+    ScopeShell { opening, masthead, footer: out.to_str(), sidebar: build_sidebar(tree, nav.places.view_of()) }
 }
 
 priv fn put_outline(mut out: html.Buffer, entries: [bdocs.compiler.TocEntry]) {
@@ -284,9 +300,10 @@ pub fn Plan.render_page(plan: Plan, i: u64, page: bdocs.compiler.CompiledPage, m
         put_neighbour(mut out, plan.site, place.next, "next", "Next")
         out.raw_trusted("</nav>\n")
     }
-    if plan.config.nav.edit_link_base.is_some() || !shell.footer.is_empty() {
+    let edit_base: Option<str> = if plan.config.nav.edit_link_base is .Some(base) && is_web_address(base) { .Some(base.clone()) } else { .None }
+    if edit_base.is_some() || !shell.footer.is_empty() {
         out.raw_trusted("<footer class=\"bdocs-foot\">")
-        if plan.config.nav.edit_link_base is .Some(base) && is_web_address(base) {
+        if edit_base is .Some(base) {
             let bare = if base.ends_with("/") { base[0u64..base.len() - 1u64].clone() } else { base.clone() }
             out.raw_trusted("<a href=\"")
             put(mut out, "$bare${file_route(entry.source_path)}")

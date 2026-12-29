@@ -24,6 +24,9 @@ priv struct Sidebar {
     priv lists: Vec<SidebarList>,
     /// Each node's index among its siblings.
     priv slots: Vec<u64>,
+    /// Where each closed section leads: its own page, or the first page inside it. A section with
+    /// neither, such as one that only lists other websites, has none and stays open.
+    priv landings: Vec<Option<str>>,
     priv open_all: bool,
 }
 
@@ -59,30 +62,34 @@ priv fn put_entry(mut out: html.Buffer, node: NavNode, current: bool) {
     }
 }
 
-/// Where a closed section leads: its landing page, or the first page inside it.
-priv fn section_href(tree: NavTree, id: u64) -> Option<str> {
-    if tree.nodes[id].href is .Some(href) {
-        return .Some(href.clone())
-    }
-    for child in tree.nodes[id].children {
-        if section_href(tree, child) is .Some(href) {
-            return .Some(href)
-        }
-    }
-    .None
+/// Whether visitors who open this entry's page see this entry as the current one. A page that is
+/// listed twice only marks its first entry, so a closed section must not lead to the second.
+priv fn marks_page(tree: NavTree, places: [Place], id: u64) -> bool {
+    tree.nodes[id].page is .Some(page) && places[page].node == .Some(id)
 }
 
-priv fn build_sidebar(tree: NavTree) -> Sidebar {
-    let bar = Sidebar { lists: [], slots: [], open_all: tree.nodes.len() <= OPEN_ALL_LIMIT }
+priv fn build_sidebar(tree: NavTree, places: [Place]) -> Sidebar {
+    let bar = Sidebar { lists: [], slots: [], landings: [], open_all: tree.nodes.len() <= OPEN_ALL_LIMIT }
     for _ in tree.nodes {
         bar.lists.push(SidebarList { markup: "", starts: [] })
         bar.slots.push(0u64)
+        bar.landings.push(.None)
     }
     // Children always come after their parent, so going backwards finishes every list before
     // the section that contains it.
     let out = html.Buffer.new()
     for back in 0u64..tree.nodes.len() {
         let id = tree.nodes.len() - 1u64 - back
+        if marks_page(tree, places, id) {
+            bar.landings[id] = tree.nodes[id].href.clone()
+        } else {
+            for child in tree.nodes[id].children {
+                if bar.landings[child].is_some() {
+                    bar.landings[id] = bar.landings[child].clone()
+                    break
+                }
+            }
+        }
         if !tree.nodes[id].is_group {
             continue
         }
@@ -109,7 +116,7 @@ priv fn put_resting(mut out: html.Buffer, bar: Sidebar, tree: NavTree, id: u64) 
         out.raw_trusted("</li>")
         return
     }
-    let closed: Option<str> = if bar.open_all && !node.collapsed { .None } else { section_href(tree, id) }
+    let closed: Option<str> = if bar.open_all && !node.collapsed { .None } else { bar.landings[id].clone() }
     if closed is .Some(href) {
         out.raw_trusted("<li class=\"bdocs-more\"><a href=\"")
         put(mut out, href)
@@ -124,8 +131,8 @@ priv fn put_resting(mut out: html.Buffer, bar: Sidebar, tree: NavTree, id: u64) 
     out.raw_trusted("</li>")
 }
 
-priv fn put_edge(mut out: html.Buffer, tree: NavTree, id: u64, label: str) {
-    if section_href(tree, id) is .Some(href) {
+priv fn put_edge(mut out: html.Buffer, bar: Sidebar, id: u64, label: str) {
+    if bar.landings[id] is .Some(href) {
         out.raw_trusted("<li class=\"bdocs-more\"><a href=\"")
         put(mut out, href)
         out.raw_trusted("\">$label</a></li>")
@@ -144,10 +151,13 @@ priv fn put_list(mut out: html.Buffer, bar: Sidebar, tree: NavTree, id: u64, pat
         let middle = active ?? 0u64
         from = std.num.min<u64>(if middle > WINDOW / 2u64 { middle - WINDOW / 2u64 } else { 0u64 }, to - WINDOW)
         to = from + WINDOW
+        // The link past each edge opens the entry there. Show entries that cannot be opened that way.
+        while from > 0u64 && bar.landings[children[from - 1u64]].is_none() { from -= 1u64 }
+        while to < children.len() && bar.landings[children[to]].is_none() { to += 1u64 }
     }
     out.raw_trusted("<ul>")
     if from > 0u64 {
-        put_edge(mut out, tree, children[from - 1u64], "$from earlier")
+        put_edge(mut out, bar, children[from - 1u64], "$from earlier")
     }
     if active is .Some(slot) {
         let child = children[slot]
@@ -164,7 +174,7 @@ priv fn put_list(mut out: html.Buffer, bar: Sidebar, tree: NavTree, id: u64, pat
         out.raw_trusted(list.markup[list.starts[from]..list.starts[to]])
     }
     if to < children.len() {
-        put_edge(mut out, tree, children[to], "${children.len() - to} later")
+        put_edge(mut out, bar, children[to], "${children.len() - to} later")
     }
     out.raw_trusted("</ul>")
 }
