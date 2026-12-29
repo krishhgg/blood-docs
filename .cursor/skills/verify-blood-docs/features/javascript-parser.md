@@ -102,6 +102,6 @@ The driver reads frames of a mode, a byte length and the source, and answers eac
 - Offsets are UTF-8 bytes. The scripts convert them to UTF-16 to compare with Acorn. Diagnostic columns count Unicode characters from 1. U+2028 and U+2029 do not begin a new line there, as in editors, although JavaScript ends a line at them.
 - Nodes with `FLAG_TYPE_ONLY` mean nothing at run time.
 - An expression in brackets, such as `(a)`, `[a]` or `f(a)`, counts as two levels of nesting, and an arrow function with a block body as three.
-- Chains of operators, members, `else if`, `? :` and `=` make a deep tree without counting as nesting. Walk trees with a loop, not with recursion. Only `a ** b ** c` still counts each link, so it stops after about 500.
+- Chains of operators, members, `else if`, `? :` and `=` make a deep tree without counting as nesting. Walk trees with a loop, not with recursion. Only `a ** b ** c` and chained conditional types still count each link, so they stop after about 500.
 - `ID_START` and `ID_EXTRA` in `unicode.blood` hold the Unicode 18 tables of Acorn 8.19.2.
 - Sloppy scripts accept what browsers do, such as `f() = 1` and HTML comments.
