@@ -195,3 +195,25 @@ test "links follow the page published at an address, and files wherever they mov
     assert article(config, files, [], bdocs.compiler.CompileOptions.default())
         == "<p><a href=\"/\">h</a> <a href=\"/old/\">o</a> <a href=\"/old/#only-rep\">r</a> <a href=\"/new/\">f</a></p>\n"
 }
+
+test "a link that names a folder never points at a file with the folder's name" {
+    let files = [("a.md", "[p](/kit.zip) [q](/kit.zip?v=1) [s](/kit.zip/) [t](kit.zip/.) [u](kit.zip/%2e?v=1) [v](/kit.zip/x/%2E%2e)")]
+    let config = bdocs.core.SiteConfig.default()
+    assert link_report(config, files, ["kit.zip"]) == [
+        "a.md:1:37 BD_SITE_MISSING_ASSET error", "a.md:1:52 BD_SITE_MISSING_ASSET error",
+        "a.md:1:67 BD_SITE_MISSING_ASSET error", "a.md:1:88 BD_SITE_MISSING_ASSET error",
+    ]
+    let pages = [page_at(files[0u64].0, files[0u64].1)]
+    let site = plan_site(config, pages, ["kit.zip"])
+    for issue in check_links(config, site, Lookup.new(site), pages) {
+        assert issue.diagnostic.hint == .Some("'/kit.zip' is a file, so link to it without a '/' at the end")
+    }
+}
+
+test "an escaped dot names a folder like a plain one" {
+    let config = bdocs.core.SiteConfig { clean_urls: false, ..bdocs.core.SiteConfig.default() }
+    let files = [("a.md", "[x](guide/%2e) [y](guide/x/%2E%2e) [z](guide) ![i](/pic/%2e)"), ("guide.md", ""), ("guide/index.md", "")]
+    assert article(config, files, ["pic"], bdocs.compiler.CompileOptions.default())
+        == "<p><a href=\"/guide/index.html\">x</a> <a href=\"/guide/index.html\">y</a> <a href=\"/guide.html\">z</a> <img src=\"/pic/%2e\" alt=\"i\"></p>\n"
+    assert link_report(config, files, ["pic"]) == ["a.md:1:52 BD_SITE_MISSING_ASSET error"]
+}

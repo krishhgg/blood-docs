@@ -1,12 +1,18 @@
 namespace bdocs.site
 
+/// Whether the last segment of a URL path means a folder. Browsers read `%2e` as a dot here.
+priv fn is_folder_name(last: str) -> bool {
+    let dots = last.replace("%2e", ".").replace("%2E", ".")
+    dots.is_empty() || dots == "." || dots == ".."
+}
+
 /// Whether a target names no file: it is only a query or a fragment, or a folder. An asset can have
 /// the same route as the page or the folder.
 priv fn names_no_file(target: str) -> bool {
     let bytes: [u8] = target
     let end = std.bytes.find_byte2(bytes, 0u64, bytes.len(), '?', '#')
     let (_, last) = split_folder(target[0u64..end].clone().replace("\\", "/"))
-    last.is_empty() || last == "." || last == ".."
+    is_folder_name(last)
 }
 
 /// What a link in the page `from` points at. An image only ever points at an asset.
@@ -17,7 +23,7 @@ priv fn resolve_link(
         return .None
     }
     if kind == .Asset {
-        if lookup.find_asset(route) is .Some(i) {
+        if !names_no_file(target) && lookup.find_asset(route) is .Some(i) {
             return .Some(.Asset { index: i })
         }
         if is_image {
@@ -102,6 +108,9 @@ pub fn check_page_links(
             } else if found.is_none() && link.kind == .Asset {
                 code = "BD_SITE_MISSING_ASSET"
                 message = "'${link.target}' does not match any file (looked for '$route')"
+                if names_no_file(link.target) && lookup.find_asset(route).is_some() {
+                    hint = .Some("'$route' is a file, so link to it without a '/' at the end")
+                }
             } else if found.is_none() {
                 code = "BD_SITE_BROKEN_LINK"
                 message = "'${link.target}' does not match any page (looked for '$route')"

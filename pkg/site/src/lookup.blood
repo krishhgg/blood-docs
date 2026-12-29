@@ -147,19 +147,23 @@ pub fn Lookup.new(site: Site) -> Lookup {
             found.scoped[page.scope].add_route(below_prefix(address.route, site.prefixes[page.scope]), i)
         }
     }
-    // Real routes first, so that an alias never replaces one.
+    // Real routes first, then their shorter forms, then the names that only links inside a version
+    // use. Each step keeps what an earlier one added, so nothing hides a page's own address.
     for i in 0u64..site.pages.len() {
         let page = site.pages[i]
         let .Some(address) = page.address else { continue }
-        let below = below_prefix(address.route, site.prefixes[page.scope])
         found.all.add_aliases(address, address.route, i)
-        found.scoped[page.scope].add_aliases(address, below, i)
+        found.scoped[page.scope].add_aliases(address, below_prefix(address.route, site.prefixes[page.scope]), i)
+    }
+    for i in 0u64..site.pages.len() {
+        let page = site.pages[i]
+        let .Some(address) = page.address else { continue }
         // Links inside `v1/` name their neighbours as `/v1/setup`, also when that version is
         // published somewhere else and a slug chose the name.
         let folders = page.source_path.len() - page.scoped_path.len()
         let folder = if folders == 0u64 { "" } else { file_route(page.source_path[0u64..folders - 1u64].clone()) }
         if folder != site.prefixes[page.scope] {
-            let route = "$folder$below"
+            let route = "$folder${below_prefix(address.route, site.prefixes[page.scope])}"
             found.all.add_route(route, i)
             found.all.add_aliases(address, route, i)
         }
@@ -199,7 +203,7 @@ priv fn wanted_link(from: str, target: str, route: str) -> Wanted {
         return Wanted { file: .Some(file_route(from)), route: route.clone() }
     }
     let (_, last) = split_folder(path)
-    let landing = last.is_empty() || last == "." || last == ".."
+    let landing = is_folder_name(last)
     let name = bdocs.core.normalize_route_path(last)
     if file_stem(name) == name {
         return Wanted { route: route.clone(), landing }
@@ -251,7 +255,7 @@ priv fn find_listed(lookup: Lookup, site: Site, scope: u64, path: str) -> Option
 /// refused instead of sending French readers to the English page.
 priv fn find_configured(lookup: Lookup, site: Site, scope: u64, link: bdocs.compiler.LinkResolution) -> Option<Target> {
     let .Some(route) = link.resolved_route else { return .None }
-    if link.kind is .Asset && find_own_asset(lookup, scope, route.path) is .Some(i) {
+    if link.kind is .Asset && !names_no_file(link.target) && find_own_asset(lookup, scope, route.path) is .Some(i) {
         return .Some(.Asset { index: i })
     }
     let want = wanted_link("index.md", link.target, route.path)

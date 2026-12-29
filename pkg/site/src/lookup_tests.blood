@@ -280,3 +280,29 @@ test "a scope's own assets are found whatever their extension" {
     assert hrefs(nav, 3u64) == ["/fr/LICENSE", "/fr/app.toml", "/fr/logo.svg", "/NOTICE"]
     assert find_wanted(lookup, site, wanted_link("a.md", "/LICENSE/", "/LICENSE")).is_none()
 }
+
+test "a version's folder names never hide the short form of a published address" {
+    let config = versioned()
+    config.clean_urls = false
+    for swap in [false, true] {
+        let old = page_at("v1/setup.md", "")
+        let new = page_at("top.md", "---\nslug: /v1/setup\n---\n")
+        let pages = if swap { [new, old] } else { [old, new] }
+        let site = plan_site(config, pages, [])
+        assert site.issues.is_empty()
+        let lookup = Lookup.new(site)
+        let published = if swap { 0u64 } else { 1u64 }
+        assert lookup.find(site, "/v1/setup.html") == .Some(.Page { index: published })
+        assert lookup.find(site, "/v1/setup") == .Some(.Page { index: published })
+        assert lookup.find(site, "/legacy/1/setup") == .Some(.Page { index: 1u64 - published })
+    }
+}
+
+test "a sidebar link to a folder never opens a file with the folder's name" {
+    let config = configured([link("/kit.zip", true), link("/kit.zip/", false)])
+    let pages = [page_at("index.md", "")]
+    let site = plan_site(config, pages, ["kit.zip"])
+    let nav = plan_navigation(config, site, pages, Lookup.new(site))
+    assert hrefs(nav, 0u64) == ["/kit.zip"]
+    assert nav.issues.len() == 1u64
+}
