@@ -45,16 +45,24 @@ priv fn clean_build_as(root: str, dir: str) -> (bool, Vec<str>, Vec<str>) needs 
 }
 
 priv const PAGE_NAMES: [str; 8] = ["a.md", "b.md", "g/index.md", "g/one.md", "g/two.md", "h/deep/x.mdx", "readme2.markdown", "z.md"]
+/// Few names in two versions and two languages, so that most pages have a counterpart now and then.
+priv const SCOPED_NAMES: [str; 11] = [
+    "a.md", "g/index.md", "g/one.md", "v1/index.md", "v1/a.md", "v1/g.md", "v1/g/one.md", "fr/index.md", "fr/a.md", "fr/v1/a.md", "fr/v1/g/one.md",
+]
 
-priv fn random_page(mut r: std.rand.Rng) -> str {
+priv fn any_name(is_scoped: bool, mut r: std.rand.Rng) -> str {
+    if is_scoped { SCOPED_NAMES[r.below(SCOPED_NAMES.len())].clone() } else { PAGE_NAMES[r.below(PAGE_NAMES.len())].clone() }
+}
+
+priv fn random_page(is_scoped: bool, mut r: std.rand.Rng) -> str {
     let out = std.text.Builder.new()
-    let fields = ["title: Named ${r.below(3u64)}", "sidebar_label: Label ${r.below(2u64)}", "sidebar_position: ${r.below(4u64)}", "slug: /moved/${r.below(2u64)}", "draft: true", "hidden: true"]
+    let fields = ["title: Named ${r.below(3u64)}", "sidebar_label: Label ${r.below(2u64)}", "sidebar_position: ${r.below(4u64)}", "slug: /moved/${r.below(if is_scoped { 50u64 } else { 2u64 })}", "draft: true", "hidden: true"]
     out.push_str("---\ndescription: text ${r.below(3u64)}\n")
     for field in fields { if r.below(7u64) == 0u64 { out.push_str("$field\n") } }
     out.push_str("---\n\n# Page ${r.below(3u64)}\n")
     for k in 0u64..r.below(4u64) { out.push_str("\n## Part ${r.below(3u64)}\n\ntext $k ${r.below(1000u64)}\n") }
     for _ in 0u64..r.below(4u64) {
-        let target = PAGE_NAMES[r.below(PAGE_NAMES.len())]
+        let target = any_name(is_scoped, mut r)
         let anchor = ["", "", "#part-${r.below(3u64)}", "#nowhere"][r.below(4u64)]
         out.push_str("\n[link](/$target$anchor)\n")
     }
@@ -63,7 +71,9 @@ priv fn random_page(mut r: std.rand.Rng) -> str {
     out.finish()
 }
 
-priv fn random_config(mut r: std.rand.Rng) -> str {
+priv fn random_config(is_scoped: bool, mut r: std.rand.Rng) -> str {
+    // Only settings that matter here, because a build that is refused shows nothing.
+    if is_scoped { return "title = \"Site ${r.below(2u64)}\"\n\n[markdown]\nstrict_links = false\n${random_scopes(mut r)}" }
     let flag = if r.below(2u64) == 0u64 { "true" } else { "false" }
     let theme = ["", "\n[theme]\naccent_light = \"#0${r.below(3u64)}5\"\n", "\n[theme]\naccent_light = \"url(x)\"\n"][r.below(3u64)]
     let nav = ["", "\n[nav]\nrepo_url = \"https://example.test/${r.below(2u64)}\"\n", "\n[[nav.header_links]]\nlabel = \"Link ${r.below(2u64)}\"\nhref = \"/g\"\n"][r.below(3u64)]
@@ -73,24 +83,45 @@ priv fn random_config(mut r: std.rand.Rng) -> str {
     "$start${["", "line_numbers = $flag\n", "syntax_highlight = $flag\n", "math = $flag\n", "toc_max_depth = 2\n"][r.below(5u64)]}$search"
 }
 
+/// Two versions, two languages or both, with a name, address, banner or default that changes.
+priv fn random_scopes(mut r: std.rand.Rng) -> str {
+    let out = std.text.Builder.new()
+    let kind = r.below(6u64)
+    if kind != 0u64 {
+        let old = ["", "", "deprecated = true\n", "banner = \"Old ${r.below(2u64)}\"\n", "path = \"/legacy\"\n"][r.below(5u64)]
+        let default = if r.below(5u64) == 0u64 { "v1" } else { "v2" }
+        out.push_str("\n[versions]\nenabled = true\ndefault_version = \"$default\"\n\n[[versions.versions]]\nid = \"v2\"\nlabel = \"Two\"\n")
+        out.push_str("\n[[versions.versions]]\nid = \"v1\"\nlabel = \"One ${r.below(2u64)}\"\n$old")
+    }
+    if kind != 1u64 {
+        let dir = ["ltr", "rtl"][r.below(2u64)]
+        out.push_str("\n[i18n]\ndefault_locale = \"en\"\n\n[[i18n.locales]]\ncode = \"en\"\nlabel = \"English\"\n")
+        out.push_str("\n[[i18n.locales]]\ncode = \"fr\"\nlabel = \"French ${r.below(2u64)}\"\ndir = \"$dir\"\n")
+    }
+    out.finish()
+}
+
 /// One change that an author could make.
-priv fn random_edit(root: str, mut r: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn random_edit(root: str, is_scoped: bool, mut r: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError } {
     let docs = "$root/p/docs"
-    let page = "$docs/${PAGE_NAMES[r.below(PAGE_NAMES.len())]}"
+    let page = "$docs/${any_name(is_scoped, mut r)}"
     let asset = "$docs/img/${r.below(3u64)}.txt"
-    match r.below(18u64) {
+    let kind = r.below(18u64)
+    // New settings write every page, so with versions they are rare and most pages are kept.
+    if is_scoped && (kind == 10u64 || kind == 11u64 || kind == 17u64) { kind = if r.below(3u64) == 0u64 { 10u64 } else { 14u64 } }
+    match kind {
         12u64 | 13u64 => if std.sys.Fs.exists(page)? { put(page, "${(try std.sys.Fs.read_text(page)).ok() ?? ""}\nmore ${r.below(9u64)}\n")? },
-        0u64 | 1u64 | 2u64 | 3u64 | 4u64 => put(page, random_page(mut r))?,
-        5u64 => put("$docs/index.md", random_page(mut r))?,
+        0u64 | 1u64 | 2u64 | 3u64 | 4u64 => put(page, random_page(is_scoped, mut r))?,
+        5u64 => put("$docs/index.md", random_page(is_scoped, mut r))?,
         6u64 => if std.sys.Fs.exists(page)? { std.sys.Fs.remove(page)? },
         7u64 => if std.sys.Fs.exists(page)? {
-            let to = "$docs/${PAGE_NAMES[r.below(PAGE_NAMES.len())]}"
+            let to = "$docs/${any_name(is_scoped, mut r)}"
             std.sys.Fs.make_dir_all(std.path.parent(to) ?? ".")?
             std.sys.Fs.rename(page, to)?
         },
         8u64 => put(asset, "asset ${r.below(3u64)}")?,
         9u64 => if std.sys.Fs.exists(asset)? { std.sys.Fs.remove(asset)? },
-        10u64 => put("$root/p/blood-docs.toml", random_config(mut r))?,
+        10u64 => put("$root/p/blood-docs.toml", random_config(is_scoped, mut r))?,
         // The same settings under another name.
         11u64 => {
             let accent = ["#005", "url(x)"][r.below(2u64)]
@@ -152,7 +183,7 @@ priv fn copy_cache(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoEr
 /// damaged or replaced by an old one now and then. Each finished build must leave the bytes and print
 /// the problems of a clean build that has no cache. Returns how many builds succeeded and how many
 /// were refused, or what went wrong.
-priv fn try_random_edits(root: str, seed: u64, steps: u64) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn try_random_edits(root: str, is_scoped: bool, seed: u64, steps: u64) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let r = std.rand.seeded(seed)
     let built = 0u64
     let refused = 0u64
@@ -160,9 +191,10 @@ priv fn try_random_edits(root: str, seed: u64, steps: u64) -> Result<(u64, u64),
     put("$root/p/docs/index.md", "# Home\n")?
     std.sys.Fs.make_dir_all("$root/way")?
     std.sys.Fs.symlink("$root/p", "$root/way/in")?
-    put("$root/p/blood-docs.toml", "[markdown]\nstrict_links = false\n")?
+    put("$root/p/blood-docs.toml", if is_scoped { random_config(true, mut r) } else { "[markdown]\nstrict_links = false\n" })?
+    if is_scoped { for name in SCOPED_NAMES { put("$root/p/docs/$name", random_page(true, mut r))? } }
     for step in 0u64..steps {
-        for _ in 0u64..1u64 + r.below(2u64) { random_edit(root, mut r)? }
+        for _ in 0u64..1u64 + r.below(2u64) { random_edit(root, is_scoped, mut r)? }
         if r.below(12u64) == 0u64 { damage_cache(root, mut r)? }
         if r.below(12u64) == 0u64 { copy_cache(cache, "$root/old")? }
         if r.below(12u64) == 0u64 { copy_cache("$root/old", cache)? }
@@ -198,7 +230,7 @@ priv fn try_random_edits(root: str, seed: u64, steps: u64) -> Result<(u64, u64),
 
 /// Tries some seeds. `EDIT_SEEDS=FROM:COUNT` in the environment tries others instead, and
 /// `EDIT_SEEDS=SEED:1` repeats one.
-priv fn try_edit_seeds(root: str, from: u64, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn try_edit_seeds(root: str, is_scoped: bool, from: u64, count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let first = from
     let n = count
     if std.sys.Env.var("EDIT_SEEDS") is .Some(text) {
@@ -210,7 +242,7 @@ priv fn try_edit_seeds(root: str, from: u64, count: u64) needs { std.sys.Fs, std
     let built = 0u64
     let refused = 0u64
     for seed in first..first + n {
-        match try_random_edits("$root/$seed", seed, 60u64)? {
+        match try_random_edits("$root/$seed", is_scoped, seed, 60u64)? {
             .Ok((more_built, more_refused)) => {
                 built += more_built
                 refused += more_refused
@@ -224,13 +256,13 @@ priv fn try_edit_seeds(root: str, from: u64, count: u64) needs { std.sys.Fs, std
     }
     if n < 3u64 { return }
     assert built > 20u64 * n
-    assert refused >= n
+    assert is_scoped || refused >= n
 }
 
 @tag("native")
 test "after random edits, failures and kills a build equals a clean one, in memory" {
     provide { std.sys.Host } {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } { try_edit_seeds("", 1u64, 4u64)? }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } { try_edit_seeds("", false, 1u64, 4u64)? }
     }
 }
 
@@ -239,7 +271,40 @@ test "after random edits, failures and kills a build equals a clean one, on disk
     provide { std.sys.Host, Ahead, std.tasks.PoolTasks, OneWorker } {
         let temp = std.r#test.TempDir.with_prefix("site_random")?
         defer { temp.close_quiet() }
-        try_edit_seeds(std.sys.Fs.resolve(temp.path())?, 11u64, 3u64)?
+        try_edit_seeds(std.sys.Fs.resolve(temp.path())?, false, 11u64, 3u64)?
+    }
+}
+
+@tag("native")
+test "after random edits of versions and languages a build equals a clean one" {
+    provide { std.sys.Host } {
+        // With a clock that is ahead, builds trust the files of the last one and keep pages without rendering them.
+        provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } { try_edit_seeds("", true, 21u64, 4u64)? }
+    }
+}
+
+@tag("native")
+test "a page in one version writes only the pages that show it" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/blood-docs.toml", "[versions]\nenabled = true\ndefault_version = \"v2\"\n[[versions.versions]]\nid = \"v2\"\nlabel = \"2\"\n[[versions.versions]]\nid = \"v1\"\nlabel = \"1\"\n[search]\nenabled = false\n")?
+        for name in ["index", "a", "b", "c", "v1/index", "v1/b"] { put("/p/docs/$name.md", "# Page\n")? }
+        assert build_counts("", "test") == "ok 7 0 0"
+        // The new page, the two of its version, whose sidebar names it, and its counterpart. The other
+        // three and the stylesheet stay.
+        put("/p/docs/v1/a.md", "# Page\n")?
+        assert build_counts("", "test") == "ok 4 4 0"
+        // Hidden, it is in no sidebar and has no link from its counterpart. Its text is the same.
+        put("/p/docs/v1/a.md", "---\nhidden: true\n---\n# Page\n")?
+        assert build_counts("", "test") == "ok 4 4 0"
+        assert !std.sys.Fs.read_text("/dist/a/index.html")?.contains("/v1/a/")
+        // Now both are hidden and know each other. The old one led to the new one before, so it stays, and
+        // the four pages of the new version lose a sidebar entry or gain a link.
+        put("/p/docs/a.md", "---\nhidden: true\n---\n# Page\n")?
+        assert build_counts("", "test") == "ok 4 4 0"
+        assert std.sys.Fs.read_text("/dist/a/index.html")?.contains("/v1/a/") && std.sys.Fs.read_text("/dist/v1/a/index.html")?.contains("\"/a/\"")
+        std.sys.Fs.remove("/p/docs/v1/a.md")?
+        assert build_counts("", "test") == "ok 1 6 1"
+        assert !std.sys.Fs.read_text("/dist/a/index.html")?.contains("/v1/a/")
     }
 }
 

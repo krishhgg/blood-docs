@@ -35,7 +35,7 @@ What a change costs:
 
 A new search index is made from every page and gives all its files but `search.bin` new names, so all of them are written and the old ones removed. An index that is kept is not made at all.
 
-A rendered page that comes out as before is not written.
+A rendered page that comes out as before is not written. So a new page of one version writes that version's pages, whose sidebar names it, and its counterparts in other versions and languages, whose lists lead to it.
 
 ## Driving it with verify-blood-docs.sh
 
@@ -71,6 +71,18 @@ rm -r -- "$ROOT/kestrel-fresh/dist" "$ROOT/kestrel-fresh/.blood-docs"
 "$SCRIPT" drive build-site-fresh -- blood-docs build kestrel-fresh
 diff -r "$ROOT/kestrel-fresh/dist" "$ROOT/kestrel/dist"
 
+# A page of the old version is hidden, so its counterpart no longer leads to it. Pages that show neither stay.
+cp -R "$SKILL/fixtures/scoped-site" "$ROOT/scoped"
+"$SCRIPT" drive build-scoped -- blood-docs build scoped
+grep -q 'href="/kestrel/v1/quickstart/"' "$ROOT/scoped/dist/quickstart/index.html"
+sed -i.bak '1s/^/---\nhidden: true\n---\n/' "$ROOT/scoped/docs/v1/quickstart.md" && rm "$ROOT/scoped/docs/v1/quickstart.md.bak"
+"$SCRIPT" drive build-scoped-hide -- blood-docs build scoped
+test -z "$(grep 'href="/kestrel/v1/quickstart/"' "$ROOT/scoped/dist/quickstart/index.html")"
+cp -R "$ROOT/scoped" "$ROOT/scoped-fresh"
+rm -r -- "$ROOT/scoped-fresh/dist" "$ROOT/scoped-fresh/.blood-docs"
+"$SCRIPT" drive build-scoped-fresh -- blood-docs build scoped-fresh
+diff -r "$ROOT/scoped-fresh/dist" "$ROOT/scoped/dist"
+
 "$SCRIPT" drive --expect-exit 1 build-site-broken -- blood-docs build broken
 diff "$SKILL/fixtures/broken-site/expected/build.txt" "$EV/build-site-broken.stderr"
 test ! -e "$ROOT/broken/dist"
@@ -93,7 +105,7 @@ To measure a large site, run `blood-docs build DIR --timings` on it: once withou
 - The digests in the cache find damage, not forgery. Whoever can write into the cache folder can put any page into the next build, so do not take a cache from somebody you do not trust.
 - The cache belongs to one program file, by its version, size, times and file number. The system says which file is running, also on macOS, which was not tested. Where it cannot say, such as on Linux without `/proc`, there is no cache and every build does all the work.
 - The cache only holds statements about files with a digest, so it is saved once, at the end. A build that is killed learns nothing, and the next one repeats its work.
-- `blood test pkg/cli -k 'random edits'` changes text, headings, titles, addresses, order, the hidden and draft flags, tags, navigation, settings, theme and assets and turns search off and on at random, makes builds fail or kills them, damages the cache or puts an old or foreign one in its place, and compares every build with one that has no cache, byte for byte. It also writes the project folder in different ways, builds into two output folders and moves the same settings to another file. A failure prints its seed. `EDIT_SEEDS=SEED:1` in front of the command repeats it, and `EDIT_SEEDS=5000:10` tries 10 others.
+- `blood test pkg/cli -k 'random edits'` changes text, headings, titles, addresses, order, the hidden and draft flags, tags, navigation, settings, theme and assets and turns search off and on at random, makes builds fail or kills them, damages the cache or puts an old or foreign one in its place, and compares every build with one that has no cache, byte for byte. It also writes the project folder in different ways, builds into two output folders and moves the same settings to another file. A third test does the same to a site with two versions and two languages. A failure prints its seed. `EDIT_SEEDS=SEED:1` in front of the command repeats it, and `EDIT_SEEDS=5000:10` tries 10 others.
 - `blood test pkg/cli -k search` searches the written files as a browser would, compares the index of a site with that of the same site without its drafts and hidden pages, and shows for each kind of change whether the index is made again. For that it puts a size into the cache that no index has: a build that keeps the index warns with that size.
 - A build works in `dist/.blood-docs-stage`. The next build deletes from it every file with the contents that `.blood-docs-files` names for its path. During a build that list names the files of both sites. `new/` mirrors the site. In `swap/` and `old/` a file has the first 32 hex digits of the BLAKE3 digest of its path as its name. Anything else stays with a warning, and the build works in `dist/.blood-docs-stage-2`, or the next free number.
 - A file that a killed build left half written is known only while it is empty or its source is the same. If the page changed since, it stays with a warning.
