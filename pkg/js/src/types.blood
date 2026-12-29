@@ -627,12 +627,14 @@ priv fn follows_modifier(t: Token) -> bool { !t.newline && precedes_key(t) }
 priv fn precedes_key(t: Token) -> bool { is_name(t) || t.kind is .String | .Number | .BigInt | .LBracket | .PrivateName | .Star }
 
 priv fn parse_signature(mut p: Parser, kind: NodeKind, start: u64, move list: Children, flags: u16) -> u64 fails { SyntaxError } {
+    enter(mut p)?
     add_type_params(mut p, mut list)?
     let at = p.token.start
     let params = parse_signature_params(mut p)?
     check_accessor_params(p, at, params, flags)?
     add(mut p, mut list, params)
     if p.token.kind == .Colon { add(mut p, mut list, parse_annotation(mut p, true)?) }
+    p.depth -= 1u64
     finish(mut p, kind, start, list, flags)
 }
 

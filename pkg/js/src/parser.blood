@@ -344,8 +344,8 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// Bindings and regular expression patterns are not checked, so a program that declares a name
 /// twice or writes `/(/` still produces a tree. Decorators and `import.source` are refused.
 ///
-/// Nested code uses the native stack. At the default `max_depth` that takes at most about 1.5 MiB in
-/// a release build and 2.5 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
+/// Nested code uses the native stack. At the default `max_depth` that takes at most about 2.5 MiB in
+/// a release build and 3.5 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
 /// Lower the limit before parsing on a smaller stack.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
