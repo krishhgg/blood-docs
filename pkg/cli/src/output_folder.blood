@@ -215,6 +215,7 @@ pub fn Output.open(out: Folder) -> Output needs { std.sys.Fs } fails { BuildStop
         // A folder above can have become a link since the path was resolved.
         if (try std.sys.Fs.resolve(out.path)) is .Ok(real) && real != out.path {
             folder.close()
+            remove_made(made)
             fail stopped(refuse, out.shown, "a folder above this one became a link while the site was being built. Nothing was changed. Build again.")
         }
         if is_still_at(folder, out.path) { return Output { folder, shown: out.shown.clone(), path: out.path.clone(), made } }

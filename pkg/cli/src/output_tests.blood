@@ -388,6 +388,8 @@ priv fn try_kill_and_edit(is_first: bool, from: u64) needs { std.sys.Fs, std.sys
         // Only a half written file can be left, and the build says so.
         let left = [l.clone() for l in tree("/p/dist")? if l.starts_with(STAGE_NAME) && !l.ends_with("/")]
         assert left.is_empty() == said.warnings.is_empty() && left.len() <= 1u64
+        // An empty file has nothing to lose.
+        assert !left.any({ l => l.ends_with(" = ") })
         half += left.len()
         if is_done { break }
         at += 2u64
@@ -439,6 +441,107 @@ test "an edit that keeps the length and the time of a file is not lost" {
     }
 }
 
+/// Somebody saves `sub/gone/index.html` right before the build moves it, and again right after.
+priv layer SavedTwice(dist: str): std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let is_now = from.ends_with("/index.html") && is_first(count)
+        if is_now { std.sys.Fs.write_atomic("$dist/sub/gone/index.html", "first")? }
+        std.sys.Fs.rename(from, to)?
+        if is_now { std.sys.Fs.write_atomic("$dist/sub/gone/index.html", "second")? }
+    }
+    ..
+}
+
+@tag("native")
+test "a file that cannot go back stays in the stage, and the message says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            let slot = "$STAGE_NAME/old/${key_of("sub/gone/index.html")}"
+            let said = provide { SavedTwice(dist.clone()) } { build_all(["$root/p"]) }
+            assert said.result.contains("$dist/sub/gone/index.html:1:1: error: BD_BUILD_OUTPUT another version of this file is in '$slot'")
+            assert (said.state is .Mixed)
+            assert (try std.sys.Fs.read_text("$dist/$slot")).ok() == .Some("first")
+            assert (try std.sys.Fs.read_text("$dist/sub/gone/index.html")).ok() == .Some("second")
+        } })?
+    }
+}
+
+@tag("native")
+test "a new file is only used as it was written" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            let before = tree(dist)?
+            // Somebody changes the copy in the stage, or its source after it was hashed.
+            let slot = "$STAGE_NAME/swap/${key_of("a.txt")}"
+            let said = provide { Meddler(SWITCH, dist.clone(), "write $slot mine", false) } { build_all(["$root/p"]) }
+            assert said.result.contains("$dist/$slot:1:1: error: BD_BUILD_OUTPUT this file changed while") && said.warnings.contains("$slot:1:1")
+            assert (try std.sys.Fs.read_text("$dist/$slot")).ok() == .Some("mine")
+            std.sys.Fs.remove_tree("$dist/$STAGE_NAME")?
+            assert tree(dist)? == before
+            let said = provide { Meddler("/swap", "$root/p/docs", "write a.txt other", false) } { build_all(["$root/p"]) }
+            assert said.result == "$root/p/docs/a.txt:1:1: error: BD_BUILD_READ this file changed while the site was being built. Build again."
+            assert tree(dist)? == before
+        } })?
+    }
+}
+
+@tag("native")
+test "the output folder is not created behind a link that just appeared" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            std.sys.Fs.make_dir_all("$root/out")?
+            std.sys.Fs.make_dir_all("$root/victim")?
+            let result = provide { Meddler("/dist", root.clone(), "link out $root/victim", false) } { build(["$root/p", "--out", "$root/out/dist"]) }
+            assert result.contains("a folder above this one became a link")
+            assert tree("$root/victim")?.is_empty()
+        } })?
+    }
+}
+
+@tag("native")
+test "a second name in the stage and one that is not UTF-8 do not stop a build" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try {
+            small_site(root)?
+            let dist = "$root/p/dist"
+            // A build was killed after it gave a new page its second name. Deleting the first one touches the page.
+            std.sys.Fs.make_dir_all("$dist/$STAGE_NAME/new")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$dist/a.txt"), std.path.OsPath.from_str("$dist/$STAGE_NAME/new/a.txt"))?
+            let said = build_all(["$root/p"])
+            assert said.result == "ok" && said.warnings.is_empty()
+            std.sys.Fs.make_dir_all("$dist/$STAGE_NAME/new")?
+            let bytes: [u8; 1] = [255u8]
+            let name = std.bytes.Bytes.new()
+            name.push_bytes("$dist/$STAGE_NAME/new/")
+            name.push_bytes(bytes)
+            std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_owned_bytes(move name), .CreateNew, 438u32)?)?
+            let said = build_all(["$root/p"])
+            assert said.result == "ok" && said.warnings.contains("$dist/$STAGE_NAME/new:1:1: warning: BD_BUILD_LEFTOVER")
+        } })?
+    }
+}
+
+@tag("native")
+test "a folder whose file is gone already goes away, even after a kill" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        for at in 1u64..30u64 {
+            for folder in ["/p", "/clean"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
+            small_site("")?
+            std.sys.Fs.remove("/p/dist/sub/gone/index.html")?
+            let _ = provide { Faults(at, true, true) } { build(["/p"]) }
+            assert build(["/p"]) == "ok"
+            assert build(["/p", "--out", "/clean"]) == "ok"
+            assert tree("/p/dist")? == tree("/clean")?
+        }
+    }
+}
+
 /// Saves the file whose path ends in `slot` after it was read there, and before anything else looks at it.
 priv layer SavedAfterRead(slot: str): std.sys.Fs needs { std.sys.Fs } {
     let reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -460,13 +563,15 @@ priv layer SavedAfterRead(slot: str): std.sys.Fs needs { std.sys.Fs } {
 @tag("native")
 test "a file saved in the stage after it was read there stays" {
     provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
-        on_disk({ root => try {
-            small_site(root)?
-            let slot = "swap/${key_of("a.txt")}"
-            let said = provide { SavedAfterRead("/${key_of("a.txt")}") } { build_all(["$root/p"]) }
-            assert said.result == "ok" && said.warnings.contains("$STAGE_NAME/$slot:1:1: warning: BD_BUILD_LEFTOVER")
-            assert (try std.sys.Fs.read_text("$root/p/dist/$STAGE_NAME/$slot")).ok() == .Some("mine")
-        } })?
+        for (folder, name) in [("$STAGE_NAME/swap", key_of("a.txt")), (STAGE_NAME.clone(), BOTH.clone())] {
+            on_disk({ root => try {
+                small_site(root)?
+                let slot = "$folder/$name"
+                let said = provide { SavedAfterRead("/$name") } { build_all(["$root/p"]) }
+                assert said.result == "ok" && said.warnings.contains("$slot:1:1: warning: BD_BUILD_LEFTOVER")
+                assert (try std.sys.Fs.read_text("$root/p/dist/$slot")).ok() == .Some("mine")
+            } })?
+        }
     }
 }
 
