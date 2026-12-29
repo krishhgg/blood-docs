@@ -1250,13 +1250,13 @@ test "each link records where its destination starts in the HTML" {
 }
 
 test "each HTML tag that readers see as text gets one warning with its number of uses" {
-    let doc = "# T\n\na<br>b <kbd>x</kbd><br>\n\n<table>\n<tr><td>1</td></tr>\n</table>\n\n| a |\n| - |\n| x<br>y<br/> |\n\n<!-- one -->\n\n</div>\n\n<!-- two -->"
+    let doc = "# T\n\na<br>b <kbd>x</kbd> <kbd>y</kbd><br>\n\n<table>\n<tr><td>1</td></tr>\n</table>\n\n| a |\n| - |\n| x<br>y<br/> |\n\n<!-- one -->\n\n</div>\n\n<!-- two -->"
     let comp = MarkdownCompiler.new()
     for _ in 0u64..2u64 {
         let page = comp.compile_page("a.md", doc, CompileOptions.default())
         assert ["${d.line}:${d.col} ${d.message}" for d in page.diagnostics] == [
             "3:1 readers see the HTML tag '<br>' as text, because pages cannot contain HTML (4 times on this page)",
-            "3:1 readers see the HTML tag '<kbd>' as text, because pages cannot contain HTML",
+            "3:1 readers see the HTML tag '<kbd>' as text, because pages cannot contain HTML (2 times on this page)",
             "5:1 readers see the HTML tag '<table>' as text, because pages cannot contain HTML",
             "13:1 readers see an HTML comment or declaration as text, because pages cannot contain HTML (2 times on this page)",
             "15:1 readers see the HTML tag '<div>' as text, because pages cannot contain HTML",
