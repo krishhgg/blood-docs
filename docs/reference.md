@@ -169,7 +169,9 @@ sidebar = [{ title = "Old guides", items = ["guides/install"] }]
 
 With this, `docs/guides/install.md` is at `/guides/install/`, and `docs/v1/guides/install.md` is at `/old/guides/install/`.
 
-A path in a sidebar or a link means the page of the version and language that the reader is in. If that has no such page, it means the one of the default version or language. So `/` in the header of version 1 is the home page of version 1.
+A page in a sidebar means the one of the version and language that the reader is in. `nav.sidebar` leaves out the pages that are missing there. In a sidebar of its own, a missing page is an error.
+
+A link in a header, footer or sidebar means that page too, but leads to the default version or language if it is missing. So `/` in the header of version 1 is the home page of version 1.
 
 With more than one version or language, the header has a list of each. An entry leads to the same page there, which is the one with the same file path, or else to a start page. The banner links to the default version in the same way.
 

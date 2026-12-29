@@ -42,7 +42,7 @@ examples = re.findall(r"^```toml\n(.*?)^```$", reference, re.M | re.S)
 frontmatter = re.search(r"^```yaml\n(.*?)^```$", reference, re.M | re.S)[1]
 fence = re.search(r"```` (```js .*?) ````", reference)[1]
 send = f"# Send\n\n[a](install.md) [b](install) [c](/guides/install) [d](../install/)\n\n{fence}\n" + "let a = 1;\n" * 6 + "```\n"
-files = {name: "# Page\n" for name in ("index.md", "faq.md", "changes.md", "guides/install.md", "guides/limits.md", "v1/index.md", "v1/guides/install.md", "ar/index.md")}
+files = {name: "# Page\n" for name in ("index.md", "faq.md", "changes.md", "guides/install.md", "guides/limits.md", "v1/index.md", "v1/guides/install.md", "ar/index.md", "ar/guides/install.md")}
 files |= {"guides/send.md": send, "all-fields.md": f"---\n{frontmatter}---\n# Page\n", "styles/extra.css": "", "images/logo.svg": "<svg/>", "images/logo-dark.svg": "<svg/>", "images/icon.svg": "<svg/>"}
 for i, example in enumerate(examples):
     project = folder / f"example-{i}"
