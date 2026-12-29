@@ -13,6 +13,7 @@ Run `blood-docs build` in a project folder and get a finished static site: linke
 - Repairs what a killed or half undone build left behind. What it does not know in there stays, with the warning `BD_BUILD_LEFTOVER`, and the build finishes.
 - Compiles and writes only what changed since the last build, and leaves the same files and reports the same problems as a build that starts from nothing.
 - Does without its cache when that is missing, damaged, from another version or in use, and warns when it is somebody else's folder, a link, below a link to nowhere, or touches the content or the output. The cache is never a reason to fail, and files in it that are not ours stay as they are.
+- Writes a search index of the site to `assets/bdocs-search/`, without drafts and hidden pages. `enabled = false` under `[search]` leaves it out. A page or an asset that wants a path in that folder is refused. When the index takes so much of a search's download limit that some searches show only the best matches, the build says so with `BD_BUILD_SEARCH_LARGE`.
 - `--timings` prints the time spent in each stage.
 
 ## How to get to it (user POV)
@@ -21,19 +22,24 @@ Put Markdown in `docs/` and run `blood-docs build`, or `blood-docs build website
 
 What a change costs:
 
-| Change | Compiled | Links checked | Rendered |
-| --- | --- | --- | --- |
-| Text of a page | that page | that page | that page |
-| A heading's id | that page | every page | that page |
-| A title, route, sidebar field or the draft flag, or a page or asset added, renamed or deleted | that page | every page | every page |
-| A setting that is not a compile option | none | every page | every page |
-| A compile option, or a new version of `blood-docs` | every page | every page | every page |
+| Change | Compiled | Links checked | Rendered | Search index |
+| --- | --- | --- | --- | --- |
+| Text of a page | that page | that page | that page | new |
+| Text of a hidden page or a draft, or where a link leads | that page | that page | that page | kept |
+| A heading's id | that page | every page | that page | new |
+| A title, route or the draft flag, or a page added, renamed or deleted | that page | every page | every page | new |
+| A sidebar field, or an asset added, renamed or deleted | that page | every page | every page | kept |
+| A setting that is not a compile option | none | every page | every page | new if it changes an address, version or language |
+| A compile option | every page | every page | every page | new if it changes what a page says |
+| A new version of `blood-docs` | every page | every page | every page | new |
+
+A new search index is made from every page and gives all its files but `search.bin` new names, so all of them are written and the old ones removed. An index that is kept is not made at all.
 
 A rendered page that comes out as before is not written.
 
 ## Driving it with verify-blood-docs.sh
 
-After launch and doctor, run from the repository root as an unprivileged user with Python 3.8+ on Linux or macOS. The site driver writes the same site without the CLI, so the two folders must hold the same bytes.
+After launch and doctor, run from the repository root as an unprivileged user with Python 3.8+ on Linux or macOS. The site driver writes the same site without the CLI, so the two folders must hold the same bytes, except for the search index, which the driver does not make.
 
 ```sh
 (
@@ -47,19 +53,19 @@ cp -R "$SKILL/fixtures/site" "$ROOT/kestrel"
 cp -R "$SKILL/fixtures/broken-site" "$ROOT/broken"
 
 "$SCRIPT" drive build-site -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 15 files written, 0 unchanged, 0 removed.' | diff - "$EV/build-site.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 19 files written, 0 unchanged, 0 removed.' | diff - "$EV/build-site.stdout"
 test ! -s "$EV/build-site.stderr"
 "$SCRIPT" drive build-site-driver -- site-driver build "$SKILL/fixtures/site" "$EV/build-site-expected"
 mkdir -p "$EV/build-site-expected/guides/deploy/images"
 cp "$SKILL/fixtures/site/docs/guides/deploy/images/topology.svg" "$EV/build-site-expected/guides/deploy/images/"
-diff -r --exclude=.blood-docs-files "$EV/build-site-expected" "$ROOT/kestrel/dist"
+diff -r --exclude=.blood-docs-files --exclude=bdocs-search "$EV/build-site-expected" "$ROOT/kestrel/dist"
 
 "$SCRIPT" drive build-site-again -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 0 files written, 15 unchanged, 0 removed.' | diff - "$EV/build-site-again.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 0 files written, 19 unchanged, 0 removed.' | diff - "$EV/build-site-again.stdout"
 
 echo 'One more sentence.' >> "$ROOT/kestrel/docs/index.md"
 "$SCRIPT" drive build-site-edit -- blood-docs build kestrel
-echo 'Built 13 pages and 1 asset in kestrel/dist: 1 file written, 14 unchanged, 0 removed.' | diff - "$EV/build-site-edit.stdout"
+echo 'Built 13 pages and 1 asset in kestrel/dist: 5 files written, 14 unchanged, 3 removed.' | diff - "$EV/build-site-edit.stdout"
 cp -R "$ROOT/kestrel" "$ROOT/kestrel-fresh"
 rm -r -- "$ROOT/kestrel-fresh/dist" "$ROOT/kestrel-fresh/.blood-docs"
 "$SCRIPT" drive build-site-fresh -- blood-docs build kestrel-fresh
@@ -87,7 +93,8 @@ To measure a large site, run `blood-docs build DIR --timings` on it: once withou
 - The digests in the cache find damage, not forgery. Whoever can write into the cache folder can put any page into the next build, so do not take a cache from somebody you do not trust.
 - The cache belongs to one program file, by its version, size, times and file number. The system says which file is running, also on macOS, which was not tested. Where it cannot say, such as on Linux without `/proc`, there is no cache and every build does all the work.
 - The cache only holds statements about files with a digest, so it is saved once, at the end. A build that is killed learns nothing, and the next one repeats its work.
-- `blood test pkg/cli -k 'random edits'` changes text, titles, addresses, order, navigation, settings, theme and assets at random, makes builds fail or kills them, damages the cache or puts an old or foreign one in its place, and compares every build with one that has no cache, byte for byte. It also writes the project folder in different ways, builds into two output folders and moves the same settings to another file. A failure prints its seed. `EDIT_SEEDS=SEED:1` in front of the command repeats it, and `EDIT_SEEDS=5000:10` tries 10 others.
+- `blood test pkg/cli -k 'random edits'` changes text, headings, titles, addresses, order, the hidden and draft flags, tags, navigation, settings, theme and assets and turns search off and on at random, makes builds fail or kills them, damages the cache or puts an old or foreign one in its place, and compares every build with one that has no cache, byte for byte. It also writes the project folder in different ways, builds into two output folders and moves the same settings to another file. A failure prints its seed. `EDIT_SEEDS=SEED:1` in front of the command repeats it, and `EDIT_SEEDS=5000:10` tries 10 others.
+- `blood test pkg/cli -k search` searches the written files as a browser would, compares the index of a site with that of the same site without its drafts and hidden pages, and shows for each kind of change whether the index is made again. For that it puts a size into the cache that no index has: a build that keeps the index warns with that size.
 - A build works in `dist/.blood-docs-stage`. The next build deletes from it every file with the contents that `.blood-docs-files` names for its path. During a build that list names the files of both sites. `new/` mirrors the site. In `swap/` and `old/` a file has the first 32 hex digits of the BLAKE3 digest of its path as its name. Anything else stays with a warning, and the build works in `dist/.blood-docs-stage-2`, or the next free number.
 - A file that a killed build left half written is known only while it is empty or its source is the same. If the page changed since, it stays with a warning.
 - The rules are at the top of `pkg/cli/src/output_folder.blood`. `blood test pkg/cli -k 'whatever somebody'` checks them with a second person who creates, edits, replaces, links and deletes files at random steps while builds fail or are killed, with `/proc` and without. A failure prints its seed. `RULES_SEEDS=SEED:1` in front of the command repeats it, and `RULES_SEEDS=5000000:800` tries 800 others in each of the four tests, which takes about a minute.

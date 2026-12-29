@@ -362,6 +362,25 @@ test "a rare word never shares its file with a long list" {
     assert alone == 3u64
 }
 
+test "a reader of a replaced index gives no mixed answer" {
+    let old = Index.build([sample("a", "Page", "Heading", "zeppelin"), sample("b", "Other", "Heading", "quokka")])?.save()
+    let new = Index.build([sample("a", "Page", "Heading", "zeppelin again"), sample("b", "Other", "Heading", "quokka")])?.save()
+    let query = SearchQuery { text: "zeppelin" }
+    let reader = SearchReader.open(old.files[0].bytes.view_of())?
+    let .Missing { files: wanted } = reader.search(query) else { fail DamagedIndex { file: "", reason: "answered without files" } }
+    // The new site has none of these names, and its own files are refused, also under an old name.
+    for file in new.files {
+        assert !wanted.contains(file.name)
+        for name in [file.name.clone(), wanted[0].clone()] { assert (try reader.supply(name, file.bytes.view_of())) is .Err(_) }
+    }
+    // Nothing was taken in, so the reader still asks for the same files.
+    assert reader.search(query) is .Missing { files: again } && again == wanted
+    // Loading the root file again is all that it takes.
+    let next = SearchReader.open(new.files[0].bytes.view_of())?
+    let results = search_saved(new.files.view_of(), mut next, query)?
+    assert results.len() == 1u64 && results[0].page_id == "a"
+}
+
 priv fn gzip_size(file: SavedFile) -> u64 { std.compress.gzip.compress(file.bytes.view_of()).len() }
 
 /// Words that people don't spell: `hashes` and error codes, identifiers (`code`), or several `scripts`.

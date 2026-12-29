@@ -84,6 +84,8 @@ pub struct SavedPage {
     packed: PackedAt,
     /// Digest of the headings that links can name.
     anchors: bdocs.graph.Digest,
+    /// Digest of what search shows of its text, or none when no build had to know.
+    searched: bdocs.graph.Digest,
     /// The compiler's warnings and the broken links. They name the page by `path`, since the next
     /// command can start in another folder.
     problems: Vec<bdocs.core.Diagnostic>,
@@ -103,6 +105,26 @@ pub struct SavedOutput {
     seen: Seen,
 }
 
+/// The last search index that was made. That it was made from `input` stays true whether or not the build
+/// finished, and `files` tells whether the output folder has it.
+@derive(Eq, Show, bind.Pack)
+pub struct SavedSearch {
+    /// Digest of everything that search shows of the site.
+    input: bdocs.graph.Digest = bdocs.graph.Digest.none(),
+    /// Digest of the names and digests of its files.
+    files: bdocs.graph.Digest = bdocs.graph.Digest.none(),
+    size: SearchSize = SearchSize {},
+}
+
+/// What the warning about a large index says.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct SearchSize {
+    /// What browsers download of its first file.
+    first_file: u64 = 0u64,
+    words: u64 = 0u64,
+    pages: u64 = 0u64,
+}
+
 /// What must be known before anything else in the cache can be used.
 @derive(Eq, Show, bind.Pack)
 pub struct StateHead {
@@ -114,6 +136,7 @@ pub struct StateHead {
     config: bdocs.graph.Digest,
     /// Where the parts of the plan are in the pack.
     plan: Vec<PackedAt>,
+    search: SavedSearch,
     /// Where the parts of the state are in its file, after this head.
     parts: Vec<PackedAt>,
 }

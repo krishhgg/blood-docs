@@ -119,3 +119,31 @@ priv fn check_stylesheet(site: Site, path: str, mut issues: Vec<Issue>) {
         }
     }
 }
+
+/// The source and output path of every page and asset that would be written into `folder`, or in its
+/// place. Letter case doesn't tell paths apart, as for other collisions.
+pub fn Plan.outputs_in(plan: Plan, folder: str) -> Vec<(str, str)> {
+    let keys = new_path_keys()
+    let wanted = path_key(mut keys, folder)
+    let inside = "$wanted/"
+    let found: Vec<(str, str)> = []
+    for page in plan.site.pages {
+        if page.address is .Some(at) && is_taken(mut keys, at.output_path, wanted, inside) {
+            found.push((page.source_path.clone(), at.output_path.clone()))
+        }
+    }
+    for asset in plan.site.assets {
+        if is_taken(mut keys, asset.address.output_path, wanted, inside) {
+            found.push((asset.source_path.clone(), asset.address.output_path.clone()))
+        }
+    }
+    found
+}
+
+priv fn is_taken(mut keys: PathKeys, output: str, wanted: str, inside: str) -> bool {
+    // The key of an ASCII path is as long as the path.
+    let is_below = output.len() > wanted.len() && output.byte(wanted.len()) == '/'
+    if output.is_ascii() && output.len() != wanted.len() && !is_below { return false }
+    let key = path_key(mut keys, output)
+    key == wanted || key.starts_with(inside)
+}

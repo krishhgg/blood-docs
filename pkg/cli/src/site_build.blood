@@ -3,7 +3,6 @@ namespace bdocs.cli
 /// Wall time of each stage in nanoseconds. Finding files includes reading the last plan, which happens
 /// at the same time. Reading and compiling share one pass, which is split by the time its workers
 /// spent on each half.
-@derive(Copy)
 priv struct Timings {
     cache: u64 = 0u64,
     find: u64 = 0u64,
@@ -12,6 +11,7 @@ priv struct Timings {
     plan: u64 = 0u64,
     links: u64 = 0u64,
     render: u64 = 0u64,
+    search: u64 = 0u64,
     write: u64 = 0u64,
 }
 
@@ -52,6 +52,8 @@ priv struct Page {
     packed: PackedAt,
     /// Digest of the headings that links can name.
     anchors: bdocs.graph.Digest,
+    /// Digest of what search shows of its text, or none when it is not known yet.
+    searched: bdocs.graph.Digest,
     /// What to print about its text and links, under its path in the content folder. How the command
     /// names that folder can change with every build.
     problems: Vec<bdocs.core.Diagnostic>,
@@ -144,7 +146,7 @@ priv fn compile_part(
                 packed = PackedAt { start, len: bytes.len(), digest: bdocs.graph.Digest.from_bytes(bytes) }
             }
             let anchors = pack_digest(summary.heading_ids)
-            part.done.push(Compiled { at: i, page: Page { source, packed, anchors, problems: [], is_new: true, compiled: .None }, compiled: page, summary })
+            part.done.push(Compiled { at: i, page: Page { source, packed, anchors, searched: bdocs.graph.Digest.none(), problems: [], is_new: true, compiled: .None }, compiled: page, summary })
             if box.bytes.len() >= COPY_BYTES { box.send(cache, mut part.done) }
             part.compile_ns += std.sys.Clock.now() - t1
         }
@@ -163,6 +165,7 @@ priv struct Site {
     plan: bdocs.site.Plan,
     /// Where the plan is saved, if the last build made it.
     saved_plan: Vec<PackedAt>,
+    search: SavedSearch,
     graph: bdocs.graph.Graph,
     /// Pages whose links have not been checked against this site.
     unchecked: Vec<u64>,
@@ -363,7 +366,7 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
         } else if old_at[i] is .Some(k) {
             let was = last.pages[k]
             pages.push(Page {
-                source: seen[i] ?? was.source, packed: was.packed, anchors: was.anchors, problems: was.problems.clone(), is_new: false, compiled: .None,
+                source: seen[i] ?? was.source, packed: was.packed, anchors: was.anchors, searched: was.searched, problems: was.problems.clone(), is_new: false, compiled: .None,
             })
         }
     }
@@ -415,7 +418,8 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
     graph.set_site(bdocs.graph.Digest { bytes: plan.shared })
     let unchecked = if has_same_plan && same_headings { fresh } else { Vec.from_fn<u64>(files.len()) { i => i } }
     times.plan += std.sys.Clock.now() - t0
-    Site { content, pages, compiled, assets, plan, saved_plan, graph, unchecked }
+    let search = if state is .Some(saved) { saved.head.search.clone() } else { SavedSearch {} }
+    Site { content, pages, compiled, assets, plan, saved_plan, search, graph, unchecked }
 }
 
 /// Puts the changed pages into the plan. `false` when that is not enough and the site needs a new
@@ -714,9 +718,12 @@ priv fn write_site(project: Project, output: Output, mut site: Site, cache: Opti
     if is_bad { fail bad_cache() }
     if !wrong.is_empty() { fail BuildStopped { problems: wrong } }
     // Every page is rendered and nothing is written yet. Files made from the whole site join `files` here.
+    add_search(project, output, mut site, cache, old, workers, mut files, mut problems)?
+    let t1 = std.sys.Clock.now()
+    times.search = t1 - t0
     let result = publish_site(output, move old, saved, move files, workers, mut problems)?
     site.graph.commit(work)
-    times.write = std.sys.Clock.now() - t0
+    times.write = std.sys.Clock.now() - t1
     result
 }
 
@@ -735,7 +742,8 @@ priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec
         let page = site.pages[i]
         used = std.u64.saturating_add(used, page.packed.len)
         pages.push(SavedPage {
-            path: site.content.pages[i].path.clone(), source: page.source, packed: page.packed, anchors: page.anchors, problems: page.problems.clone(),
+            path: site.content.pages[i].path.clone(), source: page.source, packed: page.packed, anchors: page.anchors, searched: page.searched,
+            problems: page.problems.clone(),
         })
     }
     let assets = [SavedAsset { path: site.content.assets[i].path.clone(), source: site.assets[i] } for i in 0u64..site.assets.len()]
@@ -743,7 +751,7 @@ priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec
     let head = StateHead {
         // Without a name, the next build starts a new pack and the state it saves removes this one.
         tool: if std.u64.saturating_sub(pack_len, SPARE_BYTES) / 2u64 > used { "" } else { tool.clone() },
-        pack: cache.number, pack_len, config: pack_digest(project.config), plan: site.saved_plan.clone(), parts: [],
+        pack: cache.number, pack_len, config: pack_digest(project.config), plan: site.saved_plan.clone(), search: site.search.clone(), parts: [],
     }
     let parts: Vec<StatePart> = [.Graph(site.graph.snapshot()), .Pages(pages), .Files { outputs, assets }]
     let saved = try cache.save(move head, parts)
@@ -777,6 +785,7 @@ priv fn update_site(project: Project, output: Output, tool: str, cache: Option<C
     let t0 = std.sys.Clock.now()
     let found = check_site(project, mut site, cache, workers)?
     check_names(planned_files(project, site.plan), mut found)
+    check_search_folder(project, site.plan, mut found)
     times.links = std.sys.Clock.now() - t0
 
     let before = problems.len()
@@ -880,7 +889,7 @@ priv fn format_timings(times: Timings) -> str {
     let out = std.text.Builder.new()
     let rows: Vec<(str, u64)> = [
         ("cache", times.cache), ("find", times.find), ("read", times.read), ("compile", times.compile), ("plan", times.plan),
-        ("check links", times.links), ("render", times.render), ("write", times.write),
+        ("check links", times.links), ("render", times.render), ("search", times.search), ("write", times.write),
     ]
     for (name, ns) in rows {
         let tenths = (ns + 50_000u64) / 100_000u64
