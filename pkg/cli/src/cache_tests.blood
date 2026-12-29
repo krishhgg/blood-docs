@@ -379,7 +379,7 @@ priv fn count_opens(name: str) -> [u64; 4] needs { std.sys.Fs, std.sys.Clock, st
     for k in 0u64..4u64 {
         if k == 3u64 { put("/p/docs/index.md", "# Home\n\nmore text\n")? }
         let count = std.sync.Shared.new_mutex<u64>(0u64)
-        provide { CountOpens(name.clone(), count) } { assert build_counts("", "test").starts_with("ok") }
+        provide { CountOpens(name, count) } { assert build_counts("", "test").starts_with("ok") }
         opens[k] = std.sync.Shared.with_mutex<u64, u64>(count, { mut n => n })
         count.release_mutex()
     }
