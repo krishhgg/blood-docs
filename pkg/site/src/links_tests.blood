@@ -319,6 +319,8 @@ test "a relative link that ends in a slash stays in its version and language whe
         // From the folder in another scope, and last from the address.
         ("fr/intro.md", "../basics/", ["basics.md"], "/basics/"), ("v1/intro.md", "../basics/", ["basics.md"], "/basics/"),
         ("a/moved.md", "../basics/", ["fr/deep/basics.md", "basics.md"], "/basics/"), ("a/moved.md", "../basics/", ["fr/deep/basics.md"], "/fr/deep/basics/"),
+        // `legacy/1` is an ordinary folder of the default version, at the address of `v1/`.
+        ("v1/intro.md", "../basics/", ["legacy/1/basics.md", "basics.md"], "/basics/"), ("v1/intro.md", "../basics/", ["legacy/1/basics.md"], "/legacy/1/basics/"),
         ("fr/intro.md", "../basics/", ["guide/basics.md"], "-"),
         // A link that names a file means that file.
         ("fr/intro.md", "../basics.md", ["fr/basics.md", "basics.md"], "/basics/"),
