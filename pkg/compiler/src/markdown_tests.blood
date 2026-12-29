@@ -1272,3 +1272,36 @@ test "each HTML tag that readers see as text gets one warning with its number of
     let long = comp.compile_page("a.md", "<${"x".repeat(5000u64)}>", CompileOptions.default())
     assert long.diagnostics.len() == 1u64 && long.diagnostics[0u64].message.len() < 200u64
 }
+
+test "an HTML warning keeps its place under every output and diagnostic limit and on a reused compiler" {
+    let doc = "<b>one</b> [x](javascript:a) <i>two</i>\n\n## H <u>x</u> <b>y</b>\n\n<div>\n\n[y](javascript:b) <b>z</b><i>z</i>\n\n<hr>\n\n## Last <s>w</s>\n"
+    let unsafe = "rejected unsafe URL scheme in Markdown link"
+    // What each warning is about and how often a whole page counts it, in the order of first use.
+    let wanted: Vec<(str, u64)> = [("'<b>'", 3u64), (unsafe.clone(), 1u64), ("'<i>'", 2u64), ("'<u>'", 1u64), ("'<div>'", 1u64), (unsafe, 1u64), ("'<hr>'", 1u64), ("'<s>'", 1u64)]
+    let full = compile_markdown("a.md", doc, CompileOptions.default()).html.len()
+    let worker = MarkdownCompiler.new()
+    let cut = 0u64
+    for max_diagnostics in 0u64..10u64 {
+        for max_output_bytes in 0u64..full + 1u64 {
+            let options = CompileOptions { limits: CompileLimits { max_diagnostics, max_output_bytes } }
+            let page = worker.compile_page("a.md", doc, options)
+            assert page == compile_markdown("a.md", doc, options)
+            let n = page.diagnostics.len()
+            let failed = page.has_errors()
+            assert failed == (max_output_bytes < full) && n <= std.num.max<u64>(max_diagnostics, 1u64)
+            if failed {
+                cut += 1u64
+                assert page.diagnostics[n - 1u64].code == "BD_CMP_OUTPUT_TOO_LARGE"
+            }
+            let warnings = if failed { n - 1u64 } else { n }
+            assert failed || warnings == std.num.min<u64>(max_diagnostics, wanted.len())
+            for k in 0u64..warnings {
+                let (what, uses) = wanted[k]
+                let message = page.diagnostics[k].message
+                assert page.diagnostics[k].severity == .Warning && message.contains(what)
+                if !failed { assert message.contains(" times on this page)") == (uses > 1u64) && (uses < 2u64 || message.contains("($uses times")) }
+            }
+        }
+    }
+    assert cut == full * 10u64
+}
