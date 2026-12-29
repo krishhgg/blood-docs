@@ -172,6 +172,11 @@ test "a diagnostic pays for its text once and costs almost nothing when it is on
     assert st.errors == 10_001 && st.pending.len() == 1
     assert (std.perf.heap_bytes() - start) / 10_000 < 200
     assert (after_items - st.output_left) / 10_000 >= 32
+    // A message that is too expensive ends the load instead.
+    let poor = state_new(Limits { max_output_bytes: 1_000 })
+    let _ = add_file(mut poor, "$folder/a.json", .Some("{}"), .Some(.Json))
+    report_error(mut poor, ROOT, "X", "kept", [])
+    assert poor.stopped && [p.code.clone() for p in poor.pending] == ["BD_OAS_LIMIT"]
     // The budget holds for messages as for everything else.
     let bad = ""
     for i in 0..100 { bad.push("\"A$i\":{\"type\":1},") }
