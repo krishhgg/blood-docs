@@ -31,6 +31,8 @@ test "CompileLimits and CompileOptions defaults match specification" {
     assert !options.allow_raw_html
     assert options.math_enabled
     assert options.mermaid_enabled
+    assert !options.syntax_highlight
+    assert !options.line_numbers
     assert options.toc_min_depth == 2u64
     assert options.toc_max_depth == 4u64
     assert options.limits == limits
@@ -51,6 +53,8 @@ test "CompileOptions.fingerprint is deterministic and sensitive to every option 
         CompileOptions { allow_raw_html: true, ..CompileOptions.default() },
         CompileOptions { math_enabled: false, ..CompileOptions.default() },
         CompileOptions { mermaid_enabled: false, ..CompileOptions.default() },
+        CompileOptions { syntax_highlight: true, ..CompileOptions.default() },
+        CompileOptions { line_numbers: true, ..CompileOptions.default() },
         CompileOptions { toc_min_depth: 1u64, ..CompileOptions.default() },
         CompileOptions { toc_max_depth: 6u64, ..CompileOptions.default() },
         CompileOptions { compiler_version: "0.2.0", ..CompileOptions.default() },
@@ -97,7 +101,20 @@ test "CompileOptions.fingerprint is deterministic and sensitive to every option 
         assert h != base_hash
         assert seen.insert(h)
     }
-    assert seen.len() == 17u64
+    assert seen.len() == 19u64
+}
+
+test "CompileOptions.from_markdown_config carries each matching setting and the dialect" {
+    let base = bdocs.core.MarkdownConfig.default()
+    let on = CompileOptions.from_markdown_config(base, .Mdx)
+    assert on.dialect == .Mdx && on.syntax_highlight && !on.line_numbers
+    assert !on.math_enabled && !on.mermaid_enabled
+    assert on.limits == CompileLimits.default() && !on.allow_raw_html
+
+    let off = CompileOptions.from_markdown_config(bdocs.core.MarkdownConfig {
+        math: true, mermaid: true, syntax_highlight: false, line_numbers: true, toc_min_depth: 1u64, toc_max_depth: 6u64,
+    }, .Markdown)
+    assert off == CompileOptions { line_numbers: true, toc_min_depth: 1u64, toc_max_depth: 6u64 }
 }
 
 test "CompiledPage owns structured IR with separate requires_js and ScriptPolicy" {

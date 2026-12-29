@@ -1,0 +1,76 @@
+namespace bdocs.openapi
+
+priv fn problem(text: str) -> Option<RefProblem> { (try parse_ref(text)).err() }
+
+test "references split into a file and decoded pointer tokens" {
+    assert parse_ref("#/a~1b/c~0d/~01")? == RefParts { file: "", tokens: ["a/b", "c~d", "~1"] }
+    assert parse_ref("x%20y.yaml#/paths/~1u~1%7Bid%7D")? == RefParts { file: "x y.yaml", tokens: ["paths", "/u/{id}"] }
+    assert parse_ref("common.json")? == RefParts { file: "common.json", tokens: [] }
+    assert parse_ref("common.json#")? == RefParts { file: "common.json", tokens: [] }
+    assert parse_ref("#/")? == RefParts { file: "", tokens: [""] }
+}
+
+test "references that cannot be used are classified" {
+    assert problem("https://example.com/a.json#/b") == .Some(.Remote)
+    assert problem("//example.com/a.json") == .Some(.Remote)
+    assert problem("file:///etc/passwd") == .Some(.Remote)
+    assert problem("#Pet") == .Some(.Anchor)
+    for bad in ["#/a~2", "#/a~", "#/%zz", "a%2", "/etc/passwd", "%2Fetc/passwd", "C%3A/Windows/win.ini", "a\\b.yaml", "a%5Cb.yaml", "a%00b.yaml", "a%3Fx=1", "%2F%2Fhost/a", "#/%FF", "#/%ED%A0%80", "a.yaml?x=1", " https://example.com/a", "#/a ", "#/a#b"] {
+        assert problem(bad) is .Some(.Invalid(_))
+    }
+}
+
+test "paths stay under the first file's directory" {
+    for (root, from, file, path) in [
+        ("api/root.yaml", "api/root.yaml", "parts/pet.yaml", "api/parts/pet.yaml"),
+        ("api/root.yaml", "api/parts/pet.yaml", "../common.yaml", "api/common.yaml"),
+        ("root.yaml", "root.yaml", "./a.yaml", "a.yaml"),
+        ("root.yaml", "root.yaml", "..a.yaml", "..a.yaml"),
+        ("../api/root.yaml", "../api/root.yaml", "x/../b.yaml", "../api/b.yaml"),
+        ("../root.yaml", "../root.yaml", "b.yaml", "../b.yaml"),
+        ("/srv/api/root.yaml", "/srv/api/root.yaml", "b.yaml", "/srv/api/b.yaml"),
+        ("/root.yaml", "/root.yaml", "../b.yaml", "/b.yaml"),
+    ] {
+        assert resolve_path(root, from, file) == .Some(path.clone())
+    }
+    for (root, file) in [
+        ("root.yaml", "../secret.yaml"),
+        ("root.yaml", "/etc/passwd"),
+        ("api/root.yaml", "../secret.yaml"),
+        ("api/root.yaml", "../api-secret/x.yaml"),
+        ("../api/root.yaml", "../b.yaml"),
+        ("../root.yaml", "../secret.yaml"),
+        ("../root.yaml", "../../secret.yaml"),
+        ("/srv/docs/api/root.yaml", "../../../../etc/passwd"),
+        // The directory itself is not a file.
+        ("root.yaml", "."),
+        ("root.yaml", "sub/.."),
+        ("api/root.yaml", "."),
+        ("/root.yaml", "."),
+        ("api/root.yaml", ""),
+        ("api/root.yaml", "sub/"),
+        ("api/root.yaml", "sub/."),
+        ("api/root.yaml", "sub/a/.."),
+        // A drive that only starts the path once it is normalized.
+        ("root.yaml", "./C:/Windows/win.ini"),
+        ("root.yaml", "a/../C:/Windows/win.ini"),
+        ("./root.yaml", ".//C:/Windows/win.ini"),
+    ] {
+        assert resolve_path(root, root, file) == .None
+    }
+    assert resolve_path("root.yaml", "sub/a.yaml", "../C:/Windows/win.ini") == .None
+    assert resolve_path("api/root.yaml", "api/sub/a.yaml", ".") == .None
+    // On Windows the first file itself can be on a drive.
+    assert resolve_path("C:/api/root.yaml", "C:/api/root.yaml", "b.yaml") == .Some("C:/api/b.yaml")
+    assert resolve_path("C:/api/root.yaml", "C:/api/root.yaml", "../b.yaml") == .None
+}
+
+test "the format comes from the name, then from the first character" {
+    for (path, text, format) in [
+        ("a.json", "a: 1", Format.Json), ("a.YAML", "{a: 1}", .Yaml), ("a.Yml", "[1]", .Yaml),
+        ("spec", " {\"a\": 1}", .Json), ("spec", "\u{FEFF}[1]", .Json), ("spec", "a: 1", .Yaml),
+        ("spec", "\r\n\t[1]", .Json), ("spec", "", .Yaml), ("spec", "\u{FEFF} ", .Yaml),
+    ] {
+        assert format_of(path, text) == format
+    }
+}
