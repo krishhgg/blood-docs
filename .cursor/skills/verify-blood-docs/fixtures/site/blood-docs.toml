@@ -3,6 +3,7 @@ description = "A small, durable message queue."
 base_path = "/kestrel"
 
 [nav]
+edit_link_base = "https://git.example.test/kestrel/edit/main/docs"
 repo_url = "https://git.example.test/kestrel"
 
 [[nav.header_links]]
@@ -12,4 +13,13 @@ href = "/guides"
 [[nav.header_links]]
 label = "Changelog"
 href = "https://git.example.test/kestrel/releases"
+external = true
+
+[[nav.footer_links]]
+label = "Error codes"
+href = "/errors"
+
+[[nav.footer_links]]
+label = "Report a problem"
+href = "https://git.example.test/kestrel/issues"
 external = true

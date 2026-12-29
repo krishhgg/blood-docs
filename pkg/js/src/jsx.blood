@@ -146,7 +146,7 @@ priv fn parse_jsx_attributes(mut p: Parser) -> u64 fails { SyntaxError } {
             add(mut p, mut list, finish(mut p, .JsxSpread, start, parts, 0u16))
             continue
         }
-        add(mut p, mut parts, parse_jsx_word(mut p, true)?)
+        add(mut p, mut parts, parse_jsx_scoped(mut p)?)
         if p.token.kind == .Eq {
             advance_tag(mut p)?
             let value = match p.token.kind {
@@ -166,29 +166,34 @@ priv fn parse_jsx_attributes(mut p: Parser) -> u64 fails { SyntaxError } {
     finish(mut p, .JsxAttributes, from, list, 0u16)
 }
 
-/// One name, or `space:name` when `namespaced` allows it.
-priv fn parse_jsx_word(mut p: Parser, namespaced: bool) -> u64 fails { SyntaxError } {
+priv fn parse_jsx_word(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
     if p.token.kind != .Ident { fail expected(p, "a name") }
     advance_tag(mut p)?
-    let first = finish(mut p, .JsxName, start, Children {}, 0u16)
-    if !namespaced || p.token.kind != .Colon { return first }
+    finish(mut p, .JsxName, start, Children {}, 0u16)
+}
+
+/// `name` or `space:name`.
+priv fn parse_jsx_scoped(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    let first = parse_jsx_word(mut p)?
+    if p.token.kind != .Colon { return first }
     advance_tag(mut p)?
     let list = Children {}
     add(mut p, mut list, first)
-    add(mut p, mut list, parse_jsx_word(mut p, false)?)
+    add(mut p, mut list, parse_jsx_word(mut p)?)
     finish(mut p, .JsxNamespacedName, start, list, 0u16)
 }
 
 /// `div`, `svg:path` or `Menu.Item`.
 priv fn parse_jsx_name(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
-    let id = parse_jsx_word(mut p, true)?
+    let id = parse_jsx_scoped(mut p)?
     while p.token.kind == .Dot && p.nodes[id].kind != .JsxNamespacedName {
         advance_tag(mut p)?
         let list = Children {}
         add(mut p, mut list, id)
-        add(mut p, mut list, parse_jsx_word(mut p, false)?)
+        add(mut p, mut list, parse_jsx_word(mut p)?)
         id = finish(mut p, .JsxMember, start, list, 0u16)
     }
     id

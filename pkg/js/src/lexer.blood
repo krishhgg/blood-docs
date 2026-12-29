@@ -273,15 +273,22 @@ priv fn decode_name(raw: [u8]) -> str {
 }
 
 /// The text a string literal spells, given what stands between its quotes. A lone surrogate, which
-/// UTF-8 cannot hold, becomes a private-use mark and its hex digits.
+/// UTF-8 cannot hold, becomes `LONE` and its number. `LONE` itself gets a `-`, so no two values mix.
 priv fn string_value(raw: [u8]) -> str {
-    if !is_escaped(raw) { return std.text.from_utf8_lossy(raw) }
+    if !is_escaped(raw) { return std.text.from_utf8_lossy(raw).replace(LONE, "$LONE-") }
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let i = 0u64
     while i < raw.len() {
-        if raw[i] != '\\' { out.push_byte(raw[i]); i += 1u64; continue }
+        if raw[i] != '\\' {
+            out.push_byte(raw[i])
+            i += 1u64
+            if raw[i - 1u64] == 0xBFu8 && out.view_of().ends_with(LONE) { out.push_str("-") }
+            continue
+        }
         let (value, end) = escape_value(raw, i)
         if value >= 0xD800u32 && value < 0xDC00u32 {
+            // A backslash before a line break spells nothing, so the other half may follow it.
+            while byte_at(raw, end) == '\\' && break_len(raw, end + 1u64) > 0u64 { end = escape_end(raw, end).0 }
             let (low, low_end) = unicode_escape(raw, end)
             if low >= 0xDC00u32 && low < 0xE000u32 {
                 value = 0x10000u32 + ((value - 0xD800u32) << 10u32) + (low - 0xDC00u32)
@@ -289,7 +296,9 @@ priv fn string_value(raw: [u8]) -> str {
             }
         }
         if value >= 0xD800u32 && value < 0xE000u32 {
-            out.push_str("\u{10FFFF}$value")
+            out.push_str("$LONE$value")
+        } else if value == 0x10FFFFu32 {
+            out.push_str("$LONE-")
         } else if value != NO_VALUE {
             let _ = out.push_scalar(value)
         }
@@ -297,6 +306,8 @@ priv fn string_value(raw: [u8]) -> str {
     }
     out.into_str_lossy()
 }
+
+priv const LONE: str = "\u{10FFFF}"
 
 /// `escape_value` of a backslash before a line break, which spells nothing.
 priv const NO_VALUE: u32 = 0xFFFFFFFFu32

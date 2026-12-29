@@ -153,6 +153,13 @@ test "accessors and constructors take no type parameters, setters no return type
     }
 }
 
+test "`await` and `yield` need parentheses before `as`" {
+    let script = ParseOptions { module: false, typescript: true }
+    assert show_options("await as a", script) == "1:7 Unexpected `as`"
+    assert show_options("yield satisfies a", script) == "1:7 Unexpected `satisfies`"
+    assert show_options("(await) as a", script) == "(Program (ExpressionStatement (As (Paren await) (TypeRef a))))"
+}
+
 test "types are only read when asked" {
     assert show("a as b") == "1:3 Unexpected `as`"
     assert show("(a: b) => c") == "1:3 Expected `,` or `)`"

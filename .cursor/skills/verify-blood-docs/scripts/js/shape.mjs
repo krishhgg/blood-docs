@@ -90,7 +90,7 @@ export function shape(program, src) {
       case 'ForOfStatement':
         return make(n, 'ForOf', [loopHead(n.left), go(n.right), go(n.body)], n.await ? F.await : 0);
       case 'WhileStatement': return make(n, 'While', [go(n.test), go(n.body)]);
-      case 'DoWhileStatement': return make(n, 'DoWhile', [go(n.body), go(n.test)]);
+      case 'DoWhileStatement': return statement(n, 'DoWhile', [go(n.body), go(n.test)]);
       case 'WithStatement': return make(n, 'With', [go(n.object), go(n.body)]);
       case 'ReturnStatement': return statement(n, 'Return', [at(n.argument)]);
       case 'ThrowStatement': return statement(n, 'Throw', [go(n.argument)]);
@@ -186,6 +186,11 @@ export function difference(ours, theirs, path = '') {
     return `${here}: got ${ours[3]}..${ours[4]}, expected ${theirs[3]}..${theirs[4]}`;
   }
   // Acorn does not tell `with {}` apart from no attributes.
+  let end = ours[3];
+  for (const child of ours[5]) {
+    if (child[3] < end || child[4] > ours[4]) return `${here}: ${child[0]} ${child[3]}..${child[4]} lies outside ${ours[3]}..${ours[4]} or its place`;
+    end = child[4];
+  }
   const children = ours[5].filter(c => !(c[0] === 'Attributes' && c[5].length === 0));
   if (children.length !== theirs[5].length) return `${here}: got ${children.length} children, expected ${theirs[5].length}`;
   for (let i = 0; i < children.length; i++) {

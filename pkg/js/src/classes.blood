@@ -21,7 +21,6 @@ priv fn parse_class(mut p: Parser, named: bool, is_default: bool) -> u64 fails {
     let derived = eat_word(mut p, .Extends)?
     if derived {
         let base = parse_postfix(mut p)?
-        if p.nodes[base].kind == .Arrow { fail syntax_error(node_start(p, base), "Unexpected arrow function") }
         refuse_object_error(p)?
         add(mut p, mut list, base)
     } else {
@@ -56,7 +55,7 @@ priv fn parse_class_body(mut p: Parser, derived: bool) -> u64 fails { SyntaxErro
         }
     }
     for member in members {
-        p.private_names.push(PrivateName { name: member.name.clone(), at: start, end: p.token.end })
+        p.private_names.push(PrivateName { name: member.name.clone(), at: start, end: p.token.start })
     }
     check_private_members(p, move members)?
     advance(mut p)?

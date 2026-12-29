@@ -1,5 +1,5 @@
 // Compares bdocs.js with Acorn on random programs. Prints the seed of every mismatch. V8,
-// or Babel for JSX, settles programs that only one of them accepts. Where it sides
+// or Babel for JSX and `using`, settles programs that only one of them accepts. Where it sides
 // with bdocs.js, `acornAlone` counts them.
 // Every tree is then damaged once, to prove that the comparison notices.
 // Usage: node fuzz.mjs <driver> [first seed] [seeds]
@@ -20,10 +20,10 @@ const babel = require('@babel/parser');
 const withJsx = acorn.Parser.extend(require('acorn-jsx')());
 const [binary, first = '1', seeds = '20000'] = process.argv.slice(2);
 
-// V8 cannot read JSX, so Babel judges that.
+// This V8 cannot read JSX or `using`, so Babel judges those.
 function secondOpinion({ mode, src }) {
   try {
-    if (mode === 'mx') return !!babel.parse(src, { sourceType: 'module', plugins: ['jsx'] });
+    if (mode === 'mx' || /\busing\b/.test(src)) return !!babel.parse(src, { sourceType: mode === 's' ? 'script' : 'module', plugins: mode === 'mx' ? ['jsx'] : [] });
     return !!(mode === 'm' ? new vm.SourceTextModule(src) : new vm.Script(src));
   } catch {
     return false;

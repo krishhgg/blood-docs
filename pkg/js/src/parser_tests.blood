@@ -205,6 +205,47 @@ test "input over a limit gives one diagnostic and no tree" {
     }
 }
 
+test "every pair of nested constructs stops at the limit" {
+    // Each step leaves off where another expression can begin.
+    let steps = [
+        "(", "[", "[...", "({ a: ", "({ [", "({ a() { ", "({ get a() { ", "({ a = ", "({ ...", "a => ", "a => { ", "async a => ", "(a = ",
+        "async (a = ", "(function () { ", "(function (a = ", "(function ({ a = ", "(function ([a = ", "(function ({ [", "function* a(b = ",
+        "a(", "a[", "a?.[", "new a(", "`$${", "a`$${", "a ? ", "a ? b : ", "- (", "++a[", "a ** (", "a = ", "a ||= ", "import(",
+    ]
+    for a in steps {
+        for b in steps {
+            assert parse("a.js", "$a$b".repeat(600u64), ParseOptions {}).diagnostics[0u64].code == "BD_JS_LIMIT"
+        }
+    }
+}
+
+test "methods in patterns stop at the limit" {
+    // A method is no pattern, but that only shows once it has been read.
+    for (open, step) in [
+        ("({", "a({"), ("(", "{ a("), ("function f(", "{ a("), ("(function (", "[{ a("), ("({ set a(", "{ get b("), ("a = async function* (", "...{ async *a("),
+    ] {
+        for count in [600u64, 100000u64] {
+            assert parse("a.js", "$open${step.repeat(count)}", ParseOptions {}).diagnostics[0u64].code == "BD_JS_LIMIT"
+        }
+    }
+}
+
+test "children lie inside their parents" {
+    for src in [
+        "function* a() { yield\n  1; yield /* b */ ; [yield /* c */ ] }", "function /* a */ () {}", "([, , a, , ]) => { return /* b */ }", "async /* a */ b => 1",
+    ] {
+        let tree = parse("a.js", "($src)", ParseOptions {}).tree
+        assert tree.len() > 5u64
+        for id in 1u64..tree.len() {
+            let child = tree.first_child(id)
+            while child != 0u64 {
+                assert tree.node(child).start >= tree.node(id).start && tree.node(child).end <= tree.node(id).end
+                child = tree.next_sibling(child)
+            }
+        }
+    }
+}
+
 test "long chains are not nesting" {
     for link in [" + a", ".a", "(a)", ", a", "?.a", ";a", " || a"] {
         assert parse("a.js", "a${link.repeat(20000u64)}", ParseOptions {}).diagnostics.is_empty()

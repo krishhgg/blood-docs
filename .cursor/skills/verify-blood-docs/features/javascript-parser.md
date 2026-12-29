@@ -48,6 +48,7 @@ repeat() { head -c "$2" /dev/zero | tr '\0' "$1"; }
   frame tm 'a ? (b) : c => d'
   frame tm 'a as const | b'
   frame m "$(repeat '(' 600)1$(repeat ')' 600)"
+  frame m "({$(yes 'a({' | head -n 5000 | tr -d '\n')"
 } > "$SCRATCH/js-small.txt"
 { printf 'm 4194305\n'; repeat ' ' 4194305; printf '\n'; } > "$SCRATCH/js-large.txt"
 
@@ -62,6 +63,7 @@ diff - "$EV/js-parse.stdout" <<'EXPECTED'
 11;NodeKind.Ident,TokenKind.None,0,0,1,0,3;NodeKind.Ident,TokenKind.None,0,5,6,0,0;NodeKind.Paren,TokenKind.None,0,4,7,2,8;NodeKind.Ident,TokenKind.None,0,10,11,0,0;NodeKind.Params,TokenKind.None,0,10,11,4,7;NodeKind.Absent,TokenKind.None,0,10,10,0,5;NodeKind.Ident,TokenKind.None,0,15,16,0,0;NodeKind.Arrow,TokenKind.None,0,10,16,6,0;NodeKind.Conditional,TokenKind.None,0,0,16,1,0;NodeKind.ExpressionStatement,TokenKind.None,2048,0,16,9,0;NodeKind.Program,TokenKind.None,0,0,16,10,0
 !BD_JS_SYNTAX 1:12 Put parentheses around the `as const` expression before this operator
 !BD_JS_LIMIT 1:256 Code is nested too deeply
+!BD_JS_LIMIT 1:1525 Code is nested too deeply
 !BD_JS_LIMIT 1:1 Input exceeds the byte limit
 EXPECTED
 
@@ -75,22 +77,26 @@ git -C "$SCRATCH/test262" checkout -q FETCH_HEAD
 export NODE_MODULES="$SCRATCH/npm/node_modules"
 "$SCRIPT" drive js-test262 -- node "$SKILL/scripts/js/test262.mjs" "$SCRATCH/bin/js-driver" "$SCRATCH/test262" "$EV/js-test262.json"
 "$SCRIPT" drive js-fuzz -- node "$SKILL/scripts/js/fuzz.mjs" "$SCRATCH/bin/js-driver" 1 40000
+"$SCRIPT" drive js-recursion -- node "$SKILL/scripts/js/recursion.mjs" "$PWD/pkg/js/src"
+"$SCRIPT" drive js-nesting -- node "$SKILL/scripts/js/nesting.mjs" "$SCRATCH/bin/js-driver"
 "$SCRIPT" drive js-hostile -- node "$SKILL/scripts/js/hostile.mjs" "$SCRATCH/bin/js-driver"
 )
 ```
 
 The driver reads frames of a mode, a byte length and the source, and answers each with one line: the nodes as `kind,operator,flags,start,end,first child,next sibling`, or `!` and the error.
 
-- `js-parse` checks ten answers word for word. The first line is the tree of `π = b * c`, whose ranges count UTF-8 bytes. The next two show that the token after `)` decides between parameters and a group. `await` is a name in a script but not in a module, and the error is on line 2. The next three use TypeScript: type arguments of a call, a colon that belongs to the condition rather than to a return type, and a union type that looks like an operator, which is refused. The last two exceed the nesting and size limits.
-- `js-test262` compares each verdict with what the test expects and each tree with Acorn's: node kinds, operators, flags, ranges and order. `wronglyRejected`, `wronglyAccepted` and `differentTree` must be 0. `outOfScope` counts the rows of the table above.
-- `js-fuzz` parses random programs and broken versions of them. One program in four is short and holds one awkward construct, such as an escaped key or a function inside a parameter default, so that no other error hides it. A failure prints its seed. `node fuzz.mjs <driver> <seed> 1` repeats it. A third of the programs use JSX. V8, or Babel for JSX, decides when only Acorn disagrees, and `acornAlone` counts those programs. Every tree is also damaged once to prove that the comparison notices, so `damageMissed` must be 0.
+- `js-parse` checks eleven answers word for word. The first line is the tree of `π = b * c`, whose ranges count UTF-8 bytes. The next two show that the token after `)` decides between parameters and a group. `await` is a name in a script but not in a module, and the error is on line 2. The next three use TypeScript: type arguments of a call, a colon that belongs to the condition rather than to a return type, and a union type that looks like an operator, which is refused. The last three exceed the nesting and size limits. One of them nests methods inside parameters.
+- `js-test262` compares each verdict with what the test expects and each tree with Acorn's: node kinds, operators, flags, ranges and order. Children must also lie inside their parents, one after another. `wronglyRejected`, `wronglyAccepted` and `differentTree` must be 0. `outOfScope` counts the rows of the table above.
+- `js-fuzz` parses random programs and broken versions of them. One program in four is short and holds one awkward construct, such as an escaped key or a function inside a parameter default, so that no other error hides it. A failure prints its seed. `node fuzz.mjs <driver> <seed> 1` repeats it. A third of the programs use JSX. V8 decides when only Acorn disagrees, or Babel for JSX and `using`, which this V8 does not know, and `acornAlone` counts those programs. Every tree is also damaged once to prove that the comparison notices, so `damageMissed` must be 0.
+- `js-recursion` reads the parser's source and lists every way in which its functions call each other in a circle without counting a level of nesting. There must be none, because such a circle lets input overflow the stack.
+- `js-nesting` nests every construct inside every place that can hold it, and random mixes of them, 3,000 deep on the main thread and on worker tasks. Every input must give `BD_JS_LIMIT`.
 - `js-hostile` nests 64 constructs up to 100,000 deep, on the main thread and on worker tasks, and doubles 47 long inputs. A crash, or a doubling that takes over three times as long, fails.
 
 ## Gotchas
 
 - JSX text and attribute strings keep their entities, such as `&lt;`, undecoded.
 - The driver is built in a temporary copy of the workspace with one extra package. Nothing in the repository depends on it.
-- Offsets are UTF-8 bytes. The scripts convert them to UTF-16 to compare with Acorn. Diagnostic columns count Unicode characters from 1.
+- Offsets are UTF-8 bytes. The scripts convert them to UTF-16 to compare with Acorn. Diagnostic columns count Unicode characters from 1. U+2028 and U+2029 do not begin a new line there, as in editors, although JavaScript ends a line at them.
 - Nodes with `FLAG_TYPE_ONLY` mean nothing at run time.
 - One pair of parentheses counts as two levels of nesting.
 - A long operator or member chain makes a deep tree without counting as nesting. Walk trees with a loop, not with recursion.

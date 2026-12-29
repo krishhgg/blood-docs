@@ -180,7 +180,7 @@ priv fn parse_type(mut p: Parser) -> u64 fails { SyntaxError } {
 priv fn parse_conditional_type(mut p: Parser) -> u64 fails { SyntaxError } {
     enter(mut p)?
     let start = p.token.start
-    let id = if at_function_type(mut p)? { parse_function_type(mut p)? } else { parse_type_list(mut p, .Pipe)? }
+    let id = if at_function_type(mut p)? { parse_function_type(mut p)? } else { parse_type_list(mut p)? }
     if !p.no_conditional && !p.token.newline && at_word(p, .Extends) {
         advance(mut p)?
         let list = Children {}
@@ -220,20 +220,30 @@ priv fn parse_return_type(mut p: Parser) -> u64 fails { SyntaxError } {
     finish(mut p, .TypePredicate, start, list, 0u16)
 }
 
-/// `A | B` for `.Pipe`, whose members are `A & B` lists.
-priv fn parse_type_list(mut p: Parser, op: TokenKind) -> u64 fails { SyntaxError } {
+/// `A | B`, whose members are `A & B` lists.
+priv fn parse_type_list(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
-    let leading = eat(mut p, op)?
-    let list = Children {}
+    let leading = eat(mut p, .Pipe)?
+    let union = Children {}
     loop {
-        if list.count > 0u64 || leading {
-            if at_function_type(mut p)? { fail syntax_error(p.token.start, "Wrap this function type in parentheses") }
+        if union.count > 0u64 || leading { refuse_function_type(mut p)? }
+        let first = p.token.start
+        let ampersand = eat(mut p, .Amp)?
+        let parts = Children {}
+        loop {
+            if parts.count > 0u64 || ampersand { refuse_function_type(mut p)? }
+            add(mut p, mut parts, parse_type_operator(mut p)?)
+            if !eat(mut p, .Amp)? { break }
         }
-        add(mut p, mut list, if op == .Pipe { parse_type_list(mut p, .Amp)? } else { parse_type_operator(mut p)? })
-        if !eat(mut p, op)? { break }
+        add(mut p, mut union, if parts.count == 1u64 && !ampersand { parts.first } else { finish(mut p, .IntersectionType, first, parts, 0u16) })
+        if !eat(mut p, .Pipe)? { break }
     }
-    if list.count == 1u64 && !leading { return list.first }
-    finish(mut p, if op == .Pipe { .UnionType } else { .IntersectionType }, start, list, 0u16)
+    if union.count == 1u64 && !leading { return union.first }
+    finish(mut p, .UnionType, start, union, 0u16)
+}
+
+priv fn refuse_function_type(mut p: Parser) fails { SyntaxError } {
+    if at_function_type(mut p)? { fail syntax_error(p.token.start, "Wrap this function type in parentheses") }
 }
 
 /// `keyof T`, `unique T`, `readonly T` and `infer T`, then array and indexed types.
@@ -306,11 +316,11 @@ priv fn parse_simple_type(mut p: Parser) -> u64 fails { SyntaxError } {
     let t = p.token
     let list = Children {}
     match t.kind {
-        .String | .Number | .BigInt => return parse_literal(mut p, match t.kind { .String => .String, .Number => .Number, _ => .BigInt })?,
+        .String | .Number | .BigInt => return parse_literal(mut p)?,
         .Minus => {
             advance(mut p)?
             if !(p.token.kind is .Number | .BigInt) { fail expected(p, "a number") }
-            add(mut p, mut list, parse_literal(mut p, if p.token.kind == .Number { .Number } else { .BigInt })?)
+            add(mut p, mut list, parse_literal(mut p)?)
             return finish_op(mut p, .Unary, .Minus, t.start, list, 0u16)
         },
         .Backtick => return parse_template_type(mut p)?,
@@ -385,7 +395,7 @@ priv fn parse_import_type(mut p: Parser) -> u64 fails { SyntaxError } {
     expect(mut p, .LParen, "(")?
     if p.token.kind != .String { fail expected(p, "a module name in quotes") }
     let list = Children {}
-    add(mut p, mut list, parse_literal(mut p, .String)?)
+    add(mut p, mut list, parse_literal(mut p)?)
     if eat(mut p, .Comma)? && p.token.kind != .RParen {
         if p.token.kind != .LBrace { fail expected(p, "`{`") }
         let before = p.pending

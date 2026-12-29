@@ -149,7 +149,7 @@ priv fn at_using(p: Parser, in_for: bool) -> TokenKind fails { SyntaxError } {
     }
     if name.newline || name.kind != .Ident { return .None }
     // `for (using of xs)` loops over `xs`, but `for (using of = x;;)` declares `of`.
-    if in_for && kind == .Using && name.word == .Of && scan_after(p, name.end)?.kind != .Eq { return .None }
+    if in_for && kind == .Using && name.word == .Of && !name.escaped && scan_after(p, name.end)?.kind != .Eq { return .None }
     kind
 }
 
@@ -158,10 +158,7 @@ priv fn parse_declarators(mut p: Parser, in_for: bool) -> u64 fails { SyntaxErro
     let start = p.token.start
     let using = at_using(p, in_for)?
     let op: TokenKind = if using != .None { using } else if at_word(p, .Var) { .Var } else if at_word(p, .Const) { .Const } else { .Let }
-    if op == .AwaitUsing {
-        if p.pending.await_at == NO_POS { p.pending.await_at = start }
-        advance(mut p)?
-    }
+    if op == .AwaitUsing { advance(mut p)? }
     advance(mut p)?
     let list = Children {}
     loop {
@@ -240,8 +237,8 @@ priv fn parse_do_while(mut p: Parser) -> u64 fails { SyntaxError } {
     if !eat_word(mut p, .While)? { fail expected(p, "`while`") }
     add(mut p, mut list, parse_condition(mut p)?)
     // A semicolon is always optional here, even on the same line.
-    let _ = eat(mut p, .Semicolon)?
-    finish(mut p, .DoWhile, start, list, 0u16)
+    let flags = if eat(mut p, .Semicolon)? { 0u16 } else { FLAG_NO_SEMICOLON }
+    finish(mut p, .DoWhile, start, list, flags)
 }
 
 priv fn parse_for(mut p: Parser) -> u64 fails { SyntaxError } {
@@ -249,7 +246,6 @@ priv fn parse_for(mut p: Parser) -> u64 fails { SyntaxError } {
     advance(mut p)?
     let await_at = p.token.start
     let is_await = p.ctx.await_expression && eat_word(mut p, .Await)?
-    if is_await && p.pending.await_at == NO_POS { p.pending.await_at = await_at }
     expect(mut p, .LParen, "(")?
     let list = Children {}
     let first = p.token

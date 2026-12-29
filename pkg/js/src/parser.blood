@@ -174,7 +174,8 @@ priv fn end_statement(mut p: Parser) -> u16 fails { SyntaxError } {
 
 const TOO_DEEP: str = "Code is nested too deeply"
 
-/// Every recursive production passes through here, which is what bounds the native stack.
+/// Counts one level of nesting. Every cycle of calls passes through here, which is what bounds the
+/// native stack.
 priv fn enter(mut p: Parser) fails { SyntaxError } {
     p.depth += 1u64
     if p.depth > p.max_depth {
@@ -298,28 +299,25 @@ priv fn check_target_name(p: Parser, id: u64, lexical: bool) fails { SyntaxError
     if refused { fail syntax_error(node_start(p, id), "This name cannot be bound or assigned here") }
 }
 
-/// Visits the names a pattern binds. Patterns nest no deeper than the parser allowed.
-priv fn collect_names(p: Parser, id: u64, mut names: Vec<NameEntry>) {
-    match p.nodes[id].kind {
-        .Ident => names.push(NameEntry { name: decode_name(node_text(p, id)), at: node_start(p, id) }),
-        .AssignPattern | .Rest | .Typed => collect_names(p, first_child(p, id), mut names),
-        .Property => {
-            let key = first_child(p, id)
-            let value = next_sibling(p, key)
-            collect_names(p, if value == 0u64 { key } else { value }, mut names)
-        },
-        .ArrayPattern | .ObjectPattern | .Params => {
-            let child = first_child(p, id)
-            while child != 0u64 {
-                collect_names(p, child, mut names)
-                child = next_sibling(p, child)
-            }
-        },
-        _ => {},
+/// Adds the names a pattern binds, in order.
+priv fn collect_names(p: Parser, pattern: u64, mut names: Vec<NameEntry>) {
+    // `true` goes on with the next sibling.
+    let todo: Vec<(u64, bool)> = [(pattern, false)]
+    while (try todo.pop()) is .Ok((id, siblings)) {
+        if siblings && next_sibling(p, id) != 0u64 { todo.push((next_sibling(p, id), true)) }
+        let child = first_child(p, id)
+        match p.nodes[id].kind {
+            .Ident => names.push(NameEntry { name: decode_name(node_text(p, id)), at: node_start(p, id) }),
+            .AssignPattern | .Rest | .Typed => todo.push((child, false)),
+            .Property => todo.push((if next_sibling(p, child) == 0u64 { child } else { next_sibling(p, child) }, false)),
+            .ArrayPattern | .ObjectPattern | .Params => if child != 0u64 { todo.push((child, true)) },
+            _ => {},
+        }
     }
 }
 
-/// 1-based line and scalar column. A leading byte order mark takes no column.
+/// 1-based line and scalar column, as editors count them: U+2028 and U+2029 do not begin a line. A
+/// leading byte order mark takes no column.
 priv fn line_col(src: [u8], at: u64) -> (u64, u64) {
     let line = 1u64
     let col = 1u64
@@ -344,7 +342,7 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// Parses a JavaScript module or script. `path` only labels the diagnostics.
 ///
 /// Bindings and regular expression patterns are not checked, so a program that declares a name
-/// twice or writes `/(/` still produces a tree.
+/// twice or writes `/(/` still produces a tree. Decorators and `import.source` are refused.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
     // Node IDs have 32 bits, and no byte leads to more than four nodes.
