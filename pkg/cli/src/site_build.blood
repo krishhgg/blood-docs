@@ -3,7 +3,6 @@ namespace bdocs.cli
 /// Wall time of each stage in nanoseconds. Finding files includes reading the last plan, which happens
 /// at the same time. Reading and compiling share one pass, which is split by the time its workers
 /// spent on each half.
-@derive(Copy)
 priv struct Timings {
     cache: u64 = 0u64,
     find: u64 = 0u64,
@@ -419,7 +418,7 @@ priv fn load_site(project: Project, move start: Start, cache: Option<Cache>, sta
     graph.set_site(bdocs.graph.Digest { bytes: plan.shared })
     let unchecked = if has_same_plan && same_headings { fresh } else { Vec.from_fn<u64>(files.len()) { i => i } }
     times.plan += std.sys.Clock.now() - t0
-    let search = if state is .Some(saved) { saved.head.search } else { SavedSearch {} }
+    let search = if state is .Some(saved) { saved.head.search.clone() } else { SavedSearch {} }
     Site { content, pages, compiled, assets, plan, saved_plan, search, graph, unchecked }
 }
 
@@ -752,7 +751,7 @@ priv fn save_site(project: Project, tool: str, mut site: Site, move outputs: Vec
     let head = StateHead {
         // Without a name, the next build starts a new pack and the state it saves removes this one.
         tool: if std.u64.saturating_sub(pack_len, SPARE_BYTES) / 2u64 > used { "" } else { tool.clone() },
-        pack: cache.number, pack_len, config: pack_digest(project.config), plan: site.saved_plan.clone(), search: site.search, parts: [],
+        pack: cache.number, pack_len, config: pack_digest(project.config), plan: site.saved_plan.clone(), search: site.search.clone(), parts: [],
     }
     let parts: Vec<StatePart> = [.Graph(site.graph.snapshot()), .Pages(pages), .Files { outputs, assets }]
     let saved = try cache.save(move head, parts)

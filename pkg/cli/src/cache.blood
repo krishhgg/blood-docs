@@ -107,7 +107,7 @@ pub struct SavedOutput {
 
 /// The last search index that was made. That it was made from `input` stays true whether or not the build
 /// finished, and `files` tells whether the output folder has it.
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Eq, Show, bind.Pack)
 pub struct SavedSearch {
     /// Digest of everything that search shows of the site.
     input: bdocs.graph.Digest = bdocs.graph.Digest.none(),

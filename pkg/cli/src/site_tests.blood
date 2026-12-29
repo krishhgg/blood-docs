@@ -84,7 +84,7 @@ priv fn tree(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError 
                 left.push(path)
             } else {
                 let bytes = (try std.sys.Fs.read(std.path.join(dir, path))).ok() ?? ['?']
-                let text = (try std.text.from_utf8(bytes.clone())).ok() ?? "$bytes"
+                let text = (try std.text.from_utf8(bytes)).ok() ?? "$bytes"
                 all.push("$path = $text")
             }
         }
