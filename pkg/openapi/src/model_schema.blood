@@ -1,0 +1,140 @@
+/// Schemas and the small objects every layer shares.
+namespace bdocs.openapi
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct SchemaId { pub index: u32 }
+
+/// A field kept as JSON: an `x-` extension, or a keyword this model does not interpret.
+@derive(Eq, Show)
+pub struct Extra {
+    pub name: str,
+    pub json: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpecVersion { V30, V31 }
+
+@derive(Eq, Show)
+pub struct Info {
+    pub title: str = "",
+    pub summary: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub terms_of_service: Option<str> = .None,
+    pub contact: Option<Contact> = .None,
+    pub license: Option<License> = .None,
+    pub version: str = "",
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct Contact {
+    pub name: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct License {
+    pub name: str = "",
+    pub identifier: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct ExternalDocs {
+    pub url: str = "",
+    pub description: Option<str> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct NamedSchema { pub name: str, pub schema: SchemaId }
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum SchemaType { Null, Boolean, Integer, Number, String, Array, Object }
+
+/// A JSON Schema. OpenAPI 3.0 forms are rewritten to 3.1: `nullable` adds `Null` to `types`, a
+/// boolean `exclusiveMinimum` moves the bound, and `example` joins `examples_json`.
+@derive(Eq, Show)
+pub struct Schema {
+    /// Its key under `components/schemas`, `$defs` or `definitions`.
+    pub name: Option<str> = .None,
+    /// Set for the 3.1 schemas `true` and `false`.
+    pub always: Option<bool> = .None,
+    /// The target of a 3.1 `$ref` that has other keywords beside it. Both apply. A `$ref` on its
+    /// own is replaced by its target's ID.
+    pub reference: Option<SchemaId> = .None,
+    /// The `$ref` text when its target could not be used.
+    pub unresolved: Option<str> = .None,
+    /// Empty allows every type.
+    pub types: Vec<SchemaType> = [],
+    pub format: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub default_json: Option<str> = .None,
+    pub const_json: Option<str> = .None,
+    pub enum_json: Vec<str> = [],
+    pub examples_json: Vec<str> = [],
+    pub deprecated: bool = false,
+    pub read_only: bool = false,
+    pub write_only: bool = false,
+    pub properties: Vec<Property> = [],
+    /// As written, including names with no entry in `properties`.
+    pub required: Vec<str> = [],
+    pub additional_properties: AdditionalProperties = .Unspecified,
+    pub items: Option<SchemaId> = .None,
+    pub prefix_items: Vec<SchemaId> = [],
+    pub all_of: Vec<SchemaId> = [],
+    pub any_of: Vec<SchemaId> = [],
+    pub one_of: Vec<SchemaId> = [],
+    pub not_schema: Option<SchemaId> = .None,
+    pub discriminator: Option<Discriminator> = .None,
+    pub bounds: Bounds = Bounds {},
+    pub content_media_type: Option<str> = .None,
+    pub content_encoding: Option<str> = .None,
+    pub external_docs: Option<ExternalDocs> = .None,
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct Property {
+    pub name: str,
+    pub schema: SchemaId,
+    pub required: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdditionalProperties { Unspecified, Allowed, Forbidden, Schema(SchemaId) }
+
+/// Value limits. Numbers keep their source spelling, so none lose precision.
+@derive(Eq, Show)
+pub struct Bounds {
+    pub minimum: Option<str> = .None,
+    pub maximum: Option<str> = .None,
+    pub exclusive_minimum: Option<str> = .None,
+    pub exclusive_maximum: Option<str> = .None,
+    pub multiple_of: Option<str> = .None,
+    pub min_length: Option<u64> = .None,
+    pub max_length: Option<u64> = .None,
+    pub pattern: Option<str> = .None,
+    pub min_items: Option<u64> = .None,
+    pub max_items: Option<u64> = .None,
+    pub unique_items: bool = false,
+    pub min_properties: Option<u64> = .None,
+    pub max_properties: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct Discriminator {
+    pub property: str,
+    pub mapping: Vec<DiscriminatorMapping> = [],
+    pub extras: Vec<Extra> = [],
+}
+
+@derive(Eq, Show)
+pub struct DiscriminatorMapping {
+    pub value: str,
+    pub schema: SchemaId,
+}

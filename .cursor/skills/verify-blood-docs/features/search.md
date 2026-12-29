@@ -84,5 +84,6 @@ Compare with the limits: 150 ms to build with four workers, 5 ms p95 to update o
 - `--quiet` prints only misses. Drop it to see every ranking.
 - The frontmatter keys `version`, `locale`, `hidden` and `draft` set a fixture page's scope and visibility. The folder name doesn't.
 - `page_id` must be unique across versions and locales. When a build holds two pages with one id, the last wins.
+- A single letter counts as a minor word, so `C API` finds the pages about `API` first and `C` only adds to their score. This keeps the `d` of `d'accès` harmless.
 - Generated pages measure speed and size. They can't show ranking quality, so judge that with real text.
 - `bench --save` adds to the folder it is given. Use a new folder, or old files count toward the total size.
