@@ -1,6 +1,6 @@
 # Dependency Graph
 
-`bdocs.graph` tells a build which pages to compile, which outputs to write, reuse or delete after files change. A build that reuses outputs must leave the same files as a clean build. The `blood-docs` CLI uses only its digests so far, and builds every page each time.
+`bdocs.graph` tells a build which pages to compile, which outputs to write, reuse or delete after files change. A build that reuses outputs must leave the same files as a clean build. The `blood-docs` CLI uses it for every build of a folder.
 
 ## Sub-features
 
@@ -21,7 +21,7 @@ Add `bdocs.graph` as a dependency. It has `caps: []` and never opens a file. One
 1. Create a `Graph` with a `BuildEnv`, or load one with `Graph.restore`.
 2. Report changed files with `set_page`, `set_shared` and `remove`. Reporting an unchanged file does nothing, so a full scan is fine.
 3. Compile the pages from `plan_compile`, and pass each result to `record` with the plan's `revision`.
-4. Call `plan_render`. If it fails with `NeedsCompile`, go back to step 3. That happens when a file changed during the build, and can happen after `Graph.restore`.
+4. If you plan the site yourself, pass a digest of what pages show about each other to `set_site`. A change to it renders every page and compiles none. Call `plan_render`. If it fails with `NeedsCompile`, go back to step 3. That happens when a file changed during the build, and can happen after `Graph.restore`.
 5. Save a snapshot. Then apply `delete` and write `render`. If `navigation_changed` is set, write any file that shows the whole navigation, such as a sitemap.
 6. Call `commit` with that latest plan once everything is on disk, and save a snapshot again.
 
@@ -36,7 +36,7 @@ From a `CompiledPage`, fill `PageFacts` like this:
 | `has_errors`, `is_cacheable` | the methods with those names |
 | `nav_extra` | a digest of other fields that navigation shows, such as `sidebar_label` and `badge` |
 
-`Graph.snapshot` returns plain data. Its documentation describes how to encode it. With the two saves above, a crash cannot leave a stale file: until `commit`, every output being written or deleted counts as unknown.
+`Graph.snapshot` returns plain data. Its documentation describes how to encode it. With the two saves above, a crash cannot leave a stale file: until `commit`, every output being written or deleted counts as unknown. The CLI saves once, after `commit`, because it also keeps a digest of each output and only reuses a file that still has it.
 
 ## Driving it with verify-blood-docs.sh
 

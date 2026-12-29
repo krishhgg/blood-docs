@@ -36,6 +36,14 @@ def tree(folder):
     return found
 
 
+def clean(project):
+    """What a build of the same content leaves when it has no cache and no old site."""
+    shutil.rmtree("clean", ignore_errors=True)
+    shutil.copytree(f"{project}/docs", "clean/docs")
+    build(0, "clean")
+    return tree("clean/dist")
+
+
 # No configuration, the current folder, and ordinary permissions.
 put("a/docs/index.md", "# Home\n\n[Next](next.md) ![x](x.svg)\n")
 put("a/docs/next.md", "# Next\n")
@@ -123,6 +131,60 @@ assert "another build" in build(1, "a")
 os.close(fd)
 build(0, "a")
 
+# Only what changed is written, and broken links are reported again although no page is compiled.
+cache = "a/.blood-docs/cache"
+site = tree("a/dist")
+assert " 0 files written, 4 unchanged, 0 removed" in build(0, "a")
+put("a/docs/next.md", "# Changed\n\nMore.\n")
+assert " 1 files written, 3 unchanged, 0 removed" in build(0, "a")
+assert tree("a/dist") == clean("a")
+put("a/docs/next.md", "# Changed\n\n## Gone\n")
+put("a/docs/index.md", "# Home\n\n[Next](next.md#gone) ![x](x.svg)\n")
+build(0, "a")
+put("a/docs/next.md", "# Changed\n")
+broken = build(1, "a")
+assert broken.startswith("a/docs/index.md:3:8: error: BD_SITE_BROKEN_ANCHOR ")
+assert build(1, "a") == broken
+put("a/docs/next.md", "# Changed\n\n## Gone\n")
+
+# A cache that is old, damaged, or from another program never changes the result.
+build(0, "a")
+shutil.copytree(cache, "old-cache")
+site = tree("a/dist")
+for case in ["old", "missing", "no pack", "no state", "damaged pack", "damaged state", "other program"]:
+    put("a/docs/next.md", f"# Changed\n\n## Gone\n\n{case}\n")
+    if case == "old":
+        build(0, "a")
+        put("a/docs/index.md", f"# Home {case}\n\n[Next](next.md#gone) ![x](x.svg)\n")
+        shutil.rmtree(cache)
+        shutil.copytree("old-cache", cache)
+    elif case == "missing":
+        shutil.rmtree("a/.blood-docs")
+    elif case.startswith("no "):
+        for name in os.listdir(cache):
+            if name.startswith("pages-" if case == "no pack" else "state"):
+                os.unlink(f"{cache}/{name}")
+    elif case.startswith("damaged"):
+        for name in os.listdir(cache):
+            if name.startswith("pages-" if case == "damaged pack" else "state"):
+                data = bytearray(open(f"{cache}/{name}", "rb").read())
+                for at in range(40, len(data), 97):
+                    data[at] ^= 1
+                put(f"{cache}/{name}", bytes(data))
+        put("a/docs/new.md", f"# New {case}\n")
+    elif case == "other program":
+        shutil.copy2(EXE, "copy")
+        subprocess.run([os.path.abspath("copy"), "build", "a"], check=True, stdout=subprocess.DEVNULL)
+    result = subprocess.run([EXE, "build", "a"], capture_output=True, timeout=60)
+    print(case, result, flush=True)
+    assert result.returncode == 0
+    # Without its state the folder could be anyone's, so it is left alone, with a warning.
+    assert (b"BD_BUILD_CACHE" in result.stderr) == (case == "no state")
+    assert tree("a/dist") == clean("a")
+    if case == "no state":
+        shutil.rmtree("a/.blood-docs")
+        build(0, "a")
+
 # Killed builds. Each round changes the content, kills a build and compares the next with a clean one.
 seed = int(os.environ.get("SEED", time.time_ns() % 1_000_000))
 print("seed", seed, flush=True)
@@ -137,7 +199,8 @@ def change():
             del pages[name]
             os.unlink(f"k/docs/{name}")
         else:
-            pages[name] = f"# Page {rng.randrange(1000)}\n\n" + "Some text. " * rng.randrange(200) + "\n"
+            title = rng.randrange(1000) if name not in pages or rng.random() < 0.1 else pages[name].split()[2]
+            pages[name] = f"# Page {title}\n\n" + "Some text. " * rng.randrange(200) + "\n"
             put(f"k/docs/{name}", pages[name])
 
 
@@ -157,8 +220,6 @@ for _ in range(40):
     hit += child.wait() == -signal.SIGKILL
     left += os.path.exists("k/dist/.blood-docs-stage")
     build(0, "k")
-    shutil.rmtree("clean", ignore_errors=True)
-    build(0, "k", "--out", "clean")
-    assert tree("k/dist") == tree("clean")
+    assert tree("k/dist") == clean("k")
 print(f"PASS {hit} of 40 builds were killed, {left} while writing")
 assert hit > 5

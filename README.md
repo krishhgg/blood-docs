@@ -43,7 +43,9 @@ This reads `docs/` and writes `dist/`. Give a project folder to build another on
 - **Failed builds.** The new site is written beside the old one and switched in at the end, so an error leaves the old site as it was. If the process is killed during the switch, the folder can hold old and new pages until the next build.
 - **Power loss.** Files are not synced to disk one by one. After a power loss some can be empty or cut short. Delete the output folder and build again.
 
-Every build compiles every page. Search, OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
+Later builds compile and write only what changed. What they need to know is kept in `.blood-docs/cache` inside the project, or in `cache_dir`. The folder can be deleted at any time, and the next build then compiles every page. It ignores itself in Git. A folder that holds other files is not used.
+
+Search, OpenAPI pages, feeds and sitemaps are not built yet, even when the configuration names them.
 
 ## Build a page
 
