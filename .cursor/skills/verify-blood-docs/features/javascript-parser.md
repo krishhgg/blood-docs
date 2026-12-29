@@ -17,7 +17,7 @@ Read a JavaScript module or script into a syntax tree with exact source ranges, 
 
 ## How to get to it (user POV)
 
-Call `bdocs.js.parse(path, src, ParseOptions { module: true })`. `path` only labels the diagnostics. When `result.diagnostics` is empty, walk `result.tree` from `tree.root` with `first_child` and `next_sibling`. `NodeKind` lists the children of each kind in order, and an `Absent` node marks an optional child that is missing.
+Call `bdocs.js.parse(path, src, ParseOptions { module: true })`. `path` only labels the diagnostics. When `result.diagnostics` is empty, walk `result.tree` from `tree.root()` with `first_child` and `next_sibling`. `NodeKind` lists the children of each kind in order, and an `Absent` node marks an optional child that is missing.
 
 ## Driving it with verify-blood-docs.sh
 
@@ -31,6 +31,29 @@ SCRIPT="$SKILL/scripts/verify-blood-docs.sh"
 SCRATCH="/tmp/blood-docs-verify-scratch-${RUN_ID}"
 EV="/tmp/blood-docs-verify-evidence-${RUN_ID}"
 "$SKILL/scripts/build-js-driver.sh" "$SCRATCH/bin/js-driver"
+
+frame() { printf '%s %s\n%s\n' "$1" "$(printf '%s' "$2" | wc -c)" "$2"; }
+repeat() { head -c "$2" /dev/zero | tr '\0' "$1"; }
+{
+  frame m 'π = b * c'
+  frame m '(a, { b = 1 }) => a'
+  frame m '(a, { b = 1 })'
+  frame m "$(printf 'a\nawait = 1')"
+  frame s 'await = 1'
+  frame m "$(repeat '(' 600)1$(repeat ')' 600)"
+} > "$SCRATCH/js-small.txt"
+{ printf 'm 4194305\n'; repeat ' ' 4194305; printf '\n'; } > "$SCRATCH/js-large.txt"
+
+"$SCRIPT" drive js-parse -- sh -c '"$1" < "$2" && "$1" < "$3"' sh "$SCRATCH/bin/js-driver" "$SCRATCH/js-small.txt" "$SCRATCH/js-large.txt"
+diff - "$EV/js-parse.stdout" <<'EXPECTED'
+7;NodeKind.Ident,TokenKind.None,0,0,2,0,4;NodeKind.Ident,TokenKind.None,0,5,6,0,3;NodeKind.Ident,TokenKind.None,0,9,10,0,0;NodeKind.Binary,TokenKind.Star,0,5,10,2,0;NodeKind.Assign,TokenKind.Eq,0,0,10,1,0;NodeKind.ExpressionStatement,TokenKind.None,2048,0,10,5,0;NodeKind.Program,TokenKind.None,0,0,10,6,0
+12;NodeKind.Ident,TokenKind.None,0,1,2,0,6;NodeKind.Ident,TokenKind.None,0,6,7,0,3;NodeKind.Number,TokenKind.None,0,10,11,0,0;NodeKind.AssignPattern,TokenKind.None,0,6,11,2,0;NodeKind.Property,TokenKind.None,128,6,11,4,0;NodeKind.ObjectPattern,TokenKind.None,0,4,13,5,0;NodeKind.Params,TokenKind.None,0,0,14,1,9;NodeKind.Absent,TokenKind.None,0,0,0,0,7;NodeKind.Ident,TokenKind.None,0,18,19,0,0;NodeKind.Arrow,TokenKind.None,0,0,19,8,0;NodeKind.ExpressionStatement,TokenKind.None,2048,0,19,10,0;NodeKind.Program,TokenKind.None,0,0,19,11,0
+!BD_JS_SYNTAX 1:9 Only a destructuring pattern allows this in an object literal
+!BD_JS_SYNTAX 2:7 Unexpected `=`
+5;NodeKind.Ident,TokenKind.None,0,0,5,0,2;NodeKind.Number,TokenKind.None,0,8,9,0,0;NodeKind.Assign,TokenKind.Eq,0,0,9,1,0;NodeKind.ExpressionStatement,TokenKind.None,2048,0,9,3,0;NodeKind.Program,TokenKind.None,0,0,9,4,0
+!BD_JS_LIMIT 1:256 Code is nested too deeply
+!BD_JS_LIMIT 1:1 Input exceeds the byte limit
+EXPECTED
 
 mkdir -p "$SCRATCH/npm"
 npm install --prefix "$SCRATCH/npm" --ignore-scripts --no-audit --no-fund acorn@8.19.2 \
@@ -46,6 +69,9 @@ export NODE_MODULES="$SCRATCH/npm/node_modules"
 )
 ```
 
+The driver reads frames of a mode, a byte length and the source, and answers each with one line: the nodes as `kind,operator,flags,start,end,first child,next sibling`, or `!` and the error.
+
+- `js-parse` checks seven answers word for word. The first line is the tree of `π = b * c`, whose ranges count UTF-8 bytes. The next two show that the token after `)` decides between parameters and a group. `await` is a name in a script but not in a module, and the error is on line 2. The last two exceed the nesting and size limits.
 - `js-test262` compares each verdict with what the test expects and each tree with Acorn's: node kinds, operators, flags, ranges and order. `wronglyRejected`, `wronglyAccepted` and `differentTree` must be 0. `outOfScope` counts the rows of the table above.
 - `js-fuzz` parses random programs and broken versions of them. One program in four is short and holds one awkward construct, such as an escaped key or a function inside a parameter default, so that no other error hides it. A failure prints its seed. `node fuzz.mjs <driver> <seed> 1` repeats it. V8 decides when only Acorn disagrees, and `acornAlone` counts those programs. Every tree is also damaged once to prove that the comparison notices, so `damageMissed` must be 0.
 - `js-hostile` nests 38 constructs up to 100,000 deep, on the main thread and on worker tasks, and doubles 29 long inputs. A crash, or a doubling that takes over three times as long, fails.
@@ -54,6 +80,7 @@ export NODE_MODULES="$SCRATCH/npm/node_modules"
 
 - The driver is built in a temporary copy of the workspace with one extra package. Nothing in the repository depends on it.
 - Offsets are UTF-8 bytes. The scripts convert them to UTF-16 to compare with Acorn. Diagnostic columns count Unicode characters from 1.
+- One pair of parentheses counts as two levels of nesting.
 - A long operator or member chain makes a deep tree without counting as nesting. Walk trees with a loop, not with recursion.
 - `ID_START` and `ID_EXTRA` in `unicode.blood` hold the Unicode 18 tables of Acorn 8.19.2.
 - Sloppy scripts accept what browsers do, such as `f() = 1` and HTML comments.
