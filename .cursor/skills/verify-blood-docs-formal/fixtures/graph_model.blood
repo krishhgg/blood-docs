@@ -1,0 +1,475 @@
+namespace bdocs.graph
+
+// Explores every state of a small site with `verify`. Each step edits the site and runs a build with
+// the real graph code. After each finished build, the disk must hold exactly what `clean_site`
+// derives from the files alone.
+//
+// The graph hears about edits only when a build starts, so a step goes straight to the edited site.
+// The order of the edits and the sites in between cannot matter.
+//
+// The site: page A, page B, and shared files S and T. Both pages import S, and S imports T.
+// B links to A by output and heading. Only B is in navigation, unless A is `Shown`. A separate
+// file, like a sitemap, holds the navigation and is written only when the plan says it changed.
+
+@derive(Copy, Eq, Show)
+pub enum PageA {
+    Absent,
+    Text,
+    OtherText,
+    OtherHeading,
+    Shown,
+    Truncated,
+    /// Truncated, but it still reports S.
+    Partial,
+    OtherOutput,
+    /// The same page at another source path.
+    Renamed,
+    RenamedOtherOutput,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileS {
+    Missing,
+    Good,
+    /// Pages that import this have errors.
+    Broken,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileT {
+    Missing,
+    Good,
+    /// Imports S, which makes a cycle.
+    Cyclic,
+}
+
+/// The files and the compile options.
+@derive(Copy, Eq, Show)
+pub struct World {
+    pub a: PageA,
+    pub s: FileS,
+    pub t: FileT,
+    pub other_options: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Build(World),
+    /// Stop after this many file operations, without a commit, and restart from the snapshot.
+    /// 9 is more than any plan has.
+    Interrupt(World, u64),
+}
+
+/// Builds in a row that may stop before one finishes.
+priv const MAX_INTERRUPTED: u64 = 1u64
+
+pub struct State {
+    priv graph: Graph,
+    /// What the caller kept from compiling the pages at `PATHS`.
+    priv compiled: Vec<str>,
+    priv disk: Vec<(str, str)>,
+    priv sitemap: str,
+    /// Builds stopped since the last finished one.
+    priv interrupted: u64,
+    /// First problem found by the last finished build.
+    priv fault: str,
+    /// Digest of the graph, compiled text and disk.
+    priv stored: Digest,
+}
+
+// States merge when the disk, the compiled text and every graph field that a later build can read are
+// equal. See `push_graph` for the few fields it leaves out.
+impl std.Eq for State {
+    fn eq(a: Self, b: Self) -> bool {
+        a.stored == b.stored && a.interrupted == b.interrupted && a.fault == b.fault
+    }
+}
+
+impl std.Hash for State {
+    fn hash(s: Self) -> u64 {
+        std.hash.fnv1a("${s.interrupted} ${s.stored.to_hex()}")
+    }
+}
+
+priv const PATHS: [str; 3] = ["a.md", "b.md", "renamed.md"]
+
+priv struct Built {
+    priv path: u64,
+    priv output: str,
+    priv heading: str,
+    priv shown: bool,
+    priv truncated: bool,
+}
+
+/// Page A as its source describes it.
+priv fn page_a(a: PageA) -> Option<Built> {
+    if a == .Absent {
+        return .None
+    }
+    .Some(Built {
+        path: if a == .Renamed || a == .RenamedOtherOutput { 2u64 } else { 0u64 },
+        output: if a == .OtherOutput || a == .RenamedOtherOutput { "moved.html" } else { "a.html" },
+        heading: if a == .OtherHeading { "new" } else { "h" },
+        shown: a == .Shown,
+        truncated: a == .Truncated || a == .Partial,
+    })
+}
+
+/// A rename leaves the bytes of the file alone, so its source digest stays the same.
+priv fn source_a(a: PageA) -> str {
+    match a {
+        .Renamed => "${PageA.Text}",
+        .RenamedOtherOutput => "${PageA.OtherOutput}",
+        _ => "$a",
+    }
+}
+
+/// The result of compiling a page, with the text of every file it reads.
+priv fn compile_page(w: World, path: u64) -> str {
+    let source = if path == 1u64 { "b" } else { source_a(w.a) }
+    let imports = if w.s == .Missing { "missing" } else { "${w.s} ${w.t}" }
+    "${PATHS[path]}: $source [$imports] options ${w.other_options}"
+}
+
+priv fn navigation_of(w: World) -> str {
+    if w.s == .Broken { "" } else if w.a == .Shown { "a b" } else { "b" }
+}
+
+/// Everything a page's output shows: its compiled text, navigation and the state of its links.
+priv fn render_page(w: World, compiled: str, broken: str) -> str {
+    "$compiled nav [${navigation_of(w)}] broken [$broken]"
+}
+
+/// The outputs of a clean build, sorted by path. This never calls the graph.
+priv fn clean_site(w: World) -> Vec<(str, str)> {
+    let disk: Vec<(str, str)> = []
+    if w.s == .Broken {
+        return disk
+    }
+    let problem = "page"
+    if page_a(w.a) is .Some(a) {
+        if a.output == "a.html" {
+            problem = if a.heading == "h" { "" } else { "anchor" }
+        }
+        disk.push((a.output.clone(), render_page(w, compile_page(w, a.path), "")))
+    }
+    disk.push(("b.html", render_page(w, compile_page(w, 1u64), problem)))
+    disk.sort_by { x, y => x.0.cmp(y.0) }
+    disk
+}
+
+/// A failed or `Truncated` compile reports no dependencies, although it read S and T.
+priv fn facts_of(w: World, path: u64) -> PageFacts {
+    let has_errors = w.s == .Broken
+    if path != 1u64 && page_a(w.a) is .Some(a) {
+        return PageFacts {
+            output: a.output.clone(),
+            hidden: !a.shown,
+            anchors: [a.heading.clone()],
+            deps: if has_errors || w.a == .Truncated { [] } else { ["s"] },
+            has_errors,
+            is_cacheable: !has_errors && !a.truncated,
+        }
+    }
+    PageFacts {
+        output: "b.html",
+        links: [PageLink { output: "a.html", anchor: "h" }],
+        deps: if has_errors { [] } else { ["s"] },
+        has_errors,
+        is_cacheable: !has_errors,
+    }
+}
+
+priv fn env_of(w: World) -> BuildEnv {
+    BuildEnv {
+        options: Digest.from_str("${w.other_options}"),
+        config: Digest.none(),
+        compiler_version: Digest.none(),
+        plugins: Digest.none(),
+    }
+}
+
+priv fn report_files(mut g: Graph, w: World) {
+    g.set_env(env_of(w))
+    let a = page_a(w.a)
+    for path in [0u64, 2u64] {
+        if a is .Some(page) && page.path == path {
+            g.set_page(PATHS[path], Digest.from_str(source_a(w.a)))
+        } else {
+            g.remove(PATHS[path])
+        }
+    }
+    g.set_page("b.md", Digest.from_str("b"))
+    if w.s == .Missing {
+        g.remove("s")
+    } else {
+        g.set_shared("s", Digest.from_str("${w.s}"), ["t"])
+    }
+    if w.t == .Missing {
+        g.remove("t")
+    } else {
+        g.set_shared("t", Digest.from_str("${w.t}"), if w.t == .Cyclic { ["s"] } else { [] })
+    }
+}
+
+priv fn compile_listed(mut s: State, w: World) {
+    let todo = s.graph.plan_compile()
+    let a = page_a(w.a)
+    for path in 0u64..PATHS.len() {
+        let exists = path == 1u64 || (a is .Some(page) && page.path == path)
+        let truncated = path != 1u64 && a is .Some(page) && page.truncated
+        if exists && (truncated || w.s == .Broken) && !todo.pages.contains(PATHS[path]) {
+            s.fault = "bad-page-reused"
+        }
+        if todo.pages.contains(PATHS[path]) {
+            s.compiled[path] = compile_page(w, path)
+            s.graph.record(todo.revision, PATHS[path], facts_of(w, path))
+        }
+        // Text of a deleted page would only make equal states look different.
+        if !exists { s.compiled[path] = "" }
+    }
+}
+
+priv fn drop_output(mut disk: Vec<(str, str)>, output: str) {
+    disk.retain { file => file.0 != output }
+}
+
+priv fn apply_plan(mut s: State, w: World, plan: RenderPlan, limit: u64) {
+    let left = limit
+    if plan.navigation_changed {
+        if left == 0u64 { return }
+        left -= 1u64
+        s.sitemap = navigation_of(w)
+    }
+    for output in plan.delete {
+        if left == 0u64 { return }
+        left -= 1u64
+        drop_output(mut s.disk, output)
+    }
+    for job in plan.render {
+        if left == 0u64 { return }
+        left -= 1u64
+        let broken = ""
+        for entry in job.broken_links {
+            broken = if entry.problem == .MissingPage { "page" } else { "anchor" }
+        }
+        let path = if job.page == PATHS[0] { 0u64 } else if job.page == PATHS[1] { 1u64 } else { 2u64 }
+        drop_output(mut s.disk, job.output)
+        s.disk.push((job.output.clone(), render_page(w, s.compiled[path], broken)))
+    }
+    s.disk.sort_by { x, y => x.0.cmp(y.0) }
+}
+
+/// Names the first difference between the disk and a clean build.
+priv fn compare_disk(s: State, w: World) -> str {
+    let clean = clean_site(w)
+    if s.sitemap != navigation_of(w) {
+        return "wrong-navigation"
+    }
+    for file in s.disk {
+        if !clean.any({ other => other.0 == file.0 }) {
+            return "old-output ${file.0}"
+        }
+    }
+    for file in clean {
+        if !s.disk.any({ other => other.0 == file.0 && other.1 == file.1 }) {
+            return "wrong-output ${file.0}"
+        }
+    }
+    ""
+}
+
+/// The digests of the same site built from nothing.
+priv fn clean_digests(w: World) -> Vec<OutputRecord> {
+    let g = Graph.new(env_of(w))
+    report_files(mut g, w)
+    let todo = g.plan_compile()
+    for path in 0u64..PATHS.len() {
+        g.record(todo.revision, PATHS[path], facts_of(w, path))
+    }
+    if (try g.plan_render()) is .Ok(plan) {
+        g.commit(plan)
+    }
+    g.snapshot().outputs
+}
+
+priv fn push_option(mut buf: std.bytes.Bytes, digest: Option<Digest>) {
+    push_flag(mut buf, digest.is_some())
+    if digest is .Some(d) { buf.push_bytes(d.bytes) }
+}
+
+/// Everything in the graph that a later build can read, named by path instead of by index.
+///
+/// Left out: revisions and `recorded`'s value, which matter only within one build; `group_of`, which
+/// repeats `ends` and `members`; and the render key and broken links of a page marked `relink`,
+/// because `refresh_links` computes both again before anything reads them.
+priv fn push_graph(mut buf: std.bytes.Bytes, g: Graph) {
+    let names = g.paths.keys_view()
+    let outputs = g.outputs.keys_view()
+    buf.push_bytes(g.env_digest.bytes)
+    buf.push_bytes(g.navigation.bytes)
+    push_option(mut buf, g.built_navigation)
+    for flag in [g.edges_changed, g.keys_stale, g.nav_stale] { push_flag(mut buf, flag) }
+    // `by_path` is empty after a restore, so sort the nodes here.
+    buf.push_u64_le(g.by_path.len())
+    let nodes = Vec.from_fn<u64>(names.len()) { i => i }
+    nodes.sort_by { a, b => names[a].cmp(names[b]) }
+    buf.push_u64_le(nodes.len())
+    for at in nodes {
+        let node = g.nodes[at]
+        push_text(mut buf, names[at])
+        buf.push_bytes(node.source.bytes)
+        buf.push_bytes(node.key.bytes)
+        push_option(mut buf, node.compiled)
+        for flag in [node.present, node.page, node.tainted, node.unsure, node.stale, node.relink, node.recorded.is_some()] {
+            push_flag(mut buf, flag)
+        }
+        buf.push_u64_le(node.deps.len())
+        for dep in node.deps { push_text(mut buf, names[dep]) }
+        if !node.relink {
+            buf.push_bytes(node.render_key.bytes)
+            buf.push_u64_le(node.broken.len())
+            for entry in node.broken {
+                buf.push_u64_le(entry.link)
+                push_flag(mut buf, entry.problem == .MissingAnchor)
+            }
+        }
+        push_flag(mut buf, node.facts.is_some())
+        if node.facts is .Some(facts) {
+            // The other facts never change on this site.
+            push_text(mut buf, outputs[facts.target])
+            for flag in [facts.hidden, facts.has_errors, facts.is_cacheable] { push_flag(mut buf, flag) }
+            buf.push_u64_le(facts.anchors.len())
+            for anchor in facts.anchors { push_text(mut buf, anchor) }
+        }
+    }
+    buf.push_u64_le(g.groups.ends.len())
+    for end in g.groups.ends { buf.push_u64_le(end) }
+    for at in g.groups.members { push_text(mut buf, names[at]) }
+    let order = Vec.from_fn<u64>(outputs.len()) { i => i }
+    order.sort_by { a, b => outputs[a].cmp(outputs[b]) }
+    buf.push_u64_le(order.len())
+    for target in order {
+        push_text(mut buf, outputs[target])
+        push_text(mut buf, if g.owners[target] == UNSEEN { "" } else { names[g.owners[target]].clone() })
+        push_flag(mut buf, g.moved[target])
+        push_option(mut buf, g.built[target])
+    }
+}
+
+priv fn store(mut s: State) {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    push_graph(mut buf, s.graph)
+    for text in s.compiled {
+        push_text(mut buf, text)
+    }
+    push_text(mut buf, s.sitemap)
+    buf.push_u64_le(s.disk.len())
+    for file in s.disk {
+        push_text(mut buf, file.0)
+        push_text(mut buf, file.1)
+    }
+    s.stored = Digest.from_bytes(buf.view_of())
+}
+
+priv fn run_build(mut s: State, w: World, limit: Option<u64>) {
+    report_files(mut s.graph, w)
+    compile_listed(mut s, w)
+    let .Ok(plan) = (try s.graph.plan_render()) else {
+        s.fault = "unplannable"
+        return
+    }
+    if limit is .Some(steps) {
+        if (try Graph.restore(s.graph.snapshot())) is .Ok(next) {
+            s.graph = next
+        }
+        apply_plan(mut s, w, plan, steps)
+        s.interrupted += 1u64
+    } else {
+        apply_plan(mut s, w, plan, std.u64.MAX)
+        s.graph.commit(plan)
+        s.interrupted = 0u64
+        if s.fault.is_empty() {
+            s.fault = compare_disk(s, w)
+        }
+        if s.fault.is_empty() && s.graph.snapshot().outputs != clean_digests(w) {
+            s.fault = "digest"
+        }
+    }
+    store(mut s)
+}
+
+priv const PAGES: [PageA; 10] = [
+    .Text, .Absent, .OtherText, .OtherHeading, .Shown, .Truncated, .Partial, .OtherOutput, .Renamed, .RenamedOtherOutput,
+]
+priv const FILES_S: [FileS; 3] = [.Good, .Missing, .Broken]
+priv const FILES_T: [FileT; 3] = [.Good, .Missing, .Cyclic]
+
+pub struct SiteModel {}
+
+impl verify.Model<State, Action> for SiteModel {
+    fn init(_m: Self, mut out: Vec<State>) {
+        let world = World { a: .Text, s: .Good, t: .Good, other_options: false }
+        let s = State {
+            graph: Graph.new(env_of(world)),
+            compiled: ["", "", ""],
+            disk: [],
+            sitemap: "",
+            interrupted: 0u64,
+            fault: "",
+            stored: Digest.none(),
+        }
+        run_build(mut s, world, .None)
+        out.push(s)
+    }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Action>) {
+        for other_options in [false, true] {
+            for t in FILES_T {
+                for file in FILES_S {
+                    for a in PAGES {
+                        let world = World { a, s: file, t, other_options }
+                        out.push(.Build(world))
+                        if s.interrupted < MAX_INTERRUPTED {
+                            for steps in [0u64, 1u64, 9u64] {
+                                out.push(.Interrupt(world, steps))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, s: State, action: Action) -> Option<State> {
+        let next = s.clone()
+        match action {
+            .Build(world) => run_build(mut next, world, .None),
+            .Interrupt(world, steps) => run_build(mut next, world, .Some(steps)),
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if !s.fault.is_empty() {
+            broken.push(verify.FailureId.invariant(s.fault, .Custom("clean-build")))
+        }
+    }
+}
+
+test "formal: every build of the small site equals a clean build" {
+    let found = verify.spec<SiteModel, State, Action>(SiteModel {}).try_explore(.{ name: "graph" })
+    let result = match found.verdict {
+        .Violated { id, witness, .. } => {
+            let steps = if witness is .Trace { steps, .. } { "$steps" } else { "" }
+            "VIOLATED ${id.op} AFTER $steps"
+        },
+        .Proved { stats: .Graph { states, edges, .. } } => "PROVED $states states $edges edges",
+        _ => "INCONCLUSIVE",
+    }
+    // The exact size shows that no part of the site or its actions went missing.
+    if result != "PROVED 28196 states 6595920 edges" {
+        std.test.fail_msg(result)
+    }
+    assert result.starts_with("PROVED")
+}
