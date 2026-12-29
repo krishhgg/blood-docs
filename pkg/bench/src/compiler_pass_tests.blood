@@ -218,3 +218,19 @@ test "compiler digest covers nested TOC, links, dependencies and diagnostics eve
     p.diagnostics[0u64].hint = .Some("hint")
     assert seen.insert(digest(p))
 }
+
+test "highlight flag needs the compiler and its chunks fold like one worker" {
+    let flags: Vec<str> = ["--compiler", "--highlight"]
+    assert (try parse_args(flags.view_of())) == .Ok(Options { compiler: true, highlight: true })
+    let alone: Vec<str> = ["--highlight"]
+    assert (try parse_args(alone.view_of())).is_err()
+
+    let corpus = generate_corpus(5u64)
+    let whole: Vec<CompiledChunk> = [compile_chunk(corpus.view_of(), 0u64, 5u64, true)]
+    let split: Vec<CompiledChunk> = [
+        compile_chunk(corpus.view_of(), 0u64, 2u64, true), compile_chunk(corpus.view_of(), 2u64, 5u64, true),
+    ]
+    let one = fold_compiled(whole.view_of(), 5u64)
+    assert one == fold_compiled(split.view_of(), 5u64) && one.error_count == 0u64
+    assert whole[0u64].pages[0u64].html.contains("<span class=\"tok-kw\">")
+}
