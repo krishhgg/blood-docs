@@ -8,9 +8,9 @@ Run `blood-docs build` in a project folder and get a finished static site: linke
 - Reads `docs` and writes `dist`. `src_dir`, `out_dir` and `--out` change that.
 - Prints each problem as `file:line:column: severity: CODE message`, then one summary line. Exits with `1` on errors and `2` on bad arguments.
 - Leaves the output folder as it was when anything fails.
-- Never replaces or deletes a file it did not write, even one that appears or changes while the build runs. It stops, names the file and says what to do. An output folder that is a link, that holds the content, or that would be read back as content is refused.
+- Never replaces or deletes a file it did not write, even one that appears or changes while the build runs. It stops, names the file and says what to do. It says that the output folder was not changed, still has the old site, has the new one or is mixed, and that is true. An output folder that is a link, that holds the content, or that would be read back as content is refused.
 - Refuses links out of the content folder or to hidden files, link loops, pipes, sockets, devices, file names that are not UTF-8, output names that Windows cannot store, and output folders whose names differ only in letter case.
-- Repairs what a killed build left behind.
+- Repairs what a killed or half undone build left behind. What it does not know in there stays, with the warning `BD_BUILD_LEFTOVER`, and the build finishes.
 - `--timings` prints the time spent in each stage.
 
 ## How to get to it (user POV)
@@ -59,8 +59,10 @@ To measure a large site, write one with `bdocs-bench` or your own generator and 
 
 - Files are not synced one by one. After a power loss, delete the output folder and build again.
 - A folder with no Markdown is an error, so a wrong path cannot empty a site.
-- A build works in `dist/.blood-docs-stage`. The next build deletes one that a killed build left, but only when it knows everything in it. Move out what the message names, then build again.
+- A build works in `dist/.blood-docs-stage`. The next build deletes from it every file with the contents that `.blood-docs-files` names for its path. During a build that list names the files of both sites. `new/` mirrors the site. In `swap/` and `old/` a file has the first 32 hex digits of the BLAKE3 digest of its path as its name. Anything else stays with a warning, and the build works in `dist/.blood-docs-stage-2`, or the next free number.
+- A file that a killed build left half written is known only while it is empty or its source is the same. If the page changed since, it stays with a warning.
+- The rules are at the top of `pkg/cli/src/output_folder.blood`. `blood test pkg/cli -k 'whatever somebody'` checks them with a second person who creates, edits, replaces, links and deletes files at random steps while builds fail or are killed, with `/proc` and without. A failure prints its seed. `RULES_SEEDS=SEED:1` in front of the command repeats it, and `RULES_SEEDS=5000000:800` tries 800 others in each of the four tests, which takes about a minute.
 - All changes to the output folder are in `pkg/cli/src/output_folder.blood`. On Linux they go through open folders in `/proc/self/fd`. Elsewhere, and without `/proc`, each folder is checked right before it is used. The tests in `output_tests.blood` take both ways on Linux.
 - The build hashes the files already in the output folder, so a second build can take longer in `write` than the first.
 - `blood test pkg/cli -k 'a build killed'` and `-k 'a failed change'` fail or stop the build at every single change to the disk, with and without a system call that swaps two files.
-- Reading and compiling share one pass, as do rendering and writing. `--timings` splits each pass by the time its workers spent on either half.
+- Reading and compiling share one pass. `--timings` splits it by the time its workers spent on either half. Every page is rendered before the output folder changes, so the finished site is held in memory once.

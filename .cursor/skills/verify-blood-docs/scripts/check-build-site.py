@@ -11,12 +11,12 @@ root.mkdir()
 os.chdir(root)
 
 
-def build(status, *args, cwd="."):
+def build(status, *args, cwd=".", warns=False):
     result = subprocess.run([EXE, "build", *map(str, args)], cwd=cwd, capture_output=True, timeout=60)
     print(args, result.returncode, result.stdout, result.stderr, flush=True)
     assert result.returncode == status, result
-    assert bool(result.stderr) == bool(status)
-    return (result.stderr if status else result.stdout).decode()
+    assert bool(result.stderr) == bool(status or warns)
+    return (result.stderr if status or warns else result.stdout).decode()
 
 
 def put(path, data):
@@ -97,20 +97,39 @@ for name in [".nojekyll", LIST]:
 build(0, "a")
 assert tree("a/dist") == site
 
-# A stage that no build made, and one that a build left with somebody's file in it.
-for parts in [["notes.txt"], ["made-by-blood-docs/", "notes.txt"], ["made-by-blood-docs/", "switching/", "old/0"]]:
-    for part in parts:
-        os.makedirs(f"a/dist/.blood-docs-stage/{part}") if part.endswith("/") else put(f"a/dist/.blood-docs-stage/{part}", "mine")
-    changed = tree("a/dist")
-    message = build(1, "a")
-    assert message.startswith("a/dist/.blood-docs-stage") and "Nothing was deleted" in message
-    assert tree("a/dist") == changed
-    shutil.rmtree("a/dist/.blood-docs-stage")
+# A stage with somebody's file in it, also under a name that a build uses, and one that a killed build left.
+# Theirs stays with a warning. What a build left is deleted. Nothing stops the build.
+page = site["index.html"]
+stage = "a/dist/.blood-docs-stage"
+for name, data in [("notes.txt", "mine"), ("new/index.html", "mine"), ("old/index.html", page), ("new/notes.txt", page), ("both", "mine")]:
+    put(f"{stage}/new/x.svg", site["x.svg"])
+    put(f"{stage}/{name}", data)
+    put("a/docs/index.md", f"# Edited for {name}\n")
+    assert build(0, "a", warns=True).startswith(f"{stage}/{name}:1:1: warning: BD_BUILD_LEFTOVER ")
+    left = tree(stage)
+    assert left.pop(name) == (b"mine" if data == "mine" else data) and set(left) <= {"new", "old"}
+    build(0, "a", "--out", "a/clean")
+    shutil.rmtree(stage)
+    assert tree("a/dist") == tree("a/clean")
+    shutil.rmtree("a/clean")
+put("a/docs/index.md", "# Home\n\n[Next](next.md) ![x](x.svg)\n")
+build(0, "a")
+assert tree("a/dist") == site
+for name, data in [("new/index.html", page), ("new/index.html", ""), ("new/index.html", page[:100]), ("both", site[LIST][:90]), ("after", "")]:
+    put(f"{stage}/{name}", data)
+    build(0, "a")
+    assert tree("a/dist") == site
 
 # The output may not be a link, and nothing is created behind one.
 os.symlink("../nowhere", "a/linked")
 assert "symbolic link to nowhere" in build(1, "a", "--out", "a/linked")
 assert not os.path.exists("nowhere")
+os.unlink("a/linked")
+os.makedirs("target/sub")
+os.symlink("../target", "a/linked")
+for out in ["a/linked", "a/linked/.", "a/linked/sub/.."]:
+    assert "symbolic link" in build(1, "a", "--out", out)
+    assert tree("target") == {"sub": "folder"}
 os.unlink("a/linked")
 
 # Content that is refused, always before the output changes.
@@ -163,7 +182,8 @@ for n in range(10):
     assert all(child.returncode == 0 or b"another build" in message for child, message in zip(children, messages)), messages
     assert tree(f"new{n}/site") == tree("a/dist")
 
-# Killed builds. Each round changes the content, kills a build and compares the next with a clean one.
+# Killed builds. Each round changes the content, kills a build, sometimes changes it again, and compares
+# the next build with a clean one. Only a half written file may stay, with a warning.
 seed = int(os.environ.get("SEED", time.time_ns() % 1_000_000))
 print("seed", seed, flush=True)
 rng = random.Random(seed)
@@ -196,7 +216,16 @@ for _ in range(40):
     child.send_signal(signal.SIGKILL)
     hit += child.wait() == -signal.SIGKILL
     left += os.path.exists("k/dist/.blood-docs-stage")
-    build(0, "k")
+    if rng.random() < 0.5:
+        change()
+    result = subprocess.run([EXE, "build", "k"], capture_output=True, timeout=60)
+    print(result, flush=True)
+    assert result.returncode == 0
+    for line in result.stderr.decode().splitlines():
+        assert " warning: BD_BUILD_LEFTOVER " in line
+    if result.stderr:
+        shutil.rmtree("k/dist/.blood-docs-stage")
+        build(0, "k")
     shutil.rmtree("clean", ignore_errors=True)
     build(0, "k", "--out", "clean")
     assert tree("k/dist") == tree("clean")
