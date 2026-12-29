@@ -27,11 +27,11 @@ priv fn list_difference(found: [str], wanted: [str]) -> Option<str> {
 }
 
 /// Page `i` with every link and image pointing at something that is not there. The external link
-/// stays, because nobody follows it. A new paragraph has the same broken link twice, and then a link
-/// that works because `%65` is an `e`.
+/// stays, because nobody follows it. A new paragraph has a link that works because `%65` is an `e`,
+/// and then the same broken link twice. The last link must be a broken one.
 priv fn broken_source(corpus: Corpus, i: u64) -> str {
     let source = corpus.sources[i].replace("#step-1)", "#gone-1)").replace(".md)", "-gone.md)").replace(".svg)", "-gone.svg)").replace("]: /", "]: /gone/")
-    "$source\n[Once](/no-gone.md), [twice](/no-gone.md) and [well](#st%65p-1).\n"
+    "$source\n[Well](#st%65p-1), [once](/no-gone.md) and [twice](/no-gone.md).\n"
 }
 
 /// Columns count characters and not bytes.
@@ -46,7 +46,7 @@ priv fn characters(text: view str) -> u64 {
 priv fn broken_links(corpus: Corpus, i: u64, source: str) -> Vec<str> {
     let out: Vec<str> = []
     let links = wanted_links(corpus, i)
-    for text in ["Once", "twice"] { links.push(WantedLink { text: text.clone(), target: "/no.md", kind: .InternalPage }) }
+    for text in ["once", "twice"] { links.push(WantedLink { text: text.clone(), target: "/no.md", kind: .InternalPage }) }
     let k = 0u64
     let number = 0u64
     for line in source.split("\n") {
