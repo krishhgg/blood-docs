@@ -209,6 +209,13 @@ def main(root):
     check(run("build", "site", "--out", "flat", cwd=root).returncode == 0, "the site builds without clean URLs")
     with Preview("site", "--out", "flat", "--port", "0", cwd=root) as p:
         check(p.base == "/" and p.get("/guides/install.html")[0] == 200 and p.get("/")[0] == 200, "pages without clean URLs are served")
+
+    write(project + "/blood-docs.toml", 'base_path = "/döcs"\n')
+    check(run("build", "site", "--out", "odd", cwd=root).returncode == 0, "the site builds for a base path with other letters")
+    with Preview("site", "--out", "odd", "--port", "0", cwd=root) as p:
+        check(p.base == "/d%C3%B6cs/" and p.get("/")[1]["location"] == p.base, "its address is encoded")
+        check(p.get(p.base)[0] == 200 and p.get(p.base + "guides/install/")[0] == 200, "its pages are served")
+        check(p.get(p.base + ".blood-docs-files")[0] == 404, "its hidden files are not")
     print("PASS")
 
 

@@ -21,14 +21,14 @@ priv layer FolderFiles(root: str): SiteFiles needs { std.sys.Fs } {
         let real = std.sys.Fs.resolve(std.path.join(root, path))?
         let missing = std.sys.IoError { kind: .NotFound, path: path.clone() }
         if !std.path.is_under_in(std.path.host_flavor(), real, root) { fail missing }
-        for name in real[root.len()..real.len()].clone().split("/") { if is_hidden(name) { fail missing } }
+        for name in "$path${real[root.len()..real.len()].clone()}".split("/") { if is_hidden(name) { fail missing } }
         if std.sys.Fs.lstat(real)?.kind != .File { fail missing }
         std.sys.Fs.read_regular_bounded_nofollow(real, MAX_SERVED_BYTES)?
     }
 }
 
-/// The path of an address below the root of the server, decoded once and without its first `/`. Nothing
-/// when it could mean another file than the one it names. A final `/` stays.
+/// The path of an address, decoded once and without its first `/`. Nothing when it could mean another file
+/// than the one it names. A final `/` stays. Hidden names are left to [[SiteFiles]], since a site may be at one.
 priv fn site_path(raw: [u8]) -> Option<str> {
     let text = std.bytes.to_str(raw) ?? ""
     if !text.starts_with("/") { return .None }
@@ -38,7 +38,7 @@ priv fn site_path(raw: [u8]) -> Option<str> {
         let name = ""
         if (try std.url.decode_segment(names[i], mut name)).is_err() { return .None }
         let is_last = i + 1u64 == names.len()
-        if name.is_empty() && !is_last || is_hidden(name) { return .None }
+        if name.is_empty() && !is_last || name == "." || name == ".." { return .None }
         for c in name.chars() { if c < 32u32 || c == 127u32 || c == 47u32 || c == 92u32 { return .None } }
         path = if is_last { "$path$name" } else { "$path$name/" }
     }
@@ -112,15 +112,22 @@ priv fn has_tag(seen: str, tag: str) -> bool {
     false
 }
 
-/// `base` starts and ends with `/`.
-priv fn answer(base: str, req: http.Request) -> http.Response needs { SiteFiles } {
+/// Where a site is, as an address and as [[site_path]] reads it. The address starts and ends with `/`.
+priv struct SiteBase { shown: str, path: str }
+
+/// Nothing for an address that no request can match.
+priv fn site_base(address: str) -> Option<SiteBase> {
+    .Some(SiteBase { shown: address.clone(), path: site_path(std.bytes.of_str(address).view_of())? })
+}
+
+priv fn answer(site: SiteBase, req: http.Request) -> http.Response needs { SiteFiles } {
+    let base = site.shown
     let raw = req.path()
     let .Some(path) = site_path(raw) else { return not_found(base) }
-    let own = base[1u64..base.len()].clone()
-    if !path.starts_with(own) {
-        return if path.is_empty() || "$path/" == own { moved(base, req.query()) } else { not_found(base) }
+    if !path.starts_with(site.path) {
+        return if path.is_empty() || "$path/" == site.path { moved(base, req.query()) } else { not_found(base) }
     }
-    let name = path[own.len()..path.len()].clone()
+    let name = path[site.path.len()..path.len()].clone()
     if name.is_empty() || name.ends_with("/") { name = "${name}index.html" }
     match move try SiteFiles.file(name) {
         .Ok(bytes) => {
@@ -139,8 +146,8 @@ priv fn answer(base: str, req: http.Request) -> http.Response needs { SiteFiles 
     }
 }
 
-/// Serves the site in [[SiteFiles]] at `base`.
-priv layer SiteServer(base: str): http.Exchange needs { SiteFiles } {
+/// Serves the site in [[SiteFiles]].
+priv layer SiteServer(site: SiteBase): http.Exchange needs { SiteFiles } {
     // Without routes, every request comes to `handle`.
     fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
 
@@ -150,7 +157,7 @@ priv layer SiteServer(base: str): http.Exchange needs { SiteFiles } {
         } else if req.method() != .Get && req.method() != .Head {
             http.Response.wrong_method("GET, HEAD")
         } else {
-            answer(base, req)
+            answer(site, req)
         }
         // Another site may not load these files either, such as the search index as a script.
         .Reply(reply.with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff").with_header("Cross-Origin-Resource-Policy", "same-origin"))

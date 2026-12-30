@@ -36,10 +36,10 @@ priv fn preview_args(args: [str]) -> PreviewArgs fails { PageError } {
     PreviewArgs { site: site_args(rest.view_of())?, port }
 }
 
-/// The folder with the finished site and the address it was made for, with `/` at both ends.
+/// The folder with the finished site and the address it was made for.
 priv struct FinishedSite {
     folder: Folder,
-    base: str,
+    base: SiteBase,
 }
 
 priv fn find_site(args: SiteArgs) -> FinishedSite needs { std.sys.Fs } fails { BuildStopped } {
@@ -51,7 +51,10 @@ priv fn find_site(args: SiteArgs) -> FinishedSite needs { std.sys.Fs } fails { B
         fail stopped("BD_PREVIEW_NO_SITE", project.out.shown, "there is no finished site here. Make one with 'blood-docs build'.")
     }
     let path = bdocs.core.normalize_route_path(project.config.base_path)
-    FinishedSite { folder: project.out.clone(), base: if path == "/" { "/" } else { "$path/" } }
+    let .Some(base) = site_base(if path == "/" { "/" } else { "$path/" }) else {
+        fail stopped("BD_PREVIEW_BASE_PATH", project.config.base_path, "a preview cannot show a site at this base_path, because a browser's request for it is ambiguous. Use a path without encoded slashes, backslashes and control characters.")
+    }
+    FinishedSite { folder: project.out.clone(), base }
 }
 
 /// Only this machine can connect: 127.0.0.1 is where `http` listens unless told otherwise.
@@ -94,7 +97,7 @@ priv fn serve_site(site: FinishedSite, wanted: Option<u16>) -> u8
     let (server, handle) = listen_somewhere(wanted)?
     let port = handle.port()
     handle.release()
-    let code = write_output("Serving ${plain(site.folder.shown)} at http://127.0.0.1:$port${site.base} (Ctrl-C stops it)\n")
+    let code = write_output("Serving ${plain(site.folder.shown)} at http://127.0.0.1:$port${site.base.shown} (Ctrl-C stops it)\n")
     provide { FolderFiles(site.folder.path), SiteServer(site.base), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         server.run_on_signals(signals)?
     }
