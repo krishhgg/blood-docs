@@ -59,14 +59,27 @@ priv fn Names.new() -> Names {
     }
 }
 
-/// Keeps one page per name, whatever order the pages come in: a published page before a draft, and
-/// then `index.md` before `README.md`.
+/// The place of a page's folder among those of its version and language. `en/v1/a.md` comes before
+/// `en/a.md`, `v1/a.md` and `a.md` when all of them are the page `a` there.
+priv fn folder_rank(site: Site, page: Page) -> u64 {
+    let folder = scope_folder(page)
+    let rank = 0u64
+    for other in site.folders[page.scope] {
+        if other == folder { break }
+        rank += 1u64
+    }
+    rank
+}
+
+/// Keeps one page per name, whatever order the pages come in: a published page before a draft, then
+/// by [[folder_rank]], and then `index.md` before `README.md`.
 priv fn keep_better(mut names: Map<str, u64>, site: Site, key: str, i: u64) {
     if names.get_cloned(key) is .Some(j) {
         let new = site.pages[i]
         let old = site.pages[j]
+        let (near, far) = (folder_rank(site, new), folder_rank(site, old))
         let better = if new.address.is_some() == old.address.is_some() {
-            std.text.ascii_lower_str(new.source_path) < std.text.ascii_lower_str(old.source_path)
+            near < far || near == far && std.text.ascii_lower_str(new.source_path) < std.text.ascii_lower_str(old.source_path)
         } else {
             new.address.is_some()
         }
@@ -393,9 +406,12 @@ priv fn find_theme_file(lookup: Lookup, site: Site, scope: u64, link: bdocs.comp
     if found is .Some(.Asset { index }) { .Some(index) } else { .None }
 }
 
-/// The page a sidebar entry names. Its path may leave out the scope's own folders or include them.
+/// The page a sidebar entry names. Its path may leave out the scope's own folders or include them. A
+/// published page with exactly this path comes first, so `b` is `b.md` also beside a `v2/b.md`.
 priv fn find_listed(lookup: Lookup, site: Site, scope: u64, path: str) -> Option<u64> {
     let want = wanted_path(path)
+    let exact = if want.file is .Some(file) { lookup.all.files.get_cloned(file) } else { lookup.all.sources.get_cloned(if want.landing { landing_key(want.route) } else { want.route }) }
+    if exact is .Some(i) && site.pages[i].scope == scope && site.pages[i].address.is_some() { return exact }
     if lookup.scoped[scope].find_source(site, want) is .Some(i) {
         return .Some(i)
     }
@@ -410,10 +426,12 @@ priv fn find_listed(lookup: Lookup, site: Site, scope: u64, path: str) -> Option
 /// refused instead of sending French readers to the English page.
 priv fn find_configured(lookup: Lookup, site: Site, scope: u64, link: bdocs.compiler.LinkResolution) -> Option<Target> {
     let .Some(route) = link.resolved_route else { return .None }
-    if link.kind is .Asset && !names_no_file(link.target) && lookup.scoped[scope].assets.get_cloned(route.path) is .Some(i) {
+    let want = wanted_link("index.md", link.target, route.path)
+    // An address without a page's ending is first of all the file with that very name.
+    let is_file = want.file.is_none() && !names_no_file(link.target) && (link.kind is .Asset || link_path(link.target).starts_with("/"))
+    if is_file && lookup.scoped[scope].assets.get_cloned(route.path) is .Some(i) {
         return .Some(.Asset { index: i })
     }
-    let want = wanted_link("index.md", link.target, route.path)
     let own = lookup.scoped[scope].resolve(site, want)
     if own.is_some() { own } else { find_link(lookup, site, link.target, link.kind, want) }
 }
