@@ -9,7 +9,7 @@ While a site is served during writing, each saved change starts an update of the
 - New nested folders and links to folders inside the content count too.
 - A change that the system does not report is found by looking at all files. Beside a watcher that takes at most 1% of a core, so it can take over a second.
 - Where the content cannot be watched, one line on stderr says so, and looking at all files is the only way. It takes at most 5% of a core. Every 10 seconds it tries again to watch.
-- When a watcher stops working, looking at all files takes over at once.
+- When a watcher stops working, looking at all files takes over at once. The wait between two looks is 20 times as long as one look, and at least 250 ms. With 10,000 folders that is about a second, and more on a busy machine.
 - An update that traps ends the program with a message and exit code 101. It never stays open without updating.
 - Nothing starts an update by itself, also not a cache written inside the content folder.
 - On SIGINT and SIGTERM the running update ends first, then the process ends.

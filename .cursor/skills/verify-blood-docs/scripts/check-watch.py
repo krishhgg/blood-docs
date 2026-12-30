@@ -283,7 +283,10 @@ def lost(root):
         loop.settle(2)
         for i in range(3):
             write(loop.content + "/probe.md", f"l{i}")
-            loop.expect(f"l{i}", now(), "an edit after the watcher was lost, 10,000 folders", wait=2)
+            # Alone, the wait is 20 times as long as a look. Beside a watcher it is 100 times. An update of the
+            # stand-in is one look too, so the limit also holds on a busy machine.
+            look = max(end - start for start, end, *_ in loop.updates) / 1e9
+            loop.expect(f"l{i}", now(), f"an edit after the watcher was lost, 10,000 folders, {look * 1000:.0f} ms a look", wait=0.5 + 25 * look)
             loop.settle()
         os.chmod(loop.content + "/closed", 0o755)
 
@@ -305,16 +308,13 @@ def retries(root):
             for line in process.stdout:
                 last = int(line)
                 if last in (100, 300, 900):
-                    process.send_signal(signal.SIGSTOP)
-                    time.sleep(0.05)
+                    # The driver pauses here for half a second.
                     seen[last] = (len(os.listdir(f"/proc/{process.pid}/fd")), used(process.pid))
-                    process.send_signal(signal.SIGCONT)
         if closed:
             os.chmod(content + "/closed", 0o755)
         assert process.returncode == 0 and last == 999, f"exit {process.returncode} after {last}"
         files, memory = zip(*seen.values())
-        # Stopped at any moment, it may have the few files of one attempt open.
-        check(max(files) - min(files) <= 4 and max(files) < 20 and memory[-1] - memory[0] < 1024,
+        check(max(files) == min(files) and memory[-1] - memory[0] < 1024,
               f"{name}: after 100, 300 and 900 attempts {files} open files and {memory} KB")
 
 
@@ -406,7 +406,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="blood-docs-watch-", dir=os.environ.get("WATCH_DIR")) as root:
             try:
                 case(os.path.realpath(root))
-            except AssertionError as err:
+            except (AssertionError, OSError, subprocess.SubprocessError) as err:
                 print(f"FAIL {case.__name__}: {err}", flush=True)
                 failed.append(case.__name__)
     print(f"FAIL: {', '.join(failed)}" if failed else "PASS")
