@@ -58,14 +58,22 @@ priv fn names_no_file(target: str) -> bool {
     is_folder_name(last)
 }
 
+/// Whether a relative [[link_path]] has a name left once its dots are followed, as `../basics/x/../` has.
+priv fn names_page(path: str) -> bool {
+    let depth = 0u64
+    for segment in path.split("/") {
+        let name = segment_name(segment)
+        if name == ".." { depth = std.u64.saturating_sub(depth, 1u64) } else if !name.is_empty() && name != "." { depth += 1u64 }
+    }
+    depth > 0u64
+}
+
 /// The route of a relative link such as `../basics/` from the address of its own page. Other tools
 /// write these for sites where every page is a folder, and a browser reads them that way too.
 priv fn route_from_address(site: Site, lookup: Lookup, from: str, target: str) -> Option<str> {
     let path = link_path(target)
-    let bytes: [u8] = path
-    let (_, last) = split_folder(path[0u64..bytes.len() - 1u64].clone())
-    // `./` and `../` name no page, so they only ever mean the folder of the file.
-    if is_folder_name(last) { return .None }
+    // `./`, `../` and `x/../` name no page, so they only ever mean the folder of the file.
+    if !names_page(path) { return .None }
     let .Some(i) = lookup.all.files.get_cloned(file_route(from)) else { return .None }
     let .Some(address) = site.pages[i].address else { return .None }
     if !address.href.ends_with("/") { return .None }
@@ -73,6 +81,7 @@ priv fn route_from_address(site: Site, lookup: Lookup, from: str, target: str) -
 }
 
 /// What a relative link that ends in a slash points at, given its route from the folder of its file.
+/// It is always a page, also `manual.pdf/`, and dots before the slash only change which one.
 /// The page's own version and language come first, and in each case the folder before the address.
 priv fn resolve_folder_link(site: Site, lookup: Lookup, from: str, target: str, route: str) -> Option<Target> {
     let address = route_from_address(site, lookup, from, target)
@@ -97,8 +106,9 @@ priv fn resolve_link(
     if is_image && names_no_file(target) {
         return .None
     }
-    if kind == .Asset {
-        if !names_no_file(target) && lookup.find_asset(route) is .Some(i) {
+    // A link that ends like a folder opens no file, so `manual.pdf/` is a page with a dot in its name.
+    if kind == .Asset && !names_no_file(target) {
+        if lookup.find_asset(route) is .Some(i) {
             return .Some(.Asset { index: i })
         }
         if is_image {
@@ -106,8 +116,8 @@ priv fn resolve_link(
         }
     }
     let path = link_path(target)
-    if kind == .Asset || path.starts_with("/") || !path.ends_with("/") {
-        return find_wanted(lookup, site, wanted_link(from, target, route))
+    if path.starts_with("/") || !path.ends_with("/") {
+        return find_link(lookup, site, target, wanted_link(from, target, route))
     }
     resolve_folder_link(site, lookup, from, target, route)
 }
@@ -203,12 +213,12 @@ pub fn check_page_links(
                 code = "BD_SITE_BROKEN_LINK"
                 message = "'${link.target}' links to '${pages[index].source_path}', which is a draft"
             } else if link.is_image && found.is_none()
-                && find_wanted(lookup, site, wanted_link(pages[i].source_path, link.target, route)) is .Some(.Page { index } | .Draft { index })
+                && find_link(lookup, site, link.target, wanted_link(pages[i].source_path, link.target, route)) is .Some(.Page { index } | .Draft { index })
             {
                 code = "BD_SITE_MISSING_ASSET"
                 message = "'${link.target}' is the page '${pages[index].source_path}', but an image needs an image file"
                 hint = .Some("to link to the page, leave out the '!'")
-            } else if found.is_none() && link.kind == .Asset {
+            } else if found.is_none() && link.kind == .Asset && (!names_no_file(link.target) || lookup.find_asset(route).is_some()) {
                 code = "BD_SITE_MISSING_ASSET"
                 message = "'${link.target}' does not match any file (looked for '$route')"
             } else if found.is_none() {
