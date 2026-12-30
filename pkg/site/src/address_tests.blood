@@ -15,9 +15,15 @@ priv struct KnownPage {
     /// The address that its file gives, and the one it is published at.
     priv file_address: str,
     priv address: Option<str>,
-    /// What follows the prefix in `address`.
+    /// What follows the prefix in `address`, and in `file_address`.
     priv below: str,
+    priv rest: str,
+    /// 4 outside the folder of its language, and 2 more outside that of its version.
+    priv outside: u64,
     priv is_landing: bool,
+    priv is_asset: bool,
+    /// Without clean URLs it is published as `index.html` in the folder `address`, and others as `address.html`.
+    priv is_home: bool,
 }
 
 priv struct RuleSite {
@@ -26,6 +32,7 @@ priv struct RuleSite {
     priv pages: Vec<KnownPage>,
     /// Files that are no pages. They have an address too, and no slug can move them.
     priv assets: Vec<KnownPage>,
+    priv clean_urls: bool,
 }
 
 /// A path or an address below `base`, always written from the root. `..` stops at the root.
@@ -45,10 +52,12 @@ priv fn RuleSite.add(mut rules: RuleSite, path: str, slug: Option<str>, is_draft
     let locale = 0u64
     let version = 0u64
     let at = 0u64
+    let outside = 6u64
     if names.len() > 1u64 && (names[0u64] == "en" || names[0u64] == "fr") {
         locale = if names[0u64] == "fr" { 1u64 } else { 0u64 }
         folder = "/${names[0u64]}"
         at = 1u64
+        outside -= 4u64
     }
     if names.len() > at + 1u64 {
         for v in 0u64..rules.versions.len() {
@@ -56,6 +65,7 @@ priv fn RuleSite.add(mut rules: RuleSite, path: str, slug: Option<str>, is_draft
                 version = v
                 folder = "$folder/${names[at]}"
                 at += 1u64
+                outside -= 2u64
                 break
             }
         }
@@ -67,7 +77,8 @@ priv fn RuleSite.add(mut rules: RuleSite, path: str, slug: Option<str>, is_draft
     let below = if slug is .Some(s) { s.clone() } else { rest.clone() }
     rules.pages.push(KnownPage {
         path: path.clone(), scope: (locale, version), file: joined(folder, rest), file_address: joined(prefix, rest),
-        address: if is_draft { .None } else { .Some(joined(prefix, below)) }, prefix, folder, below, is_landing,
+        address: if is_draft { .None } else { .Some(joined(prefix, below)) }, prefix, folder, below, rest, outside, is_landing, is_asset: !path.ends_with(".md"),
+        is_home: is_landing && slug.is_none(),
     })
 }
 
@@ -86,10 +97,7 @@ priv fn first_file(pages: Vec<KnownPage>, is_folder: bool, at_path: bool) -> Opt
     let best: Option<KnownPage> = .None
     let least = 99u64
     for page in pages {
-        let has_locale = page.folder.starts_with("/en") || page.folder.starts_with("/fr")
-        let has_version = page.folder.split("/").len() > (if has_locale { 2u64 } else { 1u64 })
-        let rank = (if page.address.is_some() { 0u64 } else { 16u64 }) + (if has_locale { 0u64 } else { 4u64 })
-            + (if has_version { 0u64 } else { 2u64 }) + (if page.is_landing == is_folder { 0u64 } else if at_path { 8u64 } else { 1u64 })
+        let rank = (if page.address.is_some() { 0u64 } else { 16u64 }) + page.outside + (if page.is_landing == is_folder { 0u64 } else if at_path { 8u64 } else { 1u64 })
         if rank < least {
             best = .Some(page.clone())
             least = rank
@@ -98,42 +106,72 @@ priv fn first_file(pages: Vec<KnownPage>, is_folder: bool, at_path: bool) -> Opt
     best
 }
 
+/// How well a page at the path `at` answers a link: 3 for the page of that name, 2 for a folder's own page,
+/// 1 when a browser would not open it there, as `/guide/` does not open `guide.html`, and 0 for no answer.
+priv fn RuleSite.answers(rules: RuleSite, page: KnownPage, at: str, route: str, is_folder: bool) -> u64 {
+    if page.address.is_none() { return 0u64 }
+    if rules.clean_urls { return if at != route { 0u64 } else if is_folder || !page.below.is_empty() { 3u64 } else { 2u64 } }
+    if page.is_home { return if at == route { 2u64 } else { 0u64 } }
+    if at != route && "$at.html" != route { 0u64 } else if is_folder { 1u64 } else { 3u64 }
+}
+
 /// Steps 1 and 3: a path of folders and files, in one scope or in all.
 priv fn RuleSite.from_folder(rules: RuleSite, route: str, only: Option<(u64, u64)>, is_folder: bool) -> Option<KnownPage> {
+    let own: Option<KnownPage> = .None
     let inside: Option<KnownPage> = .None
+    let own_best = 0u64
     let best = 0u64
     let files: Vec<KnownPage> = []
     for page in rules.pages {
         let is_own = (only ?? page.scope) == page.scope
-        if is_own && page.address == .Some(route.clone()) { return .Some(page.clone()) }
-        // A neighbour that a slug moved also has its new name in the folder of its version.
-        if page.address.is_some() && joined(page.folder, page.below) == route {
-            // The longest folder wins. Without a slash at its end a link means a home page last.
-            let rank = page.folder.len() + (if is_folder || !page.below.is_empty() { 1000u64 } else { 1u64 })
-            if rank > best {
-                inside = .Some(page.clone())
-                best = rank
-            }
+        let answer = rules.answers(page, page.address ?? "", route, is_folder)
+        if answer > own_best {
+            own = .Some(page.clone())
+            own_best = answer
+        }
+        // A neighbour that a slug moved also has its new name in the folder of its version. The longest folder wins.
+        let there = rules.answers(page, joined(page.folder, page.below), route, is_folder)
+        if there > 0u64 && there * 1000u64 + page.folder.len() > best {
+            inside = .Some(page.clone())
+            best = there * 1000u64 + page.folder.len()
         }
         if is_own && page.file == route { files.push(page.clone()) }
     }
-    if inside is .Some(page) && (only ?? page.scope) == page.scope { return inside }
-    first_file(files, is_folder, true)
+    // `v2.html` does not stand for `/v2/` when a folder of any version is published there.
+    if own is .Some(page) && (only ?? page.scope) != page.scope {
+        own = .None
+        own_best = 0u64
+    }
+    if own_best > 1u64 { return own }
+    if inside is .Some(page) && (only ?? page.scope) != page.scope { inside = .None }
+    if inside.is_some() && best >= 2000u64 { return inside }
+    let file = first_file(files, is_folder, true)
+    if file is .Some(page) && page.address.is_some() { return file }
+    if own.is_some() { own } else if inside.is_some() { inside } else { file }
 }
 
 /// Steps 2 and 4: an address, which is only ever compared with addresses.
 priv fn RuleSite.from_address(rules: RuleSite, route: str, only: Option<(u64, u64)>, is_folder: bool) -> Option<KnownPage> {
     let files: Vec<KnownPage> = []
     let longest = 0u64
+    let own: Option<KnownPage> = .None
+    let own_best = 0u64
     for page in rules.pages {
         if (only ?? page.scope) != page.scope { continue }
-        if page.address == .Some(route.clone()) { return .Some(page.clone()) }
+        let answer = rules.answers(page, page.address ?? "", route, is_folder)
+        if answer > own_best {
+            own = .Some(page.clone())
+            own_best = answer
+        }
         if page.file_address != route || page.prefix.len() < longest { continue }
         if page.prefix.len() > longest { files.clear() }
         longest = page.prefix.len()
         files.push(page.clone())
     }
-    first_file(files, is_folder, false)
+    if own_best > 1u64 { return own }
+    let file = first_file(files, is_folder, false)
+    // A draft does not hide a page that is nearly there.
+    if own.is_some() && file is .Some(page) && page.address.is_none() { .None } else { file }
 }
 
 /// The file that is no page and lies at a path, or is published at an address.
@@ -156,24 +194,45 @@ priv fn RuleSite.from_path(rules: RuleSite, route: str, is_folder: bool, is_imag
     if file.is_some() { file } else { page }
 }
 
+/// What a configured link means for one scope, or with `is_image` a theme file. The scope's own names come
+/// first, as if it were the whole site.
+priv fn RuleSite.configured(rules: RuleSite, scope: (u64, u64), written: str, is_image: bool) -> Option<KnownPage> {
+    let route = joined("", written.replace("%2e", ".").replace("%2F", "/"))
+    let is_folder = written.ends_with("/")
+    let own = RuleSite { versions: [], pages: [], assets: [], clean_urls: rules.clean_urls }
+    for page in rules.pages {
+        if page.scope != scope { continue }
+        let address: Option<str> = if page.address.is_some() { .Some(joined("", page.below)) } else { .None }
+        own.pages.push(KnownPage { address, file: joined("", page.rest), folder: "", ..page.clone() })
+    }
+    for file in rules.assets {
+        if file.scope == scope { own.assets.push(KnownPage { address: .Some(file.rest.clone()), file: file.rest.clone(), ..file.clone() }) }
+    }
+    let found: Option<KnownPage> = if is_folder || !written.starts_with("/") { .None } else { own.asset(route, true) }
+    if found.is_none() { found = own.from_path(route, is_folder, is_image) }
+    if found is .Some(page) && (!is_image || page.is_asset) { return found }
+    if written.starts_with("/") { rules.from_root(route, is_folder, is_image) } else { rules.from_path(route, is_folder, is_image) }
+}
+
+/// An address first, and a path of folders only when nothing has or had that address.
+priv fn RuleSite.from_root(rules: RuleSite, route: str, is_folder: bool, is_image: bool) -> Option<KnownPage> {
+    let file: Option<KnownPage> = if is_folder { .None } else { rules.asset(route, true) }
+    if file.is_some() { return file }
+    let found = rules.from_address(route, .None, is_folder)
+    if found.is_some() { found } else { rules.from_path(route, is_folder, is_image) }
+}
+
 /// The page or file a link in `from` means, or `.None`.
 priv fn RuleSite.meant(rules: RuleSite, from: KnownPage, written: str, is_image: bool) -> Option<KnownPage> {
     let target = written.replace("%2e", ".").replace("%2F", "/")
     let is_folder = target.ends_with("/")
-    if target.starts_with("/") {
-        // An address first, and a path of folders only when nothing has or had that address.
-        let route = joined("", target)
-        let file: Option<KnownPage> = if is_folder { .None } else { rules.asset(route, true) }
-        if file.is_some() { return file }
-        let found = rules.from_address(route, .None, is_folder)
-        return if found.is_some() { found } else { rules.from_path(route, is_folder, is_image) }
-    }
+    if target.starts_with("/") { return rules.from_root(joined("", target), is_folder, is_image) }
     let cut = from.path.split("/")
     let _ = try cut.pop()
     let near = joined(std.text.join(cut, "/"), target)
     if !is_folder { return rules.from_path(near, false, is_image) }
-    // `../`, `x/../` and the like name no page, so they start in the folder alone.
-    let far: Option<str> = if joined("", target) == "/" { .None } else { .Some(joined(from.address ?? "", target)) }
+    // `../`, `x/../` and the like name no page, so they start in the folder alone, and so do all without clean URLs.
+    let far: Option<str> = if !rules.clean_urls || joined("", target) == "/" { .None } else { .Some(joined(from.address ?? "", target)) }
     // No file lies above the content folder.
     let depth = cut.len()
     let climbs = false
@@ -223,17 +282,44 @@ priv fn without_slash(link: str) -> str {
     if last.is_empty() || last == "." || last == ".." || last.contains("%") { link.clone() } else { link[0u64..link.len() - 1u64].clone() }
 }
 
+/// Says how two answers differ, or nothing, and counts what the link led to. An image is never a page.
+priv fn RuleSite.differs(rules: RuleSite, site: Site, wanted: Option<KnownPage>, found: Option<Target>, is_image: bool, mut counts: [u64; 9]) -> str {
+    let got = match found {
+        .Some(.Page { index }) => "the page ${site.pages[index].source_path}",
+        .Some(.Draft { index }) => "the draft ${site.pages[index].source_path}",
+        .Some(.Asset { index }) => "the file ${site.assets[index].source_path}",
+        .None => "nothing",
+    }
+    let want = "nothing"
+    let kind = 2u64
+    if wanted is .Some(p) {
+        if p.is_asset {
+            want = "the file ${p.path}"
+            kind = 3u64
+        } else if !is_image {
+            kind = if p.address.is_some() { 0u64 } else { 1u64 }
+            want = "the ${if kind == 0u64 { "page" } else { "draft" }} ${p.path}"
+        }
+    }
+    counts[kind] += 1u64
+    if got == want { return "" }
+    let shown = "means $want, but the lookup found $got\n  versions: ${rules.versions}, clean URLs: ${rules.clean_urls}\n"
+    for p in rules.pages { shown.push("  ${p.path} at ${p.address ?? "- (draft)"}, its file gives ${p.file_address}\n") }
+    for a in rules.assets { shown.push("  ${a.path} at ${a.address ?? ""}, a file\n") }
+    shown
+}
+
 /// Compares some links of one small made-up site, or of none where a seed gives two versions the same
 /// address. Returns the first difference and counts the links that led to a page, to a draft, to
-/// nothing and to a file, and then the sites.
-priv fn try_site(seed: u64, mut counts: [u64; 5]) -> str {
+/// nothing and to a file, then the sites, and then links with clean URLs, without, configured ones and theme files.
+priv fn try_site(seed: u64, mut counts: [u64; 9]) -> str {
     let r = std.rand.seeded(seed)
     let ids: Vec<str> = []
     while ids.len() < 2u64 + r.below(2u64) {
         let id = any_of(["v2", "v20", "v2-beta", "v1", "v"], mut r)
         if !ids.contains(id) { ids.push(id) }
     }
-    let rules = RuleSite { versions: [], pages: [], assets: [] }
+    let rules = RuleSite { versions: [], pages: [], assets: [], clean_urls: seed % 2u64 == 0u64 }
     for id in ids {
         let path = if r.below(2u64) == 0u64 { "" } else if r.below(2u64) == 0u64 { any_of(ids, mut r) } else { any_of(["legacy/1", "v2", "v20", "v2/old", "fr", "guide"], mut r) }
         rules.versions.push((id.clone(), path))
@@ -244,6 +330,7 @@ priv fn try_site(seed: u64, mut counts: [u64; 5]) -> str {
         for v in 0u64..ids.len() { if !prefixes.insert(rules.prefix(locale, v)) { return "" } }
     }
     let config = bdocs.core.SiteConfig {
+        clean_urls: rules.clean_urls,
         versions: bdocs.core.VersionsConfig {
             enabled: true, default_version: ids[0u64].clone(),
             versions: [bdocs.core.VersionEntry { id: v.0.clone(), label: v.0.clone(), path: v.1.clone() } for v in rules.versions],
@@ -255,7 +342,7 @@ priv fn try_site(seed: u64, mut counts: [u64; 5]) -> str {
     while sources.len() < 9u64 {
         let folder = any_of(["", "", "en/", "fr/"], mut r)
         if r.below(2u64) == 0u64 { folder = "$folder${any_of(ids, mut r)}/" }
-        let rest = "${any_of(["", "", "", "guide/", "guide/deep/", "v2/", "legacy/1/", "v20/"], mut r)}${any_of(["a", "b", "b", "index", "v2", "v1", "guide", "c.pdf", "notice"], mut r)}"
+        let rest = "${any_of(["", "", "", "guide/", "guide/deep/", "v2/", "legacy/1/", "v20/"], mut r)}${any_of(["a", "b", "b", "index", "v2", "v1", "guide", "c.pdf", "c.pdf", "c.pdf", "notice"], mut r)}"
         let path = "$folder$rest.md"
         if !taken.insert(path.clone()) { continue }
         let kind = r.below(6u64)
@@ -263,7 +350,8 @@ priv fn try_site(seed: u64, mut counts: [u64; 5]) -> str {
         let is_draft = kind == 2u64 && !sources.is_empty()
         rules.add(path, slug, is_draft)
         // Two pages at one address stop the build.
-        if rules.pages[rules.pages.len() - 1u64].address is .Some(address) && !taken.insert(address.clone()) {
+        let page = rules.pages[rules.pages.len() - 1u64].clone()
+        if page.address is .Some(address) && !taken.insert(if rules.clean_urls || page.is_home { address.clone() } else { "$address.html" }) {
             let _ = try rules.pages.pop()
             continue
         }
@@ -291,6 +379,7 @@ priv fn try_site(seed: u64, mut counts: [u64; 5]) -> str {
         let base = if r.below(2u64) == 0u64 { "/$folder" } else { from.address ?? "/" }
         let link = link_between(base, route, mut r)
         if r.below(if is_asset { 4u64 } else { 2u64 }) != 0u64 { link = without_slash(link) }
+        if !rules.clean_urls && !link.ends_with("/") && r.below(3u64) == 0u64 { link.push(".html") }
         sources[0u64].1.push("${if r.below(4u64) == 0u64 { "!" } else { "" }}[x]($link)\n\n")
     }
     let pages = [page_at(s.0, s.1) for s in sources]
@@ -298,25 +387,21 @@ priv fn try_site(seed: u64, mut counts: [u64; 5]) -> str {
     let lookup = Lookup.new(site)
     if !site.issues.is_empty() { return "seed $seed: the site has problems of its own: ${site.issues}" }
     for link in pages[0u64].links {
+        let want = rules.meant(from, link.target, link.is_image)
         let found = resolve_link(site, lookup, from.path, link.target, link.kind, link.is_image, link.route ?? "")
-        let got = match found {
-            .Some(.Page { index }) => "the page ${sources[index].0}",
-            .Some(.Draft { index }) => "the draft ${sources[index].0}",
-            .Some(.Asset { index }) => "the file ${files[index]}",
-            .None => "nothing",
+        let wrong = rules.differs(site, want, found, link.is_image, mut counts)
+        counts[if rules.clean_urls { 5u64 } else { 6u64 }] += 1u64
+        if !wrong.is_empty() { return "seed $seed: '${link.target}'${if link.is_image { " as an image" } else { "" }} in ${from.path} $wrong" }
+        for k in 0u64..site.scopes.len() {
+            let scope = (site.scopes[k].locale ?? 0u64, site.scopes[k].version ?? 0u64)
+            for theme in [false, true] {
+                let configured = bdocs.compiler.classify_and_resolve_link("index.md", link.target, theme)
+                let shown: Option<Target> = if !theme { find_configured(lookup, site, k, configured) } else if find_theme_file(lookup, site, k, configured) is .Some(i) { .Some(.Asset { index: i }) } else { .None }
+                let amiss = rules.differs(site, rules.configured(scope, link.target, theme), shown, theme, mut counts)
+                counts[if theme { 8u64 } else { 7u64 }] += 1u64
+                if !amiss.is_empty() { return "seed $seed: '${link.target}' as ${if theme { "a theme file" } else { "a configured link" }} for scope $scope $amiss" }
+            }
         }
-        let page = rules.meant(from, link.target, link.is_image)
-        let is_file = if page is .Some(p) { files.contains(p.path) } else { false }
-        // An image is never a page.
-        if link.is_image && !is_file { page = .None }
-        let want = if page is .Some(p) { if is_file { "the file ${p.path}" } else if p.address.is_some() { "the page ${p.path}" } else { "the draft ${p.path}" } } else { "nothing" }
-        if got != want {
-            let shown = "seed $seed: '${link.target}'${if link.is_image { " as an image" } else { "" }} in ${from.path} means $want, but the lookup found $got\n  versions: ${rules.versions}\n"
-            for p in rules.pages { shown.push("  ${p.path} at ${p.address ?? "- (draft)"}, its file gives ${p.file_address}\n") }
-            for a in rules.assets { shown.push("  ${a.path} at ${a.address ?? ""}, a file\n") }
-            return shown
-        }
-        counts[if want == "nothing" { 2u64 } else if is_file { 3u64 } else if page is .Some(p) && p.address.is_none() { 1u64 } else { 0u64 }] += 1u64
     }
     counts[4] += 1u64
     ""
@@ -472,8 +557,59 @@ test "a file is found by its address before another version's folder" {
     // Without clean URLs `LICENSE.md` is at `/LICENSE.html`, so `/LICENSE` is the file. No file is a folder.
     let plain = bdocs.core.SiteConfig { clean_urls: false, ..bdocs.core.SiteConfig.default() }
     let files = [("a.md", "[f](/LICENSE) [p](/LICENSE.html) [d](/LICENSE/)"), ("LICENSE.md", "")]
+    // A configured link means the same, but one that names a path keeps to the page.
+    let site = plan_site(plain, [page_at(f.0, f.1) for f in files], ["LICENSE"])
+    for (href, found) in [("/LICENSE", Target.Asset { index: 0u64 }), ("/LICENSE.md", page), ("/LICENSE.html", page), ("/LICENSE/", page), ("LICENSE", page)] {
+        assert find_configured(Lookup.new(site), site, 0u64, bdocs.compiler.classify_and_resolve_link("index.md", href, false)) == .Some(found)
+    }
     assert article(plain, files, ["LICENSE"], bdocs.compiler.CompileOptions.default())
         == "<p><a href=\"/LICENSE\">f</a> <a href=\"/LICENSE.html\">p</a> <a href=\"/LICENSE.html\">d</a></p>\n"
+}
+
+test "of two files with one path the one in the folder of its language or version counts" {
+    let config = versioned()
+    for fields in ["draft: true", "slug: /new"] {
+        let names = ["b.md", "v2/b.md", "en/b.md", "en/v2/b.md"]
+        for last in 1u64..5u64 {
+            let pages = [page_at(names[k], if fields.starts_with("slug") { "---\n$fields-$k\n---\n" } else { "---\n$fields\n---\n" }) for k in 0u64..last]
+            let site = plan_site(config, pages, [])
+            let found = find_configured(Lookup.new(site), site, site.pages[0u64].scope, bdocs.compiler.classify_and_resolve_link("index.md", "/b", false))
+            let index = last - 1u64
+            assert found == .Some(if fields.starts_with("slug") { Target.Page { index } } else { Target.Draft { index } })
+            assert found == find_link(Lookup.new(site), site, "/b", .InternalPage, Wanted { route: "/b" })
+        }
+    }
+}
+
+test "a sidebar entry means the page with exactly its path before one in a folder of its version" {
+    let draft = "---\ndraft: true\n---\n"
+    let moved = "---\nslug: /new\n---\n"
+    // The first folder name sorts before `b`, and the second one after it.
+    for id in ["a", "v2"] {
+        let config = versioned()
+        config.versions.default_version = id.clone()
+        config.versions.versions[0u64].id = id.clone()
+        for (outer, inner, b) in [("", moved.clone(), 0u64), (moved.clone(), "", 0u64), (draft.clone(), "", 1u64), (draft.clone(), moved.clone(), 1u64), ("", draft.clone(), 0u64)] {
+            let pages = [page_at("b.md", outer), page_at("$id/b.md", inner), page_at("v1/b.md", ""), page_at("c/index.md", ""), page_at("$id/c.md", moved)]
+            let site = plan_site(config, pages, [])
+            let lookup = Lookup.new(site)
+            let own = site.pages[0u64].scope
+            for (path, i) in [("b", b), ("b.md", b), ("$id/b", 1u64), ("$id/b.md", 1u64), ("c.md", 4u64), ("c/index.md", 3u64), ("c/", 3u64)] {
+                assert find_listed(lookup, site, own, path) == .Some(i)
+            }
+            // `b.md` belongs to another version there.
+            for path in ["b", "b.md", "v1/b"] { assert find_listed(lookup, site, site.pages[2u64].scope, path) == .Some(2u64) }
+        }
+    }
+}
+
+test "without clean URLs a folder that is really published comes before a page with its name" {
+    let config = bdocs.core.SiteConfig { clean_urls: false, ..versioned() }
+    config.versions.versions[1u64].path = ""
+    let files = [("v2/a.md", "[x](../v1/)"), ("v2/v1.md", ""), ("v1/index.md", "")]
+    assert article(config, files, [], bdocs.compiler.CompileOptions.default()) == "<p><a href=\"/v1/index.html\">x</a></p>\n"
+    files[2u64].0 = "v1/b.md"
+    assert article(config, files, [], bdocs.compiler.CompileOptions.default()) == "<p><a href=\"/v1.html\">x</a></p>\n"
 }
 
 test "configured links and theme files look in their own version first, and then for the address" {
@@ -552,7 +688,7 @@ test "a page without an address to start from keeps to the folder, also above th
 priv const RULE_SITES: u64 = 1500u64
 
 test "links between made-up versions and languages follow the rules" {
-    let counts = [0u64; 5]
+    let counts = [0u64; 9]
     let seed = 0u64
     while counts[4] < RULE_SITES && seed < 4u64 * RULE_SITES {
         let wrong = try_site(seed, mut counts)
@@ -562,6 +698,6 @@ test "links between made-up versions and languages follow the rules" {
         seed += 1u64
     }
     assert counts[4] == RULE_SITES
-    // All four answers come up often.
+    // Every answer and every kind of link comes up often.
     for count in counts { assert count > RULE_SITES / 4u64 }
 }
