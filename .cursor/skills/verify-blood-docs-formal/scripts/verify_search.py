@@ -49,16 +49,57 @@ VARIANTS = [
 ]
 
 
+# Both tests of the model end by failing, also on correct code, because Blood shows only the messages of
+# tests that fail. A test that was refused never ran, so it says nothing about the code.
+RAN = {"picked": 2, "executed": 2, "passed": 0, "failed": 2, "skipped": 0, "refused": 0}
+
+
+def read_result(code, output):
+    """Return the one-line result in the output of the model, or None when not all of it ran."""
+    counts = dict(re.findall(r"\b(\w+)=(\d+)", (output.strip().splitlines() or [""])[-1]))
+    clean = [re.search(pattern, output) for pattern in (r"PROVED \d+ runs .*? build", r"PROVED \d+ levels")]
+    broken = re.search(r"VIOLATED \S+ (?:(?:in|after) the first query|for [\d/]+)", output)
+    if code != 1 or any(counts.get(name) != str(n) for name, n in RAN.items()):
+        return None
+    # Both parts of the model have to say something, also when one of them finds a mistake.
+    if not (all(clean) or broken and any(clean)):
+        return None
+    return broken[0] if broken else " | ".join(found[0] for found in clean)
+
+
+def check_reader():
+    """Require made-up outputs to be read as they should be, before any real one counts."""
+    ran = "listed=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0"
+    client, levels = PROVED.split(" | ")
+    found = "VIOLATED wrong-level for 1/0/1"
+    for label, code, lines, expected in [
+        ("clean", 1, [client, levels, ran], PROVED),
+        ("caught", 1, [client, found, ran], found),
+        ("clean with a refused test", 1, [client, levels, ran.replace("refused=0", "refused=1")], None),
+        ("caught with a refused test", 1, [client, found, ran.replace("refused=0", "refused=1")], None),
+        ("one test failed, the other was refused", 1, [found, "listed=0 picked=2 executed=1 passed=0 failed=1 skipped=0 refused=1"], None),
+        ("one failed test only", 1, [client, found, "listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0"], None),
+        ("one test passed", 1, [client, found, ran.replace("passed=0 failed=2", "passed=1 failed=1")], None),
+        ("one more test failed", 1, [client, found, ran.replace("=2", "=3")], None),
+        ("one part says nothing", 1, [found, ran], None),
+        ("no line with counts", 1, [client, levels], None),
+        ("no output", 1, [], None),
+        ("another exit code", 101, [client, levels, ran], None),
+    ]:
+        got = read_result(code, "\n".join(lines) + "\n")
+        if got != expected:
+            raise SystemExit(f"Made-up output '{label}': expected {expected}\ngot {got}")
+    print("made-up outputs: read as expected", flush=True)
+
+
 def check(work):
     """Return the model's one-line result."""
     run = subprocess.run([BLOOD, "test", "pkg/search", "-k", "formal:", "--release"],
                          cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    clean = [re.search(pattern, run.stdout) for pattern in (r"PROVED \d+ runs .*? build", r"PROVED \d+ levels")]
-    broken = re.search(r"VIOLATED \S+ (?:(?:in|after) the first query|for [\d/]+)", run.stdout)
-    # Both parts of the model have to run, also when one of them finds a mistake.
-    if run.returncode != 1 or not (all(clean) or broken and any(clean)):
-        raise SystemExit(f"Model did not run ({run.returncode})\n{run.stdout}")
-    return broken[0] if broken else " | ".join(found[0] for found in clean)
+    result = read_result(run.returncode, run.stdout)
+    if result is None:
+        raise SystemExit(f"Model did not run as a whole ({run.returncode})\n{run.stdout}")
+    return result
 
 
 def require(label, result, expected):
@@ -68,6 +109,7 @@ def require(label, result, expected):
 
 
 def main():
+    check_reader()
     start = time.monotonic()
     version = subprocess.check_output([BLOOD, "--version"], text=True).strip()
     if version.split()[:2] != ["blood", "0.0.23"]:

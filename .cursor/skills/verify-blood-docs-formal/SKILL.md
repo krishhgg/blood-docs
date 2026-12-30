@@ -118,7 +118,7 @@ A search answers from one build, also while the site is being replaced, and it s
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_search.py
 ```
 
-It needs the same tools as the checks above. [The model](fixtures/search_model.blood) calls the real writer, reader and client. Expect eight caught variants, then the `PROVED` line of both parts for the unchanged code.
+It needs the same tools as the checks above. [The model](fixtures/search_model.blood) calls the real writer, reader and client. Expect eight caught variants, then the `PROVED` line of both parts for the unchanged code. Every run must execute both tests of the model with `refused=0`. The runner first checks on made-up outputs that it accepts nothing else.
 
 ## What the search bound means
 
