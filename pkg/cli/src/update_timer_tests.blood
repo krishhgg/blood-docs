@@ -1,0 +1,156 @@
+namespace bdocs.cli
+
+test "one save in several steps is one update" {
+    let ms = 1_000_000u64
+    let t = UpdateTimer.new(0u64)
+    assert t.tick(0u64) == .WaitUntil(10u64 * ms) && t.tick(10u64 * ms) == .Start
+    assert t.ended(30u64 * ms) == .Nothing && t.tick(500u64 * ms) == .Nothing
+    assert t.changed(1000u64 * ms) == .WaitUntil(1010u64 * ms) && t.changed(1004u64 * ms) == .WaitUntil(1014u64 * ms)
+    assert t.tick(1010u64 * ms) == .WaitUntil(1014u64 * ms) && t.tick(1014u64 * ms) == .Start
+    // A change while it runs waits for its end, and has then been quiet for long enough.
+    assert t.changed(1015u64 * ms) == .Nothing && t.tick(1030u64 * ms) == .Nothing
+    assert t.ended(1040u64 * ms) == .Start && t.ended(1050u64 * ms) == .Nothing
+}
+
+test "changes that never stop cannot hold an update back" {
+    let ms = 1_000_000u64
+    let t = UpdateTimer.new(0u64)
+    let starts: Vec<u64> = []
+    for now in 1u64..1000u64 {
+        if t.changed(now * ms) == .Start {
+            starts.push(now)
+            assert t.ended(now * ms) == .Nothing
+        }
+    }
+    assert starts == [200u64, 401u64, 602u64, 803u64]
+}
+
+test "after the machine slept there is one update" {
+    let hour = 3_600_000_000_000u64
+    let t = UpdateTimer.new(0u64)
+    assert t.tick(hour) == .Start && t.tick(2u64 * hour) == .Nothing && t.ended(3u64 * hour) == .Nothing
+    assert t.changed(4u64 * hour) == .WaitUntil(4u64 * hour + QUIET_NS)
+    assert t.tick(9u64 * hour) == .Start && t.ended(9u64 * hour) == .Nothing
+    // At the end of the clock nothing overflows.
+    assert t.changed(std.u64.MAX) == .Start
+}
+
+// Visits every state of the timer with `verify`. Only differences between times matter, so after each step
+// all times are moved to put the present at `NOW`, and those too old to matter count as equally old.
+// What the promises need to know is kept beside the timer and never read from it.
+
+priv const NOW: u64 = 100u64
+
+@derive(Copy, Eq, Show)
+priv enum Told { Change, Tick, End }
+
+/// This much later, the timer is told this.
+@derive(Copy, Eq, Show)
+priv struct TimerAction { after: u64, told: Told }
+
+@derive(Eq, Show, Hash)
+priv struct TimerState {
+    quiet: u64,
+    limit: u64,
+    // The timer.
+    first: Option<u64>,
+    last: u64,
+    is_running: bool,
+    // What really happened: the first change that no update has seen, the last change, updates that run, and
+    // when the caller was told to tick.
+    unseen: Option<u64>,
+    changed: u64,
+    running: u64,
+    alarm: Option<u64>,
+    fault: u64,
+}
+
+priv const FAULTS: [str; 7] = ["", "two-at-once", "no-reason", "too-early", "forgotten", "too-late", "alarm"]
+
+@derive(Copy)
+priv struct TimerModel {}
+
+priv fn rebased(time: u64, by: u64, oldest: u64) -> u64 { std.num.max<u64>(time - by, NOW - oldest) }
+
+impl verify.Model<TimerState, TimerAction> for TimerModel {
+    fn init(_m: Self, mut out: Vec<TimerState>) {
+        for (quiet, limit) in [(2u64, 5u64), (1u64, 4u64), (3u64, 3u64)] {
+            let t = UpdateTimer.new(NOW)
+            out.push(TimerState { quiet, limit, first: t.first, last: t.last, is_running: t.is_running, unseen: .Some(NOW), changed: NOW, running: 0u64, alarm: .Some(NOW), fault: 0u64 })
+        }
+    }
+
+    fn actions(_m: Self, s: TimerState, mut out: Vec<TimerAction>) {
+        // Up to two more than the limit, so every tick can be late and every pause too long.
+        for after in 0u64..s.limit + 3u64 {
+            out.push(TimerAction { after, told: .Change })
+            out.push(TimerAction { after, told: .Tick })
+            if s.running > 0u64 { out.push(TimerAction { after, told: .End }) }
+        }
+    }
+
+    fn step(_m: Self, s: TimerState, action: TimerAction) -> Option<TimerState> {
+        let now = NOW + action.after
+        let n = s.clone()
+        let t = UpdateTimer { quiet: s.quiet, limit: s.limit, first: s.first, last: s.last, is_running: s.is_running }
+        let answer = match action.told {
+            .Change => {
+                if n.unseen.is_none() { n.unseen = .Some(now) }
+                n.changed = now
+                t.changed(now)
+            },
+            .Tick => t.tick(now),
+            .End => {
+                n.running -= 1u64
+                t.ended(now)
+            },
+        }
+        n.alarm = .None
+        match answer {
+            .Start => {
+                if n.running > 0u64 { n.fault = 1u64 }
+                if n.unseen is .Some(first) {
+                    if now < n.changed + n.quiet && now < first + n.limit { n.fault = 3u64 }
+                } else { n.fault = 2u64 }
+                n.running += 1u64
+                n.unseen = .None
+            },
+            .WaitUntil(at) => {
+                n.alarm = .Some(at)
+                // It has to be ahead and within the limit. Otherwise the caller spins or comes too late.
+                if n.unseen is .Some(first) {
+                    if now >= first + n.limit { n.fault = 5u64 } else if at <= now || at > first + n.limit { n.fault = 6u64 }
+                } else { n.fault = 2u64 }
+                // Whoever ticks at the time it was told, or later, gets an update.
+                if action.told == .Tick && s.alarm is .Some(told) && told > NOW && now >= told { n.fault = 5u64 }
+            },
+            .Nothing => if n.unseen.is_some() && n.running == 0u64 { n.fault = 4u64 },
+        }
+        n.first = if t.first is .Some(first) { .Some(rebased(first, action.after, s.limit)) } else { .None }
+        n.last = rebased(t.last, action.after, s.limit)
+        n.is_running = t.is_running
+        n.unseen = if n.unseen is .Some(first) { .Some(rebased(first, action.after, s.limit)) } else { .None }
+        n.changed = rebased(n.changed, action.after, s.limit)
+        n.alarm = if n.alarm is .Some(at) { .Some(std.num.max<u64>(at, now) - action.after) } else { .None }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: TimerState, mut broken: Vec<verify.FailureId>) {
+        if s.fault > 0u64 { broken.push(verify.FailureId.invariant(FAULTS[s.fault], .Custom("promises"))) }
+    }
+}
+
+test "formal: every state of the timer keeps its promises" {
+    let found = verify.spec<TimerModel, TimerState, TimerAction>(TimerModel {}).try_explore(.{ name: "timer" })
+    let result = match found.verdict {
+        .Violated { id, witness, .. } => {
+            let steps = if witness is .Trace { steps, .. } { "$steps" } else { "" }
+            "VIOLATED ${id.op} AFTER $steps"
+        },
+        .Proved { stats: .Graph { states, edges, .. } } => "PROVED $states states $edges edges",
+        _ => "INCONCLUSIVE",
+    }
+    // The exact size shows that no action went missing.
+    if result != "PROVED 98 states 1848 edges" { std.test.fail_msg(result) }
+    assert result.starts_with("PROVED")
+}

@@ -1,0 +1,61 @@
+namespace bdocs.cli
+
+/// How long nothing may change before an update starts. A save often takes several steps.
+pub const QUIET_NS: u64 = 10_000_000u64
+/// How long changes that keep coming can hold an update back.
+pub const LIMIT_NS: u64 = 200_000_000u64
+
+/// What to do after telling an [[UpdateTimer]] something.
+@derive(Copy, Eq, Show)
+pub enum NextUpdate {
+    /// Start an update that looks at the files after this answer. The timer counts it as running.
+    Start,
+    /// Call `tick` at this time, unless something else happens before.
+    WaitUntil(u64),
+    /// Nothing to do until something changes or the running update ends.
+    Nothing,
+}
+
+/// Decides when updates start. It only hears that something changed, never what.
+///
+/// - After every change, an update starts that looks at the files after it.
+/// - There are never two at once.
+/// - It starts at most `limit` after the first change that no update has seen, or as soon as the running
+///   update ends if that is later. This needs a caller that ticks no later than it was told. After a late
+///   tick it starts at once.
+///
+/// Times are from a clock that never goes back. When it jumps ahead, as after the machine slept, that is a
+/// late tick: one update, however long it was.
+pub struct UpdateTimer {
+    priv quiet: u64 = QUIET_NS,
+    priv limit: u64 = LIMIT_NS,
+    /// The first change that no update has seen.
+    priv first: Option<u64>,
+    priv last: u64,
+    priv is_running: bool = false,
+}
+
+/// The start of the program is the first change, so the first update is one like any other.
+pub fn UpdateTimer.new(now: u64) -> UpdateTimer { UpdateTimer { first: .Some(now), last: now } }
+
+pub fn UpdateTimer.changed(mut t: UpdateTimer, now: u64) -> NextUpdate {
+    if t.first.is_none() { t.first = .Some(now) }
+    t.last = now
+    t.tick(now)
+}
+
+/// The running update ended. It does not matter how: after a failure, the next one waits for a change too.
+pub fn UpdateTimer.ended(mut t: UpdateTimer, now: u64) -> NextUpdate {
+    t.is_running = false
+    t.tick(now)
+}
+
+pub fn UpdateTimer.tick(mut t: UpdateTimer, now: u64) -> NextUpdate {
+    let .Some(first) = t.first else { return .Nothing }
+    if t.is_running { return .Nothing }
+    let due = std.num.min<u64>(t.last.saturating_add(t.quiet), first.saturating_add(t.limit))
+    if now < due { return .WaitUntil(due) }
+    t.first = .None
+    t.is_running = true
+    .Start
+}

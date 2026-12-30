@@ -11,4 +11,5 @@ Package {
         Dep { name: "bdocs.graph", source: .Path { path: "../graph" }, caps: [] }
         Dep { name: "html", source: .Blood, caps: [] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

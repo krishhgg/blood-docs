@@ -1,6 +1,6 @@
 ---
 name: verify-blood-docs-formal
-description: Run bounded exhaustive checks when Markdown rendering, output limits, extraction, rollback, compiler reuse or the dependency graph changes in Blood Docs.
+description: Run bounded exhaustive checks when Markdown rendering, output limits, extraction, rollback, compiler reuse, the dependency graph or the update timer changes in Blood Docs.
 ---
 
 # Verify Markdown rollback and reuse
@@ -109,3 +109,31 @@ The result names the first problem and the shortest steps to it. `wrong-output` 
 Every variant in [the runner](scripts/verify_graph.py) must produce its exact counterexample. If a source edit moves, update the text it replaces. If the model changes, explain the new state count in the pull request.
 
 Last verified graph commit `fdb6cd041b01bc5a401a386ac7e4f91ee446ab4a`.
+
+# Verify when updates start
+
+`UpdateTimer` decides when `blood-docs dev` starts an update. A change it forgets leaves an old page on the screen, and a timer that waits for ever shows nothing new. Run this when `pkg/cli/src/update_timer.blood` or its tests change:
+
+```sh
+python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_update_timer.py
+```
+
+It needs the same tools as the checks above. The model is the last test in `pkg/cli/src/update_timer_tests.blood`, so `blood test` runs it too. The script adds broken variants of the timer, which must each give their exact first counterexample, and then the unchanged code. Expect 11 caught variants and `clean: PROVED` within about a minute. The test itself requires the exact size of 98 states and 1,848 steps, so a missing action is noticed.
+
+The promises:
+
+1. After every change, an update starts that looks at the files after it.
+2. There are never two at once.
+3. It starts at most `limit` after the first change that no update has seen, or as soon as the running update ends if that is later. This needs a caller that ticks no later than it was told. After a late tick it starts at once.
+
+A jump of the clock, as after the machine slept, is a late tick and gives one update.
+
+The model also requires that no update starts without a change, or before it was quiet for `quiet` or `limit` was reached, and that the time to wait for is always ahead.
+
+## What the timer bound means
+
+Every step lets 0 to `limit` + 2 units pass and then reports a change, a tick or the end of an update. So ticks can come early, on time, late or not at all, and several things can happen at the same moment. After each step the model moves all times so that the present stays in place, and treats those older than `limit` as equally old, which changes no comparison the timer makes. That leaves finitely many states, and `verify` visits all of them. The result therefore holds for sequences of any length.
+
+- It uses the pairs 2 and 5, 1 and 4, and 3 and 3 for `quiet` and `limit`. The timer only adds and compares, so the real values differ in scale. `blood test` checks those in examples.
+- The model keeps its own record of what happened and never reads the timer's. A new field in `UpdateTimer` must be added to `TimerState`, or the check can miss a bug that depends on it.
+- Not covered: whether the caller really looks at the files after `Start`, whether every change is reported to the timer, and a clock that goes back.
