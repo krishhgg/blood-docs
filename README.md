@@ -84,4 +84,4 @@ Open `dist/quickstart.html` directly. This guide works offline and walks through
 
 MIT. See [LICENSE](LICENSE).
 
-Parts of `pkg/js` follow other projects or hold their data. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Some parts follow other projects or hold their data. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
