@@ -133,6 +133,7 @@ priv fn parse_maybe_pattern(mut p: Parser) -> u64 fails { SyntaxError } {
     id
 }
 
+/// Whether an operand follows is decided as in Acorn, see THIRD_PARTY_NOTICES.md.
 priv fn parse_yield(mut p: Parser) -> u64 fails { SyntaxError } {
     let start = p.token.start
     if p.pending.yield_at == NO_POS { p.pending.yield_at = start }
