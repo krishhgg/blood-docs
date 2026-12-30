@@ -351,7 +351,7 @@ priv fn change_stage(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tas
                         "add-folder" => ("write $slot/more/mine.txt mine", "$slot/more/mine.txt"),
                         _ => ("add-link $slot/more $root/victim", "$slot/more"),
                     }
-                    let said = provide { AfterFile(page.clone(), root.clone(), change) } { build_all(["$root/p"]) }
+                    let said = provide { AfterFile(page.clone(), "$root", change) } { build_all(["$root/p"]) }
                     // Nothing of theirs is lost, published or left without a word.
                     assert (try std.sys.Fs.read_text("$root/victim/theirs.txt")).ok() == .Some("theirs") && std.sys.Fs.list("$root/victim")?.len() == 1u64
                     if !theirs.is_empty() {
