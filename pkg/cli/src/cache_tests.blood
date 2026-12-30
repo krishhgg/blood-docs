@@ -519,6 +519,37 @@ test "files that did not change are read once and then no more" {
     }
 }
 
+/// A clock that is one millisecond further each time somebody looks.
+priv layer Ticking(ticks: Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { ticks.fetch_add(1u64, .Relaxed) * 1_000_000u64 }
+    ..
+}
+
+/// Four rows of the times of a build that reads this clock.
+priv fn timed_build(ticks: Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BuildStopped } {
+    let problems: Vec<bdocs.core.Diagnostic> = []
+    let times = Timings {}
+    provide { Ticking(ticks) } { let _ = build_site(SiteArgs { dir: "/p", out: .Some("/dist") }, .Some("test"), mut problems, mut times)? }
+    let lines = format_timings(times).split("\n")
+    std.text.join([lines[k].trim().clone() for k in 1u64..5u64], ", ")
+}
+
+@tag("native")
+test "the times of a build name packing, and only when a page was packed" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker, SameLook(true) } {
+        put("/p/docs/index.md", "# Home\n")?
+        put("/p/docs/other.md", "# Other\n")?
+        let clean = timed_build(Atomic.new(0u64))?
+        let unchanged = timed_build(Atomic.new(0u64))?
+        put("/p/docs/other.md", "# More\n")?
+        let edited = timed_build(Atomic.new(0u64))?
+        // Every look at the clock takes a millisecond, and the workers' looks share the time of the pass.
+        assert clean == "find: 2.0 ms, read: 3.1 ms, compile: 3.1 ms, pack: 4.7 ms"
+        assert unchanged == "find: 3.0 ms, read: 0.0 ms, compile: 0.0 ms, pack: 0.0 ms"
+        assert edited == "find: 2.0 ms, read: 1.8 ms, compile: 1.8 ms, pack: 3.5 ms"
+    }
+}
+
 /// Fails to read one file.
 priv layer Unreadable(name: str): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
@@ -839,11 +870,19 @@ test "links that are damaged in the cache are found again" {
 test "a cache in the format before is replaced" {
     provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
         put("/p/docs/index.md", "# Home\n")?
-        put("/p/.blood-docs/cache/$STATE_NAME", "blood-docs state 1\nand its bytes")?
-        put("/p/.blood-docs/cache/pages-4", "blood-docs pages 1\nand its bytes")?
         assert build_with("", "dist", .Some("test")) == (true, [])
-        assert [e.name.clone() for e in std.sys.Fs.list("/p/.blood-docs/cache")? if e.name.starts_with(PACK_PREFIX)] == ["pages-5"]
-        assert std.sys.Fs.read("/p/.blood-docs/cache/pages-5")?.view_of().starts_with(PACK_HEADER)
+        // Whole files, in which only the number of the format is another one.
+        for (name, header) in [(STATE_NAME, STATE_HEADER), ("pages-1", PACK_HEADER)] {
+            let path = "/p/.blood-docs/cache/$name"
+            let bytes = std.sys.Fs.read(path)?
+            assert bytes.view_of().starts_with(header)
+            bytes[header.len() - 2u64] = '1'
+            put(path, "")?
+            std.sys.Fs.write_atomic(path, bytes.view_of())?
+        }
+        assert build_with("", "dist", .Some("test")) == (true, [])
+        assert [e.name.clone() for e in std.sys.Fs.list("/p/.blood-docs/cache")? if e.name.starts_with(PACK_PREFIX)] == ["pages-2"]
+        assert std.sys.Fs.read("/p/.blood-docs/cache/pages-2")?.view_of().starts_with(PACK_HEADER)
         assert build_counts("", "test") == "ok 0 5 0"
     }
 }
@@ -1177,6 +1216,42 @@ test "a pack that is mostly unused is replaced" {
             assert [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.starts_with(PACK_PREFIX)] == packs
         }
         assert packed_bytes(root) < SPARE_BYTES
+    }
+}
+
+@tag("native")
+test "pages and their links count as used parts of the pack" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        let folder = "/p/.blood-docs/cache"
+        for (what, is_replaced) in [("nothing", true), ("page", false), ("links", false)] {
+            // Search would read the page that stays.
+            put("/p/blood-docs.toml", "[search]\nenabled = false\n")?
+            put("/p/docs/index.md", "# Home\n")?
+            put("/p/docs/kept.md", "# Kept\n")?
+            assert build_counts("", "test").starts_with("ok")
+            // One megabyte over the limit, of which most belongs to a page that stays.
+            let parts = read_parts(std.sys.Fs.read("$folder/$STATE_NAME")?.view_of())
+            if parts[1u64] is .Pages(saved) {
+                let pages = saved.clone()
+                assert pages[1u64].path == "kept.md"
+                if what == "page" { pages[1u64].packed.len = 900_000u64 }
+                if what == "links" { pages[1u64].links.len = 900_000u64 }
+                parts[1u64] = .Pages(pages)
+            }
+            let .Some(state) = load_state(folder, "test") else { assert false; return }
+            let head = StateHead { pack_len: SPARE_BYTES + 1_000_000u64, ..state.head.clone() }
+            let pack = std.sys.Fs.open("$folder/pages-1", .ReadWrite)?
+            let grown = try std.sys.Fs.truncate(pack, head.pack_len)
+            std.sys.Fs.close(move pack)?
+            grown?
+            put_same_file("$folder/$STATE_NAME", encode_state(move head, parts).view_of())?
+            put("/p/docs/index.md", "# Home\n\nmore\n")?
+            assert build_with("", "dist", .Some("test")) == (true, [])
+            // A state without the name of a program makes the next build start a new pack.
+            assert load_state(folder, "test").is_none() == is_replaced
+            std.sys.Fs.remove_tree("/p")?
+            std.sys.Fs.remove_tree("/dist")?
+        }
     }
 }
 

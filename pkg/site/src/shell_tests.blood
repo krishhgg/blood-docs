@@ -20,6 +20,15 @@ priv fn render(config: bdocs.core.SiteConfig, files: [(str, str)], assets: [str]
         }
         documents.push(out.to_str())
     }
+    // Headings and links are only there for the link check.
+    let bare = Plan.new(config, [PageSummary.from_page(p) for p in pages], assets)
+    bare.drop_links()
+    for i in 0u64..pages.len() {
+        out.clear()
+        if bare.site.pages[i].address.is_some() { bare.render_page(i, pages[i], mut out) }
+        assert out.to_str() == documents[i]
+    }
+    for k in 0u64..PLAN_PARTS { assert bare.pack_part(k).view_of() == plan.pack_part(k).view_of() }
     Rendered { plan, documents }
 }
 
@@ -60,6 +69,13 @@ test "a page has one title, landmarks, a skip link, trail, outline and neighbour
 test "one page alone has no menu, sidebar, trail or pager" {
     let page = render(bdocs.core.SiteConfig.default(), [("index.md", "Hello")], []).documents[0u64]
     assert !page.contains("popover") && !page.contains("bdocs-trail") && !page.contains("bdocs-pager") && !page.contains("bdocs-outline")
+}
+
+test "the trail shows the sidebar label of a page that no sidebar lists" {
+    let site = render(bdocs.core.SiteConfig.default(), [
+        ("h/index.md", "---\ntitle: Long title\nhidden: true\nsidebar_label: Short\n---\n"), ("h/p.md", "---\nhidden: true\n---\n# P"),
+    ], [])
+    assert part(site.documents[1u64], "<nav class=\"bdocs-trail\"", "</nav>").contains("<li>Short</li>")
 }
 
 test "a sidebar with one entry shows unless that entry is the only page" {

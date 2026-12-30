@@ -208,6 +208,15 @@ pub fn Plan.put_links(mut plan: Plan, i: u64, move found: PageLinks) {
     plan.summaries[i].links = links
 }
 
+/// Frees the headings and links of all pages. Only [[Plan.link_issues]] and [[Plan.linked_pages]] read
+/// them, so rendering and saving stay the same.
+pub fn Plan.drop_links(mut plan: Plan) {
+    for page in mut plan.summaries {
+        page.heading_ids = []
+        page.links = []
+    }
+}
+
 /// Replaces page `i` with a newer version of itself, if the rest of the plan stays right. That is
 /// so when nothing but its text, headings and links changed. Otherwise the answer is `false`, the
 /// plan is unchanged, and the site needs a new one.

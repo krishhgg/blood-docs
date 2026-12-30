@@ -27,11 +27,12 @@ priv fn list_difference(found: [str], wanted: [str]) -> Option<str> {
 }
 
 /// Page `i` with every link and image pointing at something that is not there. The external link
-/// stays, because nobody follows it. A new paragraph has a link that works because `%65` is an `e`,
-/// and then the same broken link twice. The last link must be a broken one.
+/// stays, because nobody follows it. A new paragraph has a link that works although it writes one
+/// letter as `%` and its code, and then the same broken link twice. The last link must be a broken one.
 priv fn broken_source(corpus: Corpus, i: u64) -> str {
-    let source = corpus.sources[i].replace("#step-1)", "#gone-1)").replace(".md)", "-gone.md)").replace(".svg)", "-gone.svg)").replace("]: /", "]: /gone/")
-    "$source\n[Well](#st%65p-1), [once](/no-gone.md) and [twice](/no-gone.md).\n"
+    let source = corpus.sources[i].replace("](#", "](#gone-").replace(".md#", ".md#gone-").replace(".md)", "-gone.md)").replace(".svg)", "-gone.svg)").replace("]: /", "]: /gone/")
+    let id = heading_id(corpus, i, 1u64)
+    "$source\n[Well](#%${std.text.fmt_hex_u64(id.byte(0u64).to_u64(), 2u64)}${id[1u64..id.len()]}), [once](/no-gone.md) and [twice](/no-gone.md).\n"
 }
 
 /// Columns count characters and not bytes.
@@ -54,8 +55,8 @@ priv fn broken_links(corpus: Corpus, i: u64, source: str) -> Vec<str> {
         let at = 0u64
         while k < links.len() {
             let link = links[k]
-            let (code, target) = if link.target.ends_with("#step-1") {
-                ("BROKEN_ANCHOR", link.target.replace("#step-1", "#gone-1"))
+            let (code, target) = if link.target.contains("#") {
+                ("BROKEN_ANCHOR", link.target.replace("#", "#gone-"))
             } else if link.kind == .Asset {
                 ("MISSING_ASSET", link.target.replace(".svg", "-gone.svg"))
             } else if link.reference.is_some() {
