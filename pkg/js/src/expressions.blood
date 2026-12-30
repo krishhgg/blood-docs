@@ -465,6 +465,7 @@ priv enum Arrowlike { No, Maybe, Yes }
 
 /// TypeScript's `isParenthesizedArrowFunctionExpression`, from after the `(`. `No` matters too: in
 /// `a ? () => (b()) : c => d` it keeps `(b()) : c` from being tried as parameters and a return type.
+/// The cases are those of its parser, see THIRD_PARTY_NOTICES.md.
 priv fn arrowlike(p: Parser, at: u64) -> Arrowlike fails { SyntaxError } {
     let first = scan_after(p, at)?
     if first.kind == .Ellipsis { return .Yes }

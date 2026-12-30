@@ -1,6 +1,7 @@
 namespace bdocs.js
 
-// The one parser for TypeScript types, wherever they stand.
+// The one parser for TypeScript types, wherever they stand. Its general structure follows
+// TypeScript's parser, see THIRD_PARTY_NOTICES.md.
 
 // Rewinding.
 
@@ -539,6 +540,7 @@ priv fn is_built_in(name: str) -> bool {
 }
 
 /// True for a word that can begin a type.
+/// Compare `isStartOfType` in TypeScript, see THIRD_PARTY_NOTICES.md.
 priv fn begins_type(t: Token) -> bool {
     t.kind is .Ident | .Void | .Typeof || t.word is .New | .This | .Null | .True | .False | .Import | .Function
 }
@@ -759,6 +761,7 @@ priv fn at_index_signature(p: Parser) -> bool fails { SyntaxError } {
     if name.kind != .Ident { return false }
     let next = scan_after(p, name.end)?
     // TypeScript takes `[async a` for a modifier and a name, so it is no computed key.
+    // This follows its parser, see THIRD_PARTY_NOTICES.md.
     next.kind == .Colon || at_word_token(name, .Async) && next.kind == .Ident
 }
 
@@ -844,6 +847,7 @@ priv fn try_type_args(mut p: Parser) -> u64 fails { SyntaxError } {
 }
 
 /// TypeScript's own rule: `f<T>` is a call, a template tag, or ends the expression.
+/// This follows `canFollowTypeArgumentsInExpression`, see THIRD_PARTY_NOTICES.md.
 priv fn can_follow_type_args(p: Parser) -> bool {
     let t = p.token
     if t.kind is .LParen | .Backtick { return true }

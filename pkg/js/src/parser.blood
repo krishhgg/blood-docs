@@ -66,7 +66,7 @@ priv struct Pending {
 }
 
 /// Whether an arrow function may begin here, and if it does so without a sure sign, have a return type. TypeScript
-/// passes the same flag down, as `allowReturnTypeInArrowFunction`.
+/// passes the same flag down, as `allowReturnTypeInArrowFunction`, see THIRD_PARTY_NOTICES.md.
 ///
 /// In `a ? (b) : c => d` TypeScript also tries `(b): c => d`, and keeps that if another `:` follows.
 @derive(Copy, Eq, Hash)
