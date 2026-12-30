@@ -261,7 +261,10 @@ priv fn write_file(path: str, bytes: [u8]) -> Stamp needs { std.sys.Fs } fails {
 
 /// Whether the file at `path` is still the one with this stamp.
 priv fn is_same(path: str, was: Stamp, has_moved: bool) -> bool needs { std.sys.Fs } {
-    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return false }
+    (try std.sys.Fs.lstat(path)) is .Ok(st) && has_stamp(st, was, has_moved)
+}
+
+priv fn has_stamp(st: std.sys.Stat, was: Stamp, has_moved: bool) -> bool {
     let now = Stamp.from_stat(st)
     if has_moved { now.changed = was.changed }
     st.kind is .File && now == was
@@ -514,6 +517,12 @@ priv enum Wrong {
     /// This is not what the build wrote.
     NotOurs(str),
     Missing(str),
+    /// The system does not let the build look.
+    Failed(str, std.sys.IoKind),
+}
+
+priv fn Wrong.from_error(path: str, kind: std.sys.IoKind) -> Wrong {
+    if kind is .NotFound || kind is .NotDir { .Missing(path.clone()) } else { .Failed(path.clone(), kind) }
 }
 
 /// Somebody may have changed a folder of the stage at any moment before it moved. Only a look at the
@@ -531,7 +540,8 @@ priv fn check_moved(output: Output, stage: Held, files: Vec<Written>, moved: Vec
     }
     if !output.folder.is_there() { fail std.sys.io(.NotDir, "") }
     // The first folder of each kind, or one past the last.
-    let (missing, strange) = (moved.len(), moved.len())
+    let (strange, unread, missing) = (moved.len(), moved.len(), moved.len())
+    let kinds = Map.new<u64, std.sys.IoKind>()
     let names = Map.new<u64, str>()
     let tried = Set.new<str>()
     let returned = Set.new<str>()
@@ -544,6 +554,11 @@ priv fn check_moved(output: Output, stage: Held, files: Vec<Written>, moved: Vec
                     let top = moved[k].top
                     if tried.insert(top.clone()) && give_back(output, stage, top) { let _ = returned.insert(top.clone()) }
                 },
+                .Failed(path, kind) => {
+                    let _ = names.insert(k, path.clone())
+                    let _ = kinds.insert(k, kind)
+                    unread = std.num.min<u64>(unread, k)
+                },
                 .Missing(path) => {
                     let _ = names.insert(k, path.clone())
                     missing = std.num.min<u64>(missing, k)
@@ -555,6 +570,7 @@ priv fn check_moved(output: Output, stage: Held, files: Vec<Written>, moved: Vec
         let path = names.get_cloned(strange) ?? ""
         fail Refused { path: if returned.contains(moved[strange].top) { "${stage.name}/new/$path" } else { path }, message: NOT_OURS }
     }
+    if kinds.get_cloned(unread) is .Some(kind) { fail std.sys.io(kind, names.get_cloned(unread) ?? "") }
     if missing < moved.len() { fail Refused { path: names.get_cloned(missing) ?? "", message: MISSING } }
 }
 
@@ -576,25 +592,72 @@ priv fn give_back(output: Output, stage: Held, top: str) -> bool needs { std.sys
 /// folder above, or here for the one that was moved.
 priv fn wrong_in(output: Held, files: Vec<Written>, folder: MovedFolder) -> Option<Wrong> needs { std.sys.Fs } {
     let at = "${output.at}/${folder.path}"
-    if folder.path == folder.top && (try std.sys.Fs.lstat(at)) is .Ok(st) && st.kind != .Dir { return .Some(.NotOurs(folder.path.clone())) }
-    let .Ok(listing) = (try std.sys.Fs.list_lossless(at)) else { return .Some(.Missing(folder.path.clone())) }
-    if !listing.invalid.is_empty() { return .Some(.NotOurs(folder.path.clone())) }
-    let ours = Map.new<str, Option<Stamp>>()
-    for i in folder.files { let _ = ours.insert(files[i].path[folder.path.len() + 1u64..files[i].path.len()].clone(), .Some(files[i].now)) }
-    for name in folder.folders { let _ = ours.insert(name.clone(), .None) }
-    let found = Set.new<str>()
-    for entry in listing.entries {
-        let is_ours = match ours.get_cloned(entry.name) {
-            .Some(.Some(now)) => entry.kind is .File && is_same("$at/${entry.name}", now, true),
-            .Some(.None) => entry.kind is .Dir,
-            .None => false,
+    if folder.path == folder.top {
+        match try std.sys.Fs.lstat(at) {
+            .Ok(st) => if st.kind != .Dir { return .Some(.NotOurs(folder.path.clone())) },
+            .Err(err) => return .Some(Wrong.from_error(folder.path, err.kind)),
         }
-        if !is_ours { return .Some(.NotOurs("${folder.path}/${entry.name}")) }
-        let _ = found.insert(entry.name.clone())
     }
-    if found.len() == ours.len() { return .None }
-    for i in folder.files { if !found.contains(files[i].path[folder.path.len() + 1u64..files[i].path.len()].clone()) { return .Some(.Missing(files[i].path.clone())) } }
-    .Some(.Missing(folder.path.clone()))
+    let listing = try { std.sys.Fs.list_lossless(at)? } catch { err => return .Some(Wrong.from_error(folder.path, err.kind)) }
+    if !listing.invalid.is_empty() { return .Some(.NotOurs(folder.path.clone())) }
+    // The stamp of each new file, and none for a folder.
+    let ours = Map.new<str, Option<Stamp>>()
+    let names: Vec<str> = []
+    for i in folder.files {
+        let name = files[i].path[folder.path.len() + 1u64..files[i].path.len()].clone()
+        let _ = ours.insert(name.clone(), .Some(files[i].now))
+        names.push(name)
+    }
+    for name in folder.folders {
+        let _ = ours.insert(name.clone(), .None)
+        names.push(name.clone())
+    }
+    let listed = Set.new<str>()
+    let others: Vec<str> = []
+    for entry in listing.entries {
+        match ours.get_cloned(entry.name) {
+            .None => others.push(entry.name.clone()),
+            .Some(.None) if entry.kind is .Dir => { let _ = listed.insert(entry.name.clone()) },
+            .Some(now) => {
+                if look_at(at, folder.path, entry.name, now) is .Err(wrong) { return .Some(wrong) }
+                let _ = listed.insert(entry.name.clone())
+            },
+        }
+    }
+    if others.is_empty() && listed.len() == names.len() { return .None }
+    // Some disks give a name back in another Unicode form than the one it was written in. Both lead to the
+    // same file.
+    let renamed = Set.new<str>()
+    let missing: Option<Wrong> = .None
+    for name in names {
+        if listed.contains(name) { continue }
+        match look_at(at, folder.path, name, ours.get_cloned(name) ?? .None) {
+            .Ok(id) => { let _ = renamed.insert(id) },
+            .Err(.Missing(path)) => if missing.is_none() { missing = .Some(.Missing(path)) },
+            .Err(wrong) => return .Some(wrong),
+        }
+    }
+    let known = Set.new<str>()
+    for name in others {
+        let is_ours = (try std.sys.Fs.lstat("$at/$name")) is .Ok(st) && renamed.contains(identity(st)) && known.insert(identity(st))
+        if !is_ours { return .Some(.NotOurs("${folder.path}/$name")) }
+    }
+    missing
+}
+
+/// Which file on which disk this is.
+priv fn identity(st: std.sys.Stat) -> str { "${st.dev} ${st.inode_hi} ${st.inode}" }
+
+/// The identity of `name`, if it is the new file with this stamp, or a folder where there is no stamp.
+priv fn look_at(at: str, folder: str, name: str, now: Option<Stamp>) -> Result<str, Wrong> needs { std.sys.Fs } {
+    let path = "$folder/$name"
+    match try std.sys.Fs.lstat("$at/$name") {
+        .Err(err) => .Err(Wrong.from_error(path, err.kind)),
+        .Ok(st) => {
+            let is_ours = if now is .Some(stamp) { has_stamp(st, stamp, true) } else { st.kind is .Dir }
+            if is_ours { .Ok(identity(st)) } else { .Err(.NotOurs(path)) }
+        },
+    }
 }
 
 /// Removes a folder of the site when it is empty, then the ones above it. A failure stops the build,
