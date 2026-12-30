@@ -4,9 +4,9 @@ description: Build a documentation site with several pages, a sidebar and your o
 
 # Build a site
 
-Go from an empty folder to a site that is ready to publish. The commands build on each other, so run them in order in one terminal. They are tested word for word, so your output should be the same.
+Go from an empty folder to a site that is ready to publish. The commands build on each other, so run them in order in one terminal. They are tested word for word, and so is every output shown here, so yours should be the same.
 
-You need the `blood-docs` command on your path. The [Quickstart](quickstart.md#build-the-command) shows how to build it.
+You need the `blood-docs` command on your path. The [Quickstart](quickstart.md#build-the-command) shows how to build it in a checkout. There, `export PATH="$PWD:$PATH"` puts it on the path of this terminal.
 
 ## Start with two pages
 
@@ -36,7 +36,7 @@ blood-docs build
 Built 2 pages and 0 assets in dist: 6 files written, 0 unchanged, 0 removed.
 ```
 
-The site is in `dist`. Links start at the root of the site, so look at it through a web server instead of opening the files: run `python3 -m http.server -d dist` in another terminal and open `http://localhost:8000`.
+The site is in `dist`. Links start at the root of the site, so look at it through a web server instead of opening the files: run `python3 -m http.server -d dist` in another terminal and open `http://localhost:8000`. Stop it with Ctrl+C before you start another one, because both use port 8000.
 
 `docs/index.md` is the home page, and `docs/guides/install.md` is at `/guides/install/`. Folders become groups in the sidebar. The first heading is the title of a page.
 
@@ -78,7 +78,7 @@ The [reference](reference.md#frontmatter) lists every field.
 
 ## Let the build find mistakes
 
-Every link is checked. Break one:
+Links to pages, headings and files of the site are checked. Web addresses are not. Break a link:
 
 ```sh
 cat > docs/faq.md <<'EOF'
@@ -113,7 +113,7 @@ Built 4 pages and 1 asset in dist: 7 files written, 2 unchanged, 2 removed.
 
 - Link to the file of a page, as in `[install](install.md)`. The link starts in the folder of the file it stands in. Add `#` and the id of a heading for a section.
 - `[install](/guides/install)` starts at the top of the whole site. In a page of an old version or a translation it leads out of there, so link to the file instead.
-- An image is written `![What it shows](queue.svg)`. It must name an image file.
+- An image is written `![What it shows](queue.svg)`. The build checks that the file exists, but not that it is an image.
 
 Links from pages that were written for other tools often end in `/`. The [reference](reference.md#links-headings-and-html) says how those are read, and how a heading gets its id.
 
@@ -173,7 +173,7 @@ Built 4 pages and 2 assets in dist: 0 files written, 10 unchanged, 0 removed, wi
 mv good.toml blood-docs.toml
 ```
 
-The [reference](reference.md#configuration) lists every setting. A `docs.json` from Mintlify also works, with the settings that [the reference names](reference.md#names-from-mintlify).
+The [reference](reference.md#configuration) lists every setting. A `docs.json` from Mintlify is supported only in part: the reference says [which names work](reference.md#names-from-mintlify).
 
 ## Write the sidebar yourself
 

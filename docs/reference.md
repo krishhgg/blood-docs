@@ -78,10 +78,10 @@ font_mono = "JetBrains Mono"
 | `nav.sidebar[].collapsed` | true or false | `false` | Shows only the group's name, as a link to its first page, until the reader is on one of its pages. |
 | `nav.sidebar[].items`, `nav.sidebar[].pages` | list | `[]` | Entries of the group. Use either name. An entry can be just a page's path, such as `"guides/install"`. |
 | `nav.sidebar[].items[].path`, `nav.sidebar[].items[].page` | text | none | Makes the entry a page. |
-| `nav.sidebar[].items[].label` | text | the page's own | Text of a page or link. |
+| `nav.sidebar[].items[].label` | text | the page's own | Text of a page or link. A link needs `label` or `title`. |
 | `nav.sidebar[].items[].badge` | text | the page's own | Short mark after a page, such as `"New"`. |
 | `nav.sidebar[].items[].href`, `nav.sidebar[].items[].url` | text | none | Makes the entry a link. |
-| `nav.sidebar[].items[].external` | true or false | `true` | `false` requires the link to be a page or file of this site. |
+| `nav.sidebar[].items[].external` | true or false | `true` | Which addresses a link may have, see below. |
 | `nav.sidebar[].items[].title`, `nav.sidebar[].items[].group` | text | none | With `items`, makes the entry a group inside the group. `title` also works in place of `label`. |
 | `nav.sidebar[].items[].items`, `nav.sidebar[].items[].pages` | list | `[]` | Entries of the inner group. |
 | `nav.sidebar[].items[].collapsed` | true or false | `false` | The same for the inner group. |
@@ -89,11 +89,13 @@ font_mono = "JetBrains Mono"
 | `nav.footer_links` | list | `[]` | Links at the bottom, with the same settings as `header_links`. |
 | `nav.header_links[].label`, `nav.header_links[].title` | text | required | Text of the link. |
 | `nav.header_links[].href`, `nav.header_links[].url` | text | required | A page or file of this site, such as `/faq`, or a web address. |
-| `nav.header_links[].external` | true or false | `false` | `true` also allows a path on this host that is not part of the site. |
+| `nav.header_links[].external` | true or false | `false` | Which addresses the link may have, see below. |
 | `nav.repo_url` | text | none | Adds a "Source" link to the header. |
 | `nav.edit_link_base` | text | none | Adds "Edit this page" to every page: this address followed by the file's path. |
 | `nav.sidebar[].icon` | text | none | No effect yet. |
 | `nav.sidebar[].items[].icon` | text | none | No effect yet. Only for a group. |
+
+A link of the sidebar, header or footer can always lead to a page or file of this site, to an `https://` or `http://` address, or to a `mailto:` address. With `external = true` it can also have an address that starts with `//`, a path on this host that is not part of the site, such as `/blog`, or only an id, such as `#top`. With `external = false` these stop the build.
 
 ```toml
 [nav]
@@ -286,7 +288,9 @@ These sections are read and checked, but nothing uses them. So are the rows abov
 
 ## Links, headings and HTML
 
-A relative link starts in the folder of its file, also in `index.md`. From `guides/send.md`, the links `install.md`, `install` and `/guides/install` all name `guides/install.md`. Unless `clean_urls` is `false`, a link that ends in `/` can also start at the page's own address, as in text written for tools that make every page a folder: `../install/` works there too, and a page of the same version and language wins over one of another. A link that starts with `/` is an address in the whole site: `/guides/install` in a page of version 1 leads to the default version, and `/old/guides/install` to version 1 when its `path` is `old`. A page with a `slug` can be linked by its file and by its new name. An image must name an image file.
+A relative link starts in the folder of its file, also in `index.md`. From `guides/send.md`, the links `install.md`, `install` and `/guides/install` all name `guides/install.md`. Unless `clean_urls` is `false`, a link that ends in `/` can also start at the page's own address, as in text written for tools that make every page a folder: `../install/` works there too, and a page of the same version and language wins over one of another. A link that starts with `/` is an address in the whole site: `/guides/install` in a page of version 1 leads to the default version, and `/old/guides/install` to version 1 when its `path` is `old`. A page with a `slug` can be linked by its file and by its new name.
+
+The build checks that the links in a page to pages, headings and files of this site lead somewhere, and that the file of an image exists. It does not check web addresses, or whether the file really is an image.
 
 The id of a heading is its text in lower case, with one `-` for everything between letters, digits and `_`. `## Check it!` is `#check-it`. A second heading with the same text gets `-1`.
 
