@@ -136,7 +136,7 @@ Each line shows the first run by itself, then the median, fastest and slowest of
 | Words that only one page has | 52% | 53% | 56% | 52% |
 | Text made of the 10, 100 and 1,000 most common words | 23, 58 and 88% | 20, 51 and 86% | 16, 41 and 76% | 13, 43 and 81% |
 
-The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The first row about words comes from the index of `pkg/search`. The other four come from one script that splits the Markdown in nearly the same way, for MDN on 10,000 pages picked at random.
+The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The first row about words comes from the index of `pkg/search`. The other four come from one script that splits the Markdown in nearly the same way, for MDN on 10,000 pages picked at random. That script is not in the repository.
 
 Sections, headings and compression were compared with the Kubernetes docs only:
 
@@ -156,11 +156,11 @@ Sections, headings and compression were compared with the Kubernetes docs only:
 
 gzip ran at level 6 on each file by itself. Markdown and the files with titles and headings compress worse than real ones. Made-up words form no common phrases. Kubernetes also has many pages made by a program, which repeat the same headings, such as "HTTP Request" and "Response", and long paths. So the benchmark is a bit harder than Kubernetes, also because it has more sections.
 
-**Search is at its limit here.** The first file of the index has 186,880 bytes, and a build warns from 180,000. With realistic text, today's format reaches that at 10,000 pages. The run prints this.
+**Search is at its limit here.** The first file of the index, `search.bin`, has an estimated compressed size of 186,880 bytes. That is the number the limit is checked against, and a build warns from 180,000. The file itself has 398,085 bytes, and gzip at level 6 makes 185,886 of them. The estimate is on purpose a little too large: 0.5% more, rounded up to 64 bytes, and 64 more. With realistic text, today's format reaches the limit at 10,000 pages. The run prints the estimate.
 
-The run fails when page sizes, the share of code or the number of internal links leave this shape. It also fails when `n` pages have fewer than `350 * sqrt(n)` or more than `385 * sqrt(n)` different words, or when that first file is not between 170,000 and 200,000 bytes at 10,000 pages. The range keeps the text as it was measured. It does not say that this size is good.
+The run fails when page sizes, the share of code or the number of internal links leave this shape. It also fails when `n` pages have fewer than `350 * sqrt(n)` or more than `385 * sqrt(n)` different words, or when that estimate is not between 170,000 and 200,000 bytes at 10,000 pages. The range keeps the text as it was measured. It does not say that this size is good.
 
-`words.blood` makes up the words, so nothing is copied from those sites. 36 little English words hold the sentences together. A common word is half as likely as one with half its rank, and rare words get rare faster than that, which gives as many words on one page only as real text has. Each page has its own words and uses some of them often. It shares an eighth of them with a group of 20 neighbours. About one word in twelve is a name: camelCase, snake_case, a flag, an error code, a dotted name or a word with accents. Names in code, headings, titles and links use the same words.
+`words.blood` makes up most of the words. Between them are common English words and fixed templates, and 36 little English words hold the sentences together. Nothing is copied from those sites. A common word is half as likely as one with half its rank, and rare words get rare faster than that, which gives as many words on one page only as real text has. Each page has its own words and uses some of them often. It shares an eighth of them with a group of 20 neighbours. About one word in twelve is a name: camelCase, snake_case, a flag, an error code, a dotted name or a word with accents. Names in code, headings, titles and links use the same words.
 
 The pages are simpler than real ones in some ways:
 
