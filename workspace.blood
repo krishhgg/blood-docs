@@ -11,5 +11,7 @@ Workspace {
         "pkg/bench"
         "pkg/openapi"
     ]
+    // `watch` uses `walk` for its ignore rules, and both call the system directly.
+    grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
     toolchain: "0.0.23"
 }
