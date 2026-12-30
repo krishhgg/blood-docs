@@ -1,0 +1,187 @@
+namespace bdocs.cli
+
+// Notices that the files of a site may have changed. It never says what changed: a watcher reports only the
+// outermost of several new folders, and it can drop events. Whoever hears a ring looks at all files.
+
+/// How often to check that the content folder is still the same one, and the configuration.
+priv const CHECK_NS: u64 = 250_000_000u64
+/// How long to do without a watcher before trying again.
+priv const RETRY_NS: u64 = 10_000_000_000u64
+/// Beside a watcher, looking at all files takes at most 1% of one core. Alone it may take 5%.
+priv const LOOK_SHARE: u64 = 100u64
+priv const LOOK_LEAST_NS: u64 = 1_000_000_000u64
+priv const LOOK_SHARE_ALONE: u64 = 20u64
+
+/// Rings when the files of a site may have changed.
+pub linear struct Doorbell {
+    priv project: str,
+    priv content: str,
+    /// None while looking at all files is the only way.
+    priv watcher: Option<watch.Watch>,
+    /// The content folder that is watched, or none while there is no such folder.
+    priv folder: Option<FolderPlace>,
+    priv config: Vec<Stamp>,
+    /// What the last update saw. None from a ring until that update has ended, when a look would only find
+    /// what is known.
+    priv seen: Option<bdocs.graph.Digest>,
+    priv check_at: u64,
+    priv look_at: u64,
+    priv retry_at: u64,
+    priv has_told: bool,
+}
+
+@derive(Eq)
+priv struct FolderPlace { path: str, id: std.sys.FileId }
+
+/// Everything about the content that can make a new site different, without reading a file.
+pub fn look_of(files: Listing) -> bdocs.graph.Digest {
+    let buf = std.bytes.Bytes.with_capacity(files.files.len() * 96u64)
+    for file in files.files {
+        buf.push_u32_le(file.path.len().to_u32())
+        buf.push_str(file.path)
+        buf.push_u64_le(file.stamp.len)
+        buf.push_u64_le(file.stamp.modified.to_u64())
+        buf.push_u64_le(file.stamp.changed.to_u64())
+        buf.push_u64_le(file.stamp.inode)
+        buf.push_u64_le(file.stamp.inode_high)
+    }
+    for found in files.problems { buf.push_str("${found.file}\n${found.message}\n") }
+    bdocs.graph.Digest.from_bytes(buf.view_of())
+}
+
+priv fn folder_at(shown: str) -> Option<FolderPlace> needs { std.sys.Fs } {
+    let path = (try std.sys.Fs.resolve(shown)).ok()?
+    let st = (try std.sys.Fs.lstat(path)).ok()?
+    if st.kind != .Dir { return .None }
+    .Some(FolderPlace { path, id: st.file_id()? })
+}
+
+/// The files that may hold the configuration, through links. One that is missing counts too.
+priv fn config_stamps(project: str) -> Vec<Stamp> needs { std.sys.Fs } {
+    [stamp_at(std.path.join(project, name)) for name in CONFIG_NAMES]
+}
+
+priv fn stamp_at(shown: str) -> Stamp needs { std.sys.Fs } {
+    let path = (try std.sys.Fs.resolve(shown)).ok() ?? ""
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { Stamp.from_stat(st) } else { Stamp {} }
+}
+
+/// A watcher of all folders below `path`, or none if one of them cannot be watched.
+priv fn watcher_of(path: str) -> Option<watch.Watch> needs { std.sys.Fs } {
+    // The names that `is_skipped` leaves out, so that writing a cache in one of them does not ring.
+    let ignore: Vec<str> = [".*", "!.well-known", "!.nojekyll", "node_modules", "Thumbs.db", "desktop.ini"]
+    match move try watch.Watch.open(watch.Config { ignore, coalesce_ms: 1u64, gitignore: false }) {
+        .Ok(opened) => {
+            if opened.attach(path).is_some() && opened.watch_errors() == 0u64 { return .Some(move opened) }
+            watch.Watch.close(move opened)
+            .None
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// A doorbell for the content folder at `content` and the configuration in `project`.
+pub fn Doorbell.open(project: str, content: str) -> Doorbell needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let bell = Doorbell {
+        project: project.clone(), content: content.clone(), watcher: .None, folder: folder_at(content), config: config_stamps(project),
+        seen: .None, check_at: 0u64, look_at: 0u64, retry_at: 0u64, has_told: false,
+    }
+    bell.connect()
+    bell
+}
+
+pub fn Doorbell.close(move bell: Doorbell) needs { std.sys.Fs } {
+    bell.use_watcher(.None)
+    let Doorbell { watcher, .. } = move bell
+    if move watcher is .Some(left) { watch.Watch.close(move left) }
+}
+
+priv fn Doorbell.use_watcher(mut bell: Doorbell, move next: Option<watch.Watch>) needs { std.sys.Fs } {
+    if move std.mem.replace(mut bell.watcher, move next) is .Some(old) { watch.Watch.close(move old) }
+}
+
+priv fn Doorbell.connect(mut bell: Doorbell) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // The old one goes first, since the system allows only so many.
+    bell.use_watcher(.None)
+    let .Some(folder) = bell.folder else { return }
+    bell.use_watcher(watcher_of(folder.path))
+    bell.retry_at = std.sys.Clock.now() + RETRY_NS
+    if bell.watcher.is_none() && !bell.has_told {
+        bell.has_told = true
+        std.sys.Stdio.eprintln("Cannot watch ${plain(bell.content)}, so changes are found by looking at all files. They may take longer to show.")
+    }
+}
+
+/// Tells what the update that just ended saw. Until then only events ring.
+pub fn Doorbell.saw(mut bell: Doorbell, look: bdocs.graph.Digest) { bell.seen = .Some(look) }
+
+priv fn Doorbell.ring(mut bell: Doorbell) -> bool {
+    bell.seen = .None
+    true
+}
+
+/// Waits until something may have changed, but not past `until`, a time of `std.sys.Clock.now`. Answers
+/// whether it rang.
+pub fn Doorbell.wait(mut bell: Doorbell, until: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= bell.check_at {
+            bell.check_at = now + CHECK_NS
+            if bell.has_moved(now) { return bell.ring() }
+        }
+        if bell.seen is .Some(seen) && now >= bell.look_at {
+            let found = look_of(walk(Folder { shown: bell.content.clone(), path: if bell.folder is .Some(at) { at.path.clone() } else { bell.content.clone() } }, 1u64, true))
+            let ended = std.sys.Clock.now()
+            bell.look_at = ended + if bell.watcher.is_some() { std.num.max<u64>((ended - now) * LOOK_SHARE, LOOK_LEAST_NS) } else { std.num.max<u64>((ended - now) * LOOK_SHARE_ALONE, CHECK_NS) }
+            if found != seen { return bell.ring() }
+            continue
+        }
+        let next = std.num.min<u64>(until, bell.check_at)
+        if bell.seen.is_some() { next = std.num.min<u64>(next, bell.look_at) }
+        if bell.hears(if next > now { next - now } else { 0u64 }) { return bell.ring() }
+        if now >= until { return false }
+    }
+}
+
+/// Whether the configuration changed or another content folder is there. A watcher stays with the old
+/// folder and says nothing.
+priv fn Doorbell.has_moved(mut bell: Doorbell, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let config = config_stamps(bell.project)
+    let is_new = config != bell.config
+    bell.config = config
+    let folder = folder_at(bell.content)
+    if folder != bell.folder {
+        bell.folder = folder
+        bell.connect()
+        return true
+    }
+    if bell.watcher.is_none() && now >= bell.retry_at {
+        bell.connect()
+        // Something may have changed before the watcher was there.
+        return is_new || bell.watcher.is_some()
+    }
+    is_new
+}
+
+/// Waits at most this long for an event.
+priv fn Doorbell.hears(mut bell: Doorbell, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    match move bell.watcher.take() {
+        .Some(watcher) => {
+            let heard = try watcher.next_batch(mut events, (wait_ns + 999_999u64) / 1_000_000u64)
+            let is_ring = watcher.take_overflow(mut lost) > 0u64 || !events.is_empty()
+            // A dead watcher and a new folder that cannot be watched would both stay silent.
+            if heard.is_err() || watcher.watch_errors() > 0u64 {
+                watch.Watch.close(move watcher)
+                return true
+            }
+            bell.use_watcher(.Some(move watcher))
+            is_ring
+        },
+        .None => {
+            std.sys.Clock.sleep(std.time.nanos(wait_ns))
+            false
+        },
+    }
+}

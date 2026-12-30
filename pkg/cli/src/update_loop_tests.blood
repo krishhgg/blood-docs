@@ -1,0 +1,52 @@
+namespace bdocs.cli
+
+/// Stands in for an update: it copies what it saw to a file outside the content.
+priv layer CopiesPage(content: str, to: str): SiteUpdate needs { std.sys.Fs, std.tasks.Tasks } {
+    fn run() -> bdocs.graph.Digest {
+        let files = walk(Folder { shown: content.clone(), path: (try std.sys.Fs.resolve(content)).ok() ?? content.clone() }, 1u64, true)
+        let _ = (try std.sys.write_text(to, (try std.sys.Fs.read_text("$content/index.md")).ok() ?? "nothing")).is_ok()
+        look_of(files)
+    }
+}
+
+/// Whether the file at `path` holds this text within ten seconds.
+priv fn will_hold(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..1000u64 {
+        if ((try std.sys.Fs.read_text(path)).ok() ?? "") == text { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@tag("native")
+test "edits lead to updates, also in a content folder that was made again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("blood-docs-loop")?
+        defer { dir.close_quiet() }
+        let project = dir.path()
+        let content = std.path.join(project, "docs")
+        let seen = std.path.join(project, "seen")
+        std.sys.Fs.make_dir_all(content)?
+        std.sys.write_text("$content/index.md", "one")?
+        let stop = Atomic.new(false)
+        let is_right = true
+        provide { CopiesPage(content, seen) } {
+            scope {
+                let running = fork { run_updates(project, content, stop) }
+                is_right = will_hold(seen, "one")
+                let _ = (try std.sys.write_text("$content/index.md", "two")).is_ok()
+                is_right = is_right && will_hold(seen, "two")
+                let _ = (try std.sys.Fs.remove_tree(content)).is_ok()
+                is_right = is_right && will_hold(seen, "nothing")
+                let _ = (try std.sys.Fs.make_dir_all(content)).is_ok()
+                let _ = (try std.sys.write_text("$content/index.md", "three")).is_ok()
+                is_right = is_right && will_hold(seen, "three")
+                let _ = (try std.sys.write_text("$content/index.md", "four")).is_ok()
+                is_right = is_right && will_hold(seen, "four")
+                stop.store(true, .Release)
+                std.tasks.Task.join_ok(move running)
+            }
+        }
+        assert is_right
+    }
+}

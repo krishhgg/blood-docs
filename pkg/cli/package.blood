@@ -10,6 +10,10 @@ Package {
         Dep { name: "bdocs.search", source: .Path { path: "../search" }, caps: [] }
         Dep { name: "bdocs.graph", source: .Path { path: "../graph" }, caps: [] }
         Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
     ]
+    // `watch` calls the system directly and asks for `std.os.Libc`. Only a package with this entry may provide
+    // that. The list is empty because this package declares no C function of its own.
+    ffi: .Some { value: Ffi { symbols: [] } }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

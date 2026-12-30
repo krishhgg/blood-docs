@@ -1,0 +1,42 @@
+namespace bdocs.cli
+
+// Takes the place of `main` in a copy of the workspace.
+// Runs the update loop with a stand-in for the update, which prints when it started and what it saw.
+// Arguments: PROJECT CONTENT MILLISECONDS CACHE. It then takes that long, and writes the file CACHE.
+
+priv layer Noted(content: str, wait_ns: u64, cache: str): SiteUpdate needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    fn run() -> bdocs.graph.Digest {
+        let start = std.sys.Clock.now()
+        let path = (try std.sys.Fs.resolve(content)).ok() ?? content.clone()
+        let files = walk(Folder { shown: content.clone(), path }, 1u64, true)
+        let bytes = 0u64
+        let probes = ""
+        for file in files.files {
+            bytes += file.stamp.len
+            if file.path.ends_with("probe.md") { probes.push((try std.sys.Fs.read_text(file.real)).ok() ?? "unreadable") }
+        }
+        if !cache.is_empty() { let _ = (try std.sys.write_text(cache, "$start")).is_ok() }
+        std.sys.Clock.sleep(std.time.nanos(wait_ns))
+        let _ = (try std.sys.Stdio.write_out("$start ${std.sys.Clock.now()} ${files.files.len()} $bytes ${files.problems.len()} [$probes]\n")).is_ok()
+        look_of(files)
+    }
+}
+
+pub fn main() -> u8 {
+    let stop = Atomic.new(false)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let args = std.os.args()
+        let .Ok(signals) = (try std.sys.Signals.open([.Int, .Term])) else { return 2u8 }
+        let wait_ns = (std.num.parse_u64(args[2u64]) ?? 0u64) * 1_000_000u64
+        provide { Noted(args[1u64], wait_ns, args[3u64]) } {
+            scope {
+                let loop_task = fork { run_updates(args[0u64], args[1u64], stop) }
+                let _ = (try std.sys.Signals.wait(signals, .None)).is_ok()
+                stop.store(true, .Release)
+                std.tasks.Task.join_ok(move loop_task)
+            }
+        }
+        signals.close() ?? ()
+    }
+    0u8
+}

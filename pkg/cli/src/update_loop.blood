@@ -1,0 +1,51 @@
+namespace bdocs.cli
+
+/// Brings the site up to date with its files.
+pub shareable service SiteUpdate {
+    /// Answers what it saw, also when it failed.
+    fn run() -> bdocs.graph.Digest
+}
+
+/// While a change waits for the running update, how often to look whether that ended.
+priv const HURRY_NS: u64 = 2_000_000u64
+
+/// Runs an update at the start and after changes, until `stop` is set. Then it lets the running one end.
+/// Updates run beside the thread that hears of changes, so that it never misses many.
+pub fn run_updates(project: str, content: str, stop: std.sync.Atomic<bool>)
+    needs { SiteUpdate, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    let bell = Doorbell.open(project, content)
+    let work: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let done: std.sync.Channel<bdocs.graph.Digest> = std.sync.Channel.new(1u64)
+    scope {
+        let worker = fork {
+            while (try work.recv()) is .Ok(_) { let _ = done.try_send(SiteUpdate.run()) }
+        }
+        let timer = UpdateTimer.new(std.sys.Clock.now())
+        let next = timer.tick(std.sys.Clock.now())
+        let is_running = false
+        let has_waiting = false
+        while !stop.load(.Acquire) {
+            if next == .Start {
+                is_running = true
+                has_waiting = false
+                let _ = work.try_send(true)
+            }
+            let now = std.sys.Clock.now()
+            let until = if next is .WaitUntil(at) { at } else { now + if is_running && has_waiting { HURRY_NS } else { CHECK_NS } }
+            let rang = bell.wait(until)
+            has_waiting = has_waiting || rang
+            next = if rang { timer.changed(std.sys.Clock.now()) } else { timer.tick(std.sys.Clock.now()) }
+            if is_running && done.try_recv() is .Ok(look) {
+                is_running = false
+                // With a change waiting, what it saw is old already.
+                if !has_waiting { bell.saw(look) }
+                next = timer.ended(std.sys.Clock.now())
+            }
+        }
+        std.sync.Channel.close(work)
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move done)
+    Doorbell.close(move bell)
+}
