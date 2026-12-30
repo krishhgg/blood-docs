@@ -82,7 +82,7 @@ priv fn assert_page_route(src: str, url: str, expected: str, anchor: Option<str>
     }
 }
 
-test "link resolution uses source paths for documents and route directories for clean URLs" {
+test "relative links start in the folder of the file they are written in, whatever they name" {
     let src = "docs/guides/intro.md"
     assert_page_route(src, "page.md#section", "/docs/guides/page", .Some("section"))
     assert_page_route(src, "./my%20guide.MDX?x#top", "/docs/guides/my%20guide", .Some("top"))
@@ -96,7 +96,14 @@ test "link resolution uses source paths for documents and route directories for 
     assert_page_route(src, "?tab=1#top", "/docs/guides/intro", .Some("top"))
     assert_page_route(src, "", "/docs/guides/intro")
     assert_page_route("docs/sub/index.md", "next.md", "/docs/sub/next")
-    assert_page_route("docs/sub/index.md", "next", "/docs/next")
+    for src in ["docs/sub/index.md", "docs/sub/README.md", "docs/sub/Index.mdx", "docs\\sub\\index.md", "docs/sub/page.md"] {
+        for url in ["next", "./next", "../sub/next", "next/", "next.md"] { assert_page_route(src, url, "/docs/sub/next") }
+        assert_page_route(src, "../next?a=b#c", "/docs/next", .Some("c"))
+        assert_page_route(src, "../next/#c", "/docs/next", .Some("c"))
+        assert_page_route(src, ".", "/docs/sub")
+    }
+    assert_page_route("index.md", "next", "/next")
+    assert_page_route("docs/100% #/index.md", "next", "/docs/100%25%20%23/next")
     assert_page_route("docs/100%20#/intro.md", "café.md", "/docs/100%2520%23/caf%C3%A9")
 }
 

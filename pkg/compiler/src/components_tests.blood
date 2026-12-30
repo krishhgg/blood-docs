@@ -65,7 +65,9 @@ test "component analysis owns exact ordered sites, misses and aliases across reg
     assert second.page == first.page
     assert checked_components(mut worker, reg, src, opts) == first
     assert first.complete && first.sites.len() == 6u64
-    assert first.page.diagnostics.len() == 6u64 && first.page.diagnostics[0].code == "BD_MD_RAW_HTML"
+    // `<Card/>` is there twice and has one warning.
+    assert [d.code.clone() for d in first.page.diagnostics] == ["BD_MD_RAW_HTML" for _ in 0u64..5u64]
+    assert first.page.diagnostics[0].message.contains("'<Card>'") && first.page.diagnostics[0].message.contains("(2 times on this page)")
     assert first.page.html.contains("<pre><code>&lt;Card/&gt;") && first.page.html.contains("<p>&lt;Card/&gt;</p>")
     assert !first.page.requires_js && first.page.script_policy == .NoScripts && first.page.dependencies.is_empty()
     assert first.page.source_hash == bdocs.core.ContentHash.from_str(src)

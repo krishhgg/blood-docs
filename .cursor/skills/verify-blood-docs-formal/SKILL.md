@@ -62,13 +62,14 @@ The first `FAIL` gives the property, document and four limits. Read `source` and
 
 ## Keep in sync
 
-Last verified compiler commit `113c409ebd12fdae46f08cfc85ac57b1bffef327`. Both sweeps and all ten controls ran on this commit.
+Last verified compiler commit `68a211629a691a16d59e7c65eece31eb60c0410a`. Both sweeps and all ten controls ran on this commit.
 
 Inspect changes since that commit in `pkg/compiler/src/` and the dependency lock.
 
 - `markdown.blood` owns `MarkdownCompiler.compile_page`, `compile_document`, `RenderScratch.reset`, `render_batch`, `open_tag`, `remaining_budget`, `unwind_open_tags`, `render_mark`, `restore_render_mark`, `trigger_output_limit`, `open_highlighted_code`, `write_highlighted`, `render_highlighted_block`, `rollback_to_clean_boundary`, `append_page_text`, `record_link` and `finish_link_label`.
 - `compile_document` also serves `compile_with_candidates` and `compile_with_fences`. The collector in `scan.blood` lives for one call. Both use `CompiledPage.is_cacheable` after script checks. Component matching consumes the candidate result. The sweep exercises ordinary compilation only.
 - Check `scan_tests.blood`, `components_tests.blood` and `fences_tests.blood` separately for analysis completeness and reuse. For a fence offset control in a disposable copy, change `info: physical` to `info: physical.shift(1u64)` in the record in `fences.blood`. Run `blood test -k 'fences map raw info'`. The literal span comparison must fail, then pass again on clean sources.
+- `RenderScratch.raw_html_notes` holds positions in the diagnostics of the current page, and `raw_html_keys` finds a note by its tag name. The sweep has no HTML warnings. The test `an HTML warning keeps its place` covers them under every output limit and on a reused compiler.
 - `highlight.blood` writes the token spans and stops at `max_len`. `fence_meta.blood` reads fence settings. Their tests sweep every limit for a second document and compare code text across languages.
 - `ir.blood` defines the limits, page equality, `has_errors` and `is_cacheable`. `extract.blood` supplies `build_toc` and `classify_and_resolve_link`. Check `ids.blood` and `span.blood` when heading IDs or physical offsets change.
 

@@ -45,7 +45,7 @@ printf 'environmnt varibles\nincident runbook\n' > "$SCRATCH/plain.txt"
 printf '{"query": "webhooks", "expect": ["/nowhere"]}\n' > "$SCRATCH/wrong.jsonl"
 mkdir -p "$SCRATCH/mixed"
 cp "$FIXTURES"/docs/guides/webhooks.md "$SCRATCH/mixed/"
-printf -- '---\nauthor:\n  name: Ann\n---\n# Post\n' > "$SCRATCH/mixed/blog.md"
+printf -- '---\ntitle:\n  name: Ann\n---\n# Post\n' > "$SCRATCH/mixed/blog.md"
 "$VERIFY" drive search-skip -- bdocs-search --docs "$SCRATCH/mixed" --queries "$SCRATCH/plain.txt" --quiet
 "$VERIFY" drive --expect-exit 1 search-miss -- bdocs-search --docs "$FIXTURES/docs" --queries "$SCRATCH/wrong.jsonl"
 ```

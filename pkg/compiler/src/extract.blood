@@ -55,16 +55,14 @@ priv fn is_asset_path(lower: str) -> bool {
     }
 }
 
-priv fn resolve_url_path(source_path: str, path: str, use_source_dir: bool) -> bdocs.core.RoutePath {
+/// Finds a relative path from the folder of the file it is written in, for every kind of page. For
+/// `guide/index.md` that is also where a browser looks from `/guide/`.
+priv fn resolve_url_path(source_path: str, path: str) -> bdocs.core.RoutePath {
     if path.starts_with("/") || path.starts_with("\\") {
         return bdocs.core.RoutePath.from_raw(path)
     }
     // A source directory can contain literal URL delimiters. Preserve them across URL parsing.
-    let base = if use_source_dir {
-        source_path.replace("\\", "/").replace("%", "%25").replace("?", "%3F").replace("#", "%23")
-    } else {
-        bdocs.core.source_path_to_route(source_path, bdocs.core.RouteOptions.default()).path
-    }
+    let base = source_path.replace("\\", "/").replace("%", "%25").replace("?", "%3F").replace("#", "%23")
     let bytes: [u8] = base
     let end = match std.bytes.rfind_byte(bytes, '/') {
         .Some(i) => i + 1u64,
@@ -110,12 +108,11 @@ pub fn classify_and_resolve_link(source_path: str, raw_target: str, is_image: bo
     }
 
     let path = target[0u64..end]
-    // Classify the canonical suffix before choosing the base. Resolve the original spelling
-    // so leading parent segments survive and literal %25 escapes are never decoded twice.
+    // Classify the canonical suffix, but resolve the original spelling, so leading parent segments survive and literal %25 escapes are never decoded twice.
     let suffix = std.text.ascii_lower_str(bdocs.core.normalize_route_path(path))
     let asset = is_image || is_asset_path(suffix)
     let doc = suffix.ends_with(".md") || suffix.ends_with(".mdx") || suffix.ends_with(".markdown")
-    let route = resolve_url_path(source_path, path, asset || doc)
+    let route = resolve_url_path(source_path, path)
     let dep: Option<str> = .None
     if asset || doc {
         let rel = ""

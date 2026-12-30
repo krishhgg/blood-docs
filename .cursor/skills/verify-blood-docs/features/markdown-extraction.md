@@ -10,12 +10,23 @@ Use the Blood compiler API to build navigation, index readable text and track lo
 - Ordered MDX candidate locations with physical half-open UTF-8 byte spans for the syntax and its name.
 - Exact component matches and misses against a reusable caller registry, with unchanged rendered output.
 - Ordered fenced code blocks, raw info strings and sanitized languages in Markdown and MDX.
+- Heading ids that keep letters, digits and `_`, so `<remote_write>` becomes `remote_write`.
+- One warning for each HTML tag that readers see as text, with the number of uses.
+- An `author` as a text, an object with a `name`, or a list of these. Empty names are left out, and the names stop at 64 KiB.
 - Link truncation with suppressed warnings and reuse of the compiler.
 - Page checks for error diagnostics and cache eligibility.
 
 ## How to get to it (user POV)
 
 Call `bdocs.compiler.MarkdownCompiler.new()` and pass a site-relative source path, Markdown and compile options to `compile_page`. Inspect the returned `CompiledPage`. `page.has_errors()` reports any error diagnostic. `page.is_cacheable()` also requires complete links.
+
+A link without a document or asset extension resolves from the folder of the source file, like every other relative link. [Site Builder](site.md) has the whole rule.
+
+A heading id is the text in lower case. Everything but letters, digits and `_` becomes `-`, one for a whole run and none at the ends. A repeated id gets `-1`, `-2` and so on. GitHub differs in that it drops punctuation instead (`v2.0` is `v20` there and `v2-0` here), writes one `-` for every space (`a & b` is `a--b` there and `a-b` here), and keeps combining marks, which Hindi and Thai need.
+
+With `allow_raw_html` off, readers see HTML as text. `BD_MD_RAW_HTML` names the tag at the block that first uses it and counts its uses on the page. A closing tag counts only when no tag of that name came before it. An HTML block goes by its first tag. Tags are told apart by their whole names, and a name over 40 bytes is shown as its first 40 and `…`. All comments share one warning.
+
+The frontmatter fields `author`, `layout`, `date`, `canonical`, `og_image` and `openapi` are read but not shown yet. A value of another shape leaves them empty and never fails the page. A wrong type in any other known field is an error.
 
 For analysis, call `compile_with_candidates` with the same arguments and `dialect: .Mdx`. The result contains the same `page`, a `candidates` vector and a `complete` flag. Use `hit.syntax.slice_of(src)` and `hit.name.slice_of(src)` on the original document including any BOM and frontmatter. A whole paragraph such as `{site.Title2}` or an isolated raw block such as `<Card />` can match. This performs no lookup or evaluation. Even `<DIV />` can match.
 
@@ -67,6 +78,12 @@ pub fn main() -> u8 {
     if route.path != "/docs/sub/next" || page.links[0u64].anchor != .Some("top")
         || page.links[1u64].kind != .Asset || page.dependencies.len() != 1u64
         || page.dependencies[0u64].path != "docs/sub/book.pdf" { return 5u8 }
+    let real = worker.compile_page(path, "---\nauthor: [{ name: Ann }, Bo]\n---\n## `<remote_write>`\n\n[x](next)<br>\n<br>",
+        bdocs.compiler.CompileOptions.default())
+    if real.frontmatter.author != .Some("Ann, Bo") || real.headings[0u64].id != "remote_write"
+        || real.links[0u64].resolved_route != .Some(route.clone()) || real.diagnostics.len() != 1u64
+        || !real.diagnostics[0u64].message.contains("'<br>' as text")
+        || !real.diagnostics[0u64].message.contains("(2 times on this page)") { return 24u8 }
     let urls = "[a](http:example.test/report.pdf) ![y](p\x00ic.png) [z](p%2500ic.png)"
     let dest = worker.compile_page(path, urls, bdocs.compiler.CompileOptions.default())
     if dest.links.len() != 3u64 || !dest.diagnostics.is_empty()
@@ -160,4 +177,5 @@ grep -Fxq 'Info [33,42) [69,69)' "$EV/markdown-extraction.stdout"
 - Codes 20–22 check fence overflow, recovery at exact capacity, page equality, MDX opacity and physical spelling. Inline code, indented code and fence-like text inside raw blocks do not count. A page with no fences can be complete even at zero capacity.
 - Either dialect can produce a complete fence inventory. A lost record beyond `max_expanded_nodes`, an invalid mapping, truncated links or a page error returns `complete=false` and no fences.
 - Cache a page only when `is_cacheable()` is true. It is false for truncated links even when diagnostics are empty. Never publish a page when `has_errors()` is true. Code 23 checks an oversized input at zero diagnostic capacity.
+- Code 24 checks an author list, an id with `_`, a relative link from an index page and the count of an HTML warning.
 - For MDX candidate and component analysis, Markdown, a lost hit beyond `max_expanded_nodes`, link truncation and page errors all return `complete=false` and an empty vector. Never use incomplete results for expansion or caching.

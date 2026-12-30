@@ -32,7 +32,10 @@ priv struct Names {
     /// Names below a version's or locale's own folders, which no reader ever sees. They have their
     /// own table so that they can never hide a public route.
     priv folders: Map<str, u64>,
+    /// Files by source path, and by the address they are published at. One can be the other of another
+    /// version's file. Only the whole site has the second.
     priv assets: Map<str, u64>,
+    priv asset_routes: Map<str, u64>,
 }
 
 /// Finds pages and assets by source file, by source route and by public route.
@@ -52,17 +55,31 @@ priv fn Names.new() -> Names {
     Names {
         files: Map.new<str, u64>(), sources: Map.new<str, u64>(), routes: Map.new<str, u64>(),
         folders: Map.new<str, u64>(), assets: Map.new<str, u64>(),
+        asset_routes: Map.new<str, u64>(),
     }
 }
 
-/// Keeps one page per name, whatever order the pages come in: a published page before a draft, and
-/// then `index.md` before `README.md`.
+/// The place of a page's folder among those of its version and language. `en/v1/a.md` comes before
+/// `en/a.md`, `v1/a.md` and `a.md` when all of them are the page `a` there.
+priv fn folder_rank(site: Site, page: Page) -> u64 {
+    let folder = scope_folder(page)
+    let rank = 0u64
+    for other in site.folders[page.scope] {
+        if other == folder { break }
+        rank += 1u64
+    }
+    rank
+}
+
+/// Keeps one page per name, whatever order the pages come in: a published page before a draft, then
+/// by [[folder_rank]], and then `index.md` before `README.md`.
 priv fn keep_better(mut names: Map<str, u64>, site: Site, key: str, i: u64) {
     if names.get_cloned(key) is .Some(j) {
         let new = site.pages[i]
         let old = site.pages[j]
+        let (near, far) = (folder_rank(site, new), folder_rank(site, old))
         let better = if new.address.is_some() == old.address.is_some() {
-            std.text.ascii_lower_str(new.source_path) < std.text.ascii_lower_str(old.source_path)
+            near < far || near == far && std.text.ascii_lower_str(new.source_path) < std.text.ascii_lower_str(old.source_path)
         } else {
             new.address.is_some()
         }
@@ -150,10 +167,16 @@ priv fn Names.resolve(names: Names, site: Site, want: Wanted) -> Option<Target> 
         return .Some(.Page { index: i })
     }
     // Assets come last, for extensions the compiler treats as pages. No asset is a folder.
-    if !want.landing && names.assets.get_cloned(want.route) is .Some(i) {
+    if !want.landing && names.find_asset(want.route) is .Some(i) {
         return .Some(.Asset { index: i })
     }
     if source is .Some(i) { .Some(.Draft { index: i }) } else { .None }
+}
+
+/// The file that a path of folders names, or else the one published at that address.
+priv fn Names.find_asset(names: Names, route: str) -> Option<u64> {
+    let own = names.assets.get_cloned(route)
+    if own.is_some() { own } else { names.asset_routes.get_cloned(route) }
 }
 
 /// `route` without a scope's prefix, such as `/setup` for `/fr/setup`.
@@ -198,8 +221,7 @@ pub fn Lookup.new(site: Site) -> Lookup {
         if flat { continue }
         let prefix = site.prefixes[page.scope]
         add_aliases(mut found.scoped[page.scope].routes, address, below_prefix(address.route, prefix), i)
-        let folders = page.source_path.len() - page.scoped_path.len()
-        let folder = if folders == 0u64 { "" } else { file_route(page.source_path[0u64..folders - 1u64].clone()) }
+        let folder = scope_folder(page)
         if folder != prefix { inside.push((folder, i)) }
     }
     // `en/v1/setup.md` has a better claim to `/en/v1/setup` than a page of `en/` with the slug `/v1/setup`.
@@ -223,12 +245,7 @@ pub fn Lookup.new(site: Site) -> Lookup {
         if !flat { found.scoped[asset.scope].assets.insert(file_route(asset.scoped_path), i) }
     }
     if flat { found.scoped[0u64] = found.all.clone() }
-    for i in 0u64..site.assets.len() {
-        let route = site.assets[i].address.route
-        if !found.all.assets.contains(route) {
-            found.all.assets.insert(route.clone(), i)
-        }
-    }
+    for i in 0u64..site.assets.len() { add_route(mut found.all.asset_routes, site.assets[i].address.route, i) }
     found
 }
 
@@ -270,6 +287,105 @@ priv fn find_wanted(lookup: Lookup, site: Site, want: Wanted) -> Option<Target> 
     lookup.all.resolve(site, want)
 }
 
+/// The folder of a page's version and language as a route, or nothing for a page outside them.
+priv fn scope_folder(page: Page) -> str {
+    let len = page.source_path.len() - page.scoped_path.len()
+    if len == 0u64 { "" } else { file_route(page.source_path[0u64..len - 1u64].clone()) }
+}
+
+/// The page of one scope whose file lies at one of these paths, which are written as routes. With a
+/// [[scope_folder]] it must be the page's own. A published page comes before a draft, and then a
+/// folder's landing page before a file, or after it for a link that does not end like a folder.
+priv fn find_file(lookup: Lookup, site: Site, scope: u64, paths: [(Option<str>, str)], landing: bool = true) -> Option<u64> {
+    let draft: Option<u64> = .None
+    for (folder, path) in paths {
+        for key in if landing { [landing_key(path), path.clone()] } else { [path.clone(), landing_key(path)] } {
+            let found = lookup.all.sources.get_cloned(key)
+            if found is .Some(i) && site.pages[i].scope == scope && (folder.is_none() || folder == .Some(scope_folder(site.pages[i]))) {
+                if site.pages[i].address.is_some() { return found }
+                if draft.is_none() { draft = found }
+            }
+        }
+    }
+    draft
+}
+
+/// The page at a public address, in one scope or in all: the page published there, or else the
+/// [[find_unpublished]] one.
+priv fn find_address(lookup: Lookup, site: Site, only: Option<u64>, route: str) -> Option<Target> {
+    if lookup.all.routes.get_cloned(route) is .Some(i) && (only ?? site.pages[i].scope) == site.pages[i].scope {
+        return .Some(.Page { index: i })
+    }
+    find_unpublished(lookup, site, only, route, true)
+}
+
+/// The page whose file would give a public address where no page is. It is a draft, or a slug has moved
+/// it. An address is never compared with folders, because a version's `path` can be the name of
+/// another one's folder.
+priv fn find_unpublished(lookup: Lookup, site: Site, only: Option<u64>, route: str, landing: bool) -> Option<Target> {
+    let best: Option<u64> = .None
+    let longest = 0u64
+    for scope in (only ?? 0u64)..(if only is .Some(s) { s + 1u64 } else { site.scopes.len() }) {
+        let prefix = site.prefixes[scope]
+        // The longest prefix that fits is the address of its scope.
+        if best.is_some() && prefix.len() <= longest { continue }
+        if route != prefix && !route.starts_with("$prefix/") { continue }
+        let rest = below_prefix(route, prefix)
+        // For the home of a scope a path ends in `/`, which is the key of a landing page.
+        if find_file(lookup, site, scope, [(.Some(folder.clone()), "$folder$rest") for folder in site.folders[scope]], landing) is .Some(i) {
+            best = .Some(i)
+            longest = prefix.len()
+        }
+    }
+    let .Some(i) = best else { return .None }
+    .Some(if site.pages[i].address.is_some() { .Page { index: i } } else { .Draft { index: i } })
+}
+
+/// What a link that starts with `/` points at. It is an address, so the file or page there comes first,
+/// then the page that would be there without its `draft` or slug, and only then a folder with that name:
+/// `/v1/setup` inside `v1/` names its neighbour, also when that version is published elsewhere.
+priv fn find_rooted(lookup: Lookup, site: Site, want: Wanted, is_file: bool) -> Option<Target> {
+    // No asset is a folder.
+    if want.file.is_none() && !want.landing && lookup.all.asset_routes.get_cloned(want.route) is .Some(i) {
+        return .Some(.Asset { index: i })
+    }
+    let own = find_public(lookup.all.routes, site, want)
+    // A link that names a file means that file, wherever it is published.
+    if want.file.is_some() || own is .Some((_, true)) { return find_wanted(lookup, site, want) }
+    let gone = find_unpublished(lookup, site, .None, want.route, want.landing)
+    if gone is .Some(.Page { .. }) || gone.is_some() && own.is_none() { gone } else { find_path(lookup, site, want, is_file) }
+}
+
+/// [[find_wanted]], where a name with the ending of a file means a file before a page.
+priv fn find_path(lookup: Lookup, site: Site, want: Wanted, is_file: bool) -> Option<Target> {
+    if is_file && lookup.find_asset(want.route) is .Some(i) { return .Some(.Asset { index: i }) }
+    find_wanted(lookup, site, want)
+}
+
+/// [[find_rooted]] or [[find_path]] for a link target as its author wrote it. The kind is the compiler's.
+/// A link that ends like a folder opens no file, so `manual.pdf/` is a page with a dot in its name.
+priv fn find_link(lookup: Lookup, site: Site, target: str, kind: bdocs.compiler.LinkKind, want: Wanted) -> Option<Target> {
+    let is_file = kind == .Asset && !names_no_file(target)
+    if link_path(target).starts_with("/") { find_rooted(lookup, site, want, is_file) } else { find_path(lookup, site, want, is_file) }
+}
+
+/// [[find_wanted]] for the pages of one scope only.
+priv fn find_in_scope(lookup: Lookup, site: Site, scope: u64, want: Wanted) -> Option<Target> {
+    let own = find_public(lookup.all.routes, site, want)
+    let inside = find_public(lookup.all.folders, site, want)
+    if own is .Some((i, _)) && inside is .Some((j, _)) {
+        // Pages whose folder is also their address are only among the routes. The longer folder wins.
+        let folder = scope_folder(site.pages[i])
+        if folder == site.prefixes[site.pages[i].scope] && folder.len() > scope_folder(site.pages[j]).len() { inside = .None }
+    }
+    let source = find_file(lookup, site, scope, [(.None, want.route.clone())])
+    let moved: Option<(u64, bool)> = if source is .Some(i) && site.pages[i].address.is_some() { .Some((i, true)) } else { .None }
+    for (found, any) in [(own, false), (inside, false), (moved, false), (own, true), (inside, true)] {
+        if found is .Some((i, opens)) && (opens || any) && site.pages[i].scope == scope { return .Some(.Page { index: i }) }
+    }
+    if source is .Some(i) && moved.is_none() { .Some(.Draft { index: i }) } else { .None }
+}
+
 /// Looks up a canonical route. The page published there wins over a page whose source path would
 /// give that route but whose slug has moved it away.
 pub fn Lookup.find(lookup: Lookup, site: Site, route: str) -> Option<Target> {
@@ -277,18 +393,25 @@ pub fn Lookup.find(lookup: Lookup, site: Site, route: str) -> Option<Target> {
 }
 
 pub fn Lookup.find_asset(lookup: Lookup, route: str) -> Option<u64> {
-    lookup.all.assets.get_cloned(route)
+    lookup.all.find_asset(route)
 }
 
-/// The asset a setting names for one scope: the scope's own file, or else one from the content root.
-priv fn find_own_asset(lookup: Lookup, scope: u64, route: str) -> Option<u64> {
-    let own = lookup.scoped[scope].assets.get_cloned(route)
-    if own.is_some() { own } else { lookup.find_asset(route) }
+/// The file a theme setting names for one scope: the scope's own, or else what a link would mean.
+priv fn find_theme_file(lookup: Lookup, site: Site, scope: u64, link: bdocs.compiler.LinkResolution) -> Option<u64> {
+    let .Some(route) = link.resolved_route else { return .None }
+    if names_no_file(link.target) { return .None }
+    let own = lookup.scoped[scope].assets.get_cloned(route.path)
+    if own.is_some() { return own }
+    let found = find_link(lookup, site, link.target, link.kind, wanted_link("index.md", link.target, route.path))
+    if found is .Some(.Asset { index }) { .Some(index) } else { .None }
 }
 
-/// The page a sidebar entry names. Its path may leave out the scope's own folders or include them.
+/// The page a sidebar entry names. Its path may leave out the scope's own folders or include them. A
+/// published page with exactly this path comes first, so `b` is `b.md` also beside a `v2/b.md`.
 priv fn find_listed(lookup: Lookup, site: Site, scope: u64, path: str) -> Option<u64> {
     let want = wanted_path(path)
+    let exact = if want.file is .Some(file) { lookup.all.files.get_cloned(file) } else { lookup.all.sources.get_cloned(if want.landing { landing_key(want.route) } else { want.route }) }
+    if exact is .Some(i) && site.pages[i].scope == scope && site.pages[i].address.is_some() { return exact }
     if lookup.scoped[scope].find_source(site, want) is .Some(i) {
         return .Some(i)
     }
@@ -303,12 +426,14 @@ priv fn find_listed(lookup: Lookup, site: Site, scope: u64, path: str) -> Option
 /// refused instead of sending French readers to the English page.
 priv fn find_configured(lookup: Lookup, site: Site, scope: u64, link: bdocs.compiler.LinkResolution) -> Option<Target> {
     let .Some(route) = link.resolved_route else { return .None }
-    if link.kind is .Asset && !names_no_file(link.target) && find_own_asset(lookup, scope, route.path) is .Some(i) {
+    let want = wanted_link("index.md", link.target, route.path)
+    // An address without a page's ending is first of all the file with that very name.
+    let is_file = want.file.is_none() && !names_no_file(link.target) && (link.kind is .Asset || link_path(link.target).starts_with("/"))
+    if is_file && lookup.scoped[scope].assets.get_cloned(route.path) is .Some(i) {
         return .Some(.Asset { index: i })
     }
-    let want = wanted_link("index.md", link.target, route.path)
     let own = lookup.scoped[scope].resolve(site, want)
-    if own.is_some() { own } else { find_wanted(lookup, site, want) }
+    if own.is_some() { own } else { find_link(lookup, site, link.target, link.kind, want) }
 }
 
 /// The published landing page of a folder, given by its full source path.

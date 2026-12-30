@@ -1323,3 +1323,48 @@ test "a source is trusted only when it was old enough to have settled" {
     for os in [std.os.Os.Linux, std.os.Os.MacOs] { assert stamp.is_telling_on(os) }
     assert !stamp.is_telling_on(.Windows)
 }
+
+test "a link that starts to mean another page is written again" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/blood-docs.toml", "[markdown]\nstrict_links = false\n\n[i18n]\ndefault_locale = \"en\"\n\n[[i18n.locales]]\ncode = \"en\"\nlabel = \"English\"\n\n[[i18n.locales]]\ncode = \"fr\"\nlabel = \"French\"\n")?
+        put("/p/docs/index.md", "# Home\n")?
+        put("/p/docs/fr/intro.md", "[x](../basics/#a)\n")?
+        put("/p/docs/fr/guide/intro.md", "[x](../basics/#a)\n")?
+        let text = "# Basics\n\n## A\n"
+        // The page that comes or goes, and where the link of either page leads then.
+        let steps: Vec<(str, bool, str, str)> = [
+            ("basics.md", true, "/basics/#a", "../basics/#a"), ("fr/basics.md", true, "/fr/basics/#a", "/fr/basics/#a"),
+            ("fr/guide/basics.md", true, "/fr/basics/#a", "/fr/basics/#a"), ("fr/basics.md", false, "/basics/#a", "/fr/guide/basics/#a"),
+            ("fr/guide/basics.md", false, "/basics/#a", "../basics/#a"), ("basics.md", false, "../basics/#a", "../basics/#a"),
+        ]
+        for (path, comes, first, second) in steps {
+            if comes { put("/p/docs/$path", text)? } else { std.sys.Fs.remove("/p/docs/$path")? }
+            let (is_ok, lines) = build_with("", "dist", .Some("test"))
+            let (clean_ok, clean_lines, clean_tree) = clean_build("")?
+            assert is_ok && clean_ok && lines == clean_lines && tree("/dist")? == clean_tree
+            for (page, href) in [("fr/intro", first.clone()), ("fr/guide/intro", second.clone())] {
+                // A link that leads nowhere stays as it was written, with a warning.
+                let warned = [line.clone() for line in lines if line.starts_with("/p/docs/$page.md:1:5: warning: BD_SITE_BROKEN_LINK")]
+                assert warned.is_empty() == (href != "../basics/#a")
+                assert std.sys.Fs.read_text("/dist/$page/index.html")?.contains("<a href=\"$href\">x</a>")
+            }
+        }
+    }
+}
+
+test "a draft that comes and goes in a version changes the links that start at an address" {
+    provide { std.sys.MemFs, Ahead, std.sys.Clock.Fixed, std.tasks.PoolTasks, OneWorker } {
+        put("/p/blood-docs.toml", "[markdown]\nstrict_links = false\n\n[versions]\nenabled = true\ndefault_version = \"v2\"\n\n[[versions.versions]]\nid = \"v2\"\nlabel = \"2\"\n\n[[versions.versions]]\nid = \"v1\"\nlabel = \"1\"\npath = \"legacy/1\"\n")?
+        put("/p/docs/basics.md", "# Basics\n")?
+        put("/p/docs/v1/intro.md", "[x](../basics/)\n")?
+        for (fields, href) in [("", "/legacy/1/basics/"), ("draft: true\n", "../basics/"), ("slug: /new\n", "/legacy/1/new/"), ("draft: true\n", "../basics/"), ("", "/legacy/1/basics/")] {
+            put("/p/docs/v1/basics.md", "---\ntitle: Old\n$fields---\n")?
+            let (is_ok, lines) = build_with("", "dist", .Some("test"))
+            let (clean_ok, clean_lines, clean_tree) = clean_build("")?
+            assert is_ok && clean_ok && lines == clean_lines && tree("/dist")? == clean_tree
+            let warned = [line.clone() for line in lines if line.contains("'../basics/' links to 'v1/basics.md', which is a draft")]
+            assert warned.is_empty() == (href != "../basics/")
+            assert std.sys.Fs.read_text("/dist/legacy/1/intro/index.html")?.contains("<a href=\"$href\">x</a>")
+        }
+    }
+}
