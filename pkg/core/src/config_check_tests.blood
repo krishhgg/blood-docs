@@ -358,9 +358,9 @@ test "the reference has every setting and field and no other, with its default, 
             if !from_mintlify.contains(row.1[0u64]) { std.test.fail_msg("docs.json has no ${row.1}") }
         }
         let defaults = 0u64
+        let tables = [move rows, move field_rows]
         for k in 0u64..2u64 {
-            let table = if k == 0u64 { rows.clone() } else { field_rows.clone() }
-            for (cells, names) in table {
+            for (cells, names) in tables[k] {
                 if cells.len() != 4u64 || names.is_empty() { std.test.fail_msg("not a row of four: $cells") }
                 // A default can also be the value of another setting, such as `nav.sidebar`.
                 let is_literal = cells[2u64].starts_with("`") && cells[2u64].ends_with("`") && !found.any({ entry => "`${entry.0}`" == cells[2u64] })
