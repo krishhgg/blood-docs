@@ -43,50 +43,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-## zlib
-
-- Project: <https://zlib.net>
-- Version: 1.3. Its source was not open while ours was written. The sizes were compared with those that this version gives through Python
-- Our file: `pkg/search/src/zlib.blood`
-
-`zlib_size` works out how many bytes zlib makes of a file at level 6. It counts bits and writes no compressed data. It was written in Blood from memory and is not the original software. Its logic and numbers are zlib's on purpose, because the sizes have to match:
-
-| Ours | zlib's |
-| --- | --- |
-| `zlib_size` | `deflate_slow` in `deflate.c` |
-| `enter` | `UPDATE_HASH` and `INSERT_STRING` |
-| `longest_match` | `longest_match` |
-| `TRIES`, `NICE`, `GOOD` and `LAZY` | The line for level 6 in `configuration_table` |
-| `FARTHEST` and `FAR_FOR_THREE` | `MAX_DIST` and `TOO_FAR` |
-| `Block.finish` | `_tr_flush_block` in `trees.c` |
-| `code_lengths` | `build_tree`, without the correction in `gen_bitlen` |
-| `table_bits` | `scan_tree` and `build_bl_tree` |
-
-The notice, from `zlib.h`:
-
-```text
-  Copyright (C) 1995-2023 Jean-loup Gailly and Mark Adler
-
-  This software is provided 'as-is', without any express or implied
-  warranty.  In no event will the authors be held liable for any damages
-  arising from the use of this software.
-
-  Permission is granted to anyone to use this software for any purpose,
-  including commercial applications, and to alter it and redistribute it
-  freely, subject to the following restrictions:
-
-  1. The origin of this software must not be misrepresented; you must not
-     claim that you wrote the original software. If you use this software
-     in a product, an acknowledgment in the product documentation would be
-     appreciated but is not required.
-  2. Altered source versions must be plainly marked as such, and must not be
-     misrepresented as being the original software.
-  3. This notice may not be removed or altered from any source distribution.
-
-  Jean-loup Gailly        Mark Adler
-  jloup@gzip.org          madler@alumni.caltech.edu
-```
-
 ## Unicode Character Database
 
 - Project: <https://www.unicode.org/ucd/>

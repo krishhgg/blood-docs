@@ -1,0 +1,90 @@
+namespace bdocs.search
+
+// What a client does around a `SearchReader` while the site may be replaced at any moment. It has no
+// network of its own: each step says what to fetch, and `loaded` or `reloaded` hands in what came.
+
+/// A reader and the files it was given, so that a new `search.bin` can keep those it still names.
+pub struct SearchClient {
+    priv reader: SearchReader,
+    priv files: Map<str, Vec<u8>>,
+    /// The query being answered and whether it already loaded `search.bin` again.
+    priv query: Option<SearchQuery>,
+    priv has_reloaded: bool,
+    /// What the last step asked for and did not get yet.
+    priv wanted: Vec<str>,
+    priv is_broken: bool,
+}
+
+@derive(Show)
+pub enum SearchStep {
+    /// `complete` as in `SearchOutcome`.
+    Ready { results: Vec<SearchResult>, complete: bool },
+    /// Fetch these files, pass each to `loaded` and call `search` again.
+    Fetch { files: Vec<str> },
+    /// Fetch `search.bin` past every cache, pass it to `reloaded` and call `search` again.
+    Reload,
+    /// Tell the reader that search doesn't work right now. The next query tries again.
+    Unavailable,
+}
+
+pub fn SearchClient.open(root: [u8]) -> SearchClient fails { DamagedIndex } {
+    SearchClient {
+        reader: SearchReader.open(root)?, files: Map.new<str, Vec<u8>>(), query: .None, has_reloaded: false, wanted: [], is_broken: false,
+    }
+}
+
+/// The next step for a query. A site that was replaced has other files, so a file that is missing or
+/// damaged loads `search.bin` again, once for each query. If that doesn't help, search is unavailable.
+/// So every query ends after at most `2 * SEARCH_ROUNDS + 1` steps.
+pub fn SearchClient.search(mut client: SearchClient, query: SearchQuery) -> SearchStep {
+    if client.query != .Some(query.clone()) {
+        client.query = .Some(query.clone())
+        client.has_reloaded = false
+        client.is_broken = false
+        client.wanted.clear()
+    }
+    if !client.is_broken && client.wanted.is_empty() {
+        match client.reader.search(query) {
+            .Ready { results, complete } => {
+                client.query = .None
+                return .Ready { results: results.clone(), complete }
+            },
+            .Missing { files } => {
+                client.wanted = files.clone()
+                return .Fetch { files: files.clone() }
+            },
+        }
+    }
+    if client.has_reloaded {
+        client.query = .None
+        return .Unavailable
+    }
+    client.has_reloaded = true
+    // Until `reloaded` brings a usable one.
+    client.is_broken = true
+    .Reload
+}
+
+/// Hand in what the host sent for a file: `.None` for an error, and otherwise the bytes, which may be a
+/// page that says the file is missing.
+pub fn SearchClient.loaded(mut client: SearchClient, name: str, bytes: Option<Vec<u8>>) {
+    let .Some(found) = bytes else { return }
+    if (try client.reader.supply(name, found.view_of())) is .Err(_) { return }
+    client.wanted.retain { other => other != name }
+    client.files.insert(name.clone(), found.clone())
+}
+
+/// Hand in the new `search.bin`. Files that it still names stay. The others are dropped.
+pub fn SearchClient.reloaded(mut client: SearchClient, root: Option<Vec<u8>>) {
+    let .Some(bytes) = root else { return }
+    let .Ok(next) = move try SearchReader.open(bytes.view_of()) else { return }
+    let kept = Map.new<str, Vec<u8>>()
+    for name in client.files.keys_view() {
+        let file = client.files.get_cloned(name) ?? []
+        if next.names(name) && (try next.supply(name, file.view_of())) is .Ok(_) { kept.insert(name.clone(), move file) }
+    }
+    client.reader = move next
+    client.files = move kept
+    client.wanted.clear()
+    client.is_broken = false
+}

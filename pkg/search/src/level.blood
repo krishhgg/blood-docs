@@ -1,0 +1,63 @@
+namespace bdocs.search
+
+// How much one word says about one section, as a level from 1 to `LEVELS`. An index saves this number
+// and neither the counts nor the lengths behind it, and an index in memory ranks with it as well. It
+// decides the contents and names of files, so it is worked out in whole numbers only.
+//
+// With `n` occurrences in each field, `w` words in the heading, `length` words in the body and
+// `average` words in the bodies of the same version and language:
+//   heading = 5 n / (0.75 + 0.25 w / 3)
+//   body    = n / (0.4 + 0.6 length / average), and 0.7 of that for code
+//   level   = LEVELS s / (s + 1.2), where s = heading + body + code
+// This is BM25F without the rarity of the word, which only the query knows.
+
+priv const LEVELS: u64 = 15u64
+/// Stands for one in `Weights`.
+priv const ONE: u64 = 1_024u64
+/// 1.2, rounded down so that an exact half goes up. A word that is all of a heading is one.
+priv const K1: u64 = 1_228u64
+/// Averages count sixteenths of a word.
+priv const AVERAGE_ONE: u64 = 16u64
+
+/// The average length of a scope's sections, rounded down to five binary digits. One edited page moves
+/// the average a little, and nearly always this stays the same. Otherwise words on many pages would
+/// get another level, and their files another name.
+priv fn scope_average(scope: Scope) -> u64 {
+    let average = std.num.max<u64>(scope.length * AVERAGE_ONE / std.num.max<u64>(scope.sections, 1u64), 1u64)
+    let digits: u64 = 0u64
+    while average >> digits >= 32u64 { digits += 1u64 }
+    average >> digits << digits
+}
+
+/// What the occurrences in each field weigh, for each value that a norm and a posting can have.
+priv struct Weights {
+    priv heading: [u32; 64],
+    priv body: [u32; 512],
+    priv code: [u32; 128],
+}
+
+priv fn weights_for(average: u64) -> Weights {
+    let out = Weights { heading: [0u32; 64], body: [0u32; 512], code: [0u32; 128] }
+    for step in 0u64..16u64 {
+        for n in 0u64..4u64 { out.heading[step * 4u64 + n] = (60u64 * ONE * n / (9u64 + step)).to_u32() }
+        let length = 4u64 * average + 6u64 * AVERAGE_ONE * LENGTH_STEPS[step]
+        for n in 0u64..32u64 { out.body[step * 32u64 + n] = (10u64 * ONE * n * average / length).to_u32() }
+        for n in 0u64..8u64 { out.code[step * 8u64 + n] = (7u64 * ONE * n * average / length).to_u32() }
+    }
+    out
+}
+
+/// The level for the counts in `posting`, in a section with this norm.
+@inline
+priv fn level_of(weights: Weights, norm: u8, posting: u32) -> u32 {
+    let heading = weights.heading[((norm >> 4u8).to_u32() * 4u32 + (posting >> 8u32 & 3u32)).to_u64()]
+    let step = (norm & 15u8).to_u32()
+    let sum = (heading + weights.body[(step * 32u32 + (posting >> 3u32 & 31u32)).to_u64()] + weights.code[(step * 8u32 + (posting & 7u32)).to_u64()]).to_u64()
+    // Rounded to the nearest level, and halves up.
+    let level = (2u64 * LEVELS * sum + sum + K1) / (2u64 * (sum + K1))
+    std.num.max<u64>(level, 1u64).to_u32()
+}
+
+/// A saved posting has this in place of its counts: a level, and whether the word is in the heading.
+priv const LEVEL_MASK: u32 = 15u32
+priv const IN_HEADING: u32 = 256u32

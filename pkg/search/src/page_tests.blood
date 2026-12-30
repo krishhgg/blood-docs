@@ -34,7 +34,7 @@ test "titles fall back to the first heading, and drafts and hidden pages hide" {
         index.put(doc)?
         assert index.search(SearchQuery { text: "secret" }).is_empty()
         // Not even the vocabulary of a hidden page reaches the published files.
-        assert index.save() == Index.new().save()
+        assert index.save()? == Index.new().save()?
         assert !index.remove("guide.md")
     }
 }

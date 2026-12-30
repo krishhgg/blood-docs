@@ -117,13 +117,10 @@ priv fn sentence(corpus: Corpus, i: u64, n: u64, k: u64) -> str {
     out.finish()
 }
 
-/// A build warns when the estimated compressed size of `search.bin`, the first file of its index, has this
-/// many bytes.
-priv const WARNING_SIZE: u64 = 180_000u64
-
-/// Counts the words of the site as search does, and the first file of its index, which is what a browser
-/// loads before it can answer. These fail the run when they leave the documented shape. The number of
-/// words grows like the square root of the number of pages, about 350 to 370 times that.
+/// Counts the words of the site as search does, and what a usual search loads. That is an estimate: the first
+/// file of the index, `search.bin`, and the largest files that three words and ten results can need. A build
+/// warns when it is over the limit for one search. The run fails when these numbers leave the documented
+/// shape. The number of words grows like the square root of the number of pages, about 350 to 370 times that.
 priv fn describe_words(pages: [bdocs.compiler.CompiledPage], workers: u64, mut problems: Vec<str>) -> str needs { std.tasks.Tasks } {
     let built = std.tasks.run_workers<Option<bdocs.search.IndexPart>>(workers) { w =>
         let (from, to) = part(pages.len(), workers, w)
@@ -137,14 +134,18 @@ priv fn describe_words(pages: [bdocs.compiler.CompiledPage], workers: u64, mut p
         return ""
     }
     let words = index.term_count()
-    let saved = index.save_parallel(workers)
-    // An estimate, on purpose a little too large: 0.5% more, rounded up to 64 bytes, and one unit of 64 more.
-    let root = saved.sizes.root
+    let .Ok(saved) = move try index.save_parallel(workers) else {
+        problems.push("a file of the search index is too large")
+        return ""
+    }
+    let usual = saved.sizes.usual_query(words)
+    let limit = bdocs.search.DOWNLOAD_LIMIT
     if index.page_count() != pages.len() { problems.push("the search index has ${index.page_count()} pages") }
     // This keeps the site as it was measured. It does not say that so large a file is good.
-    if pages.len() == 10_000u64 && (root < 170_000u64 || root > 200_000u64) { problems.push("the estimated compressed size of search.bin is $root bytes") }
+    if pages.len() == 10_000u64 && (usual.root < 135_000u64 || usual.root > 160_000u64) { problems.push("search.bin has ${usual.root} bytes") }
+    if pages.len() == 10_000u64 && usual.total() > limit { problems.push("a usual search needs an estimated ${usual.total()} bytes") }
     if words * words < 350u64 * 350u64 * pages.len() || words * words > 385u64 * 385u64 * pages.len() { problems.push("$words different words") }
-    "search: $words different words, ${index.posting_count()} postings in ${index.section_count()} sections; ${saved.files.len()} files; estimated compressed size of search.bin, the number the limit is checked against: $root bytes\nsearch: a build warns from $WARNING_SIZE bytes, so a build of this site ${if root >= WARNING_SIZE { "warns" } else { "does not warn" }}\n"
+    "search: $words different words, ${index.posting_count()} postings in ${index.section_count()} sections; ${saved.files.len()} files; search.bin has ${usual.root} bytes\nsearch: a usual search needs an estimated ${usual.total()} bytes, the number the limit of $limit is checked against: ${usual.root} for search.bin, ${usual.postings} for three words and ${usual.pages} for ten results\n"
 }
 
 /// Fills in the section number for `@n`, words of the page for `@w1` to `@w4` and names for `@c1` to `@c3`.

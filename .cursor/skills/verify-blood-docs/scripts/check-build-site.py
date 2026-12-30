@@ -187,7 +187,7 @@ cache = "a/.blood-docs/cache"
 site = tree("a/dist")
 assert " 0 files written, 7 unchanged, 0 removed" in build(0, "a")
 put("a/docs/next.md", "# Changed\n\nMore.\n")
-assert " 4 files written, 3 unchanged, 2 removed" in build(0, "a")
+assert " 3 files written, 4 unchanged, 1 removed" in build(0, "a")
 assert tree("a/dist") == clean("a")
 put("a/docs/next.md", "# Changed\n\n## Gone\n")
 put("a/docs/index.md", "# Home\n\n[Next](next.md#gone) ![x](x.svg)\n")

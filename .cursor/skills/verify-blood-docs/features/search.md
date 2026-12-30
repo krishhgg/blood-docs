@@ -11,8 +11,10 @@ Find the section of a documentation site that answers a query, despite typos, ac
 - `bdocs-search` indexes a folder of Markdown, runs a query file, prints ranked sections and judges them against Recall@5 of 0.95, MRR@5 of 0.85, nothing for every query without an answer, and no hidden page.
 - Pages that don't compile are skipped. The report names each one with its reason and counts them, so an unmodified public docs folder works.
 - Every query also runs through the saved files with a new reader, which must answer exactly as the index in memory does within three calls.
-- One query downloads at most 256,000 bytes, compressed and with the first file. An answer that lost words or results to this limit says that it is incomplete, and `Index.search_as_saved` gives the same one from memory.
-- That limit counts `search.bin` as zlib makes it at level 6, whatever words a site has: hashes, error codes, identifiers or several scripts.
+- One query downloads at most 256,000 bytes with the first file, counted in real file bytes. Every file is a gzip file already, so the limit holds on hosts that don't compress. An answer that lost words or results to this limit says that it is incomplete, and `Index.search_as_saved` gives the same one from memory.
+- A file is named after its contents. An edit of a sentence, a title or a heading changes the few files that hold it. If the edit takes a section to another length step, the files with the other words of that section can change too. A page that is added, removed or renamed changes most files with words and a few with pages.
+- `SearchClient` answers while the site is being replaced: it loads `search.bin` again once for each query, keeps the files that the new one still names, and otherwise says that search is unavailable.
+- No file unpacks to more than 16 MiB. Readers stop there, and a build refuses to write more.
 - An index holds up to 4,194,303 sections. `Index.build` and `Index.build_parallel` count a page once when it is given several times, because only the last one stays. `Index.from_parts` counts it in every part that holds it.
 - `bdocs-search bench` times builds, one-page updates and queries, checks that an updated index saves the same bytes as a rebuild, and with `--save` records what first queries download, among them the worst ones it can build.
 
@@ -55,17 +57,20 @@ printf -- '---\nauthor:\n  name: Ann\n---\n# Post\n' > "$SCRATCH/mixed/blog.md"
 - `search-skip` names `blog.md` with its error, prints `skipped: pages=1` and still exits 0.
 - `search-miss` prints `MISS want /nowhere` and `limits: FAIL`.
 
-Measure 10,000 generated pages, then the gzipped size of each first query:
+Measure 10,000 generated pages, then the size of each first query. This also checks every name with Python:
 
 ```sh
 "$VERIFY" drive search-bench -- bdocs-search bench --save saved
 "$VERIFY" drive search-bench-versions -- bdocs-search bench --runs 1 --versions 4 --save saved-versions
 "$VERIFY" drive search-download -- python3 -c '
-import gzip, pathlib, sys
+import gzip, pathlib, sys, zlib
 LIMIT = 256000
 worst = 0
 for d in map(pathlib.Path, ("saved", "saved-versions")):
-    size = {f.name: len(gzip.compress(f.read_bytes(), 6)) for f in d.glob("*.bin")}
+    size = {f.name: f.stat().st_size for f in d.glob("*.bin")}
+    for f in d.glob("*.bin"):
+        content = gzip.decompress(f.read_bytes())
+        assert f.name == "search.bin" or f.name[1:] == f"{zlib.crc32(content):08x}.bin", f
     print(d, "root KiB", round(size["search.bin"] / 1024, 1), "all MiB", round(sum(size.values()) / 2**20, 2))
     queries = {}
     for line in (d / "first-queries.txt").read_text().splitlines():
@@ -79,9 +84,9 @@ sys.exit(worst * 1024 > LIMIT)
 '
 ```
 
-Compare with the limits: 150 ms to build with four workers, 5 ms p95 to update one page, 2 ms p95 for exact and prefix queries, 10 ms p95 for typos, and 256,000 bytes (250 KiB) for any first query, which `search-download` enforces with the real gzip sizes. The `long` queries have 4 to 24 words and no time limit of their own. The bench reports numbers and doesn't enforce the times, because they depend on the machine. Record the load beside them. Each kind has 1,000 queries, with words that one section shows together, and `--save` records 250 first queries of each kind. The `worst` ones have up to 24 words in different large files, or one very common word, with limits of 5, 10 and 100. Some of them are incomplete, and the line `first queries` counts these.
+Compare with the limits: 150 ms to build with four workers, 5 ms p95 to update one page, 2 ms p95 for exact and prefix queries, 10 ms p95 for typos, and 256,000 bytes (250 KiB) for any first query, which `search-download` enforces with the sizes of the files. The `long` queries have 4 to 24 words and no time limit of their own. The bench reports numbers and doesn't enforce the times, because they depend on the machine. Record the load beside them. Each kind has 1,000 queries, with words that one section shows together, and `--save` records 250 first queries of each kind. The `worst` ones have up to 24 words in different large files, or one very common word, with limits of 5, 10 and 100. Some of them are incomplete, and the line `first queries` counts these.
 
-`blood test pkg/search -k "section limit"` checks how repeated pages count: once in one build and across workers, and once in every part for `from_parts`. `blood test pkg/search -k zlib` compares the sizes that the index states with those that Python's zlib made of the same bytes.
+`blood test pkg/search -k "section limit"` checks how repeated pages count: once in one build and across workers, and once in every part for `from_parts`. `blood test pkg/search -k 'an edit changes only'` counts the files that an edit replaces, `-k 'same sum'` forces two files with one CRC-32, and `-k 'thousands of headings'` has a page file so large that it could leave no room for words. The formal skill tries every way a host can answer while the site is replaced.
 
 `blood test pkg/search pkg/searchtool` covers the rest: random edits against rebuilds, saved files against memory, scope isolation, changed or truncated files, and forged data behind valid checksums.
 

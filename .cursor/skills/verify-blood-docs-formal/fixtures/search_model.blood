@@ -1,0 +1,209 @@
+namespace bdocs.search
+
+// Tries every way in which a host can answer a search client while the site is replaced twice. The client,
+// the reader and the saved files are the real ones. Three builds have the same pages and words, but the
+// words are on other pages, so a mix of two builds would load without an error and give a wrong answer.
+//
+// A path on the host leads to the file that any of the builds has there, to the file of another path, or to
+// the host's page for missing files. Each request chooses again, so files appear and vanish in any
+// order, also between two files of one step. After the first query, the host holds one build and stays.
+
+priv const BUILDS: u64 = 3u64
+priv const MOST_STEPS: u64 = 7u64
+
+priv struct Build {
+    priv index: Index,
+    priv files: Vec<SavedFile>,
+}
+
+/// The build with number `n`. Every word and every page has a file of its own.
+priv fn small_build(n: u64) -> Build fails { TooManySections, FileTooLarge } {
+    let docs: Vec<SearchDocument> = []
+    for i in 0u64..3u64 {
+        let place = (i + n) % 3u64
+        let body = (["zeppelin", "quokka", "axolotl"])[place].clone()
+        docs.push(SearchDocument {
+            page_id: "p$i", route: "/p$i", title: "T${i}b${if i == 2u64 { 0u64 } else { n }}",
+            sections: [SearchSection { heading_id: "h", heading: "", level: 2u32, body: move body }],
+        })
+    }
+    let index = Index.build(docs.view_of())?
+    let files = save_with(index, 1u64, 1u64)?.files
+    Build { index, files }
+}
+
+/// The choices of one run. A run takes the choices of `made`, then the first one each time.
+priv struct Choices {
+    priv made: Vec<(u64, u64)>,
+    priv at: u64,
+}
+
+priv fn Choices.pick(mut c: Choices, among: u64) -> u64 {
+    if c.at == c.made.len() { c.made.push((0u64, among)) }
+    c.at += 1u64
+    c.made[c.at - 1u64].0
+}
+
+/// Moves on to the next run. False after the last one.
+priv fn Choices.advance(mut c: Choices) -> bool {
+    c.at = 0u64
+    while !c.made.is_empty() {
+        let last = c.made.len() - 1u64
+        if c.made[last].0 + 1u64 < c.made[last].1 {
+            c.made[last].0 += 1u64
+            return true
+        }
+        let _ = try c.made.pop()
+    }
+    false
+}
+
+priv fn file_at(build: Build, name: str) -> Option<Vec<u8>> {
+    for file in build.files { if file.name == name { return .Some(file.bytes.clone()) } }
+    .None
+}
+
+/// What the host may send for `name`: each different file the builds have there, the file of another path,
+/// a page for missing files, or an error.
+priv fn answers_for(builds: [Build], name: str) -> Vec<Option<Vec<u8>>> {
+    let all: Vec<Option<Vec<u8>>> = []
+    for build in builds { if file_at(build, name) is .Some(bytes) { if !all.contains(.Some(bytes.clone())) { all.push(.Some(bytes)) } } }
+    for file in builds[0].files { if file.name != name && file.name[0u64..1u64] == name[0u64..1u64] { all.push(.Some(file.bytes.clone())); break } }
+    all.push(.Some(std.bytes.of_str("<!doctype html>")))
+    all.push(.None)
+    all
+}
+
+/// Asks one query. `fixed` is the build that the host holds, or `.None` for any answers. `held` is the build
+/// whose `search.bin` the client has. Returns what is wrong, or nothing.
+priv fn run_query(mut client: SearchClient, builds: [Build], text: str, fixed: Option<u64>, mut held: u64, mut c: Choices) -> str {
+    let query = SearchQuery { text: text.clone() }
+    let has_reloaded = false
+    for _ in 0u64..MOST_STEPS {
+        match client.search(query) {
+            .Ready { results, complete } => {
+                if !complete { return "incomplete" }
+                let want = builds[held].index.search(query)
+                return if show(results.view_of()) == show(want.view_of()) { "" } else { "wrong-answer" }
+            },
+            .Fetch { files } => {
+                for name in files {
+                    if fixed is .Some(b) {
+                        client.loaded(name, file_at(builds[b], name))
+                    } else {
+                        let all = answers_for(builds, name)
+                        client.loaded(name, all[c.pick(all.len())].clone())
+                    }
+                }
+            },
+            .Reload => {
+                if has_reloaded { return "second-reload" }
+                has_reloaded = true
+                let k = if fixed is .Some(b) { b } else { c.pick(BUILDS + 2u64) }
+                if k < BUILDS {
+                    client.reloaded(file_at(builds[k], ROOT_FILE))
+                    held = k
+                } else {
+                    client.reloaded(if k == BUILDS { .None } else { .Some(std.bytes.of_str("<!doctype html>")) })
+                }
+            },
+            // A host that holds one whole build can always answer after a reload.
+            .Unavailable => return if fixed is .Some(_) { "unavailable" } else if has_reloaded { "" } else { "gave-up-early" },
+        }
+    }
+    "endless"
+}
+
+test "formal: a client never mixes two builds and always stops" {
+    let builds: Vec<Build> = []
+    for n in 0u64..BUILDS { builds.push(small_build(n)?) }
+    let c = Choices { made: [], at: 0u64 }
+    let runs: u64 = 0u64
+    let answered: u64 = 0u64
+    let result = ""
+    while result.is_empty() {
+        let client = SearchClient.open(builds[0].files[0].bytes.view_of())?
+        let held: u64 = 0u64
+        let first = run_query(mut client, builds.view_of(), "zeppelin", .None, mut held, mut c)
+        if !first.is_empty() { result = "VIOLATED $first in the first query" }
+        if result.is_empty() {
+            let b = c.pick(BUILDS)
+            // Words and pages of the first query, then others, so kept files are used again.
+            for text in ["zeppelin", "quokka"] {
+                let next = run_query(mut client, builds.view_of(), text, .Some(b), mut held, mut c)
+                if !next.is_empty() && result.is_empty() { result = "VIOLATED $next after the first query" }
+            }
+            if held == b { answered += 1u64 }
+        }
+        runs += 1u64
+        if result.is_empty() && !c.advance() { result = "PROVED $runs runs $answered on the host's build" }
+    }
+    std.test.fail_msg(result)
+}
+
+/// Whether `level` is the exact value, 15 t / (t + 1.2), rounded to a whole number. It works with fractions
+/// of whole numbers and shares nothing with level.blood. A value near a half may round either way.
+priv fn is_right_level(level: u64, words: u64, posting: u64, length: u64, average: u64) -> bool {
+    // t = 60 h / (9 + w) + (10 b + 7 c) a / (4 a + 96 l), as one fraction.
+    let scale = 4u64 * average + 96u64 * length
+    let above = 60u64 * (posting / 256u64) * scale + (10u64 * (posting / 8u64 % 32u64) + 7u64 * (posting % 8u64)) * average * (9u64 + words)
+    let below = (9u64 + words) * scale
+    let (want, unit) = (150u64 * above, 10u64 * above + 12u64 * below)
+    let found = level * unit
+    level >= 1u64 && level <= 15u64 && ((if found > want { found - want } else { want - found }) * 100u64 <= 52u64 * unit || level == 1u64 && want < unit)
+}
+
+test "formal: every level is right and survives saving" {
+    let cases: u64 = 0u64
+    let result = ""
+    let averages: Vec<u64> = [a for a in 1u64..16u64]
+    for digits in 0u64..11u64 { for a in 16u64..32u64 { averages.push(a << digits) } }
+    for average in averages {
+        let weights = weights_for(average)
+        for norm in 0u32..256u32 {
+            for posting in 1u32..1_024u32 {
+                let level = level_of(weights, norm.to_u8(), posting)
+                cases += 1u64
+                if result.is_empty() && !is_right_level(level.to_u64(), norm.to_u64() / 16u64, posting.to_u64(), LENGTH_STEPS[norm.to_u64() % 16u64], average) {
+                    result = "VIOLATED wrong-level for $average/$norm/$posting"
+                }
+            }
+        }
+    }
+    // One page with 41 sections, of which one has the word.
+    let page = SearchDocument { page_id: "p", route: "/p", title: "T", sections: [] }
+    for i in 0u64..40u64 { page.sections.push(SearchSection { heading_id: "h$i", heading: "", level: 2u32, body: if i == 7u64 { "zeppelin" } else { "" } }) }
+    let saved = Index.build([page])?.save()?
+    let reader = SearchReader.open(saved.files[0].bytes.view_of())?
+    let term = terms_find(reader.core.terms, std.bytes.of_str("zeppelin").view_of(), hash_term(std.bytes.of_str("zeppelin").view_of())) ?? 0u64
+    let owners = [(0u32, 0u32) for _ in 0u64..41u64]
+    for words in 0u64..40u64 {
+        let norm = section_norm(words, 0u64)
+        if result.is_empty() && (norm >> 4u8).to_u64() != std.num.min<u64>(words, 15u64) { result = "VIOLATED heading-words for $words" }
+        for section in 0u32..41u32 {
+            for level in 1u32..16u32 {
+                for heading in [0u32, IN_HEADING] {
+                    let posting = section << SECTION_SHIFT | heading | level
+                    let headings = Vec.filled<u8>(41u64, norm >> 4u8)
+                    let out = std.bytes.Bytes.new()
+                    push_postings(mut out, [posting], owners.view_of(), headings.view_of())
+                    reader.core.flat.clear()
+                    reader.core.norms[section.to_u64()] = 0u8
+                    let read = read_postings(mut reader.core, out.view_of(), term, term + 1u64)
+                    let kept = reader.core.norms[section.to_u64()] >> 4u8
+                    cases += 1u64
+                    if result.is_empty() && !(read && reader.core.flat == [posting] && (heading == 0u32 || kept == norm >> 4u8)) { result = "VIOLATED changed-by-saving for $words/$section/$level" }
+                    // Level 0 and a heading of 16 words have no meaning.
+                    if heading != 0u32 && level == 1u32 {
+                        for (bad, count) in [(posting - 1u32, 0u8), (posting, 16u8)] {
+                            let wrong = std.bytes.Bytes.new()
+                            push_postings(mut wrong, [bad], owners.view_of(), Vec.filled<u8>(41u64, count).view_of())
+                            if result.is_empty() && read_postings(mut reader.core, wrong.view_of(), term, term + 1u64) { result = "VIOLATED accepted-nonsense for $section/$count" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.test.fail_msg(if result.is_empty() { "PROVED $cases levels" } else { result })
+}

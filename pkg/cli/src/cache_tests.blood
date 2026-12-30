@@ -588,7 +588,8 @@ test "a build does without the cache while another one uses it" {
         let result = build_counts(root, "test")
         std.sys.Fs.close(move fd)?
         assert locked.is_ok()
-        assert result == "ok 4 1 2"
+        // The page, search.bin and the file with its title. The new word is in the places of the old one.
+        assert result == "ok 3 2 1"
         assert std.sys.Fs.read("$root/p/.blood-docs/cache/state")?.view_of() == state.view_of()
         assert build_counts(root, "test") == "ok 0 5 0"
         assert std.sys.Fs.read("$root/p/.blood-docs/cache/state")?.view_of() != state.view_of()
@@ -639,7 +640,8 @@ test "without the time of the last change every file is read, in both folders" {
         assert build_counts("", "test") == "ok 0 6 0"
         put("/p/docs/index.md", "# Home\n\nmore\n")?
         put("/p/docs/a.txt", "two")?
-        assert build_counts("", "test") == "ok 5 1 2"
+        // The two files and search.bin. The new word is in the places of the old one.
+        assert build_counts("", "test") == "ok 3 3 0"
         assert tree("/dist")? == clean_build("")?.2
     }
 }
@@ -1007,9 +1009,9 @@ test "somebody's file in the cache folder is never added to, replaced or deleted
             assert build_counts(root, "test") == "ok 5 0 0"
             put(mine, held)?
             // Two edits, and another program that starts a new pack.
-            for (text, tool) in [("one", "test"), ("two", "test"), ("three", "other"), ("four", "other")] {
+            for (text, tool) in [("apple", "test"), ("apple pear", "test"), ("apple pear plum", "other"), ("apple pear plum fig", "other")] {
                 put("$root/p/docs/index.md", "# Home\n\n$text\n")?
-                assert build_counts(root, tool) == "ok 4 1 2"
+                assert build_counts(root, tool) == "ok 3 2 1"
                 assert tree("$root/dist")? == clean_build(root)?.2
                 assert std.sys.Fs.read_text(mine)? == held
             }
@@ -1210,9 +1212,9 @@ test "a pack that is mostly unused is replaced" {
         let .Some(state) = load_state(folder, "test") else { assert false; return }
         let head = StateHead { pack_len: long, ..state.head.clone() }
         put_same_file("$folder/$STATE_NAME", encode_state(move head, parts).view_of())?
-        for (text, packs) in [("one", ["pages-1"]), ("two", ["pages-2"]), ("three", ["pages-2"])] {
+        for (text, packs) in [("apple", ["pages-1"]), ("apple pear", ["pages-2"]), ("apple pear plum", ["pages-2"])] {
             put("$root/p/docs/index.md", "# Home\n\n$text\n")?
-            assert build_counts(root, "test") == "ok 4 1 2"
+            assert build_counts(root, "test") == "ok 3 2 1"
             assert [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.starts_with(PACK_PREFIX)] == packs
         }
         assert packed_bytes(root) < SPARE_BYTES

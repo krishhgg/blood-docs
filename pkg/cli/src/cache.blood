@@ -124,8 +124,10 @@ pub struct SavedSearch {
 /// What the warning about a large index says.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct SearchSize {
-    /// What browsers download of its first file.
+    /// What a usual search downloads: the first file, files with the places of words, and files with pages.
     first_file: u64 = 0u64,
+    word_files: u64 = 0u64,
+    page_files: u64 = 0u64,
     words: u64 = 0u64,
     pages: u64 = 0u64,
 }

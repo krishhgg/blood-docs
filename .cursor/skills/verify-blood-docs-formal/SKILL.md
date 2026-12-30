@@ -1,6 +1,6 @@
 ---
 name: verify-blood-docs-formal
-description: Run bounded exhaustive checks when Markdown rendering, output limits, extraction, rollback, compiler reuse or the dependency graph changes in Blood Docs.
+description: Run bounded exhaustive checks when Markdown rendering, output limits, extraction, rollback, compiler reuse, the dependency graph or the saved search index changes in Blood Docs.
 ---
 
 # Verify Markdown rollback and reuse
@@ -109,3 +109,31 @@ The result names the first problem and the shortest steps to it. `wrong-output` 
 Every variant in [the runner](scripts/verify_graph.py) must produce its exact counterexample. If a source edit moves, update the text it replaces. If the model changes, explain the new state count in the pull request.
 
 Last verified graph commit `fdb6cd041b01bc5a401a386ac7e4f91ee446ab4a`.
+
+# Verify the saved search index
+
+A search answers from one build, also while the site is being replaced, and it stops after one retry. Every word gets the level that [FORMAT.md](../../../pkg/search/FORMAT.md) defines. Run this when `saved.blood`, `client.blood`, `level.blood` or `index.blood` in `pkg/search/src/` changes:
+
+```sh
+python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_search.py
+```
+
+It needs the same tools as the checks above. [The model](fixtures/search_model.blood) calls the real writer, reader and client. Expect eight caught variants, then the `PROVED` line of both parts for the unchanged code. Every run must execute both tests of the model with `refused=0`. The runner first checks on made-up outputs that it accepts nothing else.
+
+## What the search bound means
+
+**The client.** Three builds have the same three pages and the same words, but on other pages. A mix of two builds therefore loads without an error and gives a wrong answer. For each file that the client asks for, the host sends what any of the builds has there, another file, a page with status 200, or an error. It chooses again for every request, so files appear and vanish in any order. After `search.bin` is loaded again, it may be from any build, damaged or missing. The model tries every combination of choices. Then the host holds one build, and two more queries must get answers.
+
+- An answer equals the answer of the build whose `search.bin` the client holds.
+- One query loads `search.bin` again at most once and ends within seven steps.
+- Search is unavailable only after that retry, and never on a host that holds one build.
+
+**The levels.** Every rounded average up to 31,744, every length step, every number of heading words from 0 to 15 and every combination of counts must give the level of the formula, which the model works out as an exact fraction. A value within 0.02 of a half may round either way. Then each level is saved and read again, in and outside a heading, in every section of a page with 41 sections, for headings of 0 to 39 words. A heading of 16 or more words counts as 15. A reader must refuse level 0 and a heading of 16 words.
+
+This proves nothing for more than one retry at a time, two queries at once, files that two words share, split pages, several scopes, or two contents with one checksum. The tests in `saved_tests.blood` and `client_tests.blood` cover the last four.
+
+## Read a search failure
+
+`wrong-answer` mixes two builds. `second-reload` and `endless` don't stop. `gave-up-early` and `unavailable` give up on a host that could answer. `incomplete` lost a result to the download limit, which these small files never reach. `wrong-level for 992/18/256` names the average, the byte with heading words and length step, and the posting with its counts. `heading-words`, `changed-by-saving` and `accepted-nonsense` name the heading words, the section and the level.
+
+Every variant in [the runner](scripts/verify_search.py) must produce its exact counterexample. If a source edit moves, update the text it replaces. Last verified search commit `4b69c09deb3fd16523c4702e4c67ef32142a831f`.

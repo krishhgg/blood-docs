@@ -24,8 +24,7 @@ priv const STOPWORDS: [str; 44] = [
     "what", "with", "you", "your",
 ]
 
-/// Body lengths round to one of 16 steps, so a section's norms fit one byte and a loaded
-/// index scores exactly like the one that saved it.
+/// Body lengths round to one of 16 steps, so a section's norms fit one byte.
 priv const LENGTH_STEPS: [u64; 16] = [
     0u64, 4u64, 8u64, 12u64, 16u64, 24u64, 32u64, 48u64, 64u64, 96u64, 128u64, 192u64, 256u64,
     384u64, 512u64, 1024u64,
@@ -316,6 +315,8 @@ priv struct Core {
     priv scopes: Vec<Scope>,
     /// Pages are stored in page id order, as in saved files.
     priv by_page_id: bool,
+    /// Postings hold levels and no counts, as in saved files.
+    priv has_levels: bool,
 }
 
 /// A mutable index. Every sequence of `put` and `remove` returns the same results, and saves
@@ -367,7 +368,7 @@ priv fn empty_core() -> Core {
     Core {
         terms: terms_new(64u64), order: [], masks: [], chars: [], scope_sets: [], term_scopes: [], counts: [], starts: [], flat: [],
         own: [], lists: [], norms: [], section_scope: [], section_doc: [], docs: [], scopes: [],
-        by_page_id: false,
+        by_page_id: false, has_levels: false,
     }
 }
 

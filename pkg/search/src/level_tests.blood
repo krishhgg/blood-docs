@@ -1,0 +1,52 @@
+namespace bdocs.search
+
+// These numbers decide the contents and names of saved files, so a change here is a change of the format.
+test "levels are exact at their edges" {
+    let weights = weights_for(992u64)
+    // Occurrences in the body where the level rises, in sections of 12, 64 and 384 words.
+    let short: Vec<(u32, u32)> = [(1u32, 9u32), (2u32, 11u32), (3u32, 12u32), (4u32, 13u32), (6u32, 14u32), (18u32, 15u32)]
+    let usual: Vec<(u32, u32)> = [(1u32, 7u32), (2u32, 9u32), (3u32, 11u32), (5u32, 12u32), (7u32, 13u32), (12u32, 14u32)]
+    let long: Vec<(u32, u32)> = [
+        (1u32, 3u32), (2u32, 4u32), (3u32, 6u32), (4u32, 7u32), (5u32, 8u32), (7u32, 9u32), (9u32, 10u32), (12u32, 11u32), (17u32, 12u32), (25u32, 13u32),
+    ]
+    for (step, edges) in [(3u8, short), (8u8, usual), (13u8, long)] {
+        let rises = [(n, level_of(weights, step, n * BODY_ONE)) for n in 1u32..32u32 if n == 1u32 || level_of(weights, step, n * BODY_ONE) != level_of(weights, step, (n - 1u32) * BODY_ONE)]
+        assert rises == edges
+    }
+    assert [level_of(weights, step, BODY_ONE) for step in 0u8..16u8] == [10u32, 10u32, 10u32, 9u32, 9u32, 9u32, 8u32, 7u32, 7u32, 6u32, 5u32, 4u32, 3u32, 3u32, 2u32, 1u32]
+    assert [level_of(weights, step, CODE_ONE) for step in 0u8..16u8] == [9u32, 9u32, 8u32, 8u32, 8u32, 7u32, 7u32, 6u32, 5u32, 5u32, 4u32, 3u32, 3u32, 2u32, 1u32, 1u32]
+    // Once in a heading of 0 to 15 words.
+    assert [level_of(weights, words * 16u8 + 8u8, HEADING_ONE) for words in 0u8..16u8] == [13u32, 13u32, 12u32, 12u32, 12u32, 12u32, 12u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 10u32, 10u32, 10u32]
+    assert level_of(weights, 0u8, 1_023u32) == 15u32 && level_of(weights_for(16u64), 15u8, CODE_ONE) == 1u32
+}
+
+test "an average only moves in steps of three to six percent" {
+    let averages = [scope_average(Scope { version: "", locale: "", sections: 100u64, length }) for length in 0u64..60_000u64]
+    let last: u64 = 1u64
+    let steps: u64 = 0u64
+    for i in 0u64..averages.len() {
+        let exact = std.num.max<u64>(i * AVERAGE_ONE / 100u64, 1u64)
+        assert averages[i] <= exact && exact - averages[i] <= exact / 17u64 && averages[i] >= last
+        if averages[i] != last { steps += 1u64 }
+        last = averages[i]
+    }
+    // 30 up to 31, then 16 each time the average doubles.
+    assert steps == 161u64
+    assert scope_average(Scope { version: "", locale: "", sections: 0u64, length: 0u64 }) == 1u64
+    // 62.0 and 63.9 words are the same average, and 64 is another one.
+    assert [scope_average(Scope { version: "", locale: "", sections: 10u64, length }) for length in [619u64, 620u64, 639u64, 640u64]] == [960u64, 992u64, 992u64, 1_024u64]
+}
+
+test "a heading of 15 words and a longer one count the same" {
+    for (words, saved) in [(14u64, 14u8), (15u64, 15u8), (16u64, 15u8), (400u64, 15u8)] {
+        assert section_norm(words, 0u64) == saved * 16u8
+        // No word of these is a stopword, and all are different.
+        let heading = std.text.join(["w${i}x" for i in 0u64..words], " ")
+        let index = Index.build([sample("p", "Page", heading, "text")])?
+        let saved_files = index.save()?.files
+        let reader = SearchReader.open(saved_files[0].bytes.view_of())?
+        let query = SearchQuery { text: "w3x" }
+        assert show(search_saved(saved_files.view_of(), mut reader, query)?.view_of()) == show(index.search(query).view_of())
+        assert reader.core.norms[1] == saved * 16u8
+    }
+}

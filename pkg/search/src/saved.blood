@@ -5,11 +5,19 @@ namespace bdocs.search
 /// The file a reader fetches first. It names every other file.
 pub const ROOT_FILE: str = "search.bin"
 
-priv const MAGIC: str = "BDSX\x01"
-/// A postings file holds as many words as fit in this many bytes, or one longer word. So a rare
-/// word never costs the download of a common one, and a plan can tell what a word costs.
+priv const MAGIC: str = "BDSX\x02"
+/// A postings file holds words with at most this many bytes of postings together, or one longer word.
+/// So a rare word never costs the download of a common one, and a plan can tell what a word costs.
 priv const POSTINGS_PER_FILE: u64 = 4_096u64
-priv const PAGES_PER_FILE: u64 = 8u64
+/// A page file holds pages with at most this many bytes together, or a part of a longer page. Then each
+/// part repeats the page's id, route and title.
+priv const PAGES_PER_FILE: u64 = 6_144u64
+/// The most bytes a file may have once it is unpacked. Readers stop there, so a build refuses more.
+/// The postings of one word always fit: they take at most three bytes for each section of the site.
+pub const UNPACKED_LIMIT: u64 = 16_777_216u64
+/// How hard to compress. Another level changes no name, because a name covers what is inside.
+priv const ROOT_LEVEL: u8 = 6u8
+priv const FILE_LEVEL: u8 = 4u8
 
 /// A file for a static site to publish beside the others.
 @derive(Eq, Show)
@@ -25,67 +33,96 @@ pub struct SavedIndex {
     pub sizes: SavedSizes,
 }
 
-/// The most bytes that a query may download with nothing cached: the root file, postings and pages,
-/// each as gzip makes it. `SearchReader` leaves out words or results that don't fit and says so.
+/// A file that no reader would unpack, because it has more than `UNPACKED_LIMIT` bytes inside.
+@derive(Eq, Show)
+pub struct FileTooLarge {
+    /// `search.bin`, or the page with too long a heading, title or address.
+    pub what: str,
+    pub bytes: u64,
+}
+
+/// The most bytes that a query may download with nothing cached: the root file, postings and pages.
+/// `SearchReader` leaves out words or results that don't fit and says so.
 ///
 /// The root file always loads, and so do one postings file and one page file. A site can therefore
-/// exceed this when `SavedSizes.root` alone comes close. On 10,000 pages, that takes about 90,000
-/// different words.
+/// exceed this when the root file alone comes close. `SavedSizes.usual_query` tells what most
+/// queries need.
 pub const DOWNLOAD_LIMIT: u64 = 256_000u64
 
-/// The compressed size in bytes of each saved file, rounded up. Other pages than those saved have
-/// other sizes.
+/// The size in bytes of each saved file. Other pages than those saved have other sizes.
 @derive(Eq, Show)
 pub struct SavedSizes {
-    /// The size of `ROOT_FILE`, which every reader downloads. Warn about one near `DOWNLOAD_LIMIT`,
-    /// because it leaves little for answers.
+    /// The size of `ROOT_FILE`, which every reader downloads.
     pub root: u64,
+    /// Those of the other files are rounded up to `SIZE_UNIT`.
     priv postings: Vec<u32>,
     /// The first term of each postings file, by its place among all terms.
     priv firsts: Vec<u32>,
     priv pages: Vec<u32>,
+    /// The first section of each page file, by its place among all sections.
+    priv page_firsts: Vec<u32>,
     /// `DOWNLOAD_LIMIT`, except in tests.
     priv limit: u64,
 }
 
+/// What a query usually downloads at most: the root file, `RESERVED_PAGES` page files and three
+/// postings files as large as those of several words get.
+@derive(Copy, Eq, Show)
+pub struct UsualQuery {
+    pub root: u64,
+    pub postings: u64,
+    pub pages: u64,
+}
+
+pub fn UsualQuery.total(usual: UsualQuery) -> u64 { usual.root + usual.postings + usual.pages }
+
+/// Warn when this is more than `DOWNLOAD_LIMIT`. Then queries of a few ordinary words are cut short.
+pub fn SavedSizes.usual_query(sizes: SavedSizes, terms: u64) -> UsualQuery {
+    let largest: u32 = 0u32
+    for i in 0u64..sizes.firsts.len() {
+        let end = if i + 1u64 < sizes.firsts.len() { sizes.firsts[i + 1u64].to_u64() } else { terms }
+        if end - sizes.firsts[i].to_u64() > 1u64 { largest = std.num.max<u32>(largest, sizes.postings[i]) }
+    }
+    UsualQuery { root: sizes.root, postings: 3u64 * largest.to_u64(), pages: pages_reserve(sizes, RESERVED_PAGES) }
+}
+
 /// The sizes of an index without files, where nothing limits a query.
-priv fn no_sizes() -> SavedSizes { SavedSizes { root: 0u64, postings: [], firsts: [], pages: [], limit: DOWNLOAD_LIMIT } }
+priv fn no_sizes() -> SavedSizes { SavedSizes { root: 0u64, postings: [], firsts: [], pages: [], page_firsts: [], limit: DOWNLOAD_LIMIT } }
 
 /// Files of the first results that a plan leaves room for, whatever words it wants.
 priv const RESERVED_PAGES: u64 = 10u64
 
-/// What postings may take. Page files come last, so the largest one is set aside for each of up to ten
-/// `results`.
+/// What postings may take. Page files come last, so room for those of up to ten `results` is set aside.
 priv fn postings_room(sizes: SavedSizes, results: u64) -> u64 {
-    let largest: u32 = 0u32
-    for size in sizes.pages { largest = std.num.max<u32>(largest, size) }
-    let taken = sizes.root + std.num.min<u64>(std.num.min<u64>(RESERVED_PAGES, results), sizes.pages.len()) * largest.to_u64()
+    let taken = sizes.root + pages_reserve(sizes, results)
     if taken >= sizes.limit { 0u64 } else { sizes.limit - taken }
+}
+
+/// The bytes set aside for the page files of `results` results, whichever they are: the largest ones.
+priv fn pages_reserve(sizes: SavedSizes, results: u64) -> u64 {
+    let top: Vec<u32> = []
+    let most = std.num.min<u64>(RESERVED_PAGES, results)
+    for size in sizes.pages {
+        if most > 0u64 && top.len() == most && size <= top[most - 1u64] { continue }
+        if top.len() < most { top.push(size) } else if most > 0u64 { top[most - 1u64] = size }
+        // Move it up to its place.
+        let at = top.len()
+        while at > 1u64 && top[at - 1u64] > top[at - 2u64] {
+            let smaller = top[at - 2u64]
+            top[at - 2u64] = top[at - 1u64]
+            top[at - 1u64] = smaller
+            at -= 1u64
+        }
+    }
+    let sum: u64 = 0u64
+    for size in top { sum += size.to_u64() }
+    sum
 }
 
 /// Sizes are stored in units of this many bytes, rounded up, so that they take about a byte each.
 priv const SIZE_UNIT: u64 = 64u64
 
-/// The bytes of a postings or page file once a server compresses it, rounded up to units. Servers use zlib, commonly
-/// at level 6. In the indexes measured, files that
-/// `GZIP_LEVEL` makes were at most 2.3% smaller than those, so add 2.5%. The checksum behind the payload
-/// isn't known yet. Its four bytes don't compress and cost at most eight.
-priv fn size_units(payload: [u8], mut scratch: std.compress.deflate.CompressScratch, mut out: Vec<u8>) -> u32 {
-    out.clear()
-    let n = std.compress.gzip.compress_level_with_scratch_into(payload, GZIP_LEVEL, mut scratch, mut out) + 8u64
-    ((n + n / 40u64 + SIZE_UNIT - 1u64) / SIZE_UNIT).to_u32()
-}
-
-/// Other levels follow zlib less closely: their files are up to 10% smaller than its.
-priv const GZIP_LEVEL: u8 = 4u8
-
-priv fn sizes_of(payloads: [Vec<u8>]) -> Vec<u32> {
-    let scratch = std.compress.deflate.CompressScratch.new()
-    let out: Vec<u8> = []
-    let sizes = Vec.with_capacity<u32>(payloads.len())
-    for payload in payloads { sizes.push(size_units(payload.view_of(), mut scratch, mut out)) }
-    sizes
-}
+priv fn size_units(bytes: u64) -> u32 { ((bytes + SIZE_UNIT - 1u64) / SIZE_UNIT).to_u32() }
 
 /// The place of each term among those in use, as its number in the saved files.
 priv fn saved_ranks(c: Core) -> Vec<u32> {
@@ -117,13 +154,18 @@ priv fn fitting_hits(c: Core, hits: [Hit], sizes: SavedSizes, postings: u64) -> 
     let places = Vec.filled<u32>(c.docs.len(), 0u32)
     if !c.by_page_id {
         let slots = saved_pages(c)
-        for i in 0u64..slots.len() { places[slots[i].to_u64()] = i.to_u32() }
+        let first: u32 = 0u32
+        for slot in slots {
+            places[slot.to_u64()] = first
+            first += c.docs[slot.to_u64()].count
+        }
     }
     let bytes = sizes.root + postings
     let files: Vec<u64> = []
     for i in 0u64..hits.len() {
-        let doc = c.section_doc[hits[i].section.to_u64()]
-        let file = (if c.by_page_id { doc } else { places[doc.to_u64()] }).to_u64() / PAGES_PER_FILE
+        let section = hits[i].section
+        let doc = c.section_doc[section.to_u64()].to_u64()
+        let file = file_holding(sizes.page_firsts.view_of(), if c.by_page_id { section } else { places[doc] + section - c.docs[doc].base })
         if files.contains(file) { continue }
         bytes += sizes.pages[file].to_u64()
         if bytes > sizes.limit && i > 0u64 { return i }
@@ -155,75 +197,129 @@ pub struct SearchAnswer {
     pub complete: bool,
 }
 
-/// The data is truncated, altered, from another build or from an unsupported version.
+/// The data is truncated, altered, too large, not what its name says or from an unsupported version.
 @derive(Eq, Show)
 pub struct DamagedIndex {
     pub file: str,
     pub reason: str,
 }
 
-/// Every file name carries the build it belongs to, so a page cached with an old root never
-/// mixes two builds, and hosts may cache everything but the root forever.
-priv fn file_name(kind: str, i: u64, build: u32) -> str { "$kind$i-${std.text.fmt_hex_u64(build.to_u64(), 8u64)}.bin" }
-
-/// The last four bytes of a file. They cover its name too, so no file passes for another.
-priv fn file_checksum(name: str, payload: [u8]) -> u32 {
-    let named = std.bytes.Bytes.with_capacity(name.len() + payload.len())
-    named.push_str(name)
-    named.push_bytes(payload)
-    std.hash.crc32(named.view_of())
-}
+/// A file is named after the CRC-32 of its contents. That number also ends every gzip file, so a client
+/// can compare the two, and hosts may cache everything but the root forever.
+priv fn file_name(kind: str, sum: u32) -> str { "$kind${std.text.fmt_hex_u64(sum.to_u64(), 8u64)}.bin" }
 
 /// Encode the index. Documents are ordered by page id and terms by their bytes, so equal
 /// contents always save to equal bytes, whatever edits led there.
-pub fn Index.save(index: Index) -> SavedIndex {
-    save_with(index, POSTINGS_PER_FILE)
+pub fn Index.save(index: Index) -> SavedIndex fails { FileTooLarge } {
+    save_with(index, POSTINGS_PER_FILE, PAGES_PER_FILE)?
 }
 
-/// Save on up to `workers` tasks. The result equals `Index.save()`. Measuring how small the files
-/// get takes most of the time, and each is measured alone.
-pub fn Index.save_parallel(index: Index, workers: u64) -> SavedIndex needs { std.tasks.Tasks } {
-    let laid = lay_out(index, POSTINGS_PER_FILE)
-    let all = laid.postings.len() + laid.pages.len()
+/// Save on up to `workers` tasks. The result equals `Index.save()`. Compressing takes most of the time,
+/// and each file is compressed alone.
+pub fn Index.save_parallel(index: Index, workers: u64) -> SavedIndex needs { std.tasks.Tasks } fails { FileTooLarge } {
+    let laid = lay_out(index, POSTINGS_PER_FILE, PAGES_PER_FILE)?
+    let split = laid.postings.len()
+    let all = split + laid.pages.len()
     let n = std.num.clamp<u64>(workers, 1u64, std.num.max<u64>(all, 1u64))
-    if n == 1u64 { return finish_save(move laid, []) }
+    if n == 1u64 { return finish_save(laid, compress_every(laid, 0u64, 1u64))? }
     // Postings files grow with the words in them, so each task takes every nth file.
-    let measured = std.tasks.run_workers<Vec<u32>>(n) { w =>
-        let scratch = std.compress.deflate.CompressScratch.new()
+    let parts = std.tasks.run_workers<Vec<Vec<u8>>>(n) { w => compress_every(laid, w, n) }
+    let packed = Vec.with_capacity<Vec<u8>>(all)
+    for i in 0u64..all { packed.push(std.mem.take(mut parts[i % n][i / n])) }
+    finish_save(laid, move packed)?
+}
+
+priv fn save_with(index: Index, postings_per_file: u64, pages_per_file: u64) -> SavedIndex fails { FileTooLarge } {
+    let laid = lay_out(index, postings_per_file, pages_per_file)?
+    finish_save(laid, compress_every(laid, 0u64, 1u64))?
+}
+
+/// Every `n`th file from `first` on as a gzip file, postings before pages.
+priv fn compress_every(laid: Layout, first: u64, n: u64) -> Vec<Vec<u8>> {
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let packed: Vec<Vec<u8>> = []
+    let i = first
+    while i < laid.postings.len() + laid.pages.len() {
+        let part = if i < laid.postings.len() { laid.postings[i] } else { laid.pages[i - laid.postings.len()] }
         let out: Vec<u8> = []
-        let sizes: Vec<u32> = []
-        let i = w
-        while i < all {
-            let payload = if i < laid.postings.len() { laid.postings[i].view_of() } else { laid.pages[i - laid.postings.len()].view_of() }
-            sizes.push(size_units(payload, mut scratch, mut out))
-            i += n
-        }
-        sizes
+        let _ = std.compress.gzip.compress_level_with_scratch_into(part.bytes.view_of(), FILE_LEVEL, mut scratch, mut out)
+        packed.push(move out)
+        i += n
     }
-    let sizes = Vec.with_capacity<u32>(all)
-    for i in 0u64..all { sizes.push(measured[i % n][i / n]) }
-    finish_save(move laid, move sizes)
+    packed
 }
 
-priv fn save_with(index: Index, postings_per_file: u64) -> SavedIndex {
-    finish_save(lay_out(index, postings_per_file), [])
+/// The contents of a postings or page file.
+priv struct Content {
+    priv bytes: Vec<u8>,
+    /// The number of the word or section after its last one.
+    priv end: u64,
+    /// The CRC-32 of `bytes`. No other contents in the same kind of file have it.
+    priv sum: u32,
 }
 
-/// The contents of the files, before their sizes and names are known.
+/// Decides where one file ends and the next begins. A border depends on the word, page or heading behind it and
+/// on what the file holds so far, never on numbers or positions. So after a change the borders soon
+/// fall where they were, and the other files stay as they are.
+@derive(Copy)
+priv struct Borders {
+    /// A file with this many bytes may end.
+    priv least: u64,
+    priv most: u64,
+    /// The bytes and items of the file so far.
+    priv bytes: u64 = 0u64,
+    priv items: u64 = 0u64,
+}
+
+priv fn new_borders(least: u64, most: u64) -> Borders { Borders { least, most } }
+
+/// Whether a new file begins at the next item, which is called `name` and takes `bytes` bytes. Longer
+/// items are more likely to begin one, so that files get about equally large.
+priv fn begins_file(mut b: Borders, name: [u8], bytes: u64) -> bool {
+    let chance = std.hash.mix64(std.hash.crc32(name).to_u64()) & 0xFFFF_FFFFu64
+    let starts = b.items > 0u64
+        && (b.bytes + bytes > b.most || b.bytes >= b.least && chance * std.num.max<u64>(b.least, 1u64) < bytes << 32u64)
+    if starts {
+        b.bytes = 0u64
+        b.items = 0u64
+    }
+    b.bytes += bytes
+    b.items += 1u64
+    starts
+}
+
+/// Ends each file with a spare byte and names it. The byte is zero, unless files with other contents
+/// before it have its sum. Then it counts up until the sum is new. Equal contents share a name.
+priv fn name_parts(mut parts: Vec<Content>) {
+    let owners = Map.with_capacity<u32, u64>(parts.len())
+    for i in 0u64..parts.len() {
+        parts[i].bytes.push(0u8)
+        let last = parts[i].bytes.len() - 1u64
+        // Each value of the byte gives another sum, so this ends unless 256 files share theirs.
+        for spare in 0u64..256u64 {
+            parts[i].bytes[last] = spare.to_u8()
+            let sum = std.hash.crc32(parts[i].bytes.view_of())
+            parts[i].sum = sum
+            let owner = owners.get(sum) ?? i
+            if owner == i { let _ = owners.insert(sum, i) }
+            if owner == i || parts[owner].bytes == parts[i].bytes { break }
+        }
+    }
+}
+
+/// The contents of the files. The root still lacks its tables of files.
 priv struct Layout {
     priv root: std.bytes.Bytes,
-    priv postings: Vec<Vec<u8>>,
-    /// The term after the last one of each postings file.
-    priv ends: Vec<u64>,
-    priv pages: Vec<Vec<u8>>,
+    priv postings: Vec<Content>,
+    priv pages: Vec<Content>,
 }
 
-priv fn lay_out(index: Index, postings_per_file: u64) -> Layout {
+priv fn lay_out(index: Index, postings_per_file: u64, pages_per_file: u64) -> Layout fails { FileTooLarge } {
     let c = index.core
     let slots = saved_pages(c)
     let root = std.bytes.Bytes.new()
-    let postings: Vec<Vec<u8>> = []
-    let pages: Vec<Vec<u8>> = []
+    let postings: Vec<Content> = []
+    let pages: Vec<Content> = []
 
     // Scopes in order of first use. Unused ones may linger in the index but not in the file.
     let scopes: Vec<u32> = []
@@ -235,41 +331,44 @@ priv fn lay_out(index: Index, postings_per_file: u64) -> Layout {
     for scope in scopes {
         push_text(mut root, c.scopes[scope.to_u64()].version)
         push_text(mut root, c.scopes[scope.to_u64()].locale)
+        push_varint(mut root, scope_average(c.scopes[scope.to_u64()]))
     }
 
     push_varint(mut root, slots.len())
     let moved = Vec.filled<u32>(c.norms.len(), NONE)
     let heading_words: Vec<u8> = []
+    // For each section its page and the first section of that.
+    let owners: Vec<(u32, u32)> = []
     let sections: u32 = 0u32
-    for slot in slots {
-        let doc = c.docs[slot.to_u64()]
+    for p in 0u64..slots.len() {
+        let doc = c.docs[slots[p].to_u64()]
+        let first = sections
         for i in 0u64..scopes.len() { if scopes[i] == doc.scope { push_varint(mut root, i) } }
         for s in doc.base..doc.base + doc.count {
             moved[s.to_u64()] = sections
             heading_words.push(c.norms[s.to_u64()] >> 4u8)
+            owners.push((p.to_u32(), first))
             sections += 1u32
         }
     }
     for slot in slots { push_varint(mut root, c.docs[slot.to_u64()].count.to_u64()) }
-    for slot in slots {
-        let doc = c.docs[slot.to_u64()]
-        for s in doc.base..doc.base + doc.count { root.push_byte(c.norms[s.to_u64()] & 15u8) }
-    }
 
     let terms: Vec<u32> = []
     for id in c.order { if c.counts[id.to_u64()] > 0u32 { terms.push(id) } }
     push_dictionary(mut root, c, terms.view_of())
     push_counts(mut root, c, terms.view_of(), scopes.view_of())
 
-    let ends: Vec<u64> = []
+    let tables = [weights_for(scope_average(scope)) for scope in c.scopes]
+    let borders = new_borders(postings_per_file / 2u64, postings_per_file)
     let out = std.bytes.Bytes.new()
     let word = std.bytes.Bytes.new()
     let list: Vec<u32> = []
     for i in 0u64..terms.len() {
         list.clear()
         for posting in core_postings(c, terms[i].to_u64()) {
-            let section = moved[(posting >> SECTION_SHIFT).to_u64()]
-            list.push((section << SECTION_SHIFT) | (posting & 1023u32))
+            let at = (posting >> SECTION_SHIFT).to_u64()
+            let level = level_of(tables[c.section_scope[at].to_u64()], c.norms[at], posting)
+            list.push(moved[at] << SECTION_SHIFT | (if posting & HEADING_MAX != 0u32 { IN_HEADING } else { 0u32 }) | level)
         }
         // Edits place pages out of order. A fresh build of sorted pages skips the sort.
         for k in 1u64..list.len() {
@@ -279,89 +378,111 @@ priv fn lay_out(index: Index, postings_per_file: u64) -> Layout {
             }
         }
         word.clear()
-        push_postings(mut word, list.view_of(), heading_words.view_of())
-        if !out.is_empty() && out.len() + word.len() > postings_per_file {
-            postings.push(out.view_of().to_vec())
-            ends.push(i)
-            out.clear()
-        }
+        push_postings(mut word, list.view_of(), owners.view_of(), heading_words.view_of())
+        let name = terms_get(c.terms, terms[i].to_u64())
+        if begins_file(mut borders, name, word.len()) { end_part(mut postings, mut out, i) }
         out.push_bytes(word.view_of())
     }
-    if !out.is_empty() {
-        postings.push(out.view_of().to_vec())
-        ends.push(terms.len())
-        out.clear()
+    if !out.is_empty() { end_part(mut postings, mut out, terms.len()) }
+    borders = new_borders(pages_per_file / 4u64, pages_per_file)
+    let section: u64 = 0u64
+    for slot in slots {
+        let doc = c.docs[slot.to_u64()]
+        let meta = doc.meta.view_of()
+        let is_long = meta.len() > pages_per_file
+        if begins_file(mut borders, page_id_of(c, doc.base), meta.len()) || is_long && !out.is_empty() { end_part(mut pages, mut out, section) }
+        if is_long {
+            push_long_page(mut pages, meta, section, doc.count.to_u64(), pages_per_file)
+            borders = new_borders(pages_per_file / 4u64, pages_per_file)
+        } else {
+            out.push_bytes(meta)
+        }
+        section += doc.count.to_u64()
     }
-    for i in 0u64..slots.len() {
-        out.push_bytes(c.docs[slots[i].to_u64()].meta.view_of())
-        if (i + 1u64) % PAGES_PER_FILE == 0u64 || i + 1u64 == slots.len() {
-            pages.push(out.view_of().to_vec())
-            out.clear()
+    if !out.is_empty() { end_part(mut pages, mut out, section) }
+    for part in pages {
+        if part.bytes.len() >= UNPACKED_LIMIT {
+            let r = std.bytes.Reader.new(part.bytes.view_of())
+            fail FileTooLarge { what: read_text(mut r) ?? "", bytes: part.bytes.len() + 1u64 }
         }
     }
+    name_parts(mut postings)
+    name_parts(mut pages)
 
-    Layout { root: move root, postings: move postings, ends: move ends, pages: move pages }
+    Layout { root: move root, postings: move postings, pages: move pages }
 }
 
-/// Add the sizes and name the files. Without `sizes` for the postings files and then the page files,
-/// measure them here.
-priv fn finish_save(move laid: Layout, move sizes: Vec<u32>) -> SavedIndex {
-    let Layout { root, postings, ends, pages } = move laid
-    if sizes.is_empty() {
-        sizes = sizes_of(postings.view_of())
-        sizes.append_copy(sizes_of(pages.view_of()))
-    }
-    let saved = no_sizes()
-    push_varint(mut root, ends.len())
-    let start: u64 = 0u64
-    for i in 0u64..ends.len() {
-        push_varint(mut root, ends[i] - start)
-        push_varint(mut root, sizes[i].to_u64())
-        saved.firsts.push(start.to_u32())
-        saved.postings.push(sizes[i] * SIZE_UNIT.to_u32())
-        start = ends[i]
-    }
-    for size in sizes.view_of()[ends.len()..sizes.len()] {
-        push_varint(mut root, size.to_u64())
-        saved.pages.push(size * SIZE_UNIT.to_u32())
-    }
-
-    // The build is named after everything in it.
+/// Splits a long page into parts of about four fifths of `most` bytes, at its headings. `section` is
+/// the number of its first section.
+priv fn push_long_page(mut pages: Vec<Content>, meta: [u8], section: u64, sections: u64, most: u64) {
+    let r = std.bytes.Reader.new(meta)
+    for _ in 0u64..3u64 { let _ = read_text(mut r) }
+    let head = meta[0u64..r.pos()]
+    let borders = new_borders(most * 2u64 / 3u64, most)
     let out = std.bytes.Bytes.new()
-    out.push_u32_le(std.hash.crc32(root.view_of()))
-    for payload in postings { out.push_u32_le(std.hash.crc32(payload.view_of())) }
-    for payload in pages { out.push_u32_le(std.hash.crc32(payload.view_of())) }
-    let build = std.hash.crc32(out.view_of())
-
-    // The root file holds its own size, so measure it with a zero there. Filling that in changes the
-    // size and checksum fields, which one more unit covers. Level 9 makes some root files up to 0.7%
-    // larger than level 6, small ones most, so add 0.5% as well.
-    let n = zlib_size(frame_root(build, 0u32, root.view_of()).view_of())
-    let units = ((n + n / 200u64 + SIZE_UNIT - 1u64) / SIZE_UNIT + 1u64).to_u32()
-    saved.root = units.to_u64() * SIZE_UNIT
-    let files: Vec<SavedFile> = [SavedFile { name: ROOT_FILE, bytes: frame_root(build, units, root.view_of()) }]
-    for i in 0u64..postings.len() { files.push(end_file(file_name("p", i, build), postings[i].view_of())) }
-    for i in 0u64..pages.len() { files.push(end_file(file_name("d", i, build), pages[i].view_of())) }
-    SavedIndex { files: move files, sizes: move saved }
+    out.push_bytes(head)
+    for i in 1u64..sections {
+        let from = r.pos()
+        let _ = read_varint(mut r)
+        for _ in 0u64..2u64 { let _ = read_text(mut r) }
+        let heading = meta[from..r.pos()]
+        if begins_file(mut borders, heading, heading.len()) {
+            end_part(mut pages, mut out, section + i)
+            out.push_bytes(head)
+        }
+        out.push_bytes(heading)
+    }
+    end_part(mut pages, mut out, section + sections)
 }
 
-priv fn frame_root(build: u32, units: u32, payload: [u8]) -> Vec<u8> {
-    let checked = std.bytes.Bytes.with_capacity(payload.len() + 8u64)
-    checked.push_u32_le(build)
-    checked.push_u32_le(units)
-    checked.push_bytes(payload)
-    let out = std.bytes.Bytes.with_capacity(payload.len() + 17u64)
-    out.push_str(MAGIC)
-    out.push_u32_le(std.hash.crc32(checked.view_of()))
-    out.push_bytes(checked.view_of())
-    out.into_vec()
+priv fn end_part(mut parts: Vec<Content>, mut out: std.bytes.Bytes, end: u64) {
+    let bytes = Vec.with_capacity<u8>(out.len() + 1u64)
+    bytes.push_bytes(out.view_of())
+    parts.push(Content { bytes: move bytes, end, sum: 0u32 })
+    out.clear()
 }
 
-priv fn end_file(move name: str, payload: [u8]) -> SavedFile {
-    let out = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
-    out.push_bytes(payload)
-    out.push_u32_le(file_checksum(name, payload))
-    SavedFile { name, bytes: out.into_vec() }
+/// Write the tables of files into the root and compress it. `packed` are the gzip files of the
+/// postings and then the pages.
+priv fn finish_save(laid: Layout, move packed: Vec<Vec<u8>>) -> SavedIndex fails { FileTooLarge } {
+    let sizes = no_sizes()
+    let root = std.bytes.Bytes.with_capacity(laid.root.len() + 8u64 * packed.len() + 64u64)
+    root.push_str(MAGIC)
+    root.push_bytes(laid.root.view_of())
+    let split = laid.postings.len()
+    for i in 0u64..split { sizes.postings.push(size_units(packed[i].len()) * SIZE_UNIT.to_u32()) }
+    for i in split..packed.len() { sizes.pages.push(size_units(packed[i].len()) * SIZE_UNIT.to_u32()) }
+    sizes.firsts = push_table(mut root, laid.postings.view_of(), sizes.postings.view_of())
+    sizes.page_firsts = push_table(mut root, laid.pages.view_of(), sizes.pages.view_of())
+    if root.len() > UNPACKED_LIMIT { fail FileTooLarge { what: ROOT_FILE.clone(), bytes: root.len() } }
+
+    let files: Vec<SavedFile> = [SavedFile { name: ROOT_FILE, bytes: std.compress.gzip.compress_level(root.view_of(), ROOT_LEVEL) }]
+    sizes.root = files[0].bytes.len()
+    let used = Set.with_capacity<u32>(split)
+    let i: u64 = 0u64
+    for bytes in move packed {
+        if i == split { used.clear() }
+        let (kind, sum) = if i < split { ("p", laid.postings[i].sum) } else { ("d", laid.pages[i - split].sum) }
+        if used.insert(sum) { files.push(SavedFile { name: file_name(kind, sum), bytes }) }
+        i += 1u64
+    }
+    SavedIndex { files: move files, sizes: move sizes }
+}
+
+/// The number of files, how many items each holds, their sizes and their sums. Returns the first item
+/// of each.
+priv fn push_table(mut root: std.bytes.Bytes, parts: [Content], sizes: [u32]) -> Vec<u32> {
+    let firsts = Vec.with_capacity<u32>(parts.len())
+    push_varint(mut root, parts.len())
+    let start: u64 = 0u64
+    for part in parts {
+        push_varint(mut root, part.end - start)
+        firsts.push(start.to_u32())
+        start = part.end
+    }
+    for size in sizes { push_varint(mut root, size.to_u64() / SIZE_UNIT) }
+    for part in parts { root.push_u32_le(part.sum) }
+    firsts
 }
 
 /// Bytes below this never occur in a term, so they end one and begin the next.
@@ -484,34 +605,50 @@ priv fn read_counts(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
     .Some(())
 }
 
-/// The number of postings, then each as `gap * 2 + more`. Most say "once, in the body", and
-/// `more` of zero means that. Otherwise the ten field bits follow, and for a word in the
-/// heading, how many words the heading has.
-priv fn push_postings(mut out: std.bytes.Bytes, list: [u32], heading_words: [u8]) {
-    push_varint(mut out, list.len())
-    let next: u32 = 0u32
-    for posting in list {
-        let section = posting >> SECTION_SHIFT
-        let fields = posting & 1023u32
-        let gap = (section - next).to_u64() * 2u64
-        next = section + 1u32
-        if fields == BODY_ONE {
-            push_varint(mut out, gap)
-        } else {
-            push_varint(mut out, gap + 1u64)
-            push_varint(mut out, fields.to_u64())
-            if fields >= HEADING_ONE { out.push_byte(heading_words[section.to_u64()]) }
+/// The number of pages with the word. Then for each page `gap * 2 + several`, where the gap counts the
+/// pages skipped, and with `several` the number of its sections with the word. Then for each of those
+/// `gap * 32 + heading * 16 + level`, where the gap counts the sections of that page skipped. With
+/// `heading` the word is in the heading, and a byte follows that says how many words the heading has.
+///
+/// Sections count from the start of their page, so a new heading changes no other page.
+priv fn push_postings(mut out: std.bytes.Bytes, list: [u32], owners: [(u32, u32)], heading_words: [u8]) {
+    let pages: u64 = 0u64
+    for i in 0u64..list.len() { if i == 0u64 || page_at(list, owners, i) != page_at(list, owners, i - 1u64) { pages += 1u64 } }
+    push_varint(mut out, pages)
+    let next_page: u32 = 0u32
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (page, base) = owners[(list[i] >> SECTION_SHIFT).to_u64()]
+        let end = i + 1u64
+        while end < list.len() && page_at(list, owners, end) == page { end += 1u64 }
+        push_varint(mut out, (page - next_page).to_u64() * 2u64 + (if end - i > 1u64 { 1u64 } else { 0u64 }))
+        if end - i > 1u64 { push_varint(mut out, end - i) }
+        next_page = page + 1u32
+        let next = base
+        while i < end {
+            let section = list[i] >> SECTION_SHIFT
+            let in_heading = list[i] & IN_HEADING != 0u32
+            let gap = (section - next).to_u64() * 32u64
+            push_varint(mut out, gap + (if in_heading { 16u64 } else { 0u64 }) + (list[i] & LEVEL_MASK).to_u64())
+            if in_heading { out.push_byte(heading_words[section.to_u64()]) }
+            next = section + 1u32
+            i += 1u64
         }
     }
 }
 
+@inline
+priv fn page_at(list: [u32], owners: [(u32, u32)], i: u64) -> u32 { owners[(list[i] >> SECTION_SHIFT).to_u64()].0 }
+
 /// A read-only index that loads its files on demand.
 pub struct SearchReader {
     priv core: Core,
-    priv build: u32,
     priv sizes: SavedSizes,
-    /// Which page files are loaded.
-    priv pages: Vec<bool>,
+    /// The sums that name the postings files and the page files.
+    priv sums: Vec<u32>,
+    priv page_sums: Vec<u32>,
+    /// The contents of the page files that are loaded.
+    priv pages: Vec<Option<Vec<u8>>>,
 }
 
 @derive(Show)
@@ -525,17 +662,35 @@ pub enum SearchOutcome {
 
 /// Open a root file. Fails rather than guess when anything about it is inconsistent.
 pub fn SearchReader.open(root: [u8]) -> SearchReader fails { DamagedIndex } {
-    if root.len() < 17u64 || !std.bytes.starts_with(root, MAGIC) {
-        fail DamagedIndex { file: ROOT_FILE, reason: "not a version 1 search index" }
+    let (bytes, _) = unpack(ROOT_FILE, root)?
+    if !std.bytes.starts_with(bytes.view_of(), MAGIC) {
+        fail DamagedIndex { file: ROOT_FILE, reason: "not a version 2 search index" }
     }
-    let payload = root[9u64..root.len()]
-    if std.hash.crc32(payload) != std.bytes.load_u32_le(root, 5u64) {
-        fail DamagedIndex { file: ROOT_FILE, reason: "checksum mismatch" }
-    }
-    let r = std.bytes.Reader.new(payload)
+    let r = std.bytes.Reader.new(bytes.view_of()[MAGIC.len()..bytes.len()])
     let .Some(reader) = read_root(mut r) else { fail DamagedIndex { file: ROOT_FILE, reason: "malformed contents" } }
     if !r.is_empty() { fail DamagedIndex { file: ROOT_FILE, reason: "malformed contents" } }
+    // Without the gzip file nobody knows its size. Root files shrink to about two fifths.
+    reader.sizes.root = if is_gzip(root) { root.len() } else { root.len() * 2u64 / 5u64 }
     reader
+}
+
+priv fn is_gzip(bytes: [u8]) -> bool { bytes.len() >= 18u64 && bytes[0] == 0x1Fu8 && bytes[1] == 0x8Bu8 }
+
+/// The contents of a file and their CRC-32. Some hosts and proxies unpack gzip files themselves, so bytes
+/// that aren't one are taken as the contents. The name or the parser then tells whether they are right.
+priv fn unpack(file: str, bytes: [u8]) -> (Vec<u8>, u32) fails { DamagedIndex } {
+    if is_gzip(bytes) {
+        let unpacked = try std.compress.gzip.decompress(bytes, UNPACKED_LIMIT)
+        if unpacked is .Err(.OutputTooLarge) { fail DamagedIndex { file: file.clone(), reason: "too large" } }
+        if unpacked is .Ok(contents) {
+            // It checked the sum. A second gzip file or padding behind the first is not ours.
+            let sum = std.hash.crc32(contents.view_of())
+            let (last_sum, last_size) = (std.bytes.load_u32_le(bytes, bytes.len() - 8u64), std.bytes.load_u32_le(bytes, bytes.len() - 4u64))
+            if last_sum == sum && last_size.to_u64() == contents.len() { return (contents.clone(), sum) }
+        }
+    }
+    if bytes.len() > UNPACKED_LIMIT { fail DamagedIndex { file: file.clone(), reason: "too large" } }
+    (bytes.to_vec(), std.hash.crc32(bytes))
 }
 
 /// Read a count of items that each take at least one byte, which bounds what it may allocate.
@@ -545,14 +700,14 @@ priv fn read_count(mut r: std.bytes.Reader) -> Option<u64> {
 }
 
 priv fn read_root(mut r: std.bytes.Reader) -> Option<SearchReader> {
-    let build = r.u32_le()?
-    let sizes = no_sizes()
-    sizes.root = r.u32_le()?.to_u64() * SIZE_UNIT
     let c = empty_core()
     c.by_page_id = true
+    c.has_levels = true
     for _ in 0u64..read_count(mut r)? {
         let version = read_text(mut r)?
         let locale = read_text(mut r)?
+        // Only the builder needs the average.
+        if read_varint(mut r)? == 0u64 { return .None }
         for scope in c.scopes { if scope.version == version && scope.locale == locale { return .None } }
         c.scopes.push(Scope { version: move version, locale: move locale, sections: 0u64, length: 0u64 })
     }
@@ -567,39 +722,51 @@ priv fn read_root(mut r: std.bytes.Reader) -> Option<SearchReader> {
     let sections: u64 = 0u64
     for d in 0u64..docs {
         let count = read_varint(mut r)?
-        // Every page has a top section, and each section still has a norm byte to come.
-        if count == 0u64 || sections + count > std.num.min<u64>(MAX_SECTIONS, r.remaining()) { return .None }
+        // Every page has a top section.
+        if count == 0u64 || sections + count > MAX_SECTIONS { return .None }
         c.docs[d].base = sections.to_u32()
         c.docs[d].count = count.to_u32()
         for _ in 0u64..count {
             c.section_doc.push(d.to_u32())
             c.section_scope.push(c.docs[d].scope)
+            // How many words the heading has comes with the postings.
+            c.norms.push(0u8)
         }
+        c.scopes[c.docs[d].scope.to_u64()].sections += count
         sections += count
-    }
-    for norm in r.take(sections)? {
-        if norm > 15u8 { return .None }
-        let scope = c.section_scope[c.norms.len()].to_u64()
-        c.scopes[scope].sections += 1u64
-        c.scopes[scope].length += LENGTH_STEPS[(norm & 15u8).to_u64()]
-        c.norms.push(norm)
     }
     for scope in c.scopes { if scope.sections == 0u64 { return .None } }
     read_dictionary(mut r, mut c)?
     read_counts(mut r, mut c)?
 
+    let sizes = no_sizes()
+    let (firsts, postings, sums) = read_table(mut r, terms_len(c.terms))?
+    let (page_firsts, page_sizes, page_sums) = read_table(mut r, sections)?
+    sizes.firsts = move firsts
+    sizes.postings = move postings
+    sizes.page_firsts = move page_firsts
+    sizes.pages = move page_sizes
+    let pages = Vec.filled<Option<Vec<u8>>>(page_sums.len(), .None)
+    .Some(SearchReader { core: c, sizes, sums, page_sums, pages })
+}
+
+/// The first item, the size and the sum of each file. Together they hold all `items`.
+priv fn read_table(mut r: std.bytes.Reader, items: u64) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+    let n = read_count(mut r)?
+    let firsts: Vec<u32> = []
+    let sizes: Vec<u32> = []
+    let sums: Vec<u32> = []
     let first: u64 = 0u64
-    for _ in 0u64..read_count(mut r)? {
+    for _ in 0u64..n {
         let count = read_varint(mut r)?
-        if count == 0u64 || first + count > terms_len(c.terms) { return .None }
-        sizes.firsts.push(first.to_u32())
-        sizes.postings.push(read_size(mut r)?)
+        if count == 0u64 || first + count > items { return .None }
+        firsts.push(first.to_u32())
         first += count
     }
-    if first != terms_len(c.terms) { return .None }
-    let pages = Vec.filled<bool>((docs + PAGES_PER_FILE - 1u64) / PAGES_PER_FILE, false)
-    for _ in pages { sizes.pages.push(read_size(mut r)?) }
-    .Some(SearchReader { core: c, build, sizes, pages })
+    if first != items { return .None }
+    for _ in 0u64..n { sizes.push(read_size(mut r)?) }
+    for _ in 0u64..n { sums.push(r.u32_le()?) }
+    .Some((firsts, sizes, sums))
 }
 
 /// A file size. A wrong one only changes what a query loads and what it reports as left out.
@@ -650,49 +817,46 @@ priv fn read_dictionary(mut r: std.bytes.Reader, mut c: Core) -> Option<()> {
     .Some(())
 }
 
-/// Hand over a file that `search` asked for. Supplying one twice does nothing.
+/// Hand over a file that `search` asked for, packed or unpacked. Supplying one twice does nothing.
 pub fn SearchReader.supply(mut reader: SearchReader, name: str, bytes: [u8]) fails { DamagedIndex } {
-    let kind = if name.starts_with("p") { "p" } else { "d" }
-    let count = if kind == "p" { reader.sizes.firsts.len() } else { reader.pages.len() }
-    let i = file_number(name)
-    if i >= count || name != file_name(kind, i, reader.build) {
-        fail DamagedIndex { file: name.clone(), reason: "not part of this index" }
+    if !reader.names(name) { fail DamagedIndex { file: name.clone(), reason: "not part of this index" } }
+    let is_postings = name.starts_with("p")
+    let (contents, sum) = unpack(name, bytes)?
+    if name != file_name(if is_postings { "p" } else { "d" }, sum) {
+        fail DamagedIndex { file: name.clone(), reason: "not what its name says" }
     }
-    let payload = checked_payload(name, bytes)?
-    let read = if kind == "p" {
-        let first = reader.sizes.firsts[i].to_u64()
-        if reader.core.starts[first] != NONE { return }
-        let end = if i + 1u64 < count { reader.sizes.firsts[i + 1u64].to_u64() } else { terms_len(reader.core.terms) }
-        read_postings(mut reader.core, payload, first, end)
-    } else {
-        if reader.pages[i] { return }
-        let first = i * PAGES_PER_FILE
-        let end = std.num.min<u64>(first + PAGES_PER_FILE, reader.core.docs.len())
-        reader.pages[i] = read_pages(mut reader.core, payload, first, end)
-        reader.pages[i]
+    // The last byte only keeps names apart.
+    let payload = contents.view_of()[0u64..std.num.max<u64>(contents.len(), 1u64) - 1u64]
+    let sums = if is_postings { reader.sums.view_of() } else { reader.page_sums.view_of() }
+    // Files with equal contents share a name.
+    for i in [i for i in 0u64..sums.len() if sums[i] == sum] {
+        let read = if is_postings {
+            let first = reader.sizes.firsts[i].to_u64()
+            let end = file_end(reader.sizes.firsts.view_of(), i, terms_len(reader.core.terms))
+            reader.core.starts[first] != NONE || read_postings(mut reader.core, payload, first, end)
+        } else {
+            let end = file_end(reader.sizes.page_firsts.view_of(), i, reader.core.norms.len())
+            if reader.pages[i].is_none() && is_page_file(reader.core, payload, reader.sizes.page_firsts[i].to_u64(), end) {
+                reader.pages[i] = .Some(payload.to_vec())
+            }
+            reader.pages[i].is_some()
+        }
+        if !read { fail DamagedIndex { file: name.clone(), reason: "malformed contents" } }
     }
-    if !read { fail DamagedIndex { file: name.clone(), reason: "malformed contents" } }
 }
 
-/// The digits after a name's first letter. The caller compares the whole name afterwards.
-priv fn file_number(name: str) -> u64 {
-    let bytes: [u8] = name
-    let i: u64 = 0u64
-    for at in 1u64..std.num.min<u64>(bytes.len(), 12u64) {
-        if bytes[at] < '0' || bytes[at] > '9' { break }
-        i = i * 10u64 + (bytes[at] - '0').to_u64()
+/// Whether the root file lists a file with this name.
+pub fn SearchReader.names(reader: SearchReader, name: str) -> bool {
+    let sum: u32 = 0u32
+    for b in std.bytes.of_str(name)[std.num.min<u64>(1u64, name.len())..std.num.min<u64>(9u64, name.len())] {
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 } else { return false }
+        sum = sum << 4u32 | digit.to_u32()
     }
-    i
+    name == file_name("p", sum) && reader.sums.contains(sum) || name == file_name("d", sum) && reader.page_sums.contains(sum)
 }
 
-priv fn checked_payload(name: str, bytes: [u8]) -> [u8] fails { DamagedIndex } {
-    if bytes.len() < 4u64 { fail DamagedIndex { file: name.clone(), reason: "truncated" } }
-    let end = bytes.len() - 4u64
-    if file_checksum(name, bytes[0u64..end]) != std.bytes.load_u32_le(bytes, end) {
-        fail DamagedIndex { file: name.clone(), reason: "checksum mismatch" }
-    }
-    bytes[0u64..end]
-}
+/// The item after the last one of file `i`.
+priv fn file_end(firsts: [u32], i: u64, items: u64) -> u64 { if i + 1u64 < firsts.len() { firsts[i + 1u64].to_u64() } else { items } }
 
 /// Decode the postings of terms `first..end`. Leaves the index unchanged when they don't parse.
 priv fn read_postings(mut c: Core, bytes: [u8], first: u64, end: u64) -> bool {
@@ -701,23 +865,38 @@ priv fn read_postings(mut c: Core, bytes: [u8], first: u64, end: u64) -> bool {
     let counts: Vec<u32> = []
     let headings: Vec<(u64, u8)> = []
     for term in first..end {
-        let next: u64 = 0u64
-        let count = read_varint(mut r) ?? 0u64
-        if count == 0u64 || count > c.norms.len() || count_step(count.to_u32()) != count_step(c.counts[term]) { return false }
-        counts.push(count.to_u32())
-        for _ in 0u64..count {
-            let .Some(head) = read_varint(mut r) else { return false }
-            let section = next + head / 2u64
-            let fields = if head % 2u64 == 0u64 { BODY_ONE.to_u64() } else { read_varint(mut r) ?? 0u64 }
-            if section >= c.norms.len() || fields == 0u64 || fields > 1023u64 { return false }
-            if fields >= HEADING_ONE.to_u64() {
-                let words = r.u8() ?? 255u8
-                if words > 15u8 { return false }
-                headings.push((section, words))
+        let pages = read_varint(mut r) ?? 0u64
+        if pages == 0u64 || pages > c.docs.len() { return false }
+        let before = list.len()
+        let page: u64 = 0u64
+        for _ in 0u64..pages {
+            let .Some(skip) = read_varint(mut r) else { return false }
+            page += skip / 2u64
+            if page >= c.docs.len() { return false }
+            let (base, held) = (c.docs[page].base.to_u64(), c.docs[page].count.to_u64())
+            page += 1u64
+            // One section has one spelling.
+            let several = if skip % 2u64 == 0u64 { 1u64 } else { read_varint(mut r) ?? 0u64 }
+            if several > held || (several < 2u64) != (skip % 2u64 == 0u64) { return false }
+            let next: u64 = 0u64
+            for _ in 0u64..several {
+                let .Some(head) = read_varint(mut r) else { return false }
+                let at = next + head / 32u64
+                let level = head.to_u32() & LEVEL_MASK
+                let in_heading = head / 16u64 % 2u64 == 1u64
+                if at >= held || level == 0u32 { return false }
+                if in_heading {
+                    let words = r.u8() ?? 255u8
+                    if words > 15u8 { return false }
+                    headings.push((base + at, words))
+                }
+                list.push((base + at).to_u32() << SECTION_SHIFT | (if in_heading { IN_HEADING } else { 0u32 }) | level)
+                next = at + 1u64
             }
-            list.push((section.to_u32() << SECTION_SHIFT) | fields.to_u32())
-            next = section + 1u64
         }
+        let count = (list.len() - before).to_u32()
+        if count_step(count) != count_step(c.counts[term]) { return false }
+        counts.push(count)
     }
     if !r.is_empty() { return false }
     let start = c.flat.len().to_u32()
@@ -727,43 +906,63 @@ priv fn read_postings(mut c: Core, bytes: [u8], first: u64, end: u64) -> bool {
         c.counts[first + i] = counts[i]
         start += counts[i]
     }
-    for (section, words) in headings { c.norms[section] = c.norms[section] & 15u8 | words << 4u8 }
+    for (section, words) in headings { c.norms[section] = words << 4u8 }
     true
 }
 
-priv fn read_pages(mut c: Core, bytes: [u8], first: u64, end: u64) -> bool {
+/// Whether these are the pages, or the part of one, with the sections `first..end`.
+priv fn is_page_file(c: Core, bytes: [u8], first: u64, end: u64) -> bool {
     let r = std.bytes.Reader.new(bytes)
-    let metas: Vec<Vec<u8>> = []
-    for d in first..end {
-        let from = r.pos()
-        if !skip_meta(mut r, c.docs[d].count.to_u64()) { return false }
-        metas.push(bytes[from..r.pos()].to_vec())
+    let at = first
+    while at < end {
+        let doc = c.docs[c.section_doc[at].to_u64()]
+        for _ in 0u64..3u64 { if read_text(mut r) is .None { return false } }
+        if at == doc.base.to_u64() { at += 1u64 }
+        let page_end = std.num.min<u64>(end, (doc.base + doc.count).to_u64())
+        while at < page_end {
+            if read_varint(mut r) is .None { return false }
+            if read_text(mut r) is .None || read_text(mut r) is .None { return false }
+            at += 1u64
+        }
     }
-    if !r.is_empty() { return false }
-    let d = first
-    for meta in move metas {
-        c.docs[d].meta = move meta
-        d += 1u64
-    }
-    true
+    r.is_empty()
 }
 
-priv fn skip_meta(mut r: std.bytes.Reader, sections: u64) -> bool {
-    for _ in 0u64..3u64 { if read_text(mut r) is .None { return false } }
-    for _ in 1u64..sections {
-        if read_varint(mut r) is .None { return false }
-        if read_text(mut r) is .None || read_text(mut r) is .None { return false }
-    }
-    true
+priv fn describe_every(reader: SearchReader, hits: [Hit]) -> Vec<SearchResult> {
+    let results = Vec.with_capacity<SearchResult>(hits.len())
+    for hit in hits { if describe_loaded(reader, hit) is .Some(result) { results.push(result.clone()) } }
+    results
 }
 
-/// The postings file that holds a term.
-priv fn file_holding(firsts: [u32], term: u32) -> u64 {
+/// Describes a hit whose page file is loaded.
+priv fn describe_loaded(reader: SearchReader, hit: Hit) -> Option<SearchResult> {
+    let c = reader.core
+    let i = file_holding(reader.sizes.page_firsts.view_of(), hit.section)
+    let .Some(bytes) = reader.pages[i] else { return .None }
+    let own = c.docs[c.section_doc[hit.section.to_u64()].to_u64()].base
+    let r = std.bytes.Reader.new(bytes.view_of())
+    let at = reader.sizes.page_firsts[i]
+    // Skip the pages before.
+    while at < own {
+        let doc = c.docs[c.section_doc[at.to_u64()].to_u64()]
+        for _ in 0u64..3u64 { let _ = read_text(mut r)? }
+        if at == doc.base { at += 1u32 }
+        while at < doc.base + doc.count {
+            let _ = read_varint(mut r)?
+            for _ in 0u64..2u64 { let _ = read_text(mut r)? }
+            at += 1u32
+        }
+    }
+    describe(c, hit, bytes.view_of()[r.pos()..bytes.len()], std.num.max<u32>(at, own + 1u32))
+}
+
+/// The file that holds an item, a term or a section.
+priv fn file_holding(firsts: [u32], item: u32) -> u64 {
     let lo: u64 = 0u64
     let hi = firsts.len()
     while hi - lo > 1u64 {
         let mid = lo + (hi - lo) / 2u64
-        if firsts[mid] <= term { lo = mid } else { hi = mid }
+        if firsts[mid] <= item { lo = mid } else { hi = mid }
     }
     lo
 }
@@ -784,20 +983,19 @@ priv fn answer_within(reader: SearchReader, query: SearchQuery, budget: u64) -> 
     match find(c, query, budget, reader.sizes) {
         .Terms { terms } => {
             for term in terms {
-                let name = file_name("p", file_holding(reader.sizes.firsts.view_of(), term), reader.build)
+                let name = file_name("p", reader.sums[file_holding(reader.sizes.firsts.view_of(), term)])
                 if !missing.contains(name) { missing.push(name) }
             }
             .Missing { files: move missing }
         },
         .Hits { hits, complete } => {
             for hit in hits {
-                let doc = c.section_doc[hit.section.to_u64()]
-                let i = doc.to_u64() / PAGES_PER_FILE
-                if reader.pages[i] { continue }
-                let name = file_name("d", i, reader.build)
+                let i = file_holding(reader.sizes.page_firsts.view_of(), hit.section)
+                if reader.pages[i].is_some() { continue }
+                let name = file_name("d", reader.page_sums[i])
                 if !missing.contains(name) { missing.push(name) }
             }
-            if missing.is_empty() { .Ready { results: describe_all(c, hits.view_of()), complete } } else { .Missing { files: move missing } }
+            if missing.is_empty() { .Ready { results: describe_every(reader, hits.view_of()), complete } } else { .Missing { files: move missing } }
         },
     }
 }
