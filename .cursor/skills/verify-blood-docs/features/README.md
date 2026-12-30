@@ -38,6 +38,7 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 
 - [JSX Transformation](jsx.md) — JavaScript preservation, located errors, key and child evaluation order, wide sibling lists, React element props and server rendering.
 - [CLI Basics](cli-basics.md) — `blood-docs` version banner, help output, and unknown command handling.
+- [TypeScript erasure](typescript.md) — compiler API output, JavaScript statement boundaries, JSX text and expressions, React rendering, repeatability, diagnostics and byte limits.
 - [Benchmark CLI](benchmark-cli.md) — `bdocs-bench` default parser baseline and opt-in retained `MarkdownCompiler` benchmark, multi-worker checksum determinism, zero-warmup summary clarity, and strict argument bounds.
 - [Markdown Extraction](markdown-extraction.md) — compiler API output, rendered link targets, route resolution, dependency completeness, page error and cache checks, compiler reuse, MDX candidate locations, opt-in component registry matching and fenced code inventories.
 - [OpenAPI Model](openapi.md) — OpenAPI 3.0 and 3.1 in JSON and YAML, references across files, dependency lists, links that lead outside the folder, located diagnostics, two public descriptions and a load-time limit.
