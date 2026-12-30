@@ -118,7 +118,7 @@ Last verified graph commit `fdb6cd041b01bc5a401a386ac7e4f91ee446ab4a`.
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_update_timer.py
 ```
 
-It needs the same tools as the checks above. The model is the last test in `pkg/cli/src/update_timer_tests.blood`, so `blood test` runs it too. The script adds broken variants of the timer, which must each give their exact first counterexample, and then the unchanged code. A variant counts as caught only if exactly one test ran and failed, none was refused, and the script understands the whole counterexample. It first shows with made-up outputs that it refuses all others. Expect 14 caught variants and `clean: PROVED` within about a minute. The test itself requires the exact size of 95 states and 1,806 steps, so a missing action is noticed.
+It needs the same tools as the checks above. The model is the last test in `pkg/cli/src/update_timer_tests.blood`, so `blood test` runs it too. The script adds broken variants of the timer, which must each give their exact first counterexample, and then the unchanged code. A variant counts as caught only if exactly one test ran and failed, none was refused, and the script understands the whole counterexample. It first shows with eight made-up outputs that it refuses unclear ones. Expect 18 caught variants and `clean: PROVED` within about a minute. The test itself requires the exact size of 388 states and 24,347 steps, so a missing action is noticed.
 
 The promises:
 
@@ -131,17 +131,23 @@ They need three things from outside: time goes on, the caller ticks when it was 
 
 ## What the timer bound means
 
-Every step lets 0 to `limit` + 2 units pass and then reports a change, a tick or the end of an update. So ticks can come early, on time, late or not at all, and several things can happen at the same moment. After each step the model moves all times so that the present stays in place, and treats those older than `limit` as equally old. That leaves finitely many states, and `verify` visits all of them.
+Every step lets 0 to `limit` + 2 units pass, or 3, 50 or 1,000,000 limits, and then reports a change, a tick or the end of an update. So ticks can come early, on time, late or not at all, and several things can happen at the same moment. After each step the model moves all times so that the present stays in place, and treats those older than `limit` as equally old. That leaves finitely many states, and `verify` visits all of them.
 
-**The result holds for sequences of any length only because of what this code does:** the timer compares ages with `quiet` and `limit` and with nothing else, so it cannot tell two ages above `limit` apart. It is a claim about this timer, not about any timer. Read the code again for this when it changes. Two things test the assumption:
+**The claim for sequences of any length rests on reading this code:** the timer compares ages with `quiet` and `limit` and with nothing else. It is a claim about this timer, and no list of ages rules out every timer. Read the code again for this when it changes. The model puts situations into one state that differ in the real world, so it also tests that reading, without proving it. Every step is repeated in these ways and must come out the same:
 
-- The model repeats every step with old times that are 2, 50 and 1,000,000 limits older. The answer and the next state must be the same, or the result is `old-times-differ`. A timer that treats only ages between or beyond these differently would still pass.
-- An example test uses the real times: a change late in an update, from just above `limit` to 48 hours after its start, is followed by an update. The script also requires this test to catch the variant that loses such a change.
+| What the model treats as equal | How the step is repeated | Result if it differs |
+| --- | --- | --- |
+| Times past the limit | The first and the last change 0, 2, 50 or 1,000,000 limits older, in all ten pairs in which the first is at least as old as the last | `old-times-differ` |
+| The present | With the clock 1 and 10^19 units ahead | `clock-differs` |
+| Small and real times | With all times multiplied by 10,000,000. The pair 1 and 20 is then the real one, in steps of 10 ms | `scale-differs` |
+
+Two example tests use the real times, and the script requires each to catch its own variant: a change late in an update, from just above `limit` to 48 hours after its start, and saves far apart in one long update.
 
 Other limits:
 
-- It uses the pairs 2 and 5, 1 and 4, and 3 and 3 for `quiet` and `limit`. The timer only adds and compares, so the real values differ in scale. `blood test` checks those in examples.
+- It uses the pairs 2 and 5, 1 and 4, 3 and 3, and 1 and 20 for `quiet` and `limit`. Real times between two steps of the grid are only checked in examples.
+- A timer that differs only at ages, clock times or scales between the ones tried would pass.
 - The model keeps its own record of what happened and never reads the timer's. A new field in `UpdateTimer` must be added to `TimerState`, or the check can miss a bug that depends on it.
-- Not covered: whether the caller really looks at the files after `Start`, whether every change is reported to the timer, and a clock that goes back.
+- Not covered: a caller that reports the end of an update that never ran, whether the caller really looks at the files after `Start`, whether every change is reported to the timer, and a clock that goes back.
 
-Last verified timer commit `ecaa4a06dfb05fac4e0323dda97ba874219c39ca`.
+Last verified timer commit `81e86cf60b89a0aa91c2af44b36f11ce05b8c374`.
