@@ -323,6 +323,32 @@ priv fn build_decomposed(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.S
 }
 
 @tag("native")
+test "in a stage, two names for our file both stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try clear_second_name(root) })?
+        provide { PlainPaths } { on_disk({ root => try clear_second_name(root) })? }
+    }
+}
+
+/// A killed build left a file on a disk that changes names, and somebody gave it a second name there.
+priv fn clear_second_name(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    put("$root/p/docs/guide/index.md", "# Guide")?
+    put("$root/p/docs/guide/caf\u{e9}.txt", "coffee")?
+    assert provide { Decomposed } { build(["$root/p"]) } == "ok"
+    let stage = "$root/p/dist/$STAGE_NAME/new/guide"
+    let names = ["$stage/cafe\u{301}.txt", "$stage/the\u{301}.txt"]
+    put(names[0u64], "coffee")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(names[0u64]), std.path.OsPath.from_str(names[1u64]))?
+    let said = provide { Decomposed } { build_all(["$root/p"]) }
+    assert said.result == "ok"
+    // Nobody can tell which one is ours.
+    for name in names {
+        assert (try std.sys.Fs.read_text(name)).ok() == .Some("coffee")
+        assert said.warnings.contains("$name:1:1: warning: BD_BUILD_LEFTOVER")
+    }
+}
+
+@tag("native")
 test "a second name for one of our files is not ours" {
     provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
         on_disk({ root => try build_second_name(root) })?

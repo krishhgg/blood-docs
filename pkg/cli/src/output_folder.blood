@@ -827,26 +827,42 @@ priv fn Known.path_of(known: Known, slot: str) -> Option<str> {
     if slot.starts_with("new/") { .Some(slot[4u64..slot.len()].clone()) } else { known.paths.get_cloned(slot[parent_of(slot).len() + 1u64..slot.len()].clone()) }
 }
 
-/// The name in our list for an entry of a folder in `new` that a disk lists in another form. That is a name
-/// which was not listed itself and leads to the same file.
-priv fn Known.name_of(known: Known, at: str, folder: str, name: str, listing: std.os.DirListing) -> str needs { std.sys.Fs } {
-    if folder != "new" && !folder.starts_with("new/") || std.text.is_ascii(name) { return name.clone() }
+/// Our names for what a disk lists in another form in one folder of `new`, by the listed name. `at` leads to
+/// the folder. When two listed names lead to the same file, nobody can tell which one is ours, so neither
+/// counts and both stay.
+priv fn Known.names_in(known: Known, at: str, folder: str, listing: std.os.DirListing) -> Map<str, str> needs { std.sys.Fs } {
+    let names = Map.new<str, str>()
+    if folder != "new" && !folder.starts_with("new/") { return names }
     let above = if folder == "new" { "" } else { "${folder[4u64..folder.len()]}/" }
-    if known.folders.contains("$above$name") || known.listed.contains("$above$name") { return name.clone() }
-    let .Ok(st) = (try std.sys.Fs.lstat("$at/$name")) else { return name.clone() }
+    let strange = [entry.name.clone() for entry in listing.entries
+        if !std.text.is_ascii(entry.name) && !known.folders.contains("$above${entry.name}") && !known.listed.contains("$above${entry.name}")]
+    if strange.is_empty() { return names }
+    let listed = Set.new<str>()
+    for entry in listing.entries { listed.insert(entry.name.clone()) }
     // The first path of ours that is not before this folder.
     let (low, high) = (0u64, known.odd.len())
     while low < high {
         let middle = (low + high) / 2u64
         if known.odd[middle] < above { low = middle + 1u64 } else { high = middle }
     }
+    let ours = Map.new<str, str>()
     while low < known.odd.len() && known.odd[low].starts_with(above) {
-        let ours = known.odd[low][above.len()..known.odd[low].len()].clone()
+        let name = known.odd[low][above.len()..known.odd[low].len()].clone()
         low += 1u64
-        if ours.contains("/") { continue }
-        if (try std.sys.Fs.lstat("$at/$ours")) is .Ok(same) && identity(same) == identity(st) && !listing.entries.any({ entry => entry.name == ours }) { return ours }
+        if name.contains("/") || listed.contains(name) { continue }
+        if (try std.sys.Fs.lstat("$at/$name")) is .Ok(st) { ours.insert(identity(st), name) }
     }
-    name.clone()
+    let ids: Vec<str> = []
+    let count = Map.new<str, u64>()
+    for name in strange {
+        let id = if (try std.sys.Fs.lstat("$at/$name")) is .Ok(st) { identity(st) } else { "" }
+        count.insert(id.clone(), (count.get_cloned(id) ?? 0u64) + 1u64)
+        ids.push(id)
+    }
+    for i in 0u64..strange.len() {
+        if ours.get_cloned(ids[i]) is .Some(name) && count.get_cloned(ids[i]) == .Some(1u64) { names.insert(strange[i].clone(), name) }
+    }
+    names
 }
 
 /// Goes through the stage and deletes every file that a build put there, and the folders that are empty
@@ -906,9 +922,10 @@ priv fn clear_entries(folder: Held, path: str, known: Known, files: Vec<NewFile>
     if !folder.is_there() { fail std.sys.io(.NotDir, path) }
     let listing = std.sys.Fs.list_lossless(folder.at)?
     if !listing.invalid.is_empty() { rest.strange.push(path.clone()) }
+    let names = known.names_in(folder.at, path, listing)
     let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
     for entry in listing.entries {
-        let below = if path.is_empty() { entry.name.clone() } else { "$path/${known.name_of(folder.at, path, entry.name, listing)}" }
+        let below = if path.is_empty() { entry.name.clone() } else { "$path/${names.get_cloned(entry.name) ?? entry.name.clone()}" }
         let at = "${folder.at}/${entry.name}"
         if path.is_empty() {
             if entry.kind is .Dir && is_one_of(below, STAGE_FOLDERS) {
