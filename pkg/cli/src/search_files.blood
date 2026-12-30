@@ -62,7 +62,7 @@ priv fn add_search(
     if is_kept {
         for (path, digest) in there { files.push(kept_file(output, path, digest, project.config_shown)) }
     } else {
-        let index = index_pages(project, site, shown, texts, cache, workers)?
+        let index = index_pages(project, site, shown, move texts, cache, workers)?
         let saved = match move try index.save_parallel(workers) {
             .Ok(files) => files,
             .Err(err) => fail too_long(project, err),
@@ -113,21 +113,27 @@ priv fn read_texts(site: Site, wanted: Vec<u64>, cache: Option<Cache>, workers: 
 
 /// Indexes the pages in `shown`. Those without an entry in `texts` are read again.
 priv fn index_pages(
-    project: Project, site: Site, shown: Vec<u64>, texts: Vec<Option<bdocs.search.SearchDocument>>, cache: Option<Cache>, workers: u64,
+    project: Project, site: Site, shown: Vec<u64>, move texts: Vec<Option<bdocs.search.SearchDocument>>, cache: Option<Cache>, workers: u64,
 ) -> bdocs.search.Index needs { std.sys.Fs, std.tasks.Tasks } fails { BuildStopped } {
     // One range of pages per worker, because the index keeps the order of its parts.
     let n = std.num.clamp<u64>(workers, 1u64, std.num.max<u64>(shown.len(), 1u64))
+    // Each worker takes its texts, so that they are gone when its part is built.
+    let given = Vec.with_capacity<std.sync.Mutex<Vec<Option<bdocs.search.SearchDocument>>>>(n)
+    for w in 0u64..n { given.push(std.sync.Mutex.new([texts[shown[k]].take() for k in shown.len() * w / n..shown.len() * (w + 1u64) / n])) }
     let built = std.tasks.run_workers<Option<Result<bdocs.search.IndexPart, bdocs.search.TooManySections>>>(n) { w =>
         let docs: Vec<bdocs.search.SearchDocument> = []
         let buf = std.bytes.Bytes.new()
-        for k in shown.len() * w / n..shown.len() * (w + 1u64) / n {
+        let k = shown.len() * w / n
+        for known in move given[w].with({ mut all => std.mem.take(mut all) }) {
             let i = shown[k]
-            let text: Option<bdocs.search.SearchDocument> = if texts[i] is .Some(known) { .Some(known.clone()) } else { read_text_of(site, i, cache, mut buf) }
-            let .Some(doc) = text else { return .None }
+            let text: Option<bdocs.search.SearchDocument> = if known.is_some() { known } else { read_text_of(site, i, cache, mut buf) }
+            let .Some(doc) = move text else { return .None }
             docs.push(place_text(site.plan, i, doc))
+            k += 1u64
         }
         .Some(try bdocs.search.IndexPart.build(docs.view_of()))
     }
+    for taken in move given { let _ = taken.into_inner() }
     let parts = Vec.with_capacity<bdocs.search.IndexPart>(n)
     for part in move built {
         let .Some(done) = move part else { fail bad_cache() }

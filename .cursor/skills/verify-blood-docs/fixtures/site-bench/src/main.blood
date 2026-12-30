@@ -279,7 +279,7 @@ priv fn benchmark(total: u64, workers: u64, runs: u64) -> bool needs { std.sys.F
     let (build, first) = clean_build(corpus, workers)
     let clean_peak = peak_kib()
     times.clean.push(first)
-    let shape = describe(corpus, build.pages.view_of(), mut problems)
+    let shape = "${describe(corpus, build.pages.view_of(), mut problems)}${describe_words(build.pages.view_of(), workers, mut problems)}"
     let hashes = check_pages(corpus, build, workers, mut problems)
     let good = passed("clean build", problems.view_of())
     let checksum = bdocs.core.ContentHash { value: 0u64 }
