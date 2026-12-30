@@ -359,7 +359,7 @@ test "whichever read of a page from the cache fails, the index is that of the si
             let (is_ok, _) = provide { FailedRead(at, count) } { build_with("", "dist", .Some("test")) }
             let reads = std.sync.Shared.with_mutex<u64, u64>(count, { mut n => n })
             count.release_mutex()
-            // Once to render the page and once for search. After a failure the build starts again without
+            // Once for search, which has not seen its text yet, and once to render the page. After a failure the build starts again without
             // the cache.
             assert reads == [2u64, 1u64, 2u64][at]
             assert is_ok
