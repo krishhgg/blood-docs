@@ -1,8 +1,9 @@
 """Follows docs/site-guide.md word for word in an empty folder, and builds every example of docs/reference.md.
 
 Takes the folder with both pages and the empty folder."""
-import os, re, subprocess, sys
+import html, os, re, subprocess, sys
 from pathlib import Path
+from urllib.parse import unquote
 
 docs, folder = Path(sys.argv[1]), Path(sys.argv[2])
 guide, reference = ((docs / name).read_text(encoding="utf-8") for name in ("site-guide.md", "reference.md"))
@@ -16,7 +17,7 @@ env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 
 blocks = re.findall(r"^```(sh|text)\n(.*?)^```$", guide, re.M | re.S)
 assert blocks and guide.count("\n```") == 2 * len(blocks), "a block is neither sh nor text"
-where, links = work.resolve(), 0
+where, links, ids = work.resolve(), 0, 0
 for i, (kind, text) in enumerate(blocks):
     if kind == "text":
         continue
@@ -29,14 +30,22 @@ for i, (kind, text) in enumerate(blocks):
         assert done.stdout == blocks[i + 1][1], f"expected:\n{blocks[i + 1][1]}"
     else:
         assert done.returncode == 0 and "error" not in done.stdout and "warning" not in done.stdout
-    # What the guide publishes under a path must work there: every address leads to a file.
+    # What the guide publishes under a path must work there: every address leads to a file, and to an id in it.
     public = Path(where) / "public"
     for page in public.rglob("*.html"):
-        for link in re.findall(r'(?:href|src)="(/[^"#]*)', page.read_text(encoding="utf-8")):
-            target = public / link[1:]
-            assert (target / "index.html" if link.endswith("/") else target).is_file(), f"{page}: {link}"
+        for link in re.findall(r'\s(?:href|src)="([^"]*)"', page.read_text(encoding="utf-8")):
+            if re.match(r"[a-z]+:", link):
+                continue
+            path, _, heading = html.unescape(link).partition("#")
+            assert path.startswith("/") or not path, f"{page}: {link}"
+            target = public / unquote(path)[1:] if path else page
+            target = target / "index.html" if path.endswith("/") else target
+            assert target.is_file(), f"{page}: {link}"
+            if "#" in link:
+                assert f' id="{html.escape(unquote(heading))}"' in target.read_text(encoding="utf-8"), f"{page}: {link}"
+                ids += 1
             links += 1
-assert links > 50, "the published site was not checked"
+assert links > 50 and ids > 5, "the published site was not checked"
 # Every example of the reference, in a project that has the files it names.
 examples = re.findall(r"^```toml\n(.*?)^```$", reference, re.M | re.S)
 frontmatter = re.search(r"^```yaml\n(.*?)^```$", reference, re.M | re.S)[1]
@@ -67,4 +76,4 @@ for i, example in enumerate(examples):
         assert "<figcaption>send.js</figcaption>" in page and page.count("bdocs-line-hl") == 4 and "bdocs-numbered" in page
 assert len(examples) == 7
 print("PASS", len(examples), "examples")
-print("PASS", len(blocks), "blocks and", links, "links")
+print("PASS", len(blocks), "blocks,", links, "links and", ids, "ids")
