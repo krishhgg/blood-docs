@@ -43,6 +43,7 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 - [OpenAPI Model](openapi.md) — OpenAPI 3.0 and 3.1 in JSON and YAML, references across files, dependency lists, links that lead outside the folder, located diagnostics, two public descriptions and a load-time limit.
 - [Standalone Markdown Page](build-page.md) — render the Quickstart, check offline navigation and verify safe file replacement and recovery.
 - [Build A Site](build-site.md) — `blood-docs build` from a project folder to a finished site, exact output, refused folders and files, builds of only what changed, and repair after killed builds.
+- [Preview A Site](preview.md) — `blood-docs preview` over real sockets: addresses, redirects, the 404 page, attempts to leave the folder, foreign host names, broken and slow requests, ports and Ctrl-C.
 - [Syntax Highlighting](syntax-highlighting.md) — build-time token classes, titles, highlighted lines and line numbers, exact code text and zero JavaScript.
 - [Site Builder](site.md) — page routes, prefixes, drafts, hidden pages, output collisions, sidebars, breadcrumbs, outlines, link checking, finished pages that work without JavaScript, and a checked 10,000-page benchmark.
 - [Dependency Graph](dependency-graph.md) — which pages to compile, render, reuse and delete after a change, broken links, import cycles, output collisions, saved state and a 10,000-page planning benchmark.

@@ -48,6 +48,9 @@ Package {
     ]
 }
 BLOOD
+# Drop the packages that only other members use. What stays must be pinned as in the repository.
+(cd "$stage" && "${BLOOD_BIN:-blood}" pkg lock)
+if grep -Fxvf package.lock "$stage/package.lock"; then echo "the lock changed" >&2; exit 1; fi
 (cd "$stage" && "${BLOOD_BIN:-blood}" build bdocs.oas_driver.main --release -o ./openapi-driver)
 mv "$stage/openapi-driver" "$SCRATCH/bin/"
 cp pkg/openapi/fixtures/* "$SCRATCH/"

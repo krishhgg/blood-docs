@@ -1,0 +1,214 @@
+namespace bdocs.cli
+
+priv layer NoFiles: SiteFiles {
+    fn file(path: str) -> std.bytes.Bytes fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+}
+
+/// The status and the text of the answer to a request.
+priv fn ask(req: http.TestReq) -> (u16, str) needs { http.Exchange } {
+    let got = http.call_exchange(req)
+    assert got.error.is_none()
+    (got.status, got.body_text() ?? "not text")
+}
+
+priv fn get(path: str) -> (u16, str) needs { http.Exchange } { ask(http.TestReq.get(path).host("127.0.0.1:4000")) }
+
+/// The status and where it leads.
+priv fn leads(path: str) -> (u16, str) needs { http.Exchange } {
+    let got = http.call_exchange(http.TestReq.get(path).host("localhost"))
+    let to = got.headers_all("location")
+    (got.status, if to.is_empty() { "" } else { to[0u64].clone() })
+}
+
+priv fn at(address: str) -> SiteBase { site_base(address) ?? SiteBase { shown: "", path: "none" } }
+
+priv fn put_site() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in [
+        ("index.html", "home"), ("guides/install/index.html", "install"), ("guides/flat.html", "flat"), ("guides/index.html", "guides"),
+        ("a b/ü.html", "odd"), (".blood-docs-files", "list"), (".well-known/security.txt", "contact"), ("%2e%2e/x.html", "literal"), ("x/.git/config", "secret"),
+        ("app.JS", "code"), ("noext", "data"),
+    ] { put("/site/$path", text)? }
+    put("/outside.txt", "outside")?
+    put("/site-other/index.html", "neighbour")?
+}
+
+test "pages, folders and unknown addresses below a base path" {
+    provide { std.sys.MemFs } {
+        put_site()?
+        provide { FolderFiles("/site"), SiteServer(at("/kestrel/")) } {
+            assert get("/kestrel/") == (200u16, "home")
+            assert get("/kestrel/guides/install/") == (200u16, "install") && get("/kestrel/guides/install/?q=1") == (200u16, "install")
+            assert get("/kestrel/guides/flat.html") == (200u16, "flat") && get("/kestrel/a%20b/%C3%BC.html") == (200u16, "odd")
+            assert get("/kestrel/.well-known/security.txt") == (200u16, "contact")
+            assert leads("/") == (302u16, "/kestrel/") && leads("/kestrel") == (302u16, "/kestrel/") && leads("/kestrel?a=b") == (302u16, "/kestrel/?a=b")
+            assert leads("/kestrel/guides/install?q=1") == (302u16, "/kestrel/guides/install/?q=1")
+            assert leads("/kestrel/guides") == (302u16, "/kestrel/guides/")
+            for path in ["/guides/install/", "/kestrel2/", "/another/index.html", "/kestrel/none", "/kestrel/none/", "/kestrel/guides/flat.html/", "/kestrel/guides/flat"] {
+                let (status, text) = get(path)
+                assert status == 404u16 && text.contains("The site starts at /kestrel/")
+            }
+            // The page of the site comes instead of the text, first as a file and then as a page with clean URLs.
+            put("/site/404/index.html", "lost")?
+            assert get("/kestrel/none") == (404u16, "lost") && get("/other") == (404u16, "lost")
+            put("/site/404.html", "gone")?
+            assert get("/kestrel/none") == (404u16, "gone")
+        }
+        provide { FolderFiles("/site"), SiteServer(at("/")) } {
+            assert get("/") == (200u16, "home") && leads("/guides/install") == (302u16, "/guides/install/")
+        }
+    }
+}
+
+test "a base path with other letters, encoded or hidden names" {
+    provide { std.sys.MemFs } {
+        put_site()?
+        let places: Vec<(str, Vec<str>)> = [
+            ("/d%C3%B6cs/", ["/d%c3%b6cs/", "/%64%C3%B6cs/"]), ("/a%20b/", ["/%61%20b/"]), ("/a%2Bb/", ["/a+b/", "/a%2bb/"]), ("/a~b%3Bc/", ["/a~b;c/"]), ("/.x/", ["/%2ex/"]), ("/x/.y/", ["/x/%2Ey/"]),
+        ]
+        for (address, others) in places {
+            provide { FolderFiles("/site"), SiteServer(at(address)) } {
+                assert leads("/") == (302u16, address.clone()) && leads(address[0u64..address.len() - 1u64].clone()) == (302u16, address.clone())
+                assert get(address) == (200u16, "home") && leads("${address}guides") == (302u16, "${address}guides/")
+                for other in others { assert get(other) == (200u16, "home") && get("${other}guides/install/") == (200u16, "install") }
+                // Encoded twice is another name. After the base path nothing hidden is served.
+                assert get(address.replace("%", "%25")).0 == (if address.contains("%") { 404u16 } else { 200u16 })
+                for name in [".blood-docs-files", "%2eblood-docs-files", "x/.git/config", "../outside.txt", "%2e%2e/outside.txt"] {
+                    let (status, _) = get("$address$name")
+                    assert status == 404u16 || status == 400u16
+                }
+            }
+        }
+    }
+    for address in ["/a%2Fb/", "/a%5Cb/", "/a%00b/", "/%ff/", "/a/%2e%2e/", "/a//b/"] { assert site_base(address).is_none() }
+}
+
+test "no address leads out of the site or to a hidden file" {
+    provide { std.sys.MemFs } {
+        put_site()?
+        std.sys.Fs.symlink("/outside.txt", "/site/out.txt")?
+        std.sys.Fs.symlink("/", "/site/root")?
+        std.sys.Fs.symlink("/site-other", "/site/other")?
+        std.sys.Fs.symlink("/site/.blood-docs-files", "/site/list.txt")?
+        std.sys.Fs.symlink("/site/guides/flat.html", "/site/same.html")?
+        std.sys.Fs.symlink("/site/guides/flat.html", "/site/.same.html")?
+        provide { FolderFiles("/site"), SiteServer(at("/")) } {
+            assert get("/same.html") == (200u16, "flat")
+            // Decoded once, this is a folder with a percent sign in its name.
+            assert get("/%252e%252e/x.html") == (200u16, "literal")
+            for path in [
+                "/../outside.txt", "/guides/../../outside.txt", "/%2e%2e/outside.txt", "/.%2e/outside.txt", "/%2E%2E%2Foutside.txt", "/..%2foutside.txt",
+                "/..\\outside.txt", "/..%5coutside.txt", "/%252e%252e/outside.txt", "/%252e%252e%252foutside.txt", "//outside.txt", "/%2foutside.txt", "/guides%2fflat.html",
+                "/%2Foutside.txt", "/guides//flat.html", "/./index.html", "/guides/%2e/flat.html", "/index.html%00", "/index.html%00.txt", "/index%0a.html", "/index.html%7f",
+                "/%ff", "/%", "/%2", "/%zz", "/out.txt", "/root/outside.txt", "/other/index.html", "/list.txt",
+                "/.blood-docs-files", "/%2eblood-docs-files", "/x/.git/config", "/.same.html", "/.git/", "/.",  "/..", "/../site-other/index.html",
+            ] {
+                let (status, text) = get(path)
+                // The package `http` refuses some of them before the site is asked.
+                assert status == 400u16 || status == 404u16 && text.contains("There is no page here")
+            }
+        }
+    }
+}
+
+test "an address that could mean another file has no path" {
+    // `http` refuses most of these first, so this asks without it.
+    for raw in ["/guides%2fflat.html", "/guides%2Fflat.html", "/a%5cb", "/a\\b", "/a%00", "/a%7f", "/%2e%2e/a", "/../a", "//a", "a", "", "/%zz"] {
+        assert site_path(std.bytes.of_str(raw).view_of()).is_none()
+    }
+    assert site_path(std.bytes.of_str("/a%20b/%252e/").view_of()) == .Some("a b/%2e/")
+}
+
+test "only names of this machine get an answer" {
+    provide { std.sys.MemFs } {
+        put_site()?
+        provide { FolderFiles("/site"), SiteServer(at("/")) } {
+            for host in ["localhost", "LocalHost:4000", "127.0.0.1", "127.0.0.1:1", "[::1]", "[::1]:4000"] {
+                assert ask(http.TestReq.get("/").host(host)) == (200u16, "home")
+            }
+            for host in ["evil.example", "localhost.evil.example", "127.0.0.1.evil.example:4000", "127.0.0.2", "0.0.0.0:4000", "notlocalhost", "[::2]", "localhost.", "192.168.1.5:4000"] {
+                let (status, text) = ask(http.TestReq.get("/").host(host))
+                assert status == 403u16 && !text.contains("home")
+            }
+        }
+    }
+    assert !is_local("") && !is_local("localhost:4000x") && !is_local("localhost:4000@evil.example")
+}
+
+test "headers, tags, methods and errors" {
+    provide { std.sys.MemFs } {
+        put_site()?
+        provide { FolderFiles("/site"), SiteServer(at("/")) } {
+            let first = http.call_exchange(http.TestReq.get("/app.JS").host("localhost"))
+            assert first.header("content-type") == .Some("text/javascript; charset=utf-8") && first.header("cache-control") == .Some("no-cache")
+            assert first.header("x-content-type-options") == .Some("nosniff") && first.header("cross-origin-resource-policy") == .Some("same-origin")
+            let tag = first.headers_all("etag")[0u64].clone()
+            assert tag.len() > 10u64
+            for (seen, status) in [(tag.clone(), 304u16), ("W/$tag", 304u16), ("\"x\", $tag", 304u16), ("*", 304u16), ("\"x\"", 200u16), ("", 200u16)] {
+                let got = http.call_exchange(http.TestReq.get("/app.JS").host("localhost").header("If-None-Match", seen))
+                assert got.status == status && got.body.is_empty() == (status == 304u16) && got.header("etag") == .Some(tag)
+            }
+            put("/site/app.JS", "new code")?
+            assert ask(http.TestReq.get("/app.JS").host("localhost").header("If-None-Match", tag)) == (200u16, "new code")
+
+            let head = http.call_exchange(http.TestReq.head("/").host("localhost"))
+            assert head.status == 200u16 && head.body.is_empty() && head.header("content-length") == .Some("4")
+            assert http.call_exchange(http.TestReq.head("/none").host("localhost")).status == 404u16
+            let posted = http.call_exchange(http.TestReq.post("/").host("localhost").body_text("x"))
+            assert posted.status == 405u16 && posted.header("allow") == .Some("GET, HEAD")
+        }
+        provide { NoFiles, SiteServer(at("/")) } {
+            let (status, text) = get("/")
+            assert status == 500u16 && text.starts_with("Cannot read this file (")
+        }
+    }
+}
+
+test "every file has a type that browsers accept" {
+    for (path, expected) in [
+        ("a/index.html", "text/html; charset=utf-8"), ("a.css", "text/css; charset=utf-8"), ("logo.svg", "image/svg+xml"), ("f.woff2", "font/woff2"),
+        ("assets/bdocs-search/search.bin", "application/octet-stream"), ("A.PNG", "image/png"), ("v1.2/file", "application/octet-stream"), ("none", "application/octet-stream"),
+    ] { assert content_type(path) == expected }
+}
+
+test "arguments of a preview" {
+    let parsed = preview_args(["website", "--out", "public", "--port", "8080"])?
+    assert parsed.site.dir == "website" && parsed.site.out == .Some("public") && parsed.port == .Some(8080u16)
+    assert preview_args([])?.port.is_none()
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--port"], "--port needs a number"), (["--port", "65536"], "--port needs a number"), (["--port", "-1"], "--port needs a number"), (["--port", "http"], "--port needs a number"),
+        (["--port", "1", "--port", "2"], "more than once"), (["--timings"], "unknown option '--timings'"), (["--out"], "--out needs a path"), (["a", "b"], "unexpected argument 'b'"),
+    ]
+    for (args, expected) in cases {
+        assert (try preview_args(args.view_of())) is .Err(err) && err.message.contains(expected)
+    }
+}
+
+test "a folder without a finished site names the command that makes one" {
+    provide { std.sys.MemFs } {
+        put("/p/blood-docs.toml", "base_path = \"/kestrel\"\n")?
+        put("/p/docs/index.md", "# Home\n")?
+        assert (try find_site(SiteArgs { dir: "/p" })) is .Err(stop) && stop.problems[0u64].message.contains("blood-docs build")
+        put("/p/dist/.blood-docs-files", "")?
+        let site = find_site(SiteArgs { dir: "/p" })?
+        assert site.folder.path == "/p/dist" && site.base.shown == "/kestrel/"
+        put("/p/blood-docs.toml", "")?
+        assert find_site(SiteArgs { dir: "/p" })?.base.shown == "/"
+        put("/p/blood-docs.toml", "base_path = \"/döcs\"\n")?
+        let odd = find_site(SiteArgs { dir: "/p" })?.base
+        assert odd.shown == "/d%C3%B6cs/" && odd.path == "döcs/"
+    }
+}
+
+@tag("native")
+test "a taken port is skipped unless it was asked for" {
+    provide { std.sys.Host } {
+        let (server, handle) = listen(0u16)?
+        let port = handle.port()
+        handle.release()
+        match move try listen_somewhere(.Some(port)) {
+            .Ok((other, extra)) => { other.close(); extra.release(); assert false },
+            .Err(err) => assert err.message == "cannot use port $port: another program has it. Choose another one with --port.",
+        }
+        server.close()
+    }
+}

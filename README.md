@@ -52,6 +52,16 @@ Later builds compile and write only what changed. What they need to know is kept
 
 To find edits in the output folder without reading all of it, a build skips files whose size, times and file number are what they were when an earlier build read them. On Windows, and on disks that do not record when a file last changed, it reads every file. An edit that changes none of these goes unnoticed. It stays where it is, because a file is always read before it is replaced or removed. To check every file, delete `.blood-docs/cache` and build. The list of the build's own files is in the output folder, so this never changes which files are yours.
 
+## Look at the site
+
+```sh
+./blood-docs preview
+```
+
+This serves the finished site at the printed address, with its `base_path`, until you press Ctrl-C. It takes the same project folder and `--out` as `build`, and does not build anything itself. The port is 4000 or the next free one. Choose another with `--port`. Only this machine can connect. Unknown addresses show the site's `404.html`, or the page `404.md`, if there is one. It is meant for looking at a site, not for hosting it.
+
+## What is missing
+
 OpenAPI pages, feeds and sitemaps are not built yet. A configuration that names them gets a warning.
 
 ## Build a page

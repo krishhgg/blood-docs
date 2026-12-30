@@ -10,5 +10,6 @@ Package {
         Dep { name: "bdocs.search", source: .Path { path: "../search" }, caps: [] }
         Dep { name: "bdocs.graph", source: .Path { path: "../graph" }, caps: [] }
         Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
