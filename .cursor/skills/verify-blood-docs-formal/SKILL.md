@@ -112,28 +112,36 @@ Last verified graph commit `fdb6cd041b01bc5a401a386ac7e4f91ee446ab4a`.
 
 # Verify when updates start
 
-`UpdateTimer` decides when `blood-docs dev` starts an update. A change it forgets leaves an old page on the screen, and a timer that waits for ever shows nothing new. Run this when `pkg/cli/src/update_timer.blood` or its tests change:
+`UpdateTimer` decides when a future `dev` command starts an update. A change it forgets leaves an old page on the screen, and a timer that waits for ever shows nothing new. Run this when `pkg/cli/src/update_timer.blood` or its tests change:
 
 ```sh
 python3 .cursor/skills/verify-blood-docs-formal/scripts/verify_update_timer.py
 ```
 
-It needs the same tools as the checks above. The model is the last test in `pkg/cli/src/update_timer_tests.blood`, so `blood test` runs it too. The script adds broken variants of the timer, which must each give their exact first counterexample, and then the unchanged code. Expect 11 caught variants and `clean: PROVED` within about a minute. The test itself requires the exact size of 98 states and 1,848 steps, so a missing action is noticed.
+It needs the same tools as the checks above. The model is the last test in `pkg/cli/src/update_timer_tests.blood`, so `blood test` runs it too. The script adds broken variants of the timer, which must each give their exact first counterexample, and then the unchanged code. A variant counts as caught only if exactly one test ran and failed, none was refused, and the script understands the whole counterexample. It first shows with made-up outputs that it refuses all others. Expect 14 caught variants and `clean: PROVED` within about a minute. The test itself requires the exact size of 95 states and 1,806 steps, so a missing action is noticed.
 
 The promises:
 
 1. After every change, an update starts that looks at the files after it.
 2. There are never two at once.
-3. It starts at most `limit` after the first change that no update has seen, or as soon as the running update ends if that is later. This needs a caller that ticks no later than it was told. After a late tick it starts at once.
+3. An update starts only for a change that no update has seen.
+4. It starts at the first moment allowed: `quiet` after the last change or `limit` after the first one that no update has seen, whichever comes first, or as soon as the running update ends if that is later. The time to wait for is always exactly this moment.
 
-A jump of the clock, as after the machine slept, is a late tick and gives one update.
-
-The model also requires that no update starts without a change, or before it was quiet for `quiet` or `limit` was reached, and that the time to wait for is always ahead.
+They need three things from outside: time goes on, the caller ticks when it was told, and a running update ends some time. After a late tick an update starts at once. A jump of the clock, as after the machine slept, is a late tick and gives one update. At the very end of the clock, after some 580 years, a change starts an update without the quiet time.
 
 ## What the timer bound means
 
-Every step lets 0 to `limit` + 2 units pass and then reports a change, a tick or the end of an update. So ticks can come early, on time, late or not at all, and several things can happen at the same moment. After each step the model moves all times so that the present stays in place, and treats those older than `limit` as equally old, which changes no comparison the timer makes. That leaves finitely many states, and `verify` visits all of them. The result therefore holds for sequences of any length.
+Every step lets 0 to `limit` + 2 units pass and then reports a change, a tick or the end of an update. So ticks can come early, on time, late or not at all, and several things can happen at the same moment. After each step the model moves all times so that the present stays in place, and treats those older than `limit` as equally old. That leaves finitely many states, and `verify` visits all of them.
+
+**The result holds for sequences of any length only because of what this code does:** the timer compares ages with `quiet` and `limit` and with nothing else, so it cannot tell two ages above `limit` apart. It is a claim about this timer, not about any timer. Read the code again for this when it changes. Two things test the assumption:
+
+- The model repeats every step with old times that are 2, 50 and 1,000,000 limits older. The answer and the next state must be the same, or the result is `old-times-differ`. A timer that treats only ages between or beyond these differently would still pass.
+- An example test uses the real times: a change late in an update, from just above `limit` to 48 hours after its start, is followed by an update. The script also requires this test to catch the variant that loses such a change.
+
+Other limits:
 
 - It uses the pairs 2 and 5, 1 and 4, and 3 and 3 for `quiet` and `limit`. The timer only adds and compares, so the real values differ in scale. `blood test` checks those in examples.
 - The model keeps its own record of what happened and never reads the timer's. A new field in `UpdateTimer` must be added to `TimerState`, or the check can miss a bug that depends on it.
 - Not covered: whether the caller really looks at the files after `Start`, whether every change is reported to the timer, and a clock that goes back.
+
+Last verified timer commit `ecaa4a06dfb05fac4e0323dda97ba874219c39ca`.
