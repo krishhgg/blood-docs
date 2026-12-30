@@ -50,16 +50,35 @@ test "a change late in a long update is followed by an update" {
     }
 }
 
-// Visits every state of the timer with `verify`. Only differences between times matter, so after each step
-// all times are moved to put the present at `NOW`, and those too old to matter count as equally old.
-// What the promises need to know is kept beside the timer and never read from it.
+test "saves far apart in one long update are followed by an update" {
+    let ms = 1_000_000u64
+    for gap in [LIMIT_NS + 1u64, 401u64 * ms, 9_600u64 * ms, 3_600_000u64 * ms] {
+        for rest in [600u64 * ms, 3_600_000u64 * ms] {
+            let t = UpdateTimer.new(0u64)
+            assert t.tick(10u64 * ms) == .Start && t.changed(20u64 * ms) == .Nothing && t.changed(20u64 * ms + gap) == .Nothing
+            assert t.ended(20u64 * ms + gap + rest) == .Start
+        }
+    }
+}
+
+// Visits every state of the timer with `verify`. After each step all times are moved to put the present at
+// `NOW`, and those past the limit count as equally old. What the promises need to know is kept beside the
+// timer and never read from it.
 //
-// That the result holds for sequences of any length rests on this: the timer only compares ages with `quiet`
-// and `limit`, so it cannot tell two ages above `limit` apart. This is about the code of this timer, not about
-// any timer. As a test of it, every step is repeated with old times that are `OLDER` limits older.
+// So the model puts situations into one state that differ in the real world. That this is right rests on
+// reading the code: the timer only compares ages with `quiet` and `limit`. The claim for sequences of any
+// length is about this code, and no list of ages rules out every timer. As a test of that reading, not a proof
+// of it, every step is repeated in all `VIEWS` with the pairs of ages in `OLDER`, and has to come out the same.
 
 priv const NOW: u64 = 1_000_000_000u64
-priv const OLDER: [u64; 3] = [2u64, 50u64, 1_000_000u64]
+/// How many limits older the first and the last change are, where they are past the limit already.
+priv const OLDER: [(u64, u64); 10] = [
+    (0u64, 0u64), (2u64, 0u64), (2u64, 2u64), (50u64, 0u64), (50u64, 2u64), (50u64, 50u64),
+    (1_000_000u64, 0u64), (1_000_000u64, 2u64), (1_000_000u64, 50u64), (1_000_000u64, 1_000_000u64),
+]
+/// All times are multiplied by the first number, and the clock is ahead by the second. With 10,000,000 the pair
+/// 1 and 20 is the real one, in steps of 10 ms.
+priv const VIEWS: [(u64, u64); 4] = [(1u64, 0u64), (1u64, 1u64), (1u64, 10_000_000_000_000_000_000u64), (10_000_000u64, 0u64)]
 
 @derive(Copy, Eq, Show)
 priv enum Told { Change, Tick, End }
@@ -83,45 +102,58 @@ priv struct TimerState {
     fault: u64,
 }
 
-priv const FAULTS: [str; 8] = ["", "two-at-once", "no-reason", "too-early", "forgotten", "too-late", "alarm", "old-times-differ"]
+priv const FAULTS: [str; 10] = ["", "two-at-once", "no-reason", "too-early", "forgotten", "too-late", "alarm", "old-times-differ", "clock-differs", "scale-differs"]
 
 @derive(Copy)
 priv struct TimerModel {}
 
 priv fn rebased(time: u64, by: u64, oldest: u64) -> u64 { std.num.max<u64>(time - by, NOW - oldest) }
 
-/// The timer of a state. Times too old to matter are this much older than the state says.
-priv fn timer_of(s: TimerState, older: u64) -> UpdateTimer {
-    let first: Option<u64> = if s.first is .Some(at) { .Some(if at <= NOW - s.limit { at - older } else { at }) } else { .None }
-    UpdateTimer { quiet: s.quiet, limit: s.limit, first, last: if s.last <= NOW - s.limit { s.last - older } else { s.last }, is_running: s.is_running }
-}
+/// The timer after a step, as the model keeps it, and its answer.
+@derive(Eq)
+priv struct Stepped { first: Option<u64>, last: u64, is_running: bool, answer: NextUpdate }
 
-priv fn tell(mut t: UpdateTimer, told: Told, now: u64) -> NextUpdate {
-    match told {
+/// Takes one step with the real timer, with these ages and in this view.
+priv fn step_timer(s: TimerState, action: TimerAction, older: (u64, u64), view: (u64, u64)) -> Stepped {
+    let (scale, ahead) = view
+    let first: Option<u64> = if s.first is .Some(at) { .Some(shown(s, at, older.0, view)) } else { .None }
+    let t = UpdateTimer { quiet: s.quiet * scale, limit: s.limit * scale, first, last: shown(s, s.last, older.1, view), is_running: s.is_running }
+    let now = (NOW + action.after) * scale + ahead
+    let answer = match action.told {
         .Change => t.changed(now),
         .Tick => t.tick(now),
         .End => t.ended(now),
     }
+    Stepped {
+        first: if t.first is .Some(at) { .Some(rebased(unshown(at, view), action.after, s.limit)) } else { .None },
+        last: rebased(unshown(t.last, view), action.after, s.limit),
+        is_running: t.is_running,
+        answer: if answer is .WaitUntil(at) { NextUpdate.WaitUntil(unshown(at, view)) } else { answer },
+    }
 }
 
-/// Puts the times of the timer into the state, seen from this much later.
-priv fn keep(mut n: TimerState, t: UpdateTimer, after: u64) {
-    n.first = if t.first is .Some(first) { .Some(rebased(first, after, n.limit)) } else { .None }
-    n.last = rebased(t.last, after, n.limit)
-    n.is_running = t.is_running
+priv fn shown(s: TimerState, time: u64, limits: u64, view: (u64, u64)) -> u64 {
+    (if time <= NOW - s.limit { time - limits * s.limit } else { time }) * view.0 + view.1
+}
+
+/// A time that is none of the model's becomes one that never occurs.
+priv fn unshown(time: u64, view: (u64, u64)) -> u64 {
+    if (time - view.1) % view.0 == 0u64 { (time - view.1) / view.0 } else { 2u64 * NOW }
 }
 
 impl verify.Model<TimerState, TimerAction> for TimerModel {
     fn init(_m: Self, mut out: Vec<TimerState>) {
-        for (quiet, limit) in [(2u64, 5u64), (1u64, 4u64), (3u64, 3u64)] {
+        for (quiet, limit) in [(2u64, 5u64), (1u64, 4u64), (3u64, 3u64), (1u64, 20u64)] {
             let t = UpdateTimer.new(NOW)
             out.push(TimerState { quiet, limit, first: t.first, last: t.last, is_running: t.is_running, unseen: .Some(NOW), changed: NOW, running: 0u64, fault: 0u64 })
         }
     }
 
     fn actions(_m: Self, s: TimerState, mut out: Vec<TimerAction>) {
-        // Up to two more than the limit, so every tick can be late and every pause too long.
-        for after in 0u64..s.limit + 3u64 {
+        // Up to two more than the limit, so every tick can be late and every pause too long. Then long pauses.
+        let pauses: Vec<u64> = [after for after in 0u64..s.limit + 3u64]
+        for limits in [3u64, 50u64, 1_000_000u64] { pauses.push(limits * s.limit) }
+        for after in pauses {
             out.push(TimerAction { after, told: .Change })
             out.push(TimerAction { after, told: .Tick })
             if s.running > 0u64 { out.push(TimerAction { after, told: .End }) }
@@ -131,8 +163,7 @@ impl verify.Model<TimerState, TimerAction> for TimerModel {
     fn step(_m: Self, s: TimerState, action: TimerAction) -> Option<TimerState> {
         let now = NOW + action.after
         let n = s.clone()
-        let t = timer_of(s, 0u64)
-        let answer = tell(mut t, action.told, now)
+        let stepped = step_timer(s, action, (0u64, 0u64), (1u64, 0u64))
         if action.told == .Change {
             if n.unseen.is_none() { n.unseen = .Some(now) }
             n.changed = now
@@ -140,7 +171,7 @@ impl verify.Model<TimerState, TimerAction> for TimerModel {
         if action.told == .End { n.running -= 1u64 }
         // The first moment at which an update may start.
         let due = if n.unseen is .Some(first) { std.num.min<u64>(n.changed + n.quiet, first + n.limit) } else { 0u64 }
-        match answer {
+        match stepped.answer {
             .Start => {
                 if n.running > 0u64 { n.fault = 1u64 }
                 if n.unseen.is_none() { n.fault = 2u64 } else if now < due { n.fault = 3u64 }
@@ -152,15 +183,17 @@ impl verify.Model<TimerState, TimerAction> for TimerModel {
             },
             .Nothing => if n.unseen.is_some() && n.running == 0u64 { n.fault = 4u64 },
         }
-        keep(mut n, t, action.after)
+        n.first = stepped.first
+        n.last = stepped.last
+        n.is_running = stepped.is_running
         n.unseen = if n.unseen is .Some(first) { .Some(rebased(first, action.after, s.limit)) } else { .None }
         n.changed = rebased(n.changed, action.after, s.limit)
-        for limits in OLDER {
-            let old = timer_of(s, limits * s.limit)
-            let other = n.clone()
-            let same = tell(mut old, action.told, now) == answer
-            keep(mut other, old, action.after)
-            if n.fault == 0u64 && (!same || other != n) { n.fault = 7u64 }
+        for view in VIEWS {
+            for older in OLDER {
+                if n.fault == 0u64 && step_timer(s, action, older, view) != stepped {
+                    n.fault = if view.0 > 1u64 { 9u64 } else if view.1 > 0u64 { 8u64 } else { 7u64 }
+                }
+            }
         }
         .Some(n)
     }
@@ -181,6 +214,6 @@ test "formal: every state of the timer keeps its promises" {
         _ => "INCONCLUSIVE",
     }
     // The exact size shows that no action went missing.
-    if result != "PROVED 95 states 1806 edges" { std.test.fail_msg(result) }
+    if result != "PROVED 388 states 24347 edges" { std.test.fail_msg(result) }
     assert result.starts_with("PROVED")
 }
