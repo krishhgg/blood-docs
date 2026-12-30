@@ -1,5 +1,7 @@
 namespace bdocs.js
 
+// The general structure of this parser is similar to that of Acorn, see THIRD_PARTY_NOTICES.md.
+
 /// Bounds checked before or during parsing. Reaching one reports `BD_JS_LIMIT`.
 @derive(Copy, Eq, Show)
 pub struct ParseLimits {
@@ -52,7 +54,7 @@ priv struct Context {
 }
 
 /// First positions of syntax that is wrong only if the surrounding brackets turn out to be one
-/// thing rather than the other.
+/// thing rather than the other. This follows Acorn, see THIRD_PARTY_NOTICES.md.
 @derive(Copy)
 priv struct Pending {
     /// `{ a = 1 }` or a second `__proto__:`. Only a pattern allows either.
