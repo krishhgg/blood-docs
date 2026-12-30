@@ -3,7 +3,7 @@ namespace bdocs.search
 // How many bytes zlib makes of a file at level 6, without making them. Servers compress with zlib, and
 // Blood's encoder at level 4 makes root files from 5% larger to 9% smaller than zlib does, depending on
 // their words. A margin for the worst of them would cost every other site results. This follows
-// `deflate_slow` and the block sizes of `trees.c` in zlib 1.3.
+// `deflate_slow` and the block sizes of `trees.c` in zlib 1.3. See THIRD_PARTY_NOTICES.md.
 
 priv const WINDOW: u64 = 32_768u64
 /// zlib keeps this much less than the window between a match and its copy.
