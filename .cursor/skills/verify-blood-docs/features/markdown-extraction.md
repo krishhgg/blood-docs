@@ -1,6 +1,6 @@
 # Markdown Extraction
 
-Use the Blood compiler API to build navigation, index readable text and track local assets. The `blood-docs` CLI does not expose these outputs. The `bdocs-bench --compiler` mode checksums the full page, while this fixture inspects individual fields.
+Use the Blood compiler API to build navigation, index readable text and track local assets. `blood-docs build` uses them for the sidebar, the search index and its link checks, but does not print them. The `bdocs-bench --compiler` mode checksums the full page, while this fixture inspects individual fields.
 
 ## Sub-features
 

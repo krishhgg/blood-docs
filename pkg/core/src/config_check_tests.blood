@@ -127,8 +127,8 @@ test "the decoders read every key that is known" {
     check_decoder(true, "docs_group", "{\"navigation\": [{", "}]}", "navigation[0]", 0u64)
 }
 
-/// Fails when a field of the printed struct is missing from `shape`. `S { a: 1, b: T { c: 2 } }` has `a` and `b`.
-priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+/// The names of the fields of a printed struct. `S { a: 1, b: T { c: 2 } }` has `a` and `b`.
+priv fn field_names(shown: str) -> Vec<str> {
     let depth = 0u64
     let own = std.text.Builder.new()
     for c: u32 in shown.chars() {
@@ -137,8 +137,11 @@ priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
         if c == 123u32 || c == 91u32 { depth += 1u64 }
     }
     let fields = own.finish()
-    for field in fields.split(", ") {
-        let name = field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim()
+    [field[0u64..std.bytes.find_byte(field, 0u64, field.len(), ':')].trim().clone() for field in fields.split(", ")]
+}
+
+priv fn must_know(shape: str, shown: str) needs { std.test.Asserts } {
+    for name in field_names(shown) {
         if find_key(known_keys(shape), name, false).is_none() { std.test.fail_msg("$shape does not know '$name'") }
     }
 }
@@ -226,4 +229,161 @@ test "a hint names a key that is really close and works" {
     assert hint("a.toml", "[[site]]\ntitle = \"T\"\n")? == "'title' belongs above the first [section] of the file"
     // The section says it already.
     expect("docs.json", "{\"seo\": {\"indexing\": \"all\"}}", ["1:2 BD_CFG_NO_EFFECT seo has no effect yet"])?
+}
+
+/// Places that hold the same kind of table as another one. The reference lists its settings only there.
+priv const SAME_TABLE: [(str, str); 8] = [
+    ("nav.footer_links[]", "nav.header_links[]"),
+    ("versions.versions[].header_links[]", "nav.header_links[]"),
+    ("i18n.locales[].header_links[]", "nav.header_links[]"),
+    ("versions.versions[].sidebar[]", "nav.sidebar[]"),
+    ("i18n.locales[].sidebar[]", "nav.sidebar[]"),
+    ("nav.sidebar[].pages[]", "nav.sidebar[].items[]"),
+    ("nav.sidebar[].items[].items[]", "nav.sidebar[].items[]"),
+    ("nav.sidebar[].items[].pages[]", "nav.sidebar[].items[]"),
+]
+
+/// The name under which the reference lists a setting.
+priv fn listed_name(name: str) -> str {
+    for (place, same) in SAME_TABLE {
+        if name.starts_with(place) { return listed_name("$same${name[place.len()..name.len()]}") }
+    }
+    name.clone()
+}
+
+/// The settings of `shape` by their names in the reference, and whether they have an effect. A group
+/// can hold groups, so this stops below `depth` lists.
+priv fn settings_of(shape: str, prefix: str, is_used: bool, depth: u64, mut found: Vec<(str, bool)>) {
+    if shape == "item" {
+        for form in ["group", "item_link", "item_page"] { settings_of(form, prefix, is_used, depth, mut found) }
+        return
+    }
+    let lists: Vec<str> = ["group", "item", "link", "version", "locale", "plugin"]
+    for key in known_keys(shape) {
+        if key.json_only || key.state is .Silent { continue }
+        let name = "$prefix${key.name}"
+        let works = is_used && !(key.state is .NoEffect)
+        let is_list = lists.contains(key.shape)
+        let entry = (listed_name(name), works)
+        if (key.shape.is_empty() || is_list) && !found.contains(entry) { found.push(entry) }
+        if !key.shape.is_empty() && (!is_list || depth > 0u64) {
+            settings_of(key.shape, "$name${if is_list { "[]" } else { "" }}.", works, if is_list { depth - 1u64 } else { depth }, mut found)
+        }
+    }
+}
+
+/// The cells of each row of the tables in `text`, and the names in its first cell.
+priv fn rows_of(text: str) -> Vec<(Vec<str>, Vec<str>)> {
+    let rows: Vec<(Vec<str>, Vec<str>)> = []
+    for line in text.split("\n") {
+        if !line.starts_with("| `") { continue }
+        let row = line[2u64..line.len()].clone()
+        let cells = row.split(" | ")
+        let parts = cells[0u64].split("`")
+        let names = [parts[i].clone() for i in 0u64..parts.len() if i % 2u64 == 1u64]
+        rows.push((move cells, move names))
+    }
+    rows
+}
+
+/// Files with one entry of the lists that the reference calls `table`, wherever they can stand. A
+/// setting can be added at the end.
+priv fn entries_of(table: str) -> Vec<str> {
+    let version = "[[versions.versions]]\nid = \"en\"\n"
+    let locale = "[[i18n.locales]]\ncode = \"en\"\n"
+    let group = "[[nav.sidebar]]\ntitle = \"G\"\n"
+    let link = "label = \"L\"\nhref = \"/\"\n"
+    let inner = "$group[[nav.sidebar.items]]\n"
+    let deeper = "${inner}group = \"H\"\n[[nav.sidebar.items.items]]\n"
+    let items = ["group = \"I\"\n", link.clone(), "path = \"index\"\n"]
+    match table {
+        "nav.sidebar" => [group, "$version[[versions.versions.sidebar]]\ntitle = \"G\"\n", "$locale[[i18n.locales.sidebar]]\ntitle = \"G\"\n"],
+        "nav.sidebar[].items" => [if i < 3u64 { "$inner${items[i]}" } else { "$deeper${items[i - 3u64]}" } for i in 0u64..6u64],
+        "nav.header_links" => [
+            "$list$link"
+            for list in ["[[nav.header_links]]\n", "[[nav.footer_links]]\n", "$version[[versions.versions.header_links]]\n", "$locale[[i18n.locales.header_links]]\n"]
+        ],
+        "versions.versions" => [version],
+        "i18n.locales" => [locale],
+        "plugins" => ["[[plugins]]\nname = \"p\"\n"],
+        _ => [],
+    }
+}
+
+/// Writing a default must change nothing, in each kind of entry that knows the setting.
+priv fn check_default(name: str, value: str) needs { std.test.Asserts } fails { ConfigError } {
+    let .Some(at) = std.bytes.rfind(name, "[].") else {
+        if parse_toml_config("$name = $value")? != (SiteConfig {}) { std.test.fail_msg("not the default: $name = $value") }
+        return
+    }
+    let setting = "${name[at + 3u64..name.len()]} = $value\n"
+    let checked = 0u64
+    for before in entries_of(name[0u64..at]) {
+        let with = "$before$setting"
+        // `external` means nothing in a group, and `items` makes a link a group without a name.
+        let .Ok(unknown) = (try unknown_keys("a.toml", with)) else { continue }
+        if !unknown.is_empty() { continue }
+        if parse_toml_config(with)? != parse_toml_config(before)? { std.test.fail_msg("not the default:\n$with") }
+        checked += 1u64
+    }
+    if checked == 0u64 { std.test.fail_msg("no entry to try the default of $name") }
+}
+
+test "the reference has every setting and field and no other, with its default, and its examples give no warning" {
+    provide { std.sys.SystemFs } {
+        let page = std.sys.Fs.read_text("docs/reference.md")?
+        let parts = page.split("\n## Frontmatter\n")
+        assert parts.len() == 2u64
+        let settings = parts[0u64].split("\n### Names from Mintlify\n")
+        assert settings.len() == 2u64
+        let found: Vec<(str, bool)> = []
+        settings_of("root", "", true, 4u64, mut found)
+        assert found.contains(("nav.sidebar[].items[].badge", true)) && found.contains(("mcp.port", false))
+        let rows = rows_of(settings[0u64])
+        for (name, works) in found {
+            let own = [row.0[3u64].clone() for row in rows if row.1.contains(name)]
+            if own.len() != 1u64 || own[0u64].contains("No effect yet") == works { std.test.fail_msg("$name, which has ${if works { "an" } else { "no" }} effect: $own") }
+        }
+        let fields = [field.clone() for field in field_names("${Frontmatter {}}") if field != "custom"]
+        let field_rows = rows_of(parts[1u64])
+        for field in fields {
+            if !field_rows.any({ row => row.1.contains(field) }) { std.test.fail_msg("no field $field") }
+        }
+        let from_mintlify = [key.name.clone() for key in known_keys("root") if key.json_only && !(key.state is .Unsupported | .Silent)]
+        let mintlify_rows = rows_of(settings[1u64])
+        assert [row.1[0u64].clone() for row in mintlify_rows if from_mintlify.contains(row.1[0u64])] == from_mintlify
+
+        // No row is made up, and writing a default changes nothing.
+        for row in mintlify_rows {
+            if !from_mintlify.contains(row.1[0u64]) { std.test.fail_msg("docs.json has no ${row.1}") }
+        }
+        let defaults = 0u64
+        let tables = [move rows, move field_rows]
+        for k in 0u64..2u64 {
+            for (cells, names) in tables[k] {
+                if cells.len() != 4u64 || names.is_empty() { std.test.fail_msg("not a row of four: $cells") }
+                // A default can also be the value of another setting, such as `nav.sidebar`.
+                let is_literal = cells[2u64].starts_with("`") && cells[2u64].ends_with("`") && !found.any({ entry => "`${entry.0}`" == cells[2u64] })
+                for name in names {
+                    let is_known = if k == 0u64 { found.any({ entry => entry.0 == name }) } else { fields.contains(name) }
+                    if !is_known { std.test.fail_msg("nothing reads $name") }
+                    if !is_literal { continue }
+                    let value = cells[2u64][1u64..cells[2u64].len() - 1u64]
+                    if k == 0u64 {
+                        check_default(name, value)?
+                    } else if split_and_parse_frontmatter("+++\n$name = $value\n+++\n")?.frontmatter != (Frontmatter {}) {
+                        std.test.fail_msg("not the default: $name = $value")
+                    }
+                    defaults += 1u64
+                }
+            }
+        }
+        assert defaults > 50u64
+
+        let blocks = page.split("```toml\n")
+        assert blocks.len() == 8u64
+        for block in blocks[1u64..blocks.len()] {
+            expect("blood-docs.toml", block[0u64..std.bytes.find(block, 0u64, block.len(), "```")], [])?
+        }
+    }
 }

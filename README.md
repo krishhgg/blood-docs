@@ -31,11 +31,13 @@ blood build bdocs.cli.main -o ./blood-docs --release
 
 ## Build a site
 
+New here? [Build a site](docs/site-guide.md) goes from an empty folder to a finished site, and the [reference](docs/reference.md) lists every setting and frontmatter field.
+
 ```sh
 ./blood-docs build
 ```
 
-This reads `docs/` and writes `dist/`. Give a project folder to build another one, and `--out` to write somewhere else: `./blood-docs build website --out public`. Every link is checked. Problems are printed as `file:line:column` with a code, and errors stop the build with exit status `1`.
+This reads `docs/` and writes `dist/`. Give a project folder to build another one, and `--out` to write somewhere else: `./blood-docs build website --out public`. Links in a page to pages, headings and files of the site are checked, web addresses are not. Problems are printed as `file:line:column` with a code, and errors stop the build with exit status `1`.
 
 - **Configuration.** `blood-docs.toml`, `blood-docs.json` or `docs.json` in the project folder, whichever is found first. Without one, every setting has its default. `src_dir` and `out_dir` are relative to the project folder, `--out` to the current one. A key that is unknown or has no effect yet gives a warning with its line.
 - **Content.** `.md`, `.mdx` and `.markdown` files become pages, and every other file is copied. Names that start with a dot are skipped, except `.well-known` and `.nojekyll`, and so is `node_modules`. Symbolic links must stay inside the content folder and may not lead to skipped names. A page may have 4 MiB of Markdown and 8 MiB of HTML, and an asset 1 GiB.
@@ -74,11 +76,14 @@ Open `dist/quickstart.html` directly. This guide works offline and walks through
 ## Workspace layout
 
 - `pkg/core`: Shared metadata, configuration, and domain types.
-- `pkg/compiler` compiles Markdown and extracts headings, links and dependencies.
+- `pkg/compiler` compiles Markdown, colours code and extracts headings, links and dependencies.
 - `pkg/site` plans routes, navigation and links, and renders the pages of a site.
 - `pkg/graph` works out what a change affects.
+- `pkg/search` builds and queries the search index. `pkg/searchtool` measures it.
+- `pkg/openapi` reads OpenAPI descriptions. The command does not use it yet.
 - `pkg/js` parses JavaScript and JSX into a syntax tree with exact source ranges.
 - `pkg/cli` provides the `blood-docs` command.
+- `pkg/bench` provides `bdocs-bench`, which measures the compiler.
 
 ## License
 
