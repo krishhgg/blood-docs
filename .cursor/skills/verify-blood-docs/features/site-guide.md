@@ -14,7 +14,7 @@ Follow the link under "Build a site" in the README.
 
 ## Driving it with verify-blood-docs.sh
 
-After launch and doctor, run from the repository root. The script runs each `sh` block of the guide in order in an empty folder and compares its output with the `text` block below it, if there is one. In the site that the guide publishes under a path, every address must lead to a file, and one with a `#` to an id in that page. The script also builds each example of the reference.
+After launch and doctor, run from the repository root. The script runs each `sh` block of the guide in order in an empty folder and compares its output with the `text` block below it, if there is one. In the site that the guide publishes under a path, every address must lead to a file, and one with a `#` to an id in that page. The script also builds each example of the reference, and a site with broken links with `strict_links` on and off.
 
 ```sh
 (

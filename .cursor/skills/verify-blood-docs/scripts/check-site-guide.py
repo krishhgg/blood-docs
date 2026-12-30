@@ -75,5 +75,17 @@ for i, example in enumerate(examples):
     if "syntax_highlight" in example:
         assert "<figcaption>send.js</figcaption>" in page and page.count("bdocs-line-hl") == 4 and "bdocs-numbered" in page
 assert len(examples) == 7
+# Broken links stop the build, or with `strict_links = false` warn. Then a menu leaves them out, and a page keeps them.
+project = folder / "broken"
+(project / "docs").mkdir(parents=True)
+(project / "docs/index.md").write_text("# Page\n\n[gone](gone.md)\n")
+menu = '[[nav.sidebar]]\ntitle = "S"\nitems = ["index", "lost", { label = "blog", href = "/blog", external = false }]\n[nav]\n'
+menu += "".join(f'{place}_links = [{{ label = "blog {place}", href = "/blog" }}]\n' for place in ("header", "footer"))
+for strict in (True, False):
+    (project / "blood-docs.toml").write_text(f"{menu}[markdown]\nstrict_links = {str(strict).lower()}\n")
+    done = subprocess.run([os.environ["BDOCS_BIN"], "build", project], text=True, capture_output=True, timeout=60)
+    assert done.returncode == strict and done.stderr.count("error: " if strict else "warning: ") == 5, done.stderr
+page = (project / "dist/index.html").read_text(encoding="utf-8")
+assert '<a href="gone.md">gone</a>' in page and "blog" not in page and "lost" not in page
 print("PASS", len(examples), "examples")
 print("PASS", len(blocks), "blocks,", links, "links and", ids, "ids")

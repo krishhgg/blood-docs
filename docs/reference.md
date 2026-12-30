@@ -38,7 +38,7 @@ clean_urls = false
 
 ### Theme
 
-Files are named from the content folder, such as `images/logo.svg`. A web address works too.
+Files are named from the content folder, such as `images/logo.svg`. A web address works too. The logo and the icon are looked for in the folder of the page's version and language first: with a `logo.svg` in each, the pages of `de/v1` use their own.
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
@@ -95,7 +95,7 @@ font_mono = "JetBrains Mono"
 | `nav.sidebar[].icon` | text | none | No effect yet. |
 | `nav.sidebar[].items[].icon` | text | none | No effect yet. Only for a group. |
 
-A link of the sidebar, header or footer can always lead to a page or file of this site, to an `https://` or `http://` address, or to a `mailto:` address. With `external = true` it can also have an address that starts with `//`, a path on this host that is not part of the site, such as `/blog`, or only an id, such as `#top`. With `external = false` these stop the build.
+A link of the sidebar, header or footer can always lead to a page or file of this site, to an `https://` or `http://` address, or to a `mailto:` address. With `external = true` it can also have an address that starts with `//`, a path on this host that is not part of the site, such as `/blog`, or only an id, such as `#top`. With `external = false` these stop the build. If `markdown.strict_links` is `false`, they give a warning instead, and the link is left out.
 
 ```toml
 [nav]
@@ -171,7 +171,7 @@ sidebar = [{ title = "Old guides", items = ["guides/install"] }]
 
 With this, `docs/guides/install.md` is at `/guides/install/`, and `docs/v1/guides/install.md` is at `/old/guides/install/`.
 
-A page in a sidebar means the one of the version and language that the reader is in. `nav.sidebar` leaves out the pages that are missing there. In a sidebar of its own, a missing page is an error.
+A page in a sidebar means the one of the version and language that the reader is in. `nav.sidebar` leaves out the pages that are missing there. A missing page is an error only where the sidebar was written for: for `nav.sidebar` the default version and language, for a version's own sidebar the default language, for a language's own the default version. It is a warning if `markdown.strict_links` is `false`.
 
 A link in a header, footer or sidebar means that page too, but leads to the default version or language if it is missing. So `/` in the header of version 1 is the home page of version 1.
 
@@ -214,7 +214,7 @@ sidebar = [{ title = "أدلة", items = ["guides/install"] }]
 | --- | --- | --- | --- |
 | `markdown.syntax_highlight` | true or false | `true` | Colours code blocks. |
 | `markdown.line_numbers` | true or false | `false` | Numbers the lines of every code block. |
-| `markdown.strict_links` | true or false | `true` | `false` makes a broken link in a page a warning, so the site is still built. |
+| `markdown.strict_links` | true or false | `true` | `false` makes broken links a warning, so the site is still built: those in pages, header, footer and sidebar, and pages that a sidebar lists but that do not exist. In header, footer and sidebar they are left out. A link in a page stays as it was written, or leads to the page if only the heading is missing. |
 | `markdown.toc_min_depth` | number | `2` | Highest heading level in "On this page", from 1 to 6. |
 | `markdown.toc_max_depth` | number | `4` | Deepest heading level in it. |
 | `markdown.gfm` | true or false | `true` | No effect yet. Tables, task lists and the like are always on. |
