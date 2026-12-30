@@ -140,16 +140,51 @@ Each line shows the first run by itself, then the median, fastest and slowest of
 |---|---|---|---|---|
 | Pages | 10,000 | 1,792 | 14,826 | 227 |
 | Mean page size | 9.9 KB | 9.4 KB | 4.2 KB | 17.8 KB |
-| Share of code | 25% | 6% | 18% | 44% |
-| Internal links per page | 15.6 | 5.3 | 13.0 | 11.6 |
-| Headings per page | 13.6 | 7.3 | 7.3 | 12.2 |
-| Headings that repeat an earlier one | 17% | 26% | 2% | none |
-| Headings with inline code | 9% | 12% | 1% | 11% |
+| Share of code | 18% | 6% | 18% | 44% |
+| Internal links per page | 11.3 | 5.3 | 13.0 | 11.6 |
+| Headings per page | 9.3 | 7.3 | 7.3 | 12.2 |
+| Headings that repeat an earlier one | 21% | 26% | 2% | none |
+| Headings with inline code | 6% | 12% | 1% | 11% |
 | Largest folder | 500 pages | 527 pages | one page per folder | 49 pages |
+| Different words, as search counts them | 36,283 | 29,392 | 105,398 | 14,594 |
+| Different words on a page, mean and median | 224 and 141 | 240 and 131 | 186 and 133 | 442 and 372 |
+| Words on a page, mean and median | 1,599 and 353 | 1,504 and 290 | 605 and 318 | 2,701 and 1,396 |
+| Words that only one page has | 52% | 53% | 56% | 52% |
+| Text made of the 10, 100 and 1,000 most common words | 23, 58 and 88% | 20, 51 and 86% | 16, 41 and 76% | 13, 43 and 81% |
 
-The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The run fails when page sizes, the share of code or the number of internal links leave this shape.
+The code is JavaScript, YAML, shell, JSON and HTML. Nine pages in a hundred have a path outside ASCII, which none of the three has. The first row about words comes from the index of `pkg/search`. The other four come from one script that splits the Markdown in nearly the same way, for MDN on 10,000 pages picked at random. That script is not in the repository.
 
-The pages are simpler than real ones in some ways. They have no raw HTML, no H1 and no H4 to H6. Their text and headings are ASCII and use only a few hundred different words, so a search index built from them is smaller than a real one. Frontmatter is short and folders are at most two deep.
+Sections, headings and compression were compared with the Kubernetes docs only:
+
+| | Benchmark | Kubernetes docs |
+|---|---|---|
+| Words in a section: 10, 25, 50, 75, 90 and 95 in 100 have at most | 9, 23, 48, 147, 366, 498 | 2, 14, 42, 129, 288, 476 |
+| Words in a section, mean | 121 | 125 |
+| Sections per page, as search counts them | 10.3 | 8.3 |
+| Words in a heading: mean, and 10, 50 and 90 in 100 have at most | 2.5; 1, 2, 5 | 2.7; 1, 2, 5 |
+| Rarer words that two pages share: in one folder, anywhere | 8.4%, 0.8% | 7.5%, 0.8% |
+| Pages with a title that another page has | none | 16% |
+| Different words that start with a vowel | 22% | 22% |
+| gzip makes Markdown smaller by a factor of | 3.1 | 4.3 |
+| `search.bin` | 2.1 | 2.1 |
+| Files with postings | 1.9 | 1.7 |
+| Files with titles and headings | 2.6 | 4.3 |
+
+gzip ran at level 6 on each file by itself. Markdown and the files with titles and headings compress worse than real ones. Made-up words form no common phrases. Kubernetes also has many pages made by a program, which repeat the same headings, such as "HTTP Request" and "Response", and long paths. So the benchmark is a bit harder than Kubernetes, also because it has more sections.
+
+**Search is at its limit here.** The first file of the index, `search.bin`, has an estimated compressed size of 186,880 bytes. That is the number the limit is checked against, and a build warns from 180,000. The file itself has 398,085 bytes, and gzip at level 6 makes 185,886 of them. The estimate is on purpose a little too large: 0.5% more, rounded up to 64 bytes, and 64 more. With realistic text, today's format reaches the limit at 10,000 pages. The run prints the estimate.
+
+The run fails when page sizes, the share of code or the number of internal links leave this shape. It also fails when `n` pages have fewer than `350 * sqrt(n)` or more than `385 * sqrt(n)` different words, or when that estimate is not between 170,000 and 200,000 bytes at 10,000 pages. The range keeps the text as it was measured. It does not say that this size is good.
+
+`words.blood` makes up most of the words. Between them are common English words and fixed templates, and 36 little English words hold the sentences together. Nothing is copied from those sites. A common word is half as likely as one with half its rank, and rare words get rare faster than that, which gives as many words on one page only as real text has. Each page has its own words and uses some of them often. It shares an eighth of them with a group of 20 neighbours. About one word in twelve is a name: camelCase, snake_case, a flag, an error code, a dotted name or a word with accents. Names in code, headings, titles and links use the same words.
+
+The pages are simpler than real ones in some ways:
+
+- They have no raw HTML, no H1 and no H4 to H6. Headings are ASCII.
+- There are only five code snippets, with other names and numbers each time.
+- There is no text without spaces between words, such as Chinese, except in file names. No word has an apostrophe, and no made-up name has three or more parts.
+- The sentences have no meaning, so they are of no use to judge ranking.
+- Frontmatter is short and folders are at most two deep.
 
 **The check.** It runs outside the clock and covers every page, not a sample. `expect.blood` works out what a page must be from the corpus and never calls `bdocs.site`. The colored HTML of the five code snippets is written out in `blocks.blood`.
 
