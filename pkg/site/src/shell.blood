@@ -36,10 +36,8 @@ priv fn theme_file(site: Site, lookup: Lookup, scope: u64, name: str, path: str,
     if is_web_address(link.target) || link.target.starts_with("//") {
         return .Some(link.target.clone())
     }
-    if link.resolved_route is .Some(route) && !names_no_file(link.target) {
-        if find_own_asset(lookup, scope, route.path) is .Some(i) {
-            return .Some("${site.assets[i].address.href}${url_suffix(path)}")
-        }
+    if find_theme_file(lookup, site, scope, link) is .Some(i) {
+        return .Some("${site.assets[i].address.href}${url_suffix(path)}")
     }
     report(mut issues, "BD_SITE_THEME", .Error, "theme.$name is '$path', which is not a file here or a web address")
     .None

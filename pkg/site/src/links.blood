@@ -106,18 +106,10 @@ priv fn resolve_link(
     if is_image && names_no_file(target) {
         return .None
     }
-    // A link that ends like a folder opens no file, so `manual.pdf/` is a page with a dot in its name.
-    if kind == .Asset && !names_no_file(target) {
-        if lookup.find_asset(route) is .Some(i) {
-            return .Some(.Asset { index: i })
-        }
-        if is_image {
-            return .None
-        }
-    }
     let path = link_path(target)
     if path.starts_with("/") || !path.ends_with("/") {
-        return find_link(lookup, site, target, wanted_link(from, target, route))
+        let found = find_link(lookup, site, target, kind, wanted_link(from, target, route))
+        return if !is_image || found is .Some(.Asset { .. }) { found } else { .None }
     }
     resolve_folder_link(site, lookup, from, target, route)
 }
@@ -213,7 +205,7 @@ pub fn check_page_links(
                 code = "BD_SITE_BROKEN_LINK"
                 message = "'${link.target}' links to '${pages[index].source_path}', which is a draft"
             } else if link.is_image && found.is_none()
-                && find_link(lookup, site, link.target, wanted_link(pages[i].source_path, link.target, route)) is .Some(.Page { index } | .Draft { index })
+                && find_link(lookup, site, link.target, link.kind, wanted_link(pages[i].source_path, link.target, route)) is .Some(.Page { index } | .Draft { index })
             {
                 code = "BD_SITE_MISSING_ASSET"
                 message = "'${link.target}' is the page '${pages[index].source_path}', but an image needs an image file"

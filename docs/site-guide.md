@@ -233,7 +233,7 @@ EOF
 blood-docs build
 ```
 
-The first version in the list is the current one, unless `default_version` names another. Every page now has a list of versions. It leads to the same page in the other version, or to its start page. Pages of version 1 carry a note that it is deprecated. Write your own with `banner = "…"`.
+The first version in the list is the current one, unless `default_version` names another. Every page now has a list of versions. It leads to the same page in the other version, or to its start page. A link in the header, footer or sidebar, like the one to the questions, looks in the version of the page first and then in the whole site. Pages of version 1 carry a note that it is deprecated. Write your own with `banner = "…"`.
 
 ## Add a language
 
