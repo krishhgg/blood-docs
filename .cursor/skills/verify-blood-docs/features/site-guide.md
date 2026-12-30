@@ -14,7 +14,7 @@ Follow the link under "Build a site" in the README.
 
 ## Driving it with verify-blood-docs.sh
 
-After launch and doctor, run from the repository root. The script runs each `sh` block of the guide in order in an empty folder and compares its output with the `text` block below it. It checks every address of the site that the guide publishes under a path, and builds each example of the reference.
+After launch and doctor, run from the repository root. The script runs each `sh` block of the guide in order in an empty folder and compares its output with the `text` block below it, if there is one. In the site that the guide publishes under a path, every address must lead to a file, and one with a `#` to an id in that page. The script also builds each example of the reference.
 
 ```sh
 (
@@ -31,11 +31,11 @@ test ! -s "$EV/guide-own-docs.stderr"
 )
 ```
 
-A test in `pkg/core` compares the reference with the table of keys and with the fields and defaults of `SiteConfig` and `Frontmatter`. It fails for a missing name, a wrong default, or a wrong "No effect yet": `blood test pkg/core/src/config_check_tests.blood`.
+A test in `pkg/core` compares the reference with the table of keys and with the fields and defaults of `SiteConfig` and `Frontmatter`: `blood test pkg/core/src/config_check_tests.blood`. It fails for a name that is missing or made up, a wrong "No effect yet", or a wrong default in code style, such as `true`. It goes into every table wherever it can stand. `SAME_TABLE` in the test names the places that share their rows with another, such as footer links with header links.
 
 ## Gotchas
 
 - A `text` block is the whole output of the block above it. A block without one must succeed without a warning.
 - The guide stays in the folder of its last `cd`, as a reader's terminal does. Variables do not carry over between blocks.
 - Whether a setting works is recorded in `pkg/core/src/config_check.blood`. Change it there and in the reference in the same pull request.
-- The test does not see what a setting does, defaults that are written in words, the "No effect yet" of frontmatter fields, and the names from Mintlify. Check those by hand when they change.
+- The test does not see what a setting does, defaults that are written in words, such as "none", "required" or "the `id`", or name another setting, the "No effect yet" of frontmatter fields, and what the names from Mintlify stand for. It checks defaults with TOML only. Check those by hand when they change.
