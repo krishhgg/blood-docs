@@ -1,6 +1,6 @@
 namespace bdocs.site
 
-// A second, slow version of the rules for relative links in features/site.md of the verification
+// A second, slow version of the rules for links in features/site.md of the verification
 // skill. It goes through every page for every link and shares no code with the lookup.
 
 priv struct KnownPage {
@@ -78,15 +78,16 @@ priv fn RuleSite.prefix(rules: RuleSite, locale: u64, version: u64) -> str {
 
 /// The first of some pages that lie at one path or would have one address: a published page before
 /// a draft, then a page in a folder of its language before one outside, the same for its version,
-/// and then a folder's landing page before a file.
-priv fn first_file(pages: Vec<KnownPage>) -> Option<KnownPage> {
+/// and then a folder's landing page before a file, when the link ends like a folder. At one path the
+/// last comes before language and version.
+priv fn first_file(pages: Vec<KnownPage>, is_folder: bool, at_path: bool) -> Option<KnownPage> {
     let best: Option<KnownPage> = .None
     let least = 99u64
     for page in pages {
         let has_locale = page.folder.starts_with("/en") || page.folder.starts_with("/fr")
         let has_version = page.folder.split("/").len() > (if has_locale { 2u64 } else { 1u64 })
-        let rank = (if page.address.is_some() { 0u64 } else { 8u64 }) + (if has_locale { 0u64 } else { 4u64 })
-            + (if has_version { 0u64 } else { 2u64 }) + (if page.is_landing { 0u64 } else { 1u64 })
+        let rank = (if page.address.is_some() { 0u64 } else { 16u64 }) + (if has_locale { 0u64 } else { 4u64 })
+            + (if has_version { 0u64 } else { 2u64 }) + (if page.is_landing == is_folder { 0u64 } else if at_path { 8u64 } else { 1u64 })
         if rank < least {
             best = .Some(page.clone())
             least = rank
@@ -96,24 +97,30 @@ priv fn first_file(pages: Vec<KnownPage>) -> Option<KnownPage> {
 }
 
 /// Steps 1 and 3: a path of folders and files, in one scope or in all.
-priv fn RuleSite.from_folder(rules: RuleSite, route: str, only: Option<(u64, u64)>) -> Option<KnownPage> {
+priv fn RuleSite.from_folder(rules: RuleSite, route: str, only: Option<(u64, u64)>, is_folder: bool) -> Option<KnownPage> {
     let inside: Option<KnownPage> = .None
+    let best = 0u64
     let files: Vec<KnownPage> = []
     for page in rules.pages {
         let is_own = (only ?? page.scope) == page.scope
         if is_own && page.address == .Some(route.clone()) { return .Some(page.clone()) }
         // A neighbour that a slug moved also has its new name in the folder of its version.
         if page.address.is_some() && joined(page.folder, page.below) == route {
-            if (if inside is .Some(other) { page.folder.len() > other.folder.len() } else { true }) { inside = .Some(page.clone()) }
+            // The longest folder wins. Without a slash at its end a link means a home page last.
+            let rank = page.folder.len() + (if is_folder || !page.below.is_empty() { 1000u64 } else { 1u64 })
+            if rank > best {
+                inside = .Some(page.clone())
+                best = rank
+            }
         }
         if is_own && page.file == route { files.push(page.clone()) }
     }
     if inside is .Some(page) && (only ?? page.scope) == page.scope { return inside }
-    first_file(files)
+    first_file(files, is_folder, true)
 }
 
 /// Steps 2 and 4: an address, which is only ever compared with addresses.
-priv fn RuleSite.from_address(rules: RuleSite, route: str, only: Option<(u64, u64)>) -> Option<KnownPage> {
+priv fn RuleSite.from_address(rules: RuleSite, route: str, only: Option<(u64, u64)>, is_folder: bool) -> Option<KnownPage> {
     let files: Vec<KnownPage> = []
     let longest = 0u64
     for page in rules.pages {
@@ -124,30 +131,38 @@ priv fn RuleSite.from_address(rules: RuleSite, route: str, only: Option<(u64, u6
         longest = page.prefix.len()
         files.push(page.clone())
     }
-    first_file(files)
+    first_file(files, is_folder, false)
 }
 
 /// The page a link in `from` means, or `.None`.
-priv fn RuleSite.meant(rules: RuleSite, from: KnownPage, target: str) -> Option<KnownPage> {
+priv fn RuleSite.meant(rules: RuleSite, from: KnownPage, written: str) -> Option<KnownPage> {
+    let target = written.replace("%2e", ".").replace("%2F", "/")
+    if target.starts_with("/") {
+        // An address first, and a path of folders only when no page has or had that address.
+        let route = joined("", target)
+        let is_folder = target.ends_with("/")
+        let found = rules.from_address(route, .None, is_folder)
+        return if found.is_some() { found } else { rules.from_folder(route, .None, is_folder) }
+    }
     let cut = from.path.split("/")
     let _ = try cut.pop()
     let near = joined(std.text.join(cut, "/"), target)
-    // Only `../` and the like name no page, so they start in the folder alone.
-    let far: Option<str> = if target.ends_with("../") { .None } else { .Some(joined(from.address ?? "", target)) }
+    // `../`, `x/../` and the like name no page, so they start in the folder alone.
+    let far: Option<str> = if joined("", target) == "/" { .None } else { .Some(joined(from.address ?? "", target)) }
     // No file lies above the content folder.
     let depth = cut.len()
     let climbs = false
     for name in target.split("/") {
         if name == ".." {
             if depth == 0u64 { climbs = true } else { depth -= 1u64 }
-        } else if !name.is_empty() {
+        } else if !name.is_empty() && name != "." {
             depth += 1u64
         }
     }
     let scopes: Vec<Option<(u64, u64)>> = [.Some(from.scope), .None]
     for only in scopes {
-        let found: Option<KnownPage> = if climbs && far.is_some() { .None } else { rules.from_folder(near, only) }
-        if found.is_none() && far is .Some(route) { found = rules.from_address(route, only) }
+        let found: Option<KnownPage> = if climbs && far.is_some() { .None } else { rules.from_folder(near, only, true) }
+        if found.is_none() && far is .Some(route) { found = rules.from_address(route, only, true) }
         if found.is_some() { return found }
     }
     .None
@@ -158,20 +173,27 @@ priv fn any_of(names: [str], mut r: std.rand.Rng) -> str {
     names[r.below(names.len())].clone()
 }
 
-/// A link that leads from the route `base` to `goal`, sometimes with a detour or one step too many.
+/// A link that leads from the route `base` to `goal`, sometimes from the root, with a detour, with one
+/// step too many or with dots at its end.
 priv fn link_between(base: str, goal: str, mut r: std.rand.Rng) -> str {
     let from = [name.clone() for name in base.split("/") if !name.is_empty()]
     let to = [name.clone() for name in goal.split("/") if !name.is_empty()]
+    let end = any_of(["", "", "", "", "", "./", "x/../", "a/b/../../", "%2e/", "b%2F%2e./"], mut r)
+    if r.below(3u64) == 0u64 {
+        let route = joined("", goal)
+        return if route == "/" { "/$end" } else if r.below(3u64) == 0u64 { route } else { "$route/$end" }
+    }
     let same = 0u64
     while same < from.len() && same < to.len() && from[same] == to[same] && r.below(5u64) != 0u64 { same += 1u64 }
     let out = "../".repeat(from.len() - same + (if r.below(12u64) == 0u64 { 1u64 } else { 0u64 }))
     for i in same..to.len() { out = "$out${to[i]}/" }
-    if out.is_empty() { "../" } else { out }
+    if out.is_empty() { "../$end" } else { "$out$end" }
 }
 
-/// Compares some links of one small made-up site. Returns the first difference, and how many links
-/// led to a page, to a draft and to nothing.
-priv fn try_site(seed: u64, mut counts: [u64; 3]) -> str {
+/// Compares some links of one small made-up site, or of none where a seed gives two versions the same
+/// address. Returns the first difference and counts the links that led to a page, to a draft and to
+/// nothing, and then the sites.
+priv fn try_site(seed: u64, mut counts: [u64; 4]) -> str {
     let r = std.rand.seeded(seed)
     let ids: Vec<str> = []
     while ids.len() < 2u64 + r.below(2u64) {
@@ -200,7 +222,7 @@ priv fn try_site(seed: u64, mut counts: [u64; 3]) -> str {
     while sources.len() < 9u64 {
         let folder = any_of(["", "", "en/", "fr/"], mut r)
         if r.below(2u64) == 0u64 { folder = "$folder${any_of(ids, mut r)}/" }
-        let rest = "${any_of(["", "", "", "guide/", "guide/deep/", "v2/", "legacy/1/", "v20/"], mut r)}${any_of(["a", "b", "b", "index", "v2", "v1", "guide"], mut r)}"
+        let rest = "${any_of(["", "", "", "guide/", "guide/deep/", "v2/", "legacy/1/", "v20/"], mut r)}${any_of(["a", "b", "b", "index", "v2", "v1", "guide", "c.pdf"], mut r)}"
         let path = "$folder$rest.md"
         if !taken.insert(path.clone()) { continue }
         let kind = r.below(6u64)
@@ -243,6 +265,7 @@ priv fn try_site(seed: u64, mut counts: [u64; 3]) -> str {
         }
         counts[if want == "nothing" { 2u64 } else if page is .Some(p) && p.address.is_none() { 1u64 } else { 0u64 }] += 1u64
     }
+    counts[3] += 1u64
     ""
 }
 
@@ -278,6 +301,40 @@ test "an address is compared with whole addresses, and never with folders" {
         (true, [("v2", ""), ("v1", "legacy/1")], [("fr/d/a.md", "---\nslug: /x\n---\n[x](../../legacy/1/basics/)"), ("legacy/1/basics.md", draft.clone()), ("v1/basics.md", "---\nslug: /new\n---\n")], "'legacy/1/basics.md', which is a draft"),
         (true, [("v2", ""), ("v1", "v2")], [("fr/d/a.md", "---\nslug: /x\n---\n[x](../../v2/basics/)"), ("v2/basics.md", ""), ("v1/basics.md", "---\nslug: /v1-new\n---\n")], "/basics/"),
     ]
+    // `/v2` is the address of `v1/`. Its page is a draft or has moved, and the folder `v2/` has the name too.
+    for (fields, expected) in [(draft.clone(), "'v1/basics.md', which is a draft"), ("---\nslug: /new\n---\n", "/v2/new/"), ("", "/v2/basics/")] {
+        for link in ["/v2/basics/", "/v2/basics", "/v2/x/../basics/./", "/%762%2Fbasics"] {
+            cases.push((false, [("v2", ""), ("v1", "v2")], [("a.md", "[x]($link)"), ("v2/basics.md", ""), ("v1/basics.md", fields.clone())], expected.clone()))
+        }
+        // A link to a file means the file.
+        cases.push((false, [("v2", ""), ("v1", "v2")], [("a.md", "[x](/v2/basics.md)"), ("v2/basics.md", ""), ("v1/basics.md", fields.clone())], "/basics/"))
+    }
+    // A page whose name looks like a file. A link with a slash at its end never means a file.
+    for link in ["manual.pdf/", "manual.pdf/./", "manual.pdf/x/../", "../v1/intro/manual.pdf/", "/v2/intro/manual.pdf", "/v2/intro/manual.pdf/"] {
+        cases.push((false, [("v2", ""), ("v1", "v2")], [("v1/intro.md", "[x]($link)"), ("v1/intro/manual.pdf.md", "")], "/v2/intro/manual.pdf/"))
+    }
+    cases.push((false, [("v2", "")], [("a.md", "[x](manual.pdf/)")], "'manual.pdf/' does not match any page (looked for '/manual.pdf')"))
+    cases.push((false, [("v2", "")], [("a.md", "[x](manual.pdf)")], "'manual.pdf' does not match any file (looked for '/manual.pdf')"))
+    // Without such a page the folder counts, also for a version that is published elsewhere.
+    for link in ["/v1/setup/", "/v1/setup"] {
+        cases.push((false, [("v2", ""), ("v1", "old")], [("v1/a.md", "[x]($link)"), ("v1/setup.md", "")], "/old/setup/"))
+    }
+    let moved_twins = [("guide.md", "---\nslug: /one\n---\n"), ("guide/index.md", "---\nslug: /two\n---\n")]
+    for (link, expected) in [("/guide", "/one/"), ("/guide/", "/two/")] {
+        cases.push((false, [("v2", "")], [("a.md", "[x]($link)"), moved_twins[0u64].clone(), moved_twins[1u64].clone()], expected.clone()))
+    }
+    for (link, expected) in [("/v2", "/new/v2/"), ("/v2/", "/new/")] {
+        cases.push((false, [("v2", "new")], [("a.md", "[x]($link)"), ("v2.md", ""), ("v2/index.md", "")], expected.clone()))
+    }
+    // Dots at the end change nothing. `..` stands behind a name here, so the address counts.
+    for end in ["", "./", "././", "c/../", "%2e/", "c%2F..%2F", "c/%2E%2e/", "c%5C..%5C"] {
+        cases.push((false, [("v2", "")], [("a.md", "---\nslug: /p/q/r\n---\n[x](../../b/$end)"), ("b.md", ""), ("p/b.md", "")], "/p/b/"))
+    }
+    // Only dots mean the folder of the file, and never the page itself.
+    for link in ["./", "././", "x/../", "%2e%2f", "%2E%5c", "x%2f%2e%2e/", "x/y/../../"] {
+        cases.push((false, [("v2", "")], [("guide/a.md", "[x]($link)")], "'/guide'"))
+        cases.push((false, [("v2", "")], [("guide/a.md", "[x]($link)"), ("guide/index.md", "")], "/guide/"))
+    }
     for (has_languages, versions, files, expected) in cases {
         let config = bdocs.core.SiteConfig {
             versions: bdocs.core.VersionsConfig {
@@ -297,6 +354,63 @@ test "an address is compared with whole addresses, and never with folders" {
     }
 }
 
+test "a configured link that starts with / is an address before it is a folder" {
+    let config = bdocs.core.SiteConfig {
+        versions: bdocs.core.VersionsConfig {
+            enabled: true, default_version: "v2",
+            versions: [bdocs.core.VersionEntry { id: "v2", label: "2" }, bdocs.core.VersionEntry { id: "v1", label: "1", path: "v2" }],
+        },
+        ..bdocs.core.SiteConfig.default()
+    }
+    // For each kind of `v1/basics.md`: where links that start with `/` lead, and links to a path.
+    for (fields, at_address) in [("---\ndraft: true\n---\n", Target.Draft { index: 1u64 }), ("---\nslug: /new\n---\n", Target.Page { index: 1u64 }), ("", Target.Page { index: 1u64 })] {
+        let site = plan_site(config, [page_at("v2/basics.md", ""), page_at("v1/basics.md", fields)], [])
+        for (href, found) in [("/v2/basics", at_address), ("/v2/basics/", at_address), ("/v2/basics.md", Target.Page { index: 0u64 })] {
+            for scope in 0u64..2u64 {
+                let link = bdocs.compiler.classify_and_resolve_link("index.md", href, false)
+                assert find_configured(Lookup.new(site), site, scope, link) == .Some(found)
+            }
+        }
+    }
+}
+
+test "an image that names a page by its address is told about that page" {
+    let config = versioned()
+    config.versions.versions[1u64].path = "v2"
+    let pages = [page_at("a.md", "![x](/v2/basics)"), page_at("v1/basics.md", "---\nslug: /new\n---\n"), page_at("v2/basics.md", "")]
+    let site = plan_site(config, pages, [])
+    let issues = check_links(config, site, Lookup.new(site), pages)
+    assert issues.len() == 1u64 && issues[0u64].diagnostic.message == "'/v2/basics' is the page 'v1/basics.md', but an image needs an image file"
+}
+
+test "a file or a page that readers find at an address comes before a draft" {
+    let draft = "---\ndraft: true\n---\n"
+    let config = versioned()
+    config.versions.versions[1u64].path = "v2"
+    // The file `v1/basics` is published at `/v2/basics`, where the draft would be too, and `v2/basics` at
+    // `/basics`. No file is a folder.
+    for (link, file, found) in [
+        ("/v2/basics", "v1/basics", Target.Asset { index: 0u64 }),
+        ("/v2/basics/", "v1/basics", Target.Draft { index: 1u64 }),
+        ("/v2/basics", "v2/basics", Target.Draft { index: 1u64 }),
+    ] {
+        let pages = [page_at("a.md", "[x]($link)"), page_at("v1/basics.md", draft), page_at("v2/basics.md", "")]
+        let site = plan_site(config, pages, [file.clone()])
+        let x = pages[0u64].links[0u64].clone()
+        assert resolve_link(site, Lookup.new(site), "a.md", x.target, x.kind, false, x.route ?? "") == .Some(found)
+    }
+    // Without clean URLs a page at `/guide.html` is close enough to `/guide/`.
+    let plain = bdocs.core.SiteConfig { clean_urls: false, ..bdocs.core.SiteConfig.default() }
+    let files = [("a.md", "[x](/guide/)"), ("x.md", "---\nslug: /guide\n---\n"), ("guide/index.md", draft.clone())]
+    assert article(plain, files, [], bdocs.compiler.CompileOptions.default()) == "<p><a href=\"/guide.html\">x</a></p>\n"
+    // But `/v2/basics/` does not open `/v2/basics.html`, so the folder that has moved fits better.
+    config.clean_urls = false
+    let pages = [page_at("a.md", ""), page_at("v1/x.md", "---\nslug: /basics\n---\n"), page_at("v1/basics/index.md", "---\nslug: /new\n---\n")]
+    let site = plan_site(config, pages, [])
+    let link = bdocs.compiler.classify_and_resolve_link("a.md", "/v2/basics/", false)
+    assert find_link(Lookup.new(site), site, link.target, wanted_link("a.md", link.target, "/v2/basics")) == .Some(.Page { index: 2u64 })
+}
+
 test "a page without an address to start from keeps to the folder, also above the content" {
     let config = versioned()
     config.versions.versions[0u64].path = "v2"
@@ -312,14 +426,17 @@ test "a page without an address to start from keeps to the folder, also above th
 
 priv const RULE_SITES: u64 = 1500u64
 
-test "links between made-up versions and languages follow the four rules" {
-    let counts = [0u64; 3]
-    for seed in 0u64..RULE_SITES {
+test "links between made-up versions and languages follow the rules" {
+    let counts = [0u64; 4]
+    let seed = 0u64
+    while counts[3] < RULE_SITES && seed < 4u64 * RULE_SITES {
         let wrong = try_site(seed, mut counts)
         // An assertion would cut the text short.
         if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
         assert wrong.is_empty()
+        seed += 1u64
     }
+    assert counts[3] == RULE_SITES
     // All three answers come up often.
     for count in counts { assert count > RULE_SITES / 4u64 }
 }

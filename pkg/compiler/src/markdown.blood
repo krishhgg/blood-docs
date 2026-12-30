@@ -93,8 +93,8 @@ priv struct RenderMark {
 }
 
 /// The one warning that a page gets for all uses of an HTML tag.
-@derive(Copy)
 priv struct RawHtmlNote {
+    priv name: str,
     priv diag: u64,
     priv count: u64,
 }
@@ -127,7 +127,9 @@ priv struct RenderScratch {
     priv raw_open_tags: Vec<RawTagFrame>,
     priv raw_pending_raw_text: Option<str>,
     priv raw_html_ambiguous: bool,
-    priv raw_html_notes: Map<str, RawHtmlNote>,
+    priv raw_html_notes: Vec<RawHtmlNote>,
+    /// Positions in `raw_html_notes` by the hash of the name. When that is taken, the next number is.
+    priv raw_html_keys: Map<u64, u64>,
     priv rollback_on_limit: bool,
     priv rolled_back_headings_len: Option<u64>,
     priv cur_span: SourceSpan,
@@ -164,7 +166,8 @@ priv fn RenderScratch.new() -> RenderScratch {
         raw_open_tags: [],
         raw_pending_raw_text: .None,
         raw_html_ambiguous: false,
-        raw_html_notes: Map.new<str, RawHtmlNote>(),
+        raw_html_notes: [],
+        raw_html_keys: Map.new<u64, u64>(),
         rollback_on_limit: false,
         rolled_back_headings_len: .None,
         cur_span: SourceSpan.empty(0u64),
@@ -199,6 +202,7 @@ priv fn RenderScratch.reset(mut s: RenderScratch) {
     s.raw_pending_raw_text = .None
     s.raw_html_ambiguous = false
     s.raw_html_notes.clear()
+    s.raw_html_keys.clear()
     s.rollback_on_limit = false
     s.rolled_back_headings_len = .None
     s.cur_span = SourceSpan.empty(0u64)
@@ -1192,6 +1196,7 @@ priv fn emit_located_diag(
     push_diagnostic(mut diags, move located, max_diagnostics)
 }
 
+/// How much of a tag name a warning shows. A longer one ends in `…` there.
 priv const RAW_HTML_NAME_BYTES: u64 = 40u64
 
 /// Warns that readers see `raw` as text. It is one tag or a whole block, which goes by its first tag.
@@ -1204,24 +1209,36 @@ priv fn note_raw_html(
     let closing = at < raw.len() && raw[at] == '/'
     if closing { at += 1u64 }
     let end = at
-    while end < raw.len() && end - at < RAW_HTML_NAME_BYTES && (std.text.is_ascii_alnum(raw[end]) || raw[end] == '-') {
+    while end < raw.len() && (std.text.is_ascii_alnum(raw[end]) || raw[end] == '-') {
         end += 1u64
     }
     // A comment, a declaration or a processing instruction has no name.
-    let name = if at < end && raw[at] != '-' { std.text.from_utf8_lossy(raw[at..end]) } else { "" }
-    let seen = s.raw_html_notes.get_cloned(name)
+    let named = at < end && raw[at] != '-'
+    // Tags are compared by their whole names. A name can be huge, so only its first use copies it.
+    let name = if named { raw[at..end] } else { raw[0u64..0u64] }
+    let key = std.hash.wyhash(name, 0u64)
+    let seen: Option<u64> = .None
+    while s.raw_html_keys.get_cloned(key) is .Some(n) {
+        if std.bytes.eq(s.raw_html_notes[n].name, name) {
+            seen = .Some(n)
+            break
+        }
+        key = key.wrapping_add(1u64)
+    }
     // A closing tag belongs to the use that its opening tag counted. Without one it is a use itself.
     if closing && seen is .Some(_) { return }
-    let count = if seen is .Some(note) { note.count + 1u64 } else { 1u64 }
-    let what = if name.is_empty() { "an HTML comment or declaration" } else { "the HTML tag '<$name>'" }
+    let count = if seen is .Some(n) { s.raw_html_notes[n].count + 1u64 } else { 1u64 }
+    let shown = std.text.from_utf8_lossy(name[0u64..std.num.min<u64>(name.len(), RAW_HTML_NAME_BYTES)])
+    if name.len() > RAW_HTML_NAME_BYTES { shown.push("…") }
+    let what = if name.is_empty() { "an HTML comment or declaration" } else { "the HTML tag '<$shown>'" }
     let times = if count > 1u64 { " ($count times on this page)" } else { "" }
     let message = "readers see $what as text, because pages cannot contain HTML$times"
-    if seen is .Some(note) {
+    if seen is .Some(n) {
         // Rendering only adds warnings, and the errors that can push one out come after it.
-        let diag = note.diag
+        let diag = s.raw_html_notes[n].diag
         if diag >= diags.len() || diags[diag].code != "BD_MD_RAW_HTML" { return }
         diags[diag].message = message
-        s.raw_html_notes.insert(name, RawHtmlNote { diag, count })
+        s.raw_html_notes[n].count = count
         return
     }
     if !can_accept_diagnostic(diags.view_of(), .Warning, max_diagnostics) { return }
@@ -1230,7 +1247,8 @@ priv fn note_raw_html(
     } else {
         "use Markdown instead, or put it in backticks if readers should see it"
     }
-    s.raw_html_notes.insert(name, RawHtmlNote { diag: diags.len(), count })
+    s.raw_html_keys.insert(key, s.raw_html_notes.len())
+    s.raw_html_notes.push(RawHtmlNote { name: std.text.from_utf8_lossy(name), diag: diags.len(), count })
     emit_located_diag(
         mut diags,
         bdocs.core.Diagnostic { hint: .Some(hint), ..bdocs.core.Diagnostic.warning("BD_MD_RAW_HTML", message) },

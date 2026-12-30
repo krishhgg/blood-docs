@@ -24,7 +24,7 @@ A link without a document or asset extension resolves from the folder of the sou
 
 A heading id is the text in lower case. Everything but letters, digits and `_` becomes `-`, one for a whole run and none at the ends. A repeated id gets `-1`, `-2` and so on. GitHub differs in that it drops punctuation instead (`v2.0` is `v20` there and `v2-0` here), writes one `-` for every space (`a & b` is `a--b` there and `a-b` here), and keeps combining marks, which Hindi and Thai need.
 
-With `allow_raw_html` off, readers see HTML as text. `BD_MD_RAW_HTML` names the tag at the block that first uses it and counts its uses on the page. A closing tag counts only when no tag of that name came before it. An HTML block goes by its first tag. All comments share one warning.
+With `allow_raw_html` off, readers see HTML as text. `BD_MD_RAW_HTML` names the tag at the block that first uses it and counts its uses on the page. A closing tag counts only when no tag of that name came before it. An HTML block goes by its first tag. Tags are told apart by their whole names, and a name over 40 bytes is shown as its first 40 and `…`. All comments share one warning.
 
 The frontmatter fields `author`, `layout`, `date`, `canonical`, `og_image` and `openapi` are read but not shown yet. A value of another shape leaves them empty and never fails the page. A wrong type in any other known field is an error.
 

@@ -277,11 +277,11 @@ priv fn scope_folder(page: Page) -> str {
 
 /// The page of one scope whose file lies at one of these paths, which are written as routes. With a
 /// [[scope_folder]] it must be the page's own. A published page comes before a draft, and then a
-/// folder's landing page before a file.
-priv fn find_file(lookup: Lookup, site: Site, scope: u64, paths: [(Option<str>, str)]) -> Option<u64> {
+/// folder's landing page before a file, or after it for a link that does not end like a folder.
+priv fn find_file(lookup: Lookup, site: Site, scope: u64, paths: [(Option<str>, str)], landing: bool = true) -> Option<u64> {
     let draft: Option<u64> = .None
     for (folder, path) in paths {
-        for key in [landing_key(path), path.clone()] {
+        for key in if landing { [landing_key(path), path.clone()] } else { [path.clone(), landing_key(path)] } {
             let found = lookup.all.sources.get_cloned(key)
             if found is .Some(i) && site.pages[i].scope == scope && (folder.is_none() || folder == .Some(scope_folder(site.pages[i]))) {
                 if site.pages[i].address.is_some() { return found }
@@ -292,13 +292,19 @@ priv fn find_file(lookup: Lookup, site: Site, scope: u64, paths: [(Option<str>, 
     draft
 }
 
-/// The page at a public address, in one scope or in all: the page published there, or else the one
-/// whose file would give that address. The latter is a draft, or a slug has moved it. An address is
-/// never compared with folders, because a version's `path` can be the name of another one's folder.
+/// The page at a public address, in one scope or in all: the page published there, or else the
+/// [[find_unpublished]] one.
 priv fn find_address(lookup: Lookup, site: Site, only: Option<u64>, route: str) -> Option<Target> {
     if lookup.all.routes.get_cloned(route) is .Some(i) && (only ?? site.pages[i].scope) == site.pages[i].scope {
         return .Some(.Page { index: i })
     }
+    find_unpublished(lookup, site, only, route, true)
+}
+
+/// The page whose file would give a public address where no page is. It is a draft, or a slug has moved
+/// it. An address is never compared with folders, because a version's `path` can be the name of
+/// another one's folder.
+priv fn find_unpublished(lookup: Lookup, site: Site, only: Option<u64>, route: str, landing: bool) -> Option<Target> {
     let best: Option<u64> = .None
     let longest = 0u64
     for scope in (only ?? 0u64)..(if only is .Some(s) { s + 1u64 } else { site.scopes.len() }) {
@@ -308,13 +314,33 @@ priv fn find_address(lookup: Lookup, site: Site, only: Option<u64>, route: str) 
         if route != prefix && !route.starts_with("$prefix/") { continue }
         let rest = below_prefix(route, prefix)
         // For the home of a scope a path ends in `/`, which is the key of a landing page.
-        if find_file(lookup, site, scope, [(.Some(folder.clone()), "$folder$rest") for folder in site.folders[scope]]) is .Some(i) {
+        if find_file(lookup, site, scope, [(.Some(folder.clone()), "$folder$rest") for folder in site.folders[scope]], landing) is .Some(i) {
             best = .Some(i)
             longest = prefix.len()
         }
     }
     let .Some(i) = best else { return .None }
     .Some(if site.pages[i].address.is_some() { .Page { index: i } } else { .Draft { index: i } })
+}
+
+/// What a link that starts with `/` points at. It is an address, so the page there comes first, then
+/// the one that would be there without its `draft` or slug, and only then a folder with that name:
+/// `/v1/setup` inside `v1/` names its neighbour, also when that version is published elsewhere.
+priv fn find_rooted(lookup: Lookup, site: Site, want: Wanted) -> Option<Target> {
+    let own = find_public(lookup.all.routes, site, want)
+    // A link that names a file means that file, wherever it is published.
+    if want.file.is_some() || own is .Some((_, true)) { return find_wanted(lookup, site, want) }
+    // No asset is a folder.
+    if !want.landing && lookup.all.assets.get_cloned(want.route) is .Some(i) && site.assets[i].address.route == want.route {
+        return .Some(.Asset { index: i })
+    }
+    let gone = find_unpublished(lookup, site, .None, want.route, want.landing)
+    if gone is .Some(.Page { .. }) || gone.is_some() && own.is_none() { gone } else { find_wanted(lookup, site, want) }
+}
+
+/// [[find_rooted]] or [[find_wanted]] for a link target as its author wrote it.
+priv fn find_link(lookup: Lookup, site: Site, target: str, want: Wanted) -> Option<Target> {
+    if link_path(target).starts_with("/") { find_rooted(lookup, site, want) } else { find_wanted(lookup, site, want) }
 }
 
 /// [[find_wanted]] for the pages of one scope only.
@@ -372,7 +398,7 @@ priv fn find_configured(lookup: Lookup, site: Site, scope: u64, link: bdocs.comp
     }
     let want = wanted_link("index.md", link.target, route.path)
     let own = lookup.scoped[scope].resolve(site, want)
-    if own.is_some() { own } else { find_wanted(lookup, site, want) }
+    if own.is_some() { own } else { find_link(lookup, site, link.target, want) }
 }
 
 /// The published landing page of a folder, given by its full source path.

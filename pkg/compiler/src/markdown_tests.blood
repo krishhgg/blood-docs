@@ -1275,8 +1275,28 @@ test "each HTML tag that readers see as text gets one warning with its number of
     let few = comp.compile_page("a.md", doc, limited)
     assert few.diagnostics.len() == 1u64 && few.diagnostics[0u64].message.contains("'<br>'")
         && few.diagnostics[0u64].message.contains("(4 times")
-    let long = comp.compile_page("a.md", "<${"x".repeat(5000u64)}>", CompileOptions.default())
-    assert long.diagnostics.len() == 1u64 && long.diagnostics[0u64].message.len() < 200u64
+}
+
+test "HTML tags are told apart by their whole names, and a warning shows 40 bytes of one" {
+    let same = "x".repeat(40u64)
+    let tag = "readers see the HTML tag"
+    let rest = "as text, because pages cannot contain HTML"
+    let comp = MarkdownCompiler.new()
+    let cases: Vec<(str, Vec<str>)> = [
+        ("a<$same>", ["$tag '<$same>' $rest"]),
+        ("a<${same}y>", ["$tag '<$same…>' $rest"]),
+        ("a<${same}y>b<${same}z>", ["$tag '<$same…>' $rest", "$tag '<$same…>' $rest"]),
+        ("a<$same>b<${same}y>c<$same>", ["$tag '<$same>' $rest (2 times on this page)", "$tag '<$same…>' $rest"]),
+        ("a<${same}y>b<${same}y>", ["$tag '<$same…>' $rest (2 times on this page)"]),
+        ("a<${same}y>b</${same}y>", ["$tag '<$same…>' $rest"]),
+        ("a<${same}y>b</${same}z>", ["$tag '<$same…>' $rest", "$tag '<$same…>' $rest"]),
+        ("<${same}y>\n\n<${same}z>\n\n<${same}y>", ["$tag '<$same…>' $rest (2 times on this page)", "$tag '<$same…>' $rest"]),
+        ("a<${"x".repeat(5000u64)}>", ["$tag '<$same…>' $rest"]),
+    ]
+    for (html, expected) in cases {
+        let page = comp.compile_page("a.md", html, CompileOptions.default())
+        assert [d.message.clone() for d in page.diagnostics] == expected
+    }
 }
 
 test "an HTML warning keeps its place under every output and diagnostic limit and on a reused compiler" {
