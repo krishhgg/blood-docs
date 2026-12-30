@@ -99,7 +99,7 @@ To measure a large site, run `blood-docs build DIR --timings` on it: once withou
 
 ## Gotchas
 
-- The keys of the configuration are listed in `keys_of` in `pkg/core/src/config_check.blood`. A new key goes there too, and a key that starts to work loses its `!`. `blood test pkg/core/src/config_check_tests.blood` compares the list with both decoders and with the fields of `SiteConfig` and its parts, so a new field fails there until the list has it.
+- The keys of the configuration are listed in `keys_of` in `pkg/core/src/config_check.blood`. A new key goes there too, and a key that starts to work loses its `!`. `blood test pkg/core/src/config_check_tests.blood` compares the list with both decoders and with the fields of `SiteConfig` and its parts, so a new field fails there until the list has it. It also reads the names in the source of the decoders, because a key that only a decoder knows would work and still get a warning.
 - Versions count as soon as `[[versions.versions]]` has an entry. Only `enabled = false` turns them off.
 - Files are not synced one by one. After a power loss, delete the output folder and build again.
 - A folder with no Markdown is an error, so a wrong path cannot empty a site.

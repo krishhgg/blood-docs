@@ -230,19 +230,27 @@ priv fn json_keys(src: str) -> Keys {
     keys
 }
 
-/// Line and column of a byte, both from 1.
-priv fn line_and_column(src: str, at: u64) -> (u64, u64) {
+/// Line and column of each byte in `at`, both from 1. Reads the text once, however many there are.
+priv fn lines_and_columns(src: str, at: Vec<u64>) -> Map<u64, (u64, u64)> {
+    let sorted = at.clone()
+    sorted.sort()
+    let found = Map.new<u64, (u64, u64)>()
+    let from = 0u64
     let line = 1u64
     let column = 1u64
-    for c: u32 in src[0u64..at].chars() {
-        column = if c == 10u32 { 1u64 } else { column + 1u64 }
-        if c == 10u32 { line += 1u64 }
+    for to in sorted {
+        for c: u32 in src[from..to].chars() {
+            column = if c == 10u32 { 1u64 } else { column + 1u64 }
+            if c == 10u32 { line += 1u64 }
+        }
+        from = to
+        found.insert(to, (line, column))
     }
-    (line, column)
+    found
 }
 
 /// The place of `path`, or of the closest table around it that was written.
-priv fn place_of(src: str, keys: Keys, path: str) -> Option<(u64, u64)> {
+priv fn place_of(keys: Keys, path: str) -> Option<u64> {
     let best: Option<u64> = .None
     let len = 0u64
     for key in keys.list {
@@ -252,7 +260,7 @@ priv fn place_of(src: str, keys: Keys, path: str) -> Option<(u64, u64)> {
             best = .Some(key.at)
         }
     }
-    if best is .Some(at) { .Some(line_and_column(src, at)) } else { .None }
+    best
 }
 
 /// The keys a check of [[validate_config]] is about, unless its message starts with the key. The first
@@ -278,11 +286,11 @@ priv fn paths_of(code: str) -> str {
     }
 }
 
-priv fn place_of_problem(src: str, keys: Keys, diag: Diagnostic) -> Option<(u64, u64)> {
+priv fn place_of_problem(keys: Keys, diag: Diagnostic) -> Option<u64> {
     let paths = paths_of(diag.code)
     if paths.is_empty() { paths = diag.message[0u64..std.bytes.find_byte(diag.message, 0u64, diag.message.len(), ' ')].clone() }
     for path in paths.split(" ") {
-        if keys.at.lookup(path) is .Some(i) { return .Some(line_and_column(src, keys.list[i].at)) }
+        if keys.at.lookup(path) is .Some(i) { return .Some(keys.list[i].at) }
     }
     .None
 }
@@ -316,14 +324,22 @@ priv fn find_key(known: Vec<KnownKey>, name: str, is_json: bool) -> Option<Known
     .None
 }
 
-/// A key at or below `path` that would work at the top of the file.
-priv fn root_key_in(root: Vec<KnownKey>, keys: Keys, path: str, is_json: bool) -> Option<str> {
+/// For each path, the first key at or below it that would work at the top of the file.
+priv fn root_keys_in(root: Vec<KnownKey>, keys: Keys, is_json: bool) -> Map<str, str> {
+    let found = Map.new<str, str>()
     for written in keys.list {
-        if written.path != path && !written.path.starts_with("$path.") && !written.path.starts_with("$path[") { continue }
         let name = written.names[written.names.len() - 1u64]
-        if find_key(root, name, is_json) is .Some(key) && !(key.state is .Unsupported | .Silent) { return .Some(name.clone()) }
+        let .Some(key) = find_key(root, name, is_json) else { continue }
+        if key.state is .Unsupported | .Silent { continue }
+        // A path that has one already gave it to every table around it.
+        let path = written.path.clone()
+        while !path.is_empty() && !found.contains(path) {
+            found.insert(path.clone(), name.clone())
+            let .Some(i) = keys.at.lookup(path) else { break }
+            path = keys.list[i].table.clone()
+        }
     }
-    .None
+    found
 }
 
 /// Whether some kind of sidebar entry has the key, though not the one at hand.
@@ -336,6 +352,7 @@ priv fn is_of_other_form(name: str) -> bool {
 priv fn check_keys(keys: Keys, is_json: bool) -> Vec<(Diagnostic, u64)> {
     let found: Vec<(Diagnostic, u64)> = []
     let root = known_keys("root")
+    let root_keys = root_keys_in(root, keys, is_json)
     // Per section: its name, the keys without effect, and the place of the first one.
     let unused: Vec<(str, Vec<str>, u64)> = []
     for written in keys.list {
@@ -358,7 +375,7 @@ priv fn check_keys(keys: Keys, is_json: bool) -> Vec<(Diagnostic, u64)> {
                     let warning = Diagnostic.warning("BD_CFG_UNKNOWN_KEY", "unknown key $shown, so it changes nothing")
                     if closest(known, name, is_json) is .Some(near) {
                         warning = warning.with_hint("did you mean '$near'?")
-                    } else if root_key_in(root, keys, written.path, is_json) is .Some(key) {
+                    } else if root_keys.lookup(written.path) is .Some(key) {
                         let place = if is_json { "at the top level" } else { "above the first [section]" }
                         warning = warning.with_hint("'$key' belongs $place of the file")
                     }
@@ -410,17 +427,19 @@ pub fn load_config(filename: str, src: str) -> LoadedConfig fails { ConfigError 
     let keys = if is_json { json_keys(src) } else { toml_keys(src) }
     match move parsed {
         .Err(err) => {
-            if err.line == 0u64 && place_of(src, keys, err.path) is .Some((line, col)) { fail ConfigError { line, col, ..err } }
+            if err.line == 0u64 && place_of(keys, err.path) is .Some(at) {
+                let (line, col) = lines_and_columns(src, [at]).lookup(at) ?? (0u64, 0u64)
+                fail ConfigError { line, col, ..err }
+            }
             fail err
         },
         .Ok(config) => {
+            let found: Vec<(Diagnostic, Option<u64>)> = [(diag.clone(), place_of_problem(keys, diag)) for diag in validate_config(config)]
+            for (diag, at) in check_keys(keys, is_json) { found.push((diag.clone(), .Some(at))) }
+            let places = lines_and_columns(src, [at for (_, place) in found if place is .Some(at)])
             let problems: Vec<Diagnostic> = []
-            for diag in validate_config(config) {
-                let (line, col) = place_of_problem(src, keys, diag) ?? (0u64, 0u64)
-                problems.push(diag.clone().with_location(filename, line, col))
-            }
-            for (diag, at) in check_keys(keys, is_json) {
-                let (line, col) = line_and_column(src, at)
+            for (diag, place) in found {
+                let (line, col) = if place is .Some(at) { places.lookup(at) ?? (0u64, 0u64) } else { (0u64, 0u64) }
                 problems.push(diag.clone().with_location(filename, line, col))
             }
             LoadedConfig { config, problems }

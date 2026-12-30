@@ -77,6 +77,11 @@ test "a change to the site writes every page again without compiling any, and is
     }
 }
 
+priv fn variants_change(variants: [BuildEnv], i: u64, was: str) -> bool {
+    for env in variants { if "$env".split(", ")[i] != was { return true } }
+    false
+}
+
 test "every shared input recompiles the site, an equal one does not" {
     let base = test_env("o")
     let other = Digest.from_str("other")
@@ -87,6 +92,11 @@ test "every shared input recompiles the site, an equal one does not" {
         BuildEnv { plugins: other, ..base.clone() },
         BuildEnv { include_drafts: true, ..base.clone() },
     ]
+    // A new field needs a variant too. Only the first piece of each printed field has a colon.
+    let fields = "$base".split(", ")
+    for i in 0u64..fields.len() {
+        if fields[i].contains(": ") && !variants_change(variants, i, fields[i]) { std.test.fail_msg("no variant changes '${fields[i]}'") }
+    }
     for env in variants {
         let g = Graph.new(base)
         g.set_page("a", Digest.from_str("1"))
