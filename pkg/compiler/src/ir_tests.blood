@@ -132,14 +132,14 @@ test "CompileOptions.from_markdown_config carries each matching setting and the 
 
     // One setting each. The compiler does not need the first two.
     let variants: Vec<bdocs.core.MarkdownConfig> = [
-        bdocs.core.MarkdownConfig { gfm: !base.gfm, ..base.clone() },
-        bdocs.core.MarkdownConfig { strict_links: !base.strict_links, ..base.clone() },
-        bdocs.core.MarkdownConfig { math: !base.math, ..base.clone() },
-        bdocs.core.MarkdownConfig { mermaid: !base.mermaid, ..base.clone() },
-        bdocs.core.MarkdownConfig { syntax_highlight: !base.syntax_highlight, ..base.clone() },
-        bdocs.core.MarkdownConfig { line_numbers: !base.line_numbers, ..base.clone() },
-        bdocs.core.MarkdownConfig { toc_min_depth: base.toc_min_depth + 1u64, ..base.clone() },
-        bdocs.core.MarkdownConfig { toc_max_depth: base.toc_max_depth + 1u64, ..base.clone() },
+        bdocs.core.MarkdownConfig { gfm: !base.gfm, ..base },
+        bdocs.core.MarkdownConfig { strict_links: !base.strict_links, ..base },
+        bdocs.core.MarkdownConfig { math: !base.math, ..base },
+        bdocs.core.MarkdownConfig { mermaid: !base.mermaid, ..base },
+        bdocs.core.MarkdownConfig { syntax_highlight: !base.syntax_highlight, ..base },
+        bdocs.core.MarkdownConfig { line_numbers: !base.line_numbers, ..base },
+        bdocs.core.MarkdownConfig { toc_min_depth: base.toc_min_depth + 1u64, ..base },
+        bdocs.core.MarkdownConfig { toc_max_depth: base.toc_max_depth + 1u64, ..base },
     ]
     assert_each_field_changes("$base", ["$v" for v in variants])
     for i in 0u64..variants.len() {
