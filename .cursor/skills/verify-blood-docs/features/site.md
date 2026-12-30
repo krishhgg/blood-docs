@@ -166,15 +166,15 @@ Sections, headings and compression were compared with the Kubernetes docs only:
 | Pages with a title that another page has | none | 16% |
 | Different words that start with a vowel | 22% | 22% |
 | gzip makes Markdown smaller by a factor of | 3.1 | 4.3 |
-| `search.bin` | 2.1 | 2.1 |
-| Files with postings | 1.9 | 1.7 |
-| Files with titles and headings | 2.6 | 4.3 |
+| `search.bin`, unpacked and as it is | 2.1 | 2.1 |
+| Files with postings, the same | 1.5 | 1.7 |
+| Files with titles and headings, the same | 2.5 | 3.6 |
 
-gzip ran at level 6 on each file by itself. Markdown and the files with titles and headings compress worse than real ones. Made-up words form no common phrases. Kubernetes also has many pages made by a program, which repeat the same headings, such as "HTTP Request" and "Response", and long paths. So the benchmark is a bit harder than Kubernetes, also because it has more sections.
+gzip ran at level 6 on each Markdown file by itself. The files of the index are gzip files already. Markdown and the files with titles and headings compress worse than real ones. Made-up words form no common phrases. Kubernetes also has many pages made by a program, which repeat the same headings, such as "HTTP Request" and "Response", and long paths. So the benchmark is a bit harder than Kubernetes, also because it has more sections.
 
-**Search is at its limit here.** The first file of the index, `search.bin`, has an estimated compressed size of 186,880 bytes. That is the number the limit is checked against, and a build warns from 180,000. The file itself has 398,085 bytes, and gzip at level 6 makes 185,886 of them. The estimate is on purpose a little too large: 0.5% more, rounded up to 64 bytes, and 64 more. With realistic text, today's format reaches the limit at 10,000 pages. The run prints the estimate.
+**What a search loads here.** `search.bin` has 148,847 bytes. A usual search needs an estimated 182,703 bytes: `search.bin`, 10,176 for the postings of three words and 23,680 for ten results, each taken from the largest file that such a search can need. That estimate is the number the limit of 256,000 is checked against, and a build warns when it is over the limit. So a build of this site does not warn. The run prints these numbers.
 
-The run fails when page sizes, the share of code or the number of internal links leave this shape. It also fails when `n` pages have fewer than `350 * sqrt(n)` or more than `385 * sqrt(n)` different words, or when that estimate is not between 170,000 and 200,000 bytes at 10,000 pages. The range keeps the text as it was measured. It does not say that this size is good.
+The run fails when page sizes, the share of code or the number of internal links leave this shape. It also fails when `n` pages have fewer than `350 * sqrt(n)` or more than `385 * sqrt(n)` different words, or, at 10,000 pages, when that estimate is over the limit or `search.bin` is not between 135,000 and 160,000 bytes. That range keeps the text as it was measured. It does not say that this size is good.
 
 `words.blood` makes up most of the words. Between them are common English words and fixed templates, and 36 little English words hold the sentences together. Nothing is copied from those sites. A common word is half as likely as one with half its rank, and rare words get rare faster than that, which gives as many words on one page only as real text has. Each page has its own words and uses some of them often. It shares an eighth of them with a group of 20 neighbours. About one word in twelve is a name: camelCase, snake_case, a flag, an error code, a dotted name or a word with accents. Names in code, headings, titles and links use the same words.
 
