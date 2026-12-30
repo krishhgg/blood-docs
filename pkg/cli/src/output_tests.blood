@@ -249,44 +249,97 @@ test "a changed stage neither loses a page nor publishes what is not ours" {
     }
 }
 
-/// A disk that gives `é` back as `e` and an accent, and finds a file by both names. The pages are on another.
+/// The name as an older Mac disk stores it: `e` and an accent instead of `é`.
+priv fn stored(path: str) -> str { if path.contains("/p/docs") { path.clone() } else { std.text.replace(path, "\u{e9}", "e\u{301}") } }
+
+priv fn stored_os(path: std.path.OsPath) -> std.path.OsPath { std.path.OsPath.from_str(stored((try path.to_str()).ok() ?? "")) }
+
+/// A disk that stores `é` as `e` and an accent, and finds a file by both names. The pages are on another.
 priv layer Decomposed: std.sys.Fs needs { std.sys.Fs } {
-    fn list_lossless(path: str) -> std.os.DirListing fails { std.sys.IoError } {
-        let listing = std.sys.Fs.list_lossless(path)?
-        if path.contains("/p/docs") { return listing }
-        for entry in mut listing.entries { entry.name = std.text.replace(entry.name, "\u{e9}", "e\u{301}") }
-        listing
-    }
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(std.text.replace(path, "e\u{301}", "\u{e9}"))? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(stored(path))? }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(stored(path))? }
+    fn list_lossless(path: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(stored(path))? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(stored(path), how)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(stored_os(path), how, mode)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(stored(path), mode)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(stored(path))? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(stored(from), stored(to))? }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.exchange(stored(from), stored(to))? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(stored_os(from), stored_os(to))? }
     ..
 }
 
 @tag("native")
-test "a disk that changes the form of a name still gets the site" {
+test "a disk that changes the form of a name keeps working" {
     provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
         on_disk({ root => try build_decomposed(root) })?
+        provide { PlainPaths } { on_disk({ root => try build_decomposed(root) })? }
     }
 }
 
-priv fn build_decomposed(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+/// What a build says, and whether the site is then what a clean build on another disk makes of the pages.
+priv fn build_stored(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let said = provide { Decomposed } { build_all(["$root/p"]) }
+    if std.sys.Fs.exists("$root/clean")? { std.sys.Fs.remove_tree("$root/clean")? }
+    assert build(["$root/p", "--out", "$root/clean/dist"]) == "ok"
+    let want = [std.text.replace(line, "\u{e9}", "e\u{301}") for line in tree("$root/clean/dist")?]
+    want.sort()
+    let have = [std.text.replace(line, "\u{e9}", "e\u{301}") for line in tree("$root/p/dist")?]
+    have.sort()
+    let what = if have == want { "same" } else { "other" }
+    std.text.replace("${said.result} ${said.warnings}$what", root, "")
+}
+
+priv fn build_decomposed(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let steps: Vec<str> = []
     put("$root/p/docs/index.md", "# Home")?
     put("$root/p/docs/guide/index.md", "# Guide")?
     put("$root/p/docs/guide/r\u{e9}sum\u{e9}/index.md", "# Summary")?
     put("$root/p/docs/guide/caf\u{e9}.txt", "coffee")?
-    assert build(["$root/p"]) == "ok"
-    let whole = tree("$root/p/dist")?
-    // Otherwise this shows nothing.
-    assert (try std.sys.Fs.lstat("$root/p/dist/guide/r\u{e9}sum\u{e9}/index.html")).is_ok() && (try std.sys.Fs.lstat("$root/p/dist/guide/caf\u{e9}.txt")).is_ok()
-    for path in ["$root/p/dist", "$root/p/.blood-docs"] { std.sys.Fs.remove_tree(path)? }
-    provide { Decomposed } { assert build(["$root/p"]) == "ok" }
-    assert tree("$root/p/dist")? == whole
-    // Something else is found there as well.
-    for path in ["$root/p/dist", "$root/p/.blood-docs"] { std.sys.Fs.remove_tree(path)? }
-    let theirs = "p/dist/$STAGE_NAME/new/guide/mine\u{e9}.txt"
-    provide { AfterFile("coffee", root.clone(), "write $theirs mine") } {
-        provide { Decomposed } { assert build(["$root/p"]).contains("this appeared among the new files") }
+    put("$root/p/docs/th\u{e9}/vert\u{e9}.md", "# Tea")?
+    steps.push("clean: ${build_stored(root)?}")
+    steps.push("again: ${build_stored(root)?}")
+    std.sys.Fs.remove_tree("$root/p/.blood-docs")?
+    steps.push("no cache: ${build_stored(root)?}")
+    put("$root/p/docs/guide/r\u{e9}sum\u{e9}/index.md", "# Summary, edited")?
+    put("$root/p/docs/guide/caf\u{e9}.txt", "more coffee")?
+    std.sys.Fs.remove_tree("$root/p/docs/th\u{e9}")?
+    steps.push("edit: ${build_stored(root)?}")
+    // As a build that was killed leaves it.
+    let stage = "$root/p/dist/$STAGE_NAME/new/guide"
+    put("$stage/re\u{301}sume\u{301}/index.html", std.sys.Fs.read_text("$root/clean/dist/guide/r\u{e9}sum\u{e9}/index.html") ?? "")?
+    put("$stage/cafe\u{301}.txt", "more coffee")?
+    steps.push("stage: ${build_stored(root)?}")
+    // A page that nobody needs any more, whose file is gone already.
+    std.sys.Fs.remove("$root/p/dist/guide/re\u{301}sume\u{301}/index.html")?
+    std.sys.Fs.remove_tree("$root/p/docs/guide/r\u{e9}sum\u{e9}")?
+    steps.push("empty: ${build_stored(root)?}")
+    put("$root/p/dist/guide/the\u{301}.txt", "theirs")?
+    steps.push("foreign: ${build_stored(root)?}")
+    assert std.sys.Fs.exists("$root/p/dist/guide/the\u{301}.txt")?
+    for step in steps { std.sys.Stdio.eprintln(step) }
+    for (k, name) in [(0u64, "clean"), (1u64, "again"), (2u64, "no cache"), (3u64, "edit"), (4u64, "stage"), (5u64, "empty")] { assert steps[k] == "$name: ok same" }
+    assert steps[6u64].contains("dist/guide/the\u{301}.txt:1:1: error: BD_BUILD_OUTPUT Blood Docs did not write this file")
+}
+
+@tag("native")
+test "a second name for one of our files is not ours" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneWorker } {
+        on_disk({ root => try build_second_name(root) })?
     }
-    assert (try std.sys.Fs.read_text("$root/$theirs")).ok() == .Some("mine") && published(root)?.is_empty()
+}
+
+priv fn build_second_name(root: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    put("$root/p/docs/index.md", "# Home")?
+    put("$root/p/docs/caf\u{e9}.txt", "coffee")?
+    assert build(["$root/p"]) == "ok"
+    let (ours, theirs) = ("$root/p/dist/caf\u{e9}.txt", "$root/p/dist/th\u{e9}.txt")
+    std.sys.Fs.link_os(std.path.OsPath.from_str(ours), std.path.OsPath.from_str(theirs))?
+    assert build(["$root/p"]).contains("dist/th\u{e9}.txt:1:1: error: BD_BUILD_OUTPUT Blood Docs did not write this file")
+    // Not even when ours is gone.
+    std.sys.Fs.remove(ours)?
+    assert build(["$root/p"]).contains("dist/th\u{e9}.txt:1:1: error: BD_BUILD_OUTPUT Blood Docs did not write this file")
+    assert (try std.sys.Fs.read_text(theirs)).ok() == .Some("coffee")
 }
 
 /// Nobody may list the folder `sub` of the site.

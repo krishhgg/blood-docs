@@ -177,6 +177,57 @@ priv fn folders_of(listed: Map<str, Listed>) -> Set<str> {
     needed
 }
 
+/// The listed files and their folders whose paths are not plain ASCII, in order. Some disks give such a name
+/// back in another Unicode form than the one it was written in.
+priv fn odd_paths(listed: Map<str, Listed>) -> Vec<str> {
+    let odd: Vec<str> = []
+    let seen = Set.new<str>()
+    for path in listed.keys_view() {
+        let at = path.clone()
+        while !std.text.is_ascii(at) && seen.insert(at.clone()) {
+            odd.push(at.clone())
+            at = parent_of(at)
+        }
+    }
+    odd.sort()
+    odd
+}
+
+/// Gives what a disk lists in another form the name in our list. That is a name of ours which was not listed
+/// itself and leads to the same file in the same folder.
+priv fn take_our_names(output: Held, listed: Map<str, Listed>, mut files: Vec<FoundFile>, mut empty: Vec<str>) needs { std.sys.Fs } {
+    let is_strange = false
+    for file in files { if !std.text.is_ascii(file.path) && !listed.contains(file.path) { is_strange = true } }
+    for path in empty { if !std.text.is_ascii(path) { is_strange = true } }
+    if !is_strange { return }
+    let names = Map.new<str, str>()
+    for path in odd_paths(listed) {
+        if (try output.reach(path, { at => try std.sys.Fs.lstat(at) })) is .Ok(st) { names.insert("${parent_of(path)}/${identity(st)}", path.clone()) }
+    }
+    let found = Set.new<str>()
+    for file in files { found.insert(file.path.clone()) }
+    let known = Map.new<str, str>()
+    for file in mut files {
+        if std.text.is_ascii(file.path) || listed.contains(file.path) { continue }
+        let ours = our_path(output, names, file.path, mut known)
+        if listed.contains(ours) && found.insert(ours.clone()) { file.path = ours }
+    }
+    for path in mut empty { path = our_path(output, names, path, mut known) }
+    files.sort_unstable_by { a, b => a.path.cmp(b.path) }
+}
+
+/// The path with our name for each folder on the way. `known` holds the answers so far.
+priv fn our_path(output: Held, names: Map<str, str>, path: str, mut known: Map<str, str>) -> str needs { std.sys.Fs } {
+    if std.text.is_ascii(path) { return path.clone() }
+    if known.get_cloned(path) is .Some(ours) { return ours }
+    let above = parent_of(path)
+    let folder = our_path(output, names, above, mut known)
+    let ours = if above.is_empty() { path.clone() } else { "$folder/${path[above.len() + 1u64..path.len()]}" }
+    if (try output.reach(path, { at => try std.sys.Fs.lstat(at) })) is .Ok(st) && names.get_cloned("$folder/${identity(st)}") is .Some(name) { ours = name }
+    known.insert(path.clone(), ours.clone())
+    ours
+}
+
 /// The file list of the output folder, with what it says when it can be read.
 priv struct OutputList {
     text: str,
@@ -210,6 +261,7 @@ priv fn check_output(output: Output, move found: Listing, move list: Option<Outp
     let code = "BD_BUILD_OUTPUT"
     if !found.problems.is_empty() { fail BuildStopped { problems: found.problems } }
     let files = move found.files
+    let empty = move found.empty
     let .Some(OutputList { text, stamp: list_stamp, files: names }) = move list else {
         if files.is_empty() { return OldSite.none() }
         fail stopped(code, output.shown, "the output folder holds files that Blood Docs did not write, such as '${files[0u64].path}'. Nothing was changed. Choose an empty folder with --out, or move them away.")
@@ -218,6 +270,7 @@ priv fn check_output(output: Output, move found: Listing, move list: Option<Outp
         fail stopped(code, "${output.shown}/$LIST_NAME", "this list of the files in the output folder is damaged or from another version, so nothing here can be replaced safely. Nothing was changed. Delete '${output.shown}' yourself and build again.")
     }
 
+    take_our_names(output.folder, listed, mut files, mut empty)
     let expected = Vec.filled<Option<u64>>(files.len(), .None)
     let seen = Vec.filled<Option<Seen>>(files.len(), .None)
     let unread: Vec<u64> = []
@@ -269,10 +322,10 @@ priv fn check_output(output: Output, move found: Listing, move list: Option<Outp
         }))
     }
     if !problems.is_empty() { fail BuildStopped { problems } }
-    if !found.empty.is_empty() {
+    if !empty.is_empty() {
         // An empty folder that no file of the site needed is somebody else's.
         let needed = folders_of(listed)
-        old.empty = [path.clone() for path in found.empty if needed.contains(path)]
+        old.empty = [path.clone() for path in empty if needed.contains(path)]
     }
     old.listed = listed
     old

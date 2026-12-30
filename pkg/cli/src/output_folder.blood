@@ -812,17 +812,41 @@ priv struct Known {
     folders: Set<str>,
     /// The path for each name in `swap` and `old`.
     paths: Map<str, str>,
+    /// See `odd_paths`.
+    odd: Vec<str>,
 }
 
 priv fn Known.from_list(listed: Map<str, Listed>) -> Known {
     let paths = Map.new<str, str>()
     for path in listed.keys_view() { paths.insert(key_of(path), path.clone()) }
-    Known { listed: listed.clone(), folders: folders_of(listed), paths }
+    Known { listed: listed.clone(), folders: folders_of(listed), paths, odd: odd_paths(listed) }
 }
 
 /// Where the file at `slot` in the stage belongs.
 priv fn Known.path_of(known: Known, slot: str) -> Option<str> {
     if slot.starts_with("new/") { .Some(slot[4u64..slot.len()].clone()) } else { known.paths.get_cloned(slot[parent_of(slot).len() + 1u64..slot.len()].clone()) }
+}
+
+/// The name in our list for an entry of a folder in `new` that a disk lists in another form. That is a name
+/// which was not listed itself and leads to the same file.
+priv fn Known.name_of(known: Known, at: str, folder: str, name: str, listing: std.os.DirListing) -> str needs { std.sys.Fs } {
+    if folder != "new" && !folder.starts_with("new/") || std.text.is_ascii(name) { return name.clone() }
+    let above = if folder == "new" { "" } else { "${folder[4u64..folder.len()]}/" }
+    if known.folders.contains("$above$name") || known.listed.contains("$above$name") { return name.clone() }
+    let .Ok(st) = (try std.sys.Fs.lstat("$at/$name")) else { return name.clone() }
+    // The first path of ours that is not before this folder.
+    let (low, high) = (0u64, known.odd.len())
+    while low < high {
+        let middle = (low + high) / 2u64
+        if known.odd[middle] < above { low = middle + 1u64 } else { high = middle }
+    }
+    while low < known.odd.len() && known.odd[low].starts_with(above) {
+        let ours = known.odd[low][above.len()..known.odd[low].len()].clone()
+        low += 1u64
+        if ours.contains("/") { continue }
+        if (try std.sys.Fs.lstat("$at/$ours")) is .Ok(same) && identity(same) == identity(st) && !listing.entries.any({ entry => entry.name == ours }) { return ours }
+    }
+    name.clone()
 }
 
 /// Goes through the stage and deletes every file that a build put there, and the folders that are empty
@@ -884,7 +908,7 @@ priv fn clear_entries(folder: Held, path: str, known: Known, files: Vec<NewFile>
     if !listing.invalid.is_empty() { rest.strange.push(path.clone()) }
     let buf = std.bytes.Bytes.with_capacity(COPY_BYTES)
     for entry in listing.entries {
-        let below = if path.is_empty() { entry.name.clone() } else { "$path/${entry.name}" }
+        let below = if path.is_empty() { entry.name.clone() } else { "$path/${known.name_of(folder.at, path, entry.name, listing)}" }
         let at = "${folder.at}/${entry.name}"
         if path.is_empty() {
             if entry.kind is .Dir && is_one_of(below, STAGE_FOLDERS) {
