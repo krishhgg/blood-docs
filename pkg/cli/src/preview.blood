@@ -1,0 +1,122 @@
+namespace bdocs.cli
+
+priv struct PreviewArgs {
+    site: SiteArgs,
+    /// Without one, the first free port from [[FIRST_PORT]] on.
+    port: Option<u16>,
+}
+
+priv const FIRST_PORT: u16 = 4000u16
+priv const PORTS_TO_TRY: u16 = 10u16
+
+priv fn preview_args(args: [str]) -> PreviewArgs fails { PageError } {
+    let rest: Vec<str> = []
+    let port: Option<u16> = .None
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--port" {
+            if port.is_some() { fail PageError { message: "--port was given more than once" } }
+            let text = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+            let number = std.num.parse_u64(text) ?? 65_536u64
+            if number > 65_535u64 { fail PageError { message: "--port needs a number from 0 to 65535. With 0, the system picks a free one." } }
+            port = .Some(number.to_u16())
+            i += 1u64
+        } else if arg.starts_with("-") && arg != "--out" {
+            fail PageError { message: "unknown option '$arg'. A preview takes a project folder, --out and --port." }
+        } else {
+            rest.push(arg.clone())
+            if arg == "--out" && i + 1u64 < args.len() {
+                i += 1u64
+                rest.push(args[i].clone())
+            }
+        }
+        i += 1u64
+    }
+    PreviewArgs { site: site_args(rest.view_of())?, port }
+}
+
+/// The folder with the finished site and the address it was made for, with `/` at both ends.
+priv struct FinishedSite {
+    folder: Folder,
+    base: str,
+}
+
+priv fn find_site(args: SiteArgs) -> FinishedSite needs { std.sys.Fs } fails { BuildStopped } {
+    // The build has shown the warnings already.
+    let warnings: Vec<bdocs.core.Diagnostic> = []
+    let project = load_project(args, mut warnings)?
+    let list = std.path.join(project.out.path, LIST_NAME)
+    if (try std.sys.Fs.lstat(list)).is_err() {
+        fail stopped("BD_PREVIEW_NO_SITE", project.out.shown, "there is no finished site here. Make one with 'blood-docs build'.")
+    }
+    let path = bdocs.core.normalize_route_path(project.config.base_path)
+    FinishedSite { folder: project.out.clone(), base: if path == "/" { "/" } else { "$path/" } }
+}
+
+/// Only this machine can connect: 127.0.0.1 is where `http` listens unless told otherwise.
+priv fn listen(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    http.BoundServer.bind(http.ServerConfig {
+        port, max_conns: 128u64, drain_ms: 500u64,
+        // A whole request has to arrive within this time, however slowly its bytes come.
+        config: http.Config { max_body: 1024u64, idle_ms: 15_000u64, linger_ms: 500u64, linger_max_bytes: 65_536u64, ..http.Config {} },
+        ..http.ServerConfig {}
+    })?
+}
+
+priv fn listen_somewhere(wanted: Option<u16>) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net, std.sys.Stdio } fails { PageError } {
+    let first = wanted ?? FIRST_PORT
+    let last = if wanted.is_some() { first } else { first + PORTS_TO_TRY - 1u16 }
+    let port = first
+    loop {
+        match move try listen(port) {
+            .Ok(server) => {
+                if port != first { std.sys.Stdio.eprintln("Port $first is taken, so this is port $port.") }
+                return move server
+            },
+            .Err(err) => {
+                if port == last {
+                    let what = if first == last { "port $port" } else { "any port from $first to $last" }
+                    let why = if err.kind is .Denied { "the system does not allow it" } else { "another program has it" }
+                    fail PageError { message: "cannot use $what: $why. Choose another one with --port." }
+                }
+                port += 1u16
+            },
+        }
+    }
+}
+
+/// Serves until the process gets SIGINT, as from Ctrl-C, or SIGTERM.
+priv fn serve_site(site: FinishedSite, wanted: Option<u16>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { PageError, std.sys.IoError, http.RouteConflict } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    let (server, handle) = listen_somewhere(wanted)?
+    let port = handle.port()
+    handle.release()
+    let code = write_output("Serving ${plain(site.folder.shown)} at http://127.0.0.1:$port${site.base} (Ctrl-C stops it)\n")
+    provide { FolderFiles(site.folder.path), SiteServer(site.base), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        server.run_on_signals(signals)?
+    }
+    code
+}
+
+priv fn preview_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    let parsed = try { preview_args(args)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: ${err.message}\nUsage: blood-docs preview [DIR] [--out DIR] [--port N]")
+            return 2u8
+        },
+    }
+    let site = try { find_site(parsed.site)? } catch {
+        BuildStopped { problems, .. } => {
+            for diag in problems { std.sys.Stdio.eprintln(format_problem(diag)) }
+            return 1u8
+        },
+    }
+    try { serve_site(site, parsed.port)? } catch {
+        PageError { message } => { std.sys.Stdio.eprintln("error: $message"); 1u8 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error: the server stopped ($kind)"); 1u8 },
+        _err => { std.sys.Stdio.eprintln("error: the server could not start"); 1u8 },
+    }
+}
