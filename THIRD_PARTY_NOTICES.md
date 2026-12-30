@@ -46,10 +46,20 @@ THE SOFTWARE.
 ## Unicode Character Database
 
 - Project: <https://www.unicode.org/ucd/>
-- Version: 18, by way of Acorn
-- Our file: `pkg/js/src/unicode.blood`
 
-`ID_START` and `ID_EXTRA` list where the properties `ID_Start` and `ID_Continue` begin and end. The [terms of use](https://www.unicode.org/copyright.html) put the data files under the [Unicode License v3](https://www.unicode.org/license.txt).
+These files hold data that goes back to it:
+
+| File in `pkg` | Data | Version |
+| --- | --- | --- |
+| `js/src/unicode.blood` | `ID_START` and `ID_EXTRA`: where the properties `ID_Start` and `ID_Continue` begin and end | 18, by way of Acorn |
+| `site/src/path_key_tables.blood` | `DECOMPOSITIONS` and `COMBINING_CLASSES`, written by `site/tools/unicode_tables.py` | 16.0.0 |
+| `search/src/fold.blood` | `FOLD_LOW`, `FOLD_HIGH` and `LOWER_RUNS`: base letters and lowercase letters | Not recorded |
+| `search/src/text.blood` | Composition for Arabic, Korean and kana, and ranges of scripts and punctuation | Not recorded |
+| `search/src/query.blood` | Ranges of Hiragana and Hangul | Not recorded |
+| `compiler/src/jsx_transform.blood` | `jsx_decimal`: the zeros of decimal digits | 16 |
+| `compiler/src/jsx_transform.blood` | `jsx_name_char`: characters that names allow besides letters | Not recorded |
+
+The [terms of use](https://www.unicode.org/copyright.html) put the data files under the [Unicode License v3](https://www.unicode.org/license.txt).
 
 ```text
 UNICODE LICENSE V3
