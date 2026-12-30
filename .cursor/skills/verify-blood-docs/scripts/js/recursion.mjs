@@ -52,7 +52,7 @@ function countedPart(body) {
   if (!uses.length) return null;
   const enters = [...body.matchAll(/^ *enter\(mut p\)\?\n/gm)];
   const leaves = [...body.matchAll(/^ *p\.depth -= 1u64\n/gm)];
-  if (enters.length !== 1 || uses.length !== enters.length + leaves.length) return false;
+  if (enters.length !== 1 || uses.length !== enters.length + leaves.length || /\btry\s*\{/.test(body)) return false;
   const from = enters[0].index;
   const end = blockEnd(body, from);
   const early = [];
@@ -89,9 +89,13 @@ function check(sources) {
   const calls = new Map();
   let guarded = 0;
   for (const [name, body] of functions) {
-    const count = name === 'enter' ? null : countedPart(body);
+    // A guess goes back to the level at which the same function set out. `settle` gets that level from its caller.
+    const guess = { checkpoint: 'depth: p.depth,', rewind: 'p.depth = c.depth' }[name];
+    const count = name === 'enter' ? null : countedPart(guess ? body.replace(guess, '') : body);
+    const back = [...body.matchAll(/\b(?:rewind|settle)\b/g)].length;
+    if (back && name !== 'settle' && (!/\blet c = checkpoint\(p\)/.test(body) || body.match(/\b(?:rewind|settle)\(mut p, c\b/g)?.length !== back)) problems.push(`${name} goes back to another level`);
     if (count === false) problems.push(`${name} does not leave its level in the block that enters it`);
-    if (name !== 'parse' && /\bParser \{/.test(body)) problems.push(`${name} makes a parser, which counts from zero`);
+    if (name !== 'parse' && /\bParser\s*\{/.test(body)) problems.push(`${name} makes a parser, which counts from zero`);
     const open = new Set();
     for (const { 0: word, index } of body.matchAll(/\b[A-Za-z_]\w*\b/g)) {
       const before = body.slice(0, index);
@@ -156,6 +160,8 @@ const SAMPLES = [
   'fn b(mut p: P, flag: bool) {\n    if flag {\n        enter(mut p)?\n    }\n    b(mut p, flag)\n    p.depth -= 1u64\n}',
   'fn b(mut p: P) {\n    enter(mut p)?\n    if a {\n        p.depth -= 1u64\n        b(mut p)\n    }\n    p.depth -= 1u64\n}',
   'fn b(mut p: P) {\n    enter(mut p)?\n    if a {\n        p.depth -= 1u64\n        return b(mut p)\n    }\n    p.depth -= 1u64\n}',
+  'fn b(mut p: P) {\n    enter(mut p)?\n    b(mut Parser\n    { })\n    p.depth -= 1u64\n}',
+  'fn b(mut p: P) {\n    enter(mut p)?\n    try {\n        p.depth -= 1u64\n        fail E\n        return\n    } catch e { }\n    b(mut p)\n    p.depth -= 1u64\n}',
   'fn b(mut p: P) {\n    enter(mut p)?\n    if a {\n        p.depth -= 1u64\n        return\n    }\n    b(mut p)\n    p.depth -= 1u64\n}',
 ];
 for (const [i, sample] of SAMPLES.entries()) {

@@ -7,6 +7,10 @@ namespace bdocs.js
 /// punctuator is one character.
 priv fn advance_tag(mut p: Parser) fails { SyntaxError } {
     p.last_end = p.token.end
+    // JavaScript reads a comment in `<//* c */ a>`, but TypeScript closes a tag.
+    if p.typescript && p.token.kind == .Lt && byte_at(p.src, p.last_end) == '/' && byte_at(p.src, p.last_end + 1u64) == '/' {
+        fail syntax_error(p.last_end, "Unexpected `//`")
+    }
     let (start, newline) = skip_trivia(p.src, p.last_end, false)?
     let end = jsx_name_end(p.src, start)
     if end > start {
@@ -48,6 +52,13 @@ priv fn parse_jsx(mut p: Parser) -> u64 fails { SyntaxError } {
         let id = parse_jsx_name(mut p)?
         name = jsx_name_text(p, from, id)
         add(mut p, mut list, id)
+        // TypeScript does not split `<<` here.
+        if p.typescript && p.token.kind == .Lt && byte_at(p.src, p.token.end) != '<' {
+            add(mut p, mut list, parse_type_args(mut p)?)
+            // What follows is read again as part of the tag.
+            p.token.end = p.last_end
+            advance_tag(mut p)?
+        }
         add(mut p, mut list, parse_jsx_attributes(mut p)?)
         if p.token.kind == .Slash {
             advance_tag(mut p)?

@@ -39,6 +39,8 @@ priv enum Word {
     Implements, Interface, Let, Package, Private, Protected, Public, Static, Yield,
     // Contextual.
     Arguments, As, Async, Await, Constructor, Defer, Eval, From, Get, Meta, Of, Set, Target, Using,
+    // Contextual in TypeScript only.
+    Abstract, Asserts, Infer, Is, Keyof, Out, Override, Readonly, Satisfies, Type, Unique,
 }
 
 priv fn is_strict_reserved(w: Word) -> bool {
@@ -54,7 +56,9 @@ priv fn find_word(text: [u8]) -> Word {
     match text[0u64] {
         'a' => {
             if text == b"as" { .As } else if text == b"async" { .Async }
-            else if text == b"await" { .Await } else if text == b"arguments" { .Arguments } else { .None }
+            else if text == b"await" { .Await } else if text == b"arguments" { .Arguments }
+            else if text == b"abstract" { .Abstract }
+            else if text == b"asserts" { .Asserts } else { .None }
         },
         'b' => if text == b"break" { .Break } else { .None },
         'c' => {
@@ -83,27 +87,34 @@ priv fn find_word(text: [u8]) -> Word {
             if text == b"if" { .If } else if text == b"in" { .In }
             else if text == b"import" { .Import } else if text == b"instanceof" { .Instanceof }
             else if text == b"interface" { .Interface }
-            else if text == b"implements" { .Implements } else { .None }
+            else if text == b"implements" { .Implements }
+            else if text == b"is" { .Is } else if text == b"infer" { .Infer } else { .None }
         },
+        'k' => if text == b"keyof" { .Keyof } else { .None },
         'l' => if text == b"let" { .Let } else { .None },
         'm' => if text == b"meta" { .Meta } else { .None },
         'n' => if text == b"new" { .New } else if text == b"null" { .Null } else { .None },
-        'o' => if text == b"of" { .Of } else { .None },
+        'o' => {
+            if text == b"of" { .Of } else if text == b"out" { .Out }
+            else if text == b"override" { .Override } else { .None }
+        },
         'p' => {
             if text == b"public" { .Public } else if text == b"private" { .Private }
             else if text == b"protected" { .Protected } else if text == b"package" { .Package } else { .None }
         },
-        'r' => if text == b"return" { .Return } else { .None },
+        'r' => if text == b"return" { .Return } else if text == b"readonly" { .Readonly } else { .None },
         's' => {
             if text == b"static" { .Static } else if text == b"super" { .Super }
-            else if text == b"switch" { .Switch } else if text == b"set" { .Set } else { .None }
+            else if text == b"switch" { .Switch } else if text == b"set" { .Set }
+            else if text == b"satisfies" { .Satisfies } else { .None }
         },
         't' => {
             if text == b"this" { .This } else if text == b"true" { .True }
             else if text == b"typeof" { .Typeof } else if text == b"throw" { .Throw }
-            else if text == b"try" { .Try } else if text == b"target" { .Target } else { .None }
+            else if text == b"try" { .Try } else if text == b"target" { .Target }
+            else if text == b"type" { .Type } else { .None }
         },
-        'u' => if text == b"using" { .Using } else { .None },
+        'u' => if text == b"using" { .Using } else if text == b"unique" { .Unique } else { .None },
         'v' => if text == b"var" { .Var } else if text == b"void" { .Void } else { .None },
         'w' => if text == b"while" { .While } else if text == b"with" { .With } else { .None },
         'y' => if text == b"yield" { .Yield } else { .None },

@@ -1,0 +1,53 @@
+namespace bdocs.js
+
+// TypeScript declarations, which only describe types and carry `FLAG_TYPE_ONLY`.
+
+/// Reads a declaration that JavaScript does not have, or returns 0 when none begins here.
+priv fn parse_type_declaration(mut p: Parser, position: Position) -> u64 fails { SyntaxError } {
+    let t = p.token
+    if t.escaped || !(t.word is .Interface | .Type) { return 0u64 }
+    let next = peek(p)?
+    if next.kind != .Ident || next.newline { return 0u64 }
+    if position != .List { fail syntax_error(t.start, "A declaration needs a block here") }
+    if t.word == .Interface { parse_interface(mut p)? } else { parse_type_alias(mut p)? }
+}
+
+/// `extends A, B<T>`, from its first word.
+priv fn parse_heritage(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    loop {
+        let at = p.token.start
+        let parts = Children {}
+        if p.token.kind != .Ident { fail expected(p, "a type name") }
+        add(mut p, mut parts, parse_entity_name(mut p)?)
+        add_type_args(mut p, mut parts)?
+        add(mut p, mut list, finish(mut p, .TypeRef, at, parts, 0u16))
+        if !eat(mut p, .Comma)? { break }
+    }
+    finish(mut p, .Heritage, start, list, 0u16)
+}
+
+priv fn parse_interface(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, parse_type_name(mut p)?)
+    add_type_params(mut p, mut list)?
+    if at_word(p, .Extends) { add(mut p, mut list, parse_heritage(mut p)?) }
+    add(mut p, mut list, parse_object_type(mut p)?)
+    finish(mut p, .Interface, start, list, FLAG_TYPE_ONLY)
+}
+
+priv fn parse_type_alias(mut p: Parser) -> u64 fails { SyntaxError } {
+    let start = p.token.start
+    advance(mut p)?
+    let list = Children {}
+    add(mut p, mut list, parse_type_name(mut p)?)
+    add_type_params(mut p, mut list)?
+    expect(mut p, .Eq, "=")?
+    add(mut p, mut list, parse_type(mut p)?)
+    let flags = end_statement(mut p)?
+    finish(mut p, .TypeAlias, start, list, flags | FLAG_TYPE_ONLY)
+}

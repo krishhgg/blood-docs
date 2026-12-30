@@ -15,6 +15,11 @@ pub struct ParseOptions {
     /// Modules are strict and allow import, export and top-level await.
     pub module: bool = true,
     pub jsx: bool = false,
+    /// Allows TypeScript syntax that can be erased. The rest is refused.
+    pub typescript: bool = false,
+    /// Off, the parser makes every guess again. That is slow, and only tests need it: the result has
+    /// to be the same.
+    pub remember_guesses: bool = true,
     pub limits: ParseLimits = ParseLimits {},
 }
 
@@ -28,7 +33,7 @@ pub struct ParseResult {
 priv const NO_POS: u64 = 18_446_744_073_709_551_615u64
 
 /// Grammar parameters and early-error state that a function or class changes for its own code.
-@derive(Copy)
+@derive(Copy, Eq, Hash)
 priv struct Context {
     priv strict: bool = false,
     priv in_function: bool = false,
@@ -60,9 +65,29 @@ priv struct Pending {
     priv await_name_at: u64 = NO_POS,
 }
 
+/// Whether an arrow function may begin here, and if it does so without a sure sign, have a return type. TypeScript
+/// passes the same flag down, as `allowReturnTypeInArrowFunction`, see THIRD_PARTY_NOTICES.md.
+///
+/// In `a ? (b) : c => d` TypeScript also tries `(b): c => d`, and keeps that if another `:` follows.
+@derive(Copy, Eq, Hash)
+priv enum Returns {
+    /// Only the start of an assignment expression can be an arrow function.
+    NoArrow,
+    Allowed,
+    /// In the first branch of a condition, whose `:` comes next.
+    Refused,
+    /// In the second branch, up to the `=>` at this offset, where TypeScript's return type would end.
+    Before(u64),
+    /// After that `=>`.
+    Unsure,
+}
+
 priv struct Label {
     priv name: str,
     priv is_loop: bool,
+    priv start: u64 = NO_POS,
+    /// Where the statement after the colon begins.
+    priv body: u64 = NO_POS,
 }
 
 priv struct NameEntry {
@@ -84,16 +109,21 @@ priv struct Parser {
     priv nodes: Vec<Node>,
     priv module: bool,
     priv jsx: bool,
+    priv typescript: bool,
     priv max_depth: u64,
     priv depth: u64 = 0u64,
     priv ctx: Context = Context {},
     priv pending: Pending = Pending {},
-    /// An arrow function can only begin here, at the start of an assignment expression.
-    priv arrow_at: u64 = NO_POS,
     priv labels: Vec<Label> = [],
-    /// Labels from `label_run_from` on all belong to the statement at `label_run_end`.
-    priv label_run_from: u64 = 0u64,
-    priv label_run_end: u64 = NO_POS,
+    /// Inside `extends` of a conditional type, a further `extends` belongs to the outer one.
+    priv no_conditional: bool = false,
+    /// How far failed guesses have gone back in total.
+    priv rewound: u64 = 0u64,
+    /// Results of guesses that need not be made again.
+    priv guessed: Map<GuessKey, u64>,
+    priv remembers: bool,
+    /// What `find_unclosed` knows about a `<`.
+    priv angles: Map<u64, Angle>,
     priv class_depth: u64 = 0u64,
     priv private_names: Vec<PrivateName> = [],
 }
@@ -163,12 +193,14 @@ priv fn end_statement(mut p: Parser) -> u16 fails { SyntaxError } {
     FLAG_NO_SEMICOLON
 }
 
+const TOO_DEEP: str = "Code is nested too deeply"
+
 /// Counts one level of nesting. Every cycle of calls passes through here, which is what bounds the
 /// native stack.
 priv fn enter(mut p: Parser) fails { SyntaxError } {
     p.depth += 1u64
     if p.depth > p.max_depth {
-        fail SyntaxError { at: p.token.start, message: "Code is nested too deeply", code: "BD_JS_LIMIT" }
+        fail SyntaxError { at: p.token.start, message: TOO_DEEP, code: "BD_JS_LIMIT" }
     }
 }
 
@@ -297,7 +329,7 @@ priv fn collect_names(p: Parser, pattern: u64, mut names: Vec<NameEntry>) {
         let child = first_child(p, id)
         match p.nodes[id].kind {
             .Ident => names.push(NameEntry { name: decode_name(node_text(p, id)), at: node_start(p, id) }),
-            .AssignPattern | .Rest => todo.push((child, false)),
+            .AssignPattern | .Rest | .Typed => todo.push((child, false)),
             .Property => todo.push((if next_sibling(p, child) == 0u64 { child } else { next_sibling(p, child) }, false)),
             .ArrayPattern | .ObjectPattern | .Params => if child != 0u64 { todo.push((child, true)) },
             _ => {},
@@ -333,9 +365,16 @@ priv fn to_diagnostic(path: str, src: [u8], error: SyntaxError) -> bdocs.core.Di
 /// Bindings and regular expression patterns are not checked, so a program that declares a name
 /// twice or writes `/(/` still produces a tree. Decorators and `import.source` are refused.
 ///
-/// Nested code uses the native stack. At the default `max_depth` that takes at most about 1.5 MiB in
-/// a release build and 2.5 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
+/// Nested code uses the native stack. At the default `max_depth` that takes at most about 2.5 MiB in
+/// a release build and 4 MiB in a debug build. Blood gives the main thread and its workers 8 MiB.
 /// Lower the limit before parsing on a smaller stack.
+///
+/// Some TypeScript can be read in two ways, such as `a < b, c > (d)`. The parser tries one and goes
+/// back if it fails. All of that together may cover 16 times the input plus 1 MiB. Code past that
+/// gives `BD_JS_LIMIT`. Failed guesses are remembered, so flat code of any length stays far below
+/// that. It takes dozens of such places inside each other around much other code. More than 512
+/// comparisons in one list, `a < b, a < b`, look nested too. They are told apart unless something
+/// among them is or could be JSX or a regular expression, which gives `BD_JS_LIMIT` as well.
 pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
     let b: [u8] = src
     // Node IDs have 32 bits, and no byte leads to more than four nodes.
@@ -348,7 +387,11 @@ pub fn parse(path: str, src: str, options: ParseOptions) -> ParseResult {
         nodes: [Node { kind: .Absent, start: 0u32, end: 0u32 }],
         module: options.module,
         jsx: options.jsx,
+        typescript: options.typescript,
         max_depth: options.limits.max_depth,
+        guessed: Map.new(),
+        angles: Map.new(),
+        remembers: options.remember_guesses,
     }
     match try parse_program(mut p) {
         .Ok(root) => ParseResult { tree: Tree { nodes: move p.nodes, root } },

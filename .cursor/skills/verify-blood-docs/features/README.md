@@ -46,5 +46,5 @@ When a PR adds, changes, or removes a user-facing feature, update this index and
 - [Syntax Highlighting](syntax-highlighting.md) — build-time token classes, titles, highlighted lines and line numbers, exact code text and zero JavaScript.
 - [Site Builder](site.md) — page routes, prefixes, drafts, hidden pages, output collisions, sidebars, breadcrumbs, outlines, link checking, finished pages that work without JavaScript, and a checked 10,000-page benchmark.
 - [Dependency Graph](dependency-graph.md) — which pages to compile, render, reuse and delete after a change, broken links, import cycles, output collisions, saved state and a 10,000-page planning benchmark.
-- [JavaScript Parser](javascript-parser.md) — syntax trees with exact ranges for JavaScript and JSX, located errors, limits, and comparisons with Acorn, TypeScript and Test262.
+- [JavaScript Parser](javascript-parser.md) — syntax trees with exact ranges for JavaScript, JSX and TypeScript types, located errors, limits, and comparisons with Acorn, TypeScript and Test262.
 - [Full-Text Search](search.md) — ranked sections for exact, partial, misspelled and scoped queries, saved files, and build, update, query and download measurements.

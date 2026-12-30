@@ -105,7 +105,7 @@ pub enum NodeKind {
     /// expression+
     Sequence,
 
-    /// name, JsxAttributes, JsxChildren|Absent, closing name?. `<a/>` has no children node.
+    /// name, TypeArgs?, JsxAttributes, JsxChildren|Absent, closing name?. `<a/>` has no children node.
     JsxElement,
     /// JsxChildren
     JsxFragment,
@@ -132,6 +132,83 @@ pub enum NodeKind {
     AssignPattern,
     /// target
     Rest,
+
+    // TypeScript. Existing kinds also gain optional children, which stand where the syntax does:
+    // TypeParams and a return TypeAnnotation in functions.
+
+    /// A word such as `readonly` or `declare`, or a `?` or `!` after a name. Its text says which.
+    Modifier,
+    /// binding, Modifier?, TypeAnnotation?. Wraps a parameter or declared name.
+    Typed,
+    /// type or TypePredicate. The range starts at the colon.
+    TypeAnnotation,
+    /// TypeParam+
+    TypeParams,
+    /// Modifier*, Ident, constraint|Absent, default|Absent
+    TypeParam,
+    /// type+
+    TypeArgs,
+    /// expression, type
+    As, Satisfies,
+    /// type, expression. `<T>value`
+    TypeAssertion,
+    /// expression. `value!`
+    NonNull,
+    /// expression, TypeArgs. `f<T>`, also as the callee of a Call, New or TaggedTemplate. A call
+    /// written `f?.<T>()` has the TypeArgs as its own second child.
+    Instantiation,
+    /// Ident or QualifiedName, TypeArgs?. `as const` has the Ident `const`.
+    TypeRef,
+    /// left, name
+    QualifiedName,
+    /// name or ImportType, TypeArgs?
+    TypeQuery,
+    /// String, Object?, name?, TypeArgs?
+    ImportType,
+    /// element, and an index for `IndexedType`
+    ArrayType, IndexedType,
+    /// type, TupleMember, OptionalType or RestType
+    TupleType,
+    /// Ident, Modifier?, type
+    TupleMember,
+    /// type, Modifier
+    OptionalType,
+    /// type or TupleMember
+    RestType,
+    /// type+
+    UnionType, IntersectionType,
+    /// Modifier?, TypeParams?, Params, type or TypePredicate
+    FunctionType, ConstructorType,
+    /// PropertySignature, MethodSignature, CallSignature, ConstructSignature or IndexSignature
+    ObjectType,
+    /// Modifier*, key, Modifier?, TypeAnnotation?
+    PropertySignature,
+    /// Modifier*, key, Modifier?, TypeParams?, Params, TypeAnnotation?
+    MethodSignature,
+    /// TypeParams?, Params, TypeAnnotation?
+    CallSignature, ConstructSignature,
+    /// Modifier*, Typed, TypeAnnotation
+    IndexSignature,
+    /// Modifier?, Ident, type, name type|Absent, Modifier?, TypeAnnotation?
+    MappedType,
+    /// checked, extended, true type, false type
+    ConditionalType,
+    /// Ident, constraint|Absent
+    InferType,
+    /// Modifier, type
+    TypeOperator,
+    /// type
+    ParenType,
+    /// Modifier?, Ident or This, type|Absent
+    TypePredicate,
+    /// TemplateChunk, (type, TemplateChunk)*
+    TemplateType,
+    /// TypeRef+. `extends` of an interface.
+    Heritage,
+    /// Ident, TypeParams?, Heritage?, ObjectType
+    Interface,
+    /// Ident, TypeParams?, type
+    TypeAlias,
 }
 
 /// Bits in `Node.flags`.
@@ -156,6 +233,9 @@ pub const FLAG_NO_SEMICOLON: u16 = 2048u16
 pub const FLAG_TRAILING_COMMA: u16 = 4096u16
 /// `import defer * as ns` or `import.defer(source)`.
 pub const FLAG_DEFER: u16 = 8192u16
+/// The node has no meaning at run time. Erasing it whole leaves JavaScript: type declarations and
+/// `this` parameters.
+pub const FLAG_TYPE_ONLY: u16 = 16384u16
 
 /// One entry in `Tree.nodes`. `start` and `end` are UTF-8 byte offsets, end exclusive.
 @derive(Copy, Eq, Show)

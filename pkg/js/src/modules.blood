@@ -135,7 +135,7 @@ priv fn parse_export_default(mut p: Parser, start: u64) -> u64 fails { SyntaxErr
         if is_async { advance(mut p)? }
         advance(mut p)?
         let generator = eat(mut p, .Star)?
-        let name = if p.token.kind == .LParen { absent(mut p) } else { parse_name(mut p)? }
+        let name = if p.token.kind == .LParen || p.typescript && p.token.kind == .Lt { absent(mut p) } else { parse_name(mut p)? }
         add(mut p, mut list, parse_function(mut p, at, name, method_flags(is_async, generator), false)?)
     } else if at_word(p, .Class) {
         add(mut p, mut list, parse_class(mut p, true, true)?)

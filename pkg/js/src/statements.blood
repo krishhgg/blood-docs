@@ -61,6 +61,10 @@ priv fn parse_statement(mut p: Parser, position: Position, top: bool) -> u64 fai
 priv fn parse_statement_inner(mut p: Parser, position: Position, top: bool) -> u64 fails { SyntaxError } {
     let t = p.token
     let start = t.start
+    if p.typescript {
+        let id = parse_type_declaration(mut p, position)?
+        if id != 0u64 { return id }
+    }
     if t.kind == .LBrace { return parse_block(mut p)? }
     if t.kind == .Semicolon { return leaf(mut p, .EmptyStatement)? }
     if t.kind == .Keyword {
@@ -162,8 +166,11 @@ priv fn parse_declarators(mut p: Parser, in_for: bool) -> u64 fails { SyntaxErro
         if using != .None && p.token.kind is .LBrace | .LBracket { fail expected(p, "a name") }
         let parts = Children {}
         let target = parse_binding(mut p, op != .Var)?
-        add(mut p, mut parts, target)
-        if eat(mut p, .Eq)? {
+        let typed = parse_typed(mut p, target, if in_for { .None } else { .Bang })?
+        add(mut p, mut parts, typed)
+        if p.token.kind == .Eq {
+            if is_definite(p, typed) { fail expected(p, "no initializer after `!`") }
+            advance(mut p)?
             add(mut p, mut parts, parse_assign(mut p)?)
         } else {
             let looped = in_for && (p.token.kind == .In || at_word(p, .Of))
@@ -176,6 +183,11 @@ priv fn parse_declarators(mut p: Parser, in_for: bool) -> u64 fails { SyntaxErro
         if !eat(mut p, .Comma)? { break }
     }
     finish_op(mut p, .VariableDeclaration, op, start, list, 0u16)
+}
+
+/// True for `x!: T`, which promises an assignment later on.
+priv fn is_definite(p: Parser, typed: u64) -> bool {
+    p.nodes[typed].kind == .Typed && byte_at(p.src, node_start(p, next_sibling(p, first_child(p, typed)))) == '!'
 }
 
 priv fn parse_variables(mut p: Parser, position: Position) -> u64 fails { SyntaxError } {
@@ -259,7 +271,7 @@ priv fn parse_for(mut p: Parser) -> u64 fails { SyntaxError } {
         let before = p.pending.object_error
         p.pending.object_error = NO_POS
         p.ctx.no_in = true
-        let head = if declares { parse_declarators(mut p, true)? } else if is_await { parse_postfix(mut p)? } else { parse_for_expression(mut p)? }
+        let head = if declares { parse_declarators(mut p, true)? } else if is_await { parse_postfix(mut p, .NoArrow)? } else { parse_for_expression(mut p)? }
         p.ctx.no_in = false
         add(mut p, mut list, head)
         let is_of = at_word(p, .Of)
@@ -374,13 +386,12 @@ priv fn parse_labeled(mut p: Parser, position: Position) -> u64 fails { SyntaxEr
         if p.labels[i].name == name { fail syntax_error(start, "This label is already in use") }
     }
     // Several labels can stand before one loop, and `continue` accepts each of them.
-    if p.label_run_end != start { p.label_run_from = p.labels.len() }
-    p.label_run_end = p.token.start
-    if at_word(p, .For) || at_word(p, .While) || at_word(p, .Do) {
-        for i in p.label_run_from..p.labels.len() { p.labels[i].is_loop = true }
-        p.labels.push(Label { name, is_loop: true })
-    } else {
-        p.labels.push(Label { name, is_loop: false })
+    let is_loop = at_word(p, .For) || at_word(p, .While) || at_word(p, .Do)
+    p.labels.push(Label { name, is_loop, start, body: p.token.start })
+    let i = p.labels.len() - 1u64
+    while is_loop && i > 0u64 && p.labels[i - 1u64].body == p.labels[i].start {
+        i -= 1u64
+        p.labels[i].is_loop = true
     }
     add(mut p, mut list, parse_statement(mut p, if position is .List | .Label { .Label } else { .Other }, false)?)
     p.labels.truncate(p.labels.len() - 1u64)
@@ -430,7 +441,7 @@ priv fn parse_try(mut p: Parser) -> u64 fails { SyntaxError } {
     if caught {
         let parts = Children {}
         if eat(mut p, .LParen)? {
-            add(mut p, mut parts, parse_binding(mut p, false)?)
+            add(mut p, mut parts, parse_typed(mut p, parse_binding(mut p, false)?, .None)?)
             expect(mut p, .RParen, ")")?
         } else {
             add(mut p, mut parts, absent(mut p))

@@ -77,7 +77,7 @@ Open `dist/quickstart.html` directly. This guide works offline and walks through
 - `pkg/compiler` compiles Markdown and extracts headings, links and dependencies.
 - `pkg/site` plans routes, navigation and links, and renders the pages of a site.
 - `pkg/graph` works out what a change affects.
-- `pkg/js` parses JavaScript and JSX into a syntax tree with exact source ranges.
+- `pkg/js` parses JavaScript, JSX and TypeScript types into a syntax tree with exact source ranges.
 - `pkg/cli` provides the `blood-docs` command.
 
 ## License
