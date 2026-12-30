@@ -1,7 +1,9 @@
 """Require the model check of pkg/graph to catch each broken variant, then to pass."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import shutil
 import subprocess
@@ -12,7 +14,12 @@ import time
 SKILL = Path(__file__).resolve().parents[1]
 STAGER = SKILL.parent / "verify-blood-docs/scripts/verify-blood-docs.sh"
 BLOOD = os.environ.get("BLOOD_BIN", "blood")
+GRAPH = "pkg/graph/src/graph.blood"
+PASSED = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+FAILED = "listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0"
 PROVED = "PROVED 33583 states 8037760 edges"
+# Exploring a model takes one core and up to 0.8 GB, so variants run side by side, each in its own copy.
+COPIES = min(4, os.cpu_count() or 1)
 TEST = "bdocs.graph.formal: every build of the small site equals a clean build"
 
 CACHEABLE = "is_cacheable: facts.is_cacheable && !facts.has_errors,"
@@ -82,15 +89,24 @@ VARIANTS = [
 
 def check(work):
     """Return the model's one-line result."""
+    # One job each, or the copies would compile with all cores at the same time.
+    env = {**os.environ, "BLOOD_JOBS": "1", "BLOOD_THREADS": "1"}
     run = subprocess.run([BLOOD, "test", "pkg/graph", "-k", "formal:", "--release", f"--timeout={TEST}=600"],
-                         cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if run.returncode == 0 and "executed=1 passed=1" in run.stdout:
+                         cwd=work, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return read_result(run.returncode, run.stdout)
+
+
+def read_result(code, output):
+    """Accept only a run of exactly one test, with none refused or skipped, that passed or found a problem."""
+    # Blood writes `ok` before the counts of a run without a failure.
+    counts = re.findall(r"^(?:ok )?listed=.*$", output, re.MULTILINE)
+    found = re.findall(r"^(?:PROVED|VIOLATED) .*$", output, re.MULTILINE)
+    if code == 0 and counts == [PASSED]:
         return PROVED
-    found = re.search(r"^(PROVED|VIOLATED) .*$", run.stdout, re.MULTILINE)
-    if run.returncode != 1 or not found:
-        raise SystemExit(f"Model did not run ({run.returncode})\n{run.stdout}")
-    if found[1] == "PROVED":
-        return found[0]
+    if code != 1 or counts != [FAILED] or len(found) != 1:
+        raise SystemExit(f"Model did not run ({code})\n{output}")
+    if found[0].startswith("PROVED"):
+        return f"another bound: {found[0]}"
     return "VIOLATED " + shorten(found[0])
 
 
@@ -101,7 +117,9 @@ STEP = re.compile(r"Action\.(Build|Interrupt) \{ 0: World \{ a: PageA\.(\w+), s:
 
 def shorten(result):
     """Write each step as what changed since the last one, such as `SetT(Missing), Build`."""
-    problem, trace = result.removeprefix("VIOLATED ").split(" AFTER ")
+    problem, trace = result[len("VIOLATED "):].split(" AFTER ")
+    if trace != f"[{', '.join(step[0] for step in STEP.finditer(trace))}]":
+        raise SystemExit(f"Steps are not understood: {trace}")
     before = ("Text", "Good", "Good", "Plain")
     steps = []
     for step in STEP.finditer(trace):
@@ -117,35 +135,86 @@ def shorten(result):
 def require(label, result, expected):
     if result != expected:
         raise SystemExit(f"{label}: expected {expected}\ngot {result}")
-    print(f"{label}: {result}", flush=True)
+    return f"{label}: {result}"
+
+
+def check_reader():
+    """Try `read_result` with made-up outputs. A run that proves nothing must not count as caught or passed."""
+    step = "Action.Build { 0: World { a: PageA.Shown, s: FileS.Good, t: FileT.Good, settings: Settings.Plain } }"
+    violated = f"VIOLATED digest AFTER [{step}]"
+    require("reader", read_result(0, PASSED), PROVED)
+    require("reader", read_result(1, f"{violated}\n{FAILED}"), "VIOLATED digest after SetA(Shown), Build")
+    for code, output in [
+        (0, PASSED.replace("refused=0", "refused=1")),
+        (0, PASSED.replace("skipped=0", "skipped=1")),
+        (0, ""),
+        (1, f"{violated}\n{PASSED}"),
+        (1, f"{violated}\n{FAILED.replace('refused=0', 'refused=1')}"),
+        (1, f"{violated}\n{FAILED.replace('failed=1', 'failed=2')}"),
+        (1, f"{violated}\n{violated}\n{FAILED}"),
+        (1, violated),
+        (1, FAILED),
+        (2, f"{violated}\n{FAILED}"),
+        (1, f"{violated.replace('PageA.Shown', 'PageA.Shown, b: PageB.Text')}\n{FAILED}"),
+        (1, f"VIOLATED digest AFTER [{step}, Action.Undo]\n{FAILED}"),
+    ]:
+        try:
+            result = read_result(code, output)
+        except SystemExit:
+            continue
+        raise SystemExit(f"This output must not count ({code}): {result}\n{output}")
+    if read_result(1, f"{PROVED}\n{FAILED}") == PROVED:
+        raise SystemExit("A failed test must not count as proved")
+
+
+def break_source(original, name, edits):
+    broken = original
+    for before, after in edits:
+        if original.count(before) != 1:
+            raise SystemExit(f"Expected one place to {name}: {before}")
+        broken = broken.replace(before, after)
+    return broken
 
 
 def main():
     start = time.monotonic()
+    check_reader()
     version = subprocess.check_output([BLOOD, "--version"], text=True).strip()
     if version.split()[:2] != ["blood", "0.0.23"]:
         raise SystemExit(f"Expected Blood 0.0.23, got {version}")
     with tempfile.TemporaryDirectory(prefix="bdocs-graph-") as scratch:
-        work = Path(scratch)
-        subprocess.run(["bash", STAGER, "stage", work], check=True)
+        first = Path(scratch) / "0"
+        first.mkdir()
+        subprocess.run(["bash", STAGER, "stage", first], check=True)
         # The staged bench package needs an entry point before the workspace can load.
-        (work / "pkg/bench/src/main.blood").write_text("namespace bdocs.bench\n\npub fn main() -> u8 { 0u8 }\n")
-        source = work / "pkg/graph/src/graph.blood"
+        (first / "pkg/bench/src/main.blood").write_text("namespace bdocs.bench\n\npub fn main() -> u8 { 0u8 }\n")
+        source = first / GRAPH
         for tests in source.parent.glob("*_tests.blood"):
             tests.unlink()
         shutil.copyfile(SKILL / "fixtures/graph_model.blood", source.parent / "model_tests.blood")
         original = source.read_text()
-        for name, edits, expected in VARIANTS:
-            broken = original
-            for before, after in edits:
-                if original.count(before) != 1:
-                    raise SystemExit(f"Expected one place to {name}: {before}")
-                broken = broken.replace(before, after)
-            source.write_text(broken)
-            require(f"caught '{name}'", check(work), f"VIOLATED {expected}")
-        # Last, so this also shows that the variants left nothing behind.
+
+        free = Queue()
+        free.put(first)
+        for number in range(1, COPIES):
+            free.put(shutil.copytree(first, Path(scratch) / str(number)))
+
+        def catch(variant):
+            name, edits, expected = variant
+            work = free.get()
+            try:
+                (work / GRAPH).write_text(break_source(original, name, edits))
+                return require(f"caught '{name}'", check(work), f"VIOLATED {expected}")
+            finally:
+                free.put(work)
+
+        # Results come in the order of the list. After a failure, variants that have not started are dropped.
+        with ThreadPoolExecutor(COPIES) as pool:
+            for line in pool.map(catch, VARIANTS):
+                print(line, flush=True)
+        # Last, in a copy that variants used, so this also shows that they left nothing behind.
         source.write_text(original)
-        require("clean", check(work), PROVED)
+        print(require("clean", check(first), PROVED), flush=True)
     print(f"Caught {len(VARIANTS)} variants in {time.monotonic() - start:.1f}s")
 
 
