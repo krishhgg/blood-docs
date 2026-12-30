@@ -20,12 +20,16 @@ pub enum NextUpdate {
 ///
 /// - After every change, an update starts that looks at the files after it.
 /// - There are never two at once.
-/// - It starts at most `limit` after the first change that no update has seen, or as soon as the running
-///   update ends if that is later. This needs a caller that ticks no later than it was told. After a late
-///   tick it starts at once.
+/// - One starts only for a change that no update has seen.
+/// - It starts at the first moment allowed: `quiet` after the last change or `limit` after the first one that
+///   no update has seen, whichever comes first, or as soon as the running update ends if that is later.
+///
+/// This needs time that goes on, a caller that ticks when it was told, and updates that end some time. After a
+/// late tick an update starts at once.
 ///
 /// Times are from a clock that never goes back. When it jumps ahead, as after the machine slept, that is a
-/// late tick: one update, however long it was.
+/// late tick: one update, however long it was. At the very end of the clock, after some 580 years, a change
+/// starts an update without the quiet time.
 pub struct UpdateTimer {
     priv quiet: u64 = QUIET_NS,
     priv limit: u64 = LIMIT_NS,
