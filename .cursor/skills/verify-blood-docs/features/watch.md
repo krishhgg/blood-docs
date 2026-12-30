@@ -9,6 +9,8 @@ While a site is served during writing, each saved change starts an update of the
 - New nested folders and links to folders inside the content count too.
 - A change that the system does not report is found by looking at all files. Beside a watcher that takes at most 1% of a core, so it can take over a second.
 - Where the content cannot be watched, one line on stderr says so, and looking at all files is the only way. It takes at most 5% of a core. Every 10 seconds it tries again to watch.
+- When a watcher stops working, looking at all files takes over at once.
+- An update that traps ends the program with a message and exit code 101. It never stays open without updating.
 - Nothing starts an update by itself, also not a cache written inside the content folder.
 - On SIGINT and SIGTERM the running update ends first, then the process ends.
 
@@ -23,7 +25,7 @@ While a site is served during writing, each saved change starts an update of the
 python3 .cursor/skills/verify-blood-docs/scripts/check-watch.py /tmp/watch-driver
 ```
 
-All cases run one after another, since together they would disturb the times. To run some of them, add their names: `saves`, `many`, `folders`, `nested`, `storms`, `without`, `unheard`, `config`, `rest`, `alone`, `ends`. `WATCH_DIR` names the folder for the test sites. Each line that starts with `ok` gives the time from the last change to the start of the update that saw it. The last line must be `PASS`.
+All cases run one after another, since together they would disturb the times. To run some of them, add their names: `saves`, `many`, `folders`, `nested`, `storms`, `without`, `lost`, `retries`, `traps`, `unheard`, `config`, `rest`, `alone`, `ends`. `WATCH_DIR` names the folder for the test sites. Each line that starts with `ok` gives the time from the last change to the start of the update that saw it. The last line must be `PASS`.
 
 ## Gotchas
 

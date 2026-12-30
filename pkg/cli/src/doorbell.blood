@@ -106,6 +106,7 @@ priv fn Doorbell.connect(mut bell: Doorbell) needs { std.sys.Fs, std.sys.Clock, 
     let .Some(folder) = bell.folder else { return }
     bell.use_watcher(watcher_of(folder.path))
     bell.retry_at = std.sys.Clock.now() + RETRY_NS
+    if bell.watcher.is_none() { bell.look_at = 0u64 }
     if bell.watcher.is_none() && !bell.has_told {
         bell.has_told = true
         std.sys.Stdio.eprintln("Cannot watch ${plain(bell.content)}, so changes are found by looking at all files. They may take longer to show.")
@@ -174,6 +175,8 @@ priv fn Doorbell.hears(mut bell: Doorbell, wait_ns: u64) -> bool needs { std.sys
             // A dead watcher and a new folder that cannot be watched would both stay silent.
             if heard.is_err() || watcher.watch_errors() > 0u64 {
                 watch.Watch.close(move watcher)
+                // The next look was planned for the longer wait beside a watcher.
+                bell.look_at = 0u64
                 return true
             }
             bell.use_watcher(.Some(move watcher))

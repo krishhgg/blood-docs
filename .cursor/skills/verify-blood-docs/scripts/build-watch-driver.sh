@@ -22,6 +22,9 @@ printf 'namespace bdocs.bench\n\npub fn main() -> u8 { 0u8 }\n' > "${stage}/pkg/
 # The driver's `main` takes the place of the last function in main.blood.
 sed -i.bak '/^pub fn main() -> u8 {$/,$d' "${stage}/pkg/cli/src/main.blood"
 rm -- "${stage}/pkg/cli/src/main.blood.bak"
+# The driver connects many times in a row, which nothing else may do from outside.
+sed -i.bak 's/^priv fn Doorbell.connect(/pub fn Doorbell.connect(/' "${stage}/pkg/cli/src/doorbell.blood"
+rm -- "${stage}/pkg/cli/src/doorbell.blood.bak"
 cp "${skill}/fixtures/watch_driver.blood" "${stage}/pkg/cli/src/"
 (cd -- "${stage}" && "${BLOOD_BIN:-blood}" build bdocs.cli.main -o ./watch-driver --release)
 mv -f -- "${stage}/watch-driver" "${output}"

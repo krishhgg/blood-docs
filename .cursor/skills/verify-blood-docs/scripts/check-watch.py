@@ -275,6 +275,58 @@ def without(root):
         loop.expect("p2", now(), "after it can be read, it is seen", wait=2)
 
 
+def lost(root):
+    """The watcher stops working. The long wait between two looks beside a watcher must not stay."""
+    # With so many folders one look takes long, so the next one beside a watcher is seconds away.
+    with Loop(root, files=10000, per=1) as loop:
+        os.mkdir(loop.content + "/closed", 0)
+        loop.settle(2)
+        for i in range(3):
+            write(loop.content + "/probe.md", f"l{i}")
+            loop.expect(f"l{i}", now(), "an edit after the watcher was lost, 10,000 folders", wait=2)
+            loop.settle()
+        os.chmod(loop.content + "/closed", 0o755)
+
+
+def retries(root):
+    """Connecting again and again leaves nothing behind, whether it works or not."""
+    def used(pid):
+        with open(f"/proc/{pid}/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") // 1024
+
+    for name, limit, closed in (("every folder watched", None, False), ("a folder that cannot be watched", None, True), ("no watcher possible", FEW, False)):
+        content = f"{root}/{limit}{closed}/docs"
+        fill(content, 1000)
+        if closed:
+            os.mkdir(content + "/closed", 0)
+        before = (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))) if limit else None
+        with subprocess.Popen([DRIVER, os.path.dirname(content), content, "0", "", "connect"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, preexec_fn=before) as process:
+            seen, last = {}, 0
+            for line in process.stdout:
+                last = int(line)
+                if last in (100, 300, 900):
+                    process.send_signal(signal.SIGSTOP)
+                    time.sleep(0.05)
+                    seen[last] = (len(os.listdir(f"/proc/{process.pid}/fd")), used(process.pid))
+                    process.send_signal(signal.SIGCONT)
+        if closed:
+            os.chmod(content + "/closed", 0o755)
+        assert process.returncode == 0 and last == 999, f"exit {process.returncode} after {last}"
+        files, memory = zip(*seen.values())
+        # Stopped at any moment, it may have the few files of one attempt open.
+        check(max(files) - min(files) <= 4 and max(files) < 20 and memory[-1] - memory[0] < 1024,
+              f"{name}: after 100, 300 and 900 attempts {files} open files and {memory} KB")
+
+
+def traps(root):
+    """An update that traps ends the program. Otherwise it would look alive and never update again."""
+    with Loop(root) as loop:
+        write(loop.content + "/probe.md", "trap")
+        code = loop.process.wait(timeout=5)
+        text = loop.process.stderr.read()
+        check(code == 101 and text.strip(), f"a trap in an update ends the program with exit code {code}: {text.strip().splitlines()[0] if text.strip() else 'no message'}")
+
+
 def unheard(_):
     """The system reports no event for a write to mapped memory. Only looking at all files finds it."""
     with tempfile.TemporaryDirectory(prefix="blood-docs-watch-") as root, Loop(root) as loop:
@@ -345,7 +397,7 @@ def ends(root):
 
 
 def main():
-    cases = [saves, many, folders, nested, storms, without, unheard, config, rest, alone, ends]
+    cases = [saves, many, folders, nested, storms, without, lost, retries, traps, unheard, config, rest, alone, ends]
     wanted = sys.argv[2:]
     failed = []
     # Together they would disturb the times, so one after another.

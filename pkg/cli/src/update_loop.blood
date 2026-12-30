@@ -2,7 +2,8 @@ namespace bdocs.cli
 
 /// Brings the site up to date with its files.
 pub shareable service SiteUpdate {
-    /// Answers what it saw, also when it failed.
+    /// Answers what it saw, also when it failed. A trap in it, as from an index out of range, ends the whole
+    /// program with a message and exit code 101, like everywhere else.
     fn run() -> bdocs.graph.Digest
 }
 

@@ -3,6 +3,8 @@ namespace bdocs.cli
 // Takes the place of `main` in a copy of the workspace.
 // Runs the update loop with a stand-in for the update, which prints when it started and what it saw.
 // Arguments: PROJECT CONTENT MILLISECONDS CACHE. It then takes that long, and writes the file CACHE.
+// It traps when a file with `probe` in its name says `trap`. With a fifth argument it only connects to a
+// watcher again and again, and prints how often.
 
 priv layer Noted(content: str, wait_ns: u64, cache: str): SiteUpdate needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     fn run() -> bdocs.graph.Digest {
@@ -15,6 +17,7 @@ priv layer Noted(content: str, wait_ns: u64, cache: str): SiteUpdate needs { std
             bytes += file.stamp.len
             if file.path.ends_with("probe.md") { probes.push((try std.sys.Fs.read_text(file.real)).ok() ?? "unreadable") }
         }
+        if probes == "trap" { let _ = [1u64][probes.len()] }
         if !cache.is_empty() { let _ = (try std.sys.write_text(cache, "$start")).is_ok() }
         std.sys.Clock.sleep(std.time.nanos(wait_ns))
         let _ = (try std.sys.Stdio.write_out("$start ${std.sys.Clock.now()} ${files.files.len()} $bytes ${files.problems.len()} [$probes]\n")).is_ok()
@@ -27,6 +30,16 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let args = std.os.args()
         let .Ok(signals) = (try std.sys.Signals.open([.Int, .Term])) else { return 2u8 }
+        if args.len() > 4u64 {
+            let bell = Doorbell.open(args[0u64], args[1u64])
+            for n in 1u64..1_000u64 {
+                bell.connect()
+                let _ = (try std.sys.Stdio.write_out("$n\n")).is_ok()
+            }
+            Doorbell.close(move bell)
+            signals.close() ?? ()
+            return 0u8
+        }
         let wait_ns = (std.num.parse_u64(args[2u64]) ?? 0u64) * 1_000_000u64
         provide { Noted(args[1u64], wait_ns, args[3u64]) } {
             scope {
